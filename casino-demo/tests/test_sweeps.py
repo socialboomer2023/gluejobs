@@ -342,7 +342,8 @@ def test_http_signup_play_store_redeem(sweeps_client):
     p = c.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"side": "heads"}, "coin": "SC"}, headers=h)
     assert p.status_code == 201
     b = c.post("/api/store/purchase", json={"package_id": "p499", "idempotency_key": "x1"}, headers=h)
-    assert b.status_code == 201 and b.json()["balances"]["sc_redeemable"] == 5_00
+    # the SC round's result is now player-specific, so the redeemable balance is the package SC plus any profit (payout - 100 stake) from that round
+    assert b.status_code == 201 and b.json()["balances"]["sc_redeemable"] == 5_00 + max(0, p.json()["payout"] - 100)
     assert c.post("/api/redeem", json={"amount": 1_00, "idempotency_key": "r1"}, headers=h).status_code == 409   # play-through
     assert c.get("/api/rewards", headers=h).json()["wheel"]["available"]
     assert c.post("/api/rewards/claim", json={"kind": "wheel"}, headers=h).status_code == 201

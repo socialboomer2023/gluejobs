@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 from datetime import timedelta
 
@@ -34,6 +35,9 @@ def _hash(password: str, salt: str) -> str:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), ITERATIONS).hex()
 
 
+USERNAME_RE = re.compile(r"[a-z0-9._-]{3,32}")
+
+
 class AuthService:
     def __init__(self, conn, clock):
         self.conn, self.clock = conn, clock
@@ -43,6 +47,8 @@ class AuthService:
         username = username.strip().lower()
         if len(username) < 3 or len(password) < 8:
             raise ComplianceError("weak_credentials", "username needs 3+ characters, password 8+")
+        if not USERNAME_RE.fullmatch(username):      # defence in depth against HTML/JS injection (audit FM-003)
+            raise ComplianceError("weak_credentials", "username may use only letters, digits, '.', '_' and '-' (3-32 characters)")
         if self.conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
             raise ComplianceError("username_taken")
         salt = secrets.token_hex(16)

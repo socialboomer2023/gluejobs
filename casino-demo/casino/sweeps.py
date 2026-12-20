@@ -71,6 +71,12 @@ DEFAULTS = {
 }
 
 
+# Hard ceilings on any single free grant (audit FM-005): an approved-but-mistyped or malicious setting cannot mint more
+# than this per claim. Minor units. Purchased packages are priced separately and are not covered.
+MAX_SC_GRANT = 100_00
+MAX_GC_GRANT = 1_000_000_00
+
+
 class SweepsService:
     def __init__(self, conn, bus, clock, wallet, players, psp, coins: CoinBook, jurisdictions: dict):
         self.conn, self.bus, self.clock, self.wallet, self.players, self.psp, self.coins, self.jur = (
@@ -161,11 +167,19 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             for e in v:
                 if not isinstance(e, dict) or not nn(e.get("gc")) or not nn(e.get("sc")):
                     bad("entries need gc and sc as whole numbers")
+                if e["sc"] > MAX_SC_GRANT or e["gc"] > MAX_GC_GRANT:
+                    bad(f"a single grant may not exceed {MAX_SC_GRANT / 100:.2f} SC or {MAX_GC_GRANT / 100:.2f} GC")
                 if key == "wheel" and (not nn(e.get("w")) or e["w"] < 1):
                     bad("wheel entries need a weight w >= 1")
                 if key == "tasks" and not (isinstance(e.get("id"), str) and e.get("metric") in ("rounds", "purchases") and nn(e.get("target"))):
                     bad("tasks need id, metric (rounds or purchases) and target")
-        elif key in ("playthrough_x", "age_min"):
+        if key in ("streak", "referral", "signup_bonus", "amoe"):
+            caps = {"sc": MAX_SC_GRANT, "sc_every_7_days": MAX_SC_GRANT, "reward_sc": MAX_SC_GRANT,
+                    "gc": MAX_GC_GRANT, "gc_per_day": MAX_GC_GRANT}
+            for k, cap in caps.items():
+                if k in v and v[k] > cap:
+                    bad(f"{k} may not exceed {cap}")
+        if key in ("playthrough_x", "age_min"):
             if not nn(v):
                 bad("must be a whole number")
         return v

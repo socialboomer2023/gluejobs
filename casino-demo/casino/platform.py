@@ -13,7 +13,7 @@ from .infra import Clock, EventBus, connect, load_jurisdictions
 from .monitor import HealthMonitor, Metrics
 from .payments import MockPSP, PaymentService
 from .security import RateLimiter
-from .sweeps import SweepsService
+from .sweeps import DEFAULTS as SWEEPS_DEFAULTS, SweepsService
 from .table_games import SHOOTERS
 from .staff import StaffService
 from .wallet import Wallet
@@ -224,8 +224,10 @@ class Platform:
             result = self.games.set_rtp(pl["game_id"], pl["rtp_bp"], a["requested_by"], approved_by=staff)
             self.staff.audit(a["requested_by"], "rtp_changed", {**result, "approved_by": staff})
         elif a["kind"] == "sweeps_setting":
+            old = self.sweeps.settings().get(pl["key"])
             result = self.sweeps.set_setting(pl["key"], pl["value"])
-            self.staff.audit(a["requested_by"], "sweeps_setting_changed", {"key": pl["key"], "approved_by": staff})
+            self.staff.audit(a["requested_by"], "sweeps_setting_changed",
+                             {"key": pl["key"], "old": old, "new": result[pl["key"]], "approved_by": staff})
         else:
             raise ComplianceError("invalid_params", "unknown request type")
         self.staff.close_approval(approval_id, "approved", staff, note)
@@ -245,16 +247,18 @@ class Platform:
         self.staff.audit(staff, "suspend" if suspend else "reinstate", {"player_id": player_id, "reason": reason})
         return p
 
-    # settings that move money rules or the legal footprint need a second admin (when two-person approval is on)
-    TWO_PERSON_SETTINGS = {"blocked_states", "redemption", "packages", "playthrough_x", "referral", "signup_bonus", "vip"}
+    # EVERY sweepstakes setting needs a second admin when two-person approval is on (default-deny: wheel, tasks, streak,
+    # amoe and age_min can all create coins or change eligibility; a new setting is covered automatically) - audit FM-005
+    TWO_PERSON_SETTINGS = frozenset(SWEEPS_DEFAULTS)
 
     def bo_set_sweeps_setting(self, staff: str, key: str, value) -> dict:
         self.sweeps._validate(key, value)                       # reject bad values before queuing anything
         if self.config.two_person and key in self.TWO_PERSON_SETTINGS:
             return self.staff.request_approval("sweeps_setting", {"key": key, "value": value},
                                                f"change sweepstakes setting '{key}'", staff)
+        old = self.sweeps.settings().get(key)
         r = self.sweeps.set_setting(key, value)
-        self.staff.audit(staff, "sweeps_setting_changed", {"key": key})
+        self.staff.audit(staff, "sweeps_setting_changed", {"key": key, "old": old, "new": r[key]})
         return r
 
     def bo_review_redemption(self, staff: str, rid: str, approve: bool) -> dict:

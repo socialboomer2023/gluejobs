@@ -1420,7 +1420,7 @@ async function enter() {
 async function refreshMe(animate = true) {
   ME = await api('/api/me');
   if (ME.sweeps) applyCoins();
-  $('userPill').innerHTML = `👤 ${ME.name} <span class="muted">· ${ME.sweeps ? ME.sweeps.state : ME.jurisdiction} · KYC ${ME.kyc_status === 'verified' ? '✅' : '❌'}</span>`;
+  $('userPill').innerHTML = `👤 ${escH(ME.name)} <span class="muted">· ${ME.sweeps ? ME.sweeps.state : ME.jurisdiction} · KYC ${ME.kyc_status === 'verified' ? '✅' : '❌'}</span>`;
   setBalance(ME.balance, animate);
   const lim = ME.pending_limit ? `${money(ME.daily_deposit_limit)} (raising to ${money(ME.pending_limit)} at ${new Date(ME.pending_limit_at).toLocaleString()})` : money(ME.daily_deposit_limit);
   $('account').innerHTML = `<span class="muted">Player ID</span><span style="font-size:12px">${ME.player_id}</span><span class="muted">Licence</span><span>${ME.jurisdiction}</span>
