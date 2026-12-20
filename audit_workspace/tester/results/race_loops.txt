@@ -1,0 +1,1 @@
+iterations=25: daily DEPOSIT limit exceeded in 25/25; daily REDEMPTION limit (3000.00) exceeded in 4/25; errors seen 21

@@ -1,0 +1,2 @@
+600 identical-identity free accounts, 2 x 1.00 SC bets on dice target 2 each (locked bonus only, 0 purchases): redeemable SC won = 807.50 (=$807.50 requested prize value; mean $1.346/account; theory ≈ $0.0.. see doc)
+trial_balance 0

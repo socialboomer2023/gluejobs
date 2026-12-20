@@ -1,0 +1,667 @@
+"""HTTP API (FastAPI). In production each service has its own API behind the gateway;
+here one app exposes them all so the demo runs as a single process.
+
+Run:  uvicorn casino.api:app --reload      (uses ./demo-data)
+Docs: http://127.0.0.1:8000/docs
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+
+import re
+import time
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Header, Request
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from .compliance import ComplianceError
+from .games import GAMES
+from .slots import SLOT_GAMES, slot_specs
+from .table_games import FISH, PAIR_PAYS, SHOOTERS, PEG_TABLES, VP_PAYS
+
+TABLE_IDS = {"blackjack", "roulette", "video-poker", "peg-drop", "gem-mines", "baccarat", "multihand-blackjack",
+             "pairs-blackjack", "pharaoh-mines", "reef-blaster", "mob-hilo", "sky-ace", "koi-catch"}
+from .infra import RealClock
+from .platform import Config, Platform
+from .wallet import InsufficientFunds
+
+STATUS_FOR = {
+    "player_not_found": 404, "not_held": 409, "invalid_amount": 422, "invalid_target": 422,
+    "stake_out_of_range": 422, "unknown_jurisdiction": 422, "psp_declined": 402,
+    "not_logged_in": 401, "bad_credentials": 401, "username_taken": 409, "weak_credentials": 422,
+    "staff_not_logged_in": 401, "forbidden": 403, "too_many_attempts": 429, "too_many_signups": 429,
+    "too_many_requests": 429, "not_found": 404, "not_pending": 409, "same_person": 403, "invalid_rtp": 422,
+    "account_suspended": 403, "invalid_pick": 422, "invalid_cashout": 422, "unknown_game": 404, "invalid_params": 422, "reason_required": 422, "round_in_progress": 409, "round_not_open": 409, "invalid_action": 422,
+    "underage": 403, "code_expired": 409, "region_blocked": 403, "invalid_state": 422, "already_claimed": 409, "not_available": 409, "amoe_limit": 429,
+    "playthrough_not_met": 409, "insufficient_redeemable": 422, "below_minimum": 422, "daily_limit": 429, "weekly_limit": 429,
+}
+WEB = Path(__file__).resolve().parent / "web"
+
+
+class RegisterIn(BaseModel):
+    name: str
+    dob: str = Field(description="YYYY-MM-DD")
+    country: str
+    jurisdiction: str
+
+
+class DepositIn(BaseModel):
+    player_id: str
+    amount: int = Field(gt=0, description="minor units")
+    card_token: str = "tok_visa"
+
+
+class WithdrawalIn(BaseModel):
+    player_id: str
+    amount: int = Field(gt=0)
+
+
+class RoundIn(BaseModel):
+    player_id: str
+    stake: int = Field(gt=0)
+    target: int
+    client_seed: str = "demo"
+
+
+class LimitIn(BaseModel):
+    daily_deposit_limit: int = Field(gt=0, description="minor units")
+
+
+class ExclusionIn(BaseModel):
+    days: int = Field(gt=0, le=3650)
+
+
+class ReviewIn(BaseModel):
+    approve: bool
+
+
+class SignupIn(BaseModel):
+    username: str = Field(max_length=40)
+    password: str = Field(max_length=200)
+    name: str = Field(max_length=100)
+    dob: str = Field(max_length=10, description="YYYY-MM-DD")
+    jurisdiction: str = "JUR-A"
+    state: str | None = Field(default=None, max_length=2, description="US state (sweepstakes accounts)")
+    ref: str | None = Field(default=None, max_length=20, description="a friend's referral code")
+
+
+class PurchaseIn(BaseModel):
+    package_id: str = Field(max_length=40)
+    idempotency_key: str = Field(max_length=80)
+    card_token: str = Field(default="tok_visa", pattern=r"^tok_[a-z_]{3,24}$", description="PSP token. The card number never reaches this server.")
+
+
+class ClaimIn(BaseModel):
+    kind: str = Field(max_length=40)
+
+
+class SettingIn(BaseModel):
+    key: str = Field(max_length=40)
+    value: object
+
+
+class CreditIn(BaseModel):
+    player: str = Field(max_length=80, description="username or player_id")
+    amount: int = Field(gt=0, description="minor units")
+    reason: str = Field(default="Top-up", max_length=200)
+    idempotency_key: str | None = Field(default=None, max_length=80)
+    coin: str | None = Field(default=None, max_length=3, description="GC or SC for sweepstakes players")
+
+
+class ActIn(BaseModel):
+    round_id: str
+    action: str
+    params: dict = {}
+
+
+class LoginIn(BaseModel):
+    username: str = Field(max_length=40)
+    password: str = Field(max_length=200)
+
+
+class AmountIn(BaseModel):
+    amount: int = Field(gt=0, description="minor units (cents)")
+    idempotency_key: str = Field(max_length=80)
+
+
+class PlayIn(BaseModel):
+    game_id: str
+    stake: int = Field(gt=0)
+    params: dict = {}
+    client_seed: str = Field(default="demo", max_length=64)
+    coin: str | None = Field(default=None, max_length=4, description="GC or SC")
+
+
+class SuspendIn(BaseModel):
+    suspend: bool
+    reason: str = Field(default="", max_length=200)
+
+
+class RtpIn(BaseModel):
+    game_id: str
+    rtp_bp: int = Field(description="basis points: 9600 = 96.00%. Allowed 7500..9600")
+
+
+class DecisionIn(BaseModel):
+    approve: bool
+    note: str = Field(default="", max_length=300)
+
+
+def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
+    """`legacy_api=True` adds the original unauthenticated batch-demo routes (player id in the request body, caller
+    chooses the country). They exist ONLY so the traffic simulator and its end-to-end test can run; they are
+    refused in CASINO_ENV=prod and the production entry point never enables them."""
+    P = platform
+    cfg: Config = P.config
+    if legacy_api and cfg.env == "prod":
+        raise SystemExit("legacy_api is for the simulator only and cannot be enabled in prod")
+    problems = cfg.startup_problems(P.staff.count())
+    if problems:
+        raise SystemExit(f"Refusing to start in CASINO_ENV=prod (data folder: {P.data_dir.resolve()}):\n  - " + "\n  - ".join(problems))
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        P.monitor.start()
+        yield
+        P.monitor.stop()
+
+    prod = cfg.env == "prod"
+    app = FastAPI(title="Casino platform", version="1.0.0", lifespan=lifespan,
+                  docs_url=None if prod else "/docs", redoc_url=None, openapi_url=None if prod else "/openapi.json")
+    # SQLite is single-writer, so API calls run one at a time (Aurora would not need this).
+    # It must be an asyncio lock: a threading lock held across `await` freezes the event loop.
+    lock = asyncio.Lock()
+    app.state.platform = platform
+
+    def client_ip(request: Request) -> str:
+        if cfg.trust_proxy:
+            fwd = request.headers.get("x-forwarded-for")
+            if fwd:
+                return fwd.split(",")[0].strip()
+        return request.client.host if request.client else "unknown"
+
+    @app.middleware("http")
+    async def serialize(request: Request, call_next):
+        t0 = time.perf_counter()
+        P.metrics.waiting += 1
+        try:
+            await lock.acquire()
+        finally:
+            P.metrics.waiting -= 1
+        t1 = time.perf_counter()
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+        finally:
+            lock.release()
+            P.metrics.record(request.url.path == "/api/play", (time.perf_counter() - t1) * 1000, (t1 - t0) * 1000, status)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        if prod:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000"
+        return response
+
+    @app.exception_handler(ComplianceError)
+    async def compliance_error(_: Request, exc: ComplianceError):
+        return JSONResponse(status_code=STATUS_FOR.get(exc.code, 403), content={"error": exc.code, "detail": str(exc)})
+
+    @app.exception_handler(InsufficientFunds)
+    async def insufficient(_: Request, exc: InsufficientFunds):
+        return JSONResponse(status_code=402, content={"error": "insufficient_funds"})
+
+    # ---- who is calling, and from where --------------------------------------------------
+    def bearer(authorization: str | None) -> str | None:
+        return authorization.split(" ", 1)[1] if authorization and " " in authorization else None
+
+    def me(authorization: str | None) -> dict:
+        return P.players.get(P.auth.player_for(bearer(authorization)))
+
+    def where(p: dict, request: Request) -> str:
+        """The player's country comes from the server side only. The browser's own claim is ignored.
+        With CASINO_GEO_HEADER set, it is the header your trusted proxy/CDN writes (which must strip any copy
+        sent by the client). Without it (demo mode) every player is treated as being in their licence's country."""
+        if cfg.geo_header:
+            c = request.headers.get(cfg.geo_header)
+            if not c:
+                raise ComplianceError("geo_blocked", "your location could not be determined")
+            return c.strip().upper()
+        return P.jurisdictions[p["jurisdiction"]]["allowed_countries"][0]
+
+    def sweeps(p: dict) -> bool:
+        return P.sweeps.is_sweeps(p)
+
+    def staff_for(authorization: str | None, role: str = "viewer") -> dict:
+        s = P.staff.session(bearer(authorization))
+        if not P.staff.allowed(s["role"], role):
+            raise ComplianceError("forbidden", f"this needs the {role} role (you are {s['role']})")
+        return s
+
+    # ---- public pages ---------------------------------------------------------------------
+    @app.get("/", include_in_schema=False)
+    def index():
+        # no-store: a new build is never hidden behind a cached copy of the page
+        return FileResponse(WEB / "index.html", headers={"Cache-Control": "no-store"})
+
+    @app.get("/backoffice", include_in_schema=False)
+    def backoffice_page():
+        return FileResponse(WEB / "backoffice.html", headers={"Cache-Control": "no-store"})
+
+    @app.get("/healthz", include_in_schema=False)
+    def healthz():
+        return {"ok": True}
+
+    @app.post("/api/client-log", include_in_schema=False)
+    async def client_log(request: Request):
+        ip = client_ip(request)
+        P.log_limiter.check(ip)
+        P.log_limiter.fail(ip)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        clean = lambda v, n: re.sub(r"[\x00-\x1f\x7f]", " ", str(v))[:n]
+        print(f"BROWSER ERROR: {clean(body.get('message'), 500)} | {clean(body.get('agent'), 120)}", flush=True)
+        return {"ok": True}
+
+    @app.get("/api/config")
+    def config():
+        notice = ("Closed trial · payments and identity checks are simulated · no real money moves" if cfg.allow_mock_psp or cfg.env != "prod"
+                  else "")
+        return {"games": [{"id": k, "name": v[0], "kind": "video-slot" if k in SLOT_GAMES else "table" if k in TABLE_IDS else "classic"}
+                          for k, v in GAMES.items()],
+                "jurisdictions": {k: {"name": v["name"], "currency": v["currency"], "min_age": v["min_age"],
+                                      "country": v["allowed_countries"][0], "max_stake": v["max_stake"],
+                                      "model": v.get("model", "cash")}
+                                  for k, v in P.jurisdictions.items()
+                                  if not cfg.sweeps_only or v.get("model") == "sweepstakes"},
+                "sweepstakes": {"only": cfg.sweeps_only, "packages": P.sweeps.packages(),
+                                "blocked_states": P.sweeps.settings()["blocked_states"],
+                                "amoe_sc": P.sweeps.settings()["amoe"]["sc"], "playthrough_x": P.sweeps.settings()["playthrough_x"],
+                                "signup_bonus": P.sweeps.settings()["signup_bonus"], "redeem_fee_pct": P.sweeps.settings()["redemption"]["fee_pct"]},
+                "slots": slot_specs(), "peg_tables": PEG_TABLES, "vp_pays": VP_PAYS, "pair_pays": PAIR_PAYS, "fish": FISH, "shooters": SHOOTERS,
+                "shooter_rtp": {},   # return settings are not shown to players
+                "server_seed_hash": P.games.server_seed_hash, "notice": notice}
+
+    @app.get("/api/fairness")
+    def fairness():
+        return P.games.fairness()
+
+    # ---- players ---------------------------------------------------------------------------
+    @app.post("/api/signup", status_code=201)
+    def signup(body: SignupIn, request: Request):
+        ip = client_ip(request)
+        P.signup_limiter.check(ip)
+        P.signup_limiter.fail(ip)
+        if not P.auth.username_free(body.username):
+            raise ComplianceError("username_taken", "that username is taken")
+        if len(body.username.strip()) < 3 or len(body.password) < 8:
+            raise ComplianceError("weak_credentials", "username needs 3+ characters, password 8+")
+        jname = next((k for k, v in P.jurisdictions.items() if v.get("model") == "sweepstakes"), body.jurisdiction) \
+            if cfg.sweeps_only else body.jurisdiction
+        jur = P.jurisdictions.get(jname)
+        if not jur:
+            raise ComplianceError("unknown_jurisdiction")
+        try:
+            p = P.register(body.name, body.dob, jur["allowed_countries"][0], jname, body.state, body.ref)
+        except ValueError:
+            raise ComplianceError("invalid_params", "date of birth must be YYYY-MM-DD")
+        P.auth.create_user(body.username, body.password, p["player_id"])
+        return {"token": P.auth.login(body.username, body.password), "player": p}
+
+    @app.post("/api/login")
+    def login(body: LoginIn, request: Request):
+        ip, user = client_ip(request), body.username.strip().lower()
+        P.login_limiter.check(user)
+        P.ip_limiter.check(ip)
+        try:
+            token = P.auth.login(body.username, body.password)
+        except ComplianceError:
+            P.login_limiter.fail(user)
+            P.ip_limiter.fail(ip)
+            raise
+        P.login_limiter.reset(user)
+        return {"token": token}
+
+    @app.post("/api/logout")
+    def logout(authorization: str | None = Header(None)):
+        if bearer(authorization):
+            P.auth.logout(bearer(authorization))
+        return {"ok": True}
+
+    @app.get("/api/me")
+    def get_me(authorization: str | None = Header(None)):
+        p = me(authorization)
+        p["balance"] = P.wallet.player_balance(p["player_id"])
+        if sweeps(p):
+            P.sweeps.check_referral(p["player_id"])
+            p["sweeps"] = P.sweeps.overview(p["player_id"])
+            p["balance"] = p["sweeps"]["balances"]["gc"]
+            p["currency"] = "GC"
+        p["pending_withdrawal"] = P.wallet.balance(f"player:{p['player_id']}:pending_withdrawal")
+        p["withdrawals"] = [dict(r) for r in P.conn.execute(
+            "SELECT payment_id, amount, status, created_at FROM payments WHERE player_id=? AND direction='withdrawal' "
+            "ORDER BY created_at DESC LIMIT 5", (p["player_id"],)).fetchall()]
+        return p
+
+    @app.post("/api/deposit", status_code=201)
+    def ui_deposit(body: AmountIn, request: Request, authorization: str | None = Header(None)):
+        p = me(authorization)
+        if sweeps(p):
+            raise ComplianceError("not_available", "buy Gold Coins in the Store")
+        return P.payments.deposit(p["player_id"], body.amount, "tok_visa", where(p, request), body.idempotency_key)
+
+    @app.post("/api/withdraw", status_code=201)
+    def ui_withdraw(body: AmountIn, request: Request, authorization: str | None = Header(None)):
+        p = me(authorization)
+        if sweeps(p):
+            raise ComplianceError("not_available", "redeem Sweeps Coins from your account page")
+        return P.payments.request_withdrawal(p["player_id"], body.amount, where(p, request), body.idempotency_key)
+
+    @app.post("/api/play", status_code=201)
+    def ui_play(body: PlayIn, request: Request, authorization: str | None = Header(None)):
+        p = me(authorization)
+        return P.games.play_game(p["player_id"], body.game_id, body.stake, body.params, where(p, request),
+                                 body.client_seed, coin=body.coin)
+
+    @app.post("/api/act")
+    def ui_act(body: ActIn, request: Request, authorization: str | None = Header(None)):
+        p = me(authorization)
+        return P.games.act(p["player_id"], body.round_id, body.action, body.params, where(p, request))
+
+    @app.get("/api/open-round")
+    def ui_open_round(game_id: str, authorization: str | None = Header(None)):
+        return {"round": P.games.open_round(me(authorization)["player_id"], game_id)}
+
+    @app.get("/api/jackpots")
+    def ui_jackpots(coin: str = "cash"):
+        return P.games.jackpots(coin)
+
+    # ---- sweepstakes: store, rewards, free entry, redemptions ------------------------------------------
+    def sweeps_player(authorization: str | None) -> dict:
+        p = me(authorization)
+        if not sweeps(p):
+            raise ComplianceError("not_available", "this account does not use coins")
+        return p
+
+    @app.post("/api/store/purchase", status_code=201)
+    def ui_purchase(body: PurchaseIn, request: Request, authorization: str | None = Header(None)):
+        p = sweeps_player(authorization)
+        r = P.sweeps.purchase(p["player_id"], body.package_id, body.card_token, where(p, request), body.idempotency_key)
+        return {**r, "balances": P.coins.balances(p["player_id"])}
+
+    @app.get("/api/rewards")
+    def ui_rewards(authorization: str | None = Header(None)):
+        return P.sweeps.rewards(sweeps_player(authorization)["player_id"])
+
+    @app.post("/api/rewards/claim", status_code=201)
+    def ui_claim(body: ClaimIn, authorization: str | None = Header(None)):
+        p = sweeps_player(authorization)
+        out = P.sweeps.claim(p["player_id"], body.kind)
+        return {**out, "balances": P.coins.balances(p["player_id"])}
+
+    @app.get("/api/amoe")
+    def ui_amoe_list(authorization: str | None = Header(None)):
+        return P.sweeps.amoe_list(sweeps_player(authorization)["player_id"])
+
+    @app.post("/api/amoe", status_code=201)
+    def ui_amoe_new(authorization: str | None = Header(None)):
+        return P.sweeps.amoe_request(sweeps_player(authorization)["player_id"])
+
+    @app.post("/api/redeem", status_code=201)
+    def ui_redeem(body: AmountIn, request: Request, authorization: str | None = Header(None)):
+        p = sweeps_player(authorization)
+        return P.sweeps.redeem(p["player_id"], body.amount, where(p, request), body.idempotency_key)
+
+    @app.get("/api/redemptions")
+    def ui_redemptions(authorization: str | None = Header(None)):
+        return P.sweeps.redemptions_for(sweeps_player(authorization)["player_id"])
+
+    @app.get("/api/history")
+    def ui_history(authorization: str | None = Header(None)):
+        return P.games.history(me(authorization)["player_id"])
+
+    @app.post("/api/deposit-limit")
+    def ui_limit(body: LimitIn, authorization: str | None = Header(None)):
+        return P.players.set_deposit_limit(me(authorization)["player_id"], body.daily_deposit_limit)
+
+    @app.post("/api/self-exclusion")
+    def ui_exclude(body: ExclusionIn, authorization: str | None = Header(None)):
+        return P.players.self_exclude(me(authorization)["player_id"], body.days)
+
+    # ---- staff login --------------------------------------------------------------------------
+    @app.post("/api/staff/login")
+    def staff_login(body: LoginIn, request: Request):
+        ip, key = client_ip(request), "staff:" + body.username.strip().lower()
+        P.staff_limiter.check(key)
+        P.staff_limiter.check("staffip:" + ip)
+        try:
+            return P.staff.login(body.username, body.password)
+        except ComplianceError:
+            P.staff_limiter.fail(key)
+            P.staff_limiter.fail("staffip:" + ip)
+            raise
+
+    @app.post("/api/staff/logout")
+    def staff_logout(authorization: str | None = Header(None)):
+        if bearer(authorization):
+            P.staff.logout(bearer(authorization))
+        return {"ok": True}
+
+    @app.get("/api/staff/me")
+    def staff_me(authorization: str | None = Header(None)):
+        return staff_for(authorization)
+
+    # ---- back office (every route needs a staff token with a sufficient role) -------------------
+    @app.get("/api/backoffice/summary")
+    def bo_summary(authorization: str | None = Header(None)):
+        staff_for(authorization, "viewer")
+        q = lambda sql, *a: [dict(r) for r in P.conn.execute(sql, a).fetchall()]
+        return {
+            "ledger": {"trial_balance": P.wallet.trial_balance(), "broken_chains": P.monitor.chain_status()},
+            "players": q("SELECT jurisdiction, kyc_status, COUNT(*) n FROM players GROUP BY 1, 2"),
+            "games": q("SELECT game_id, COUNT(*) rounds, SUM(stake) stakes, SUM(payout) payouts, "
+                       "SUM(stake) - SUM(payout) ggr FROM game_rounds GROUP BY 1 ORDER BY 1"),
+            "aml_cases": q("SELECT rule, status, COUNT(*) n FROM aml_cases GROUP BY 1, 2"),
+            "withdrawals_held": q("SELECT payment_id, player_id, amount, created_at FROM payments "
+                                  "WHERE direction='withdrawal' AND status='held' ORDER BY created_at"),
+            "sweeps": P.sweeps.summary(),
+        }
+
+    @app.get("/api/backoffice/health")
+    def bo_health(fresh: bool = False, authorization: str | None = Header(None)):
+        staff_for(authorization, "viewer")
+        st = dict(P.monitor.fresh(max_age_s=0 if fresh else 15))
+        st["metrics"] = P.metrics.snapshot(300)       # always live
+        st["audit_chain_ok"] = P.staff.verify_audit()
+        return st
+
+    @app.get("/api/backoffice/players")
+    def bo_players(q: str = "", authorization: str | None = Header(None)):
+        staff_for(authorization, "viewer")
+        like = f"%{q.strip().lower()}%"
+        rows = P.conn.execute(
+            "SELECT u.username, p.player_id, p.name, p.jurisdiction, p.currency, p.kyc_status, p.suspended_reason FROM players p "
+            "LEFT JOIN users u ON u.player_id = p.player_id "
+            "WHERE ?='%%' OR lower(COALESCE(u.username,'')) LIKE ? OR lower(p.name) LIKE ? OR p.player_id LIKE ? "
+            "ORDER BY u.username IS NULL, u.username LIMIT 200", (like, like, like, like)).fetchall()
+        out = []
+        for r in rows:
+            d = {**dict(r), "balance": P.wallet.player_balance(r["player_id"])}
+            if P.coins.has_accounts(r["player_id"]):
+                b = P.coins.balances(r["player_id"])
+                d.update(gc=b["gc"], sc=b["sc"], balance=b["gc"])
+            out.append(d)
+        return out
+
+    @app.get("/api/backoffice/players/{player_id}")
+    def bo_player(player_id: str, authorization: str | None = Header(None)):
+        staff_for(authorization, "viewer")
+        return P.player_profile(player_id)
+
+    @app.post("/api/backoffice/players/{player_id}/suspend")
+    def bo_suspend(player_id: str, body: SuspendIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "support")
+        P.players.get(player_id)
+        return P.bo_suspend(s["username"], player_id, body.suspend, body.reason)
+
+    @app.post("/api/backoffice/credit", status_code=201)
+    def bo_credit(body: CreditIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "finance")
+        return P.bo_credit(s["username"], body.player, body.amount, body.reason, body.idempotency_key, body.coin)
+
+    @app.get("/api/backoffice/sweeps/settings")
+    def bo_sweeps_settings(authorization: str | None = Header(None)):
+        staff_for(authorization, "viewer")
+        return {"settings": P.sweeps.settings(), "two_person": cfg.two_person, "two_person_keys": sorted(P.TWO_PERSON_SETTINGS)}
+
+    @app.post("/api/backoffice/sweeps/settings")
+    def bo_sweeps_set(body: SettingIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "admin")
+        return P.bo_set_sweeps_setting(s["username"], body.key, body.value)
+
+    @app.get("/api/backoffice/redemptions")
+    def bo_redemptions(status: str = "open", authorization: str | None = Header(None)):
+        staff_for(authorization, "finance")
+        return P.sweeps.redemption_queue(status)
+
+    @app.post("/api/backoffice/redemptions/{rid}/review")
+    def bo_redemption_review(rid: str, body: ReviewIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "finance")
+        r = P.sweeps.get_redemption(rid)
+        if body.approve and r["status"] == "held":
+            s = staff_for(authorization, "admin")       # releasing a redemption that an open AML case is holding is an admin decision
+        return P.bo_review_redemption(s["username"], rid, body.approve)
+
+    @app.get("/api/backoffice/amoe")
+    def bo_amoe(status: str = "issued", authorization: str | None = Header(None)):
+        staff_for(authorization, "support")
+        return P.sweeps.amoe_queue(status)
+
+    @app.post("/api/backoffice/amoe/{request_id}/review")
+    def bo_amoe_review(request_id: str, body: DecisionIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "finance")
+        return P.bo_review_amoe(s["username"], request_id, body.approve, body.note)
+
+    @app.post("/api/backoffice/withdrawals/{payment_id}/review")
+    def bo_review(payment_id: str, body: ReviewIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "finance")
+        return P.bo_review_withdrawal(s["username"], payment_id, body.approve)
+
+    @app.get("/api/backoffice/rtp")
+    def bo_rtp(authorization: str | None = Header(None)):
+        staff_for(authorization, "viewer")
+        return {"games": P.games.rtp_table(), "history": P.games.rtp_history(), "two_person": cfg.two_person}
+
+    @app.post("/api/backoffice/rtp")
+    def bo_set_rtp(body: RtpIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "admin")
+        return P.bo_set_rtp(s["username"], body.game_id, body.rtp_bp)
+
+    @app.get("/api/backoffice/approvals")
+    def bo_approvals(authorization: str | None = Header(None)):
+        staff_for(authorization, "finance")
+        return P.staff.list_approvals()
+
+    @app.post("/api/backoffice/approvals/{approval_id}")
+    def bo_decide(approval_id: str, body: DecisionIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "admin")
+        return P.bo_decide(s["username"], approval_id, body.approve, body.note)
+
+    @app.get("/api/backoffice/audit")
+    def bo_audit(authorization: str | None = Header(None)):
+        staff_for(authorization, "admin")
+        return {"chain_ok": P.staff.verify_audit(), "rows": P.staff.audit_rows(300)}
+
+    @app.post("/api/backoffice/rotate-seed")
+    def bo_rotate(authorization: str | None = Header(None)):
+        s = staff_for(authorization, "admin")
+        return P.bo_rotate_seed(s["username"])
+
+    @app.get("/api/backoffice/ledger")
+    def ledger_health(authorization: str | None = Header(None)):
+        staff_for(authorization, "viewer")
+        return {"trial_balance": P.wallet.trial_balance(), "broken_chains": P.wallet.verify_chain()}
+
+    @app.post("/api/backoffice/run-pipeline")
+    def bo_pipeline(authorization: str | None = Header(None)):
+        """Runs the full PySpark pipeline over everything played so far (needs Java; see README).
+        It blocks all players while it runs, so do it when nobody is playing."""
+        s = staff_for(authorization, "admin")
+        from etl.common import get_spark
+        from etl.run_pipeline import run_all
+
+        P.staff.audit(s["username"], "run_pipeline", {})
+        P.psp.export_settlement_files(P.lake)
+        spark = get_spark("casino-ui-pipeline")
+        spark.sparkContext.setLogLevel("ERROR")
+        dq = run_all(spark, str(P.lake), str(Path(__file__).resolve().parent.parent / "config" / "jurisdictions.json"),
+                     verbose=False)
+        read = lambda t: [r.asDict() for r in spark.read.parquet(str(P.lake / "gold" / t)).limit(200).collect()]
+        return {"dq": dq, "regulatory_daily": read("regulatory_daily"), "ggr_daily": read("ggr_daily"),
+                "player_balances": read("player_balances"),
+                "aml_alerts": [r for r in read("aml_features") if r["aml_alert"]],
+                "rg_alerts": [r for r in read("rg_features") if r["rg_alert"]],
+                "recon_breaks": read("recon_psp_breaks")}
+
+    if legacy_api:
+        @app.post("/players", status_code=201)
+        def legacy_register(body: RegisterIn):
+            return P.register(body.name, body.dob, body.country, body.jurisdiction)
+
+        @app.get("/players/{player_id}")
+        def legacy_get_player(player_id: str):
+            p = P.players.get(player_id)
+            p["balance"] = P.wallet.player_balance(player_id)
+            return p
+
+        @app.post("/players/{player_id}/deposit-limit")
+        def legacy_limit(player_id: str, body: LimitIn):
+            return P.players.set_deposit_limit(player_id, body.daily_deposit_limit)
+
+        @app.post("/players/{player_id}/self-exclusion")
+        def legacy_exclude(player_id: str, body: ExclusionIn):
+            return P.players.self_exclude(player_id, body.days)
+
+        @app.post("/payments/deposits", status_code=201)
+        def legacy_deposit(body: DepositIn, idempotency_key: str = Header(...), x_geo_country: str = Header(...)):
+            return P.payments.deposit(body.player_id, body.amount, body.card_token, x_geo_country, idempotency_key)
+
+        @app.post("/payments/withdrawals", status_code=201)
+        def legacy_withdraw(body: WithdrawalIn, idempotency_key: str = Header(...), x_geo_country: str = Header(...)):
+            return P.payments.request_withdrawal(body.player_id, body.amount, x_geo_country, idempotency_key)
+
+        @app.post("/backoffice/withdrawals/{payment_id}/review")
+        def legacy_review(payment_id: str, body: ReviewIn):
+            return P.payments.review_withdrawal(payment_id, body.approve)
+
+        @app.post("/games/dice/rounds", status_code=201)
+        def legacy_dice(body: RoundIn, x_geo_country: str = Header(...)):
+            return P.games.play(body.player_id, body.stake, body.target, x_geo_country, body.client_seed)
+
+        @app.get("/backoffice/ledger/health")
+        def legacy_ledger():
+            return {"trial_balance": P.wallet.trial_balance(), "broken_chains": P.wallet.verify_chain()}
+
+    return app
+
+
+_app: FastAPI | None = None
+
+
+def __getattr__(name: str):
+    # Built lazily so importing this module (e.g. in tests) does not create ./demo-data.
+    global _app
+    if name == "app":
+        if _app is None:
+            _app = create_app(Platform(Path(os.environ.get("CASINO_DATA_DIR", "demo-data")), clock=RealClock(),
+                                       config=Config.from_env()))
+        return _app
+    raise AttributeError(name)

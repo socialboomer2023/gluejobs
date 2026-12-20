@@ -1,0 +1,262 @@
+"""Double-entry wallet ledger.
+
+Rules
+- Amounts are integers in minor units (cents). No floats anywhere near money.
+- Every transaction is a set of postings that sums to zero.
+- Balances are derived from postings, never stored or edited.
+- Every transaction has an idempotency key; a replay returns the original transaction.
+- Each account's postings form a hash chain so tampering is detectable.
+- Everything a business action writes (ledger legs, payment rows, the game round, the event outbox) goes
+  into ONE database transaction via `Wallet.atomic()`: it all commits or none of it does.
+- Events are written to an `outbox` table in that same transaction and relayed to the bus after the commit.
+  A crash between commit and relay is repaired by `flush_outbox()` at start-up (at-least-once, stable event_id).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+
+from .infra import Clock, EventBus
+
+HOUSE_ACCOUNTS = ("house:psp_clearing", "house:game_revenue", "house:admin_adjustments")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS accounts (
+    account_id TEXT PRIMARY KEY,
+    owner_id   TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    currency   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS transactions (
+    txn_id          TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    txn_type        TEXT NOT NULL,
+    ref_id          TEXT,
+    player_id       TEXT,
+    jurisdiction    TEXT,
+    currency        TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS postings (
+    posting_id TEXT PRIMARY KEY,
+    txn_id     TEXT NOT NULL REFERENCES transactions(txn_id),
+    account_id TEXT NOT NULL REFERENCES accounts(account_id),
+    amount     INTEGER NOT NULL,
+    seq        INTEGER NOT NULL,
+    prev_hash  TEXT NOT NULL,
+    hash       TEXT NOT NULL,
+    UNIQUE (account_id, seq)
+);
+-- _load() fetches a transaction's legs by txn_id after every post; without this it scanned every posting ever made
+CREATE INDEX IF NOT EXISTS idx_postings_txn ON postings (txn_id);
+-- Running balance per account, updated in the same transaction as the postings. It is a cache of
+-- SUM(postings.amount): reading a balance is O(1) instead of scanning an account's whole history
+-- (the house revenue account holds every bet ever placed, so the scan made each shot slower than the last).
+-- The postings and their hash chain stay the source of truth; trial_balance() and verify_chain() still
+-- read them directly.
+CREATE TABLE IF NOT EXISTS account_balances (
+    account_id TEXT PRIMARY KEY,
+    balance    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outbox (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic     TEXT NOT NULL,
+    payload   TEXT NOT NULL,
+    published INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+class InsufficientFunds(Exception):
+    pass
+
+
+class LedgerError(Exception):
+    pass
+
+
+class Wallet:
+    def __init__(self, conn: sqlite3.Connection, bus: EventBus, clock: Clock):
+        self.conn = conn
+        self.bus = bus
+        self.clock = clock
+        self._lock = threading.RLock()
+        self._depth = 0
+        conn.executescript(SCHEMA)
+        self.flush_outbox()
+
+    # ---- atomic units of work ---------------------------------------------
+    @contextmanager
+    def atomic(self):
+        """One database transaction. Nested use joins the outer one. Events are relayed only after COMMIT."""
+        with self._lock:
+            if self._depth > 0:
+                yield
+                return
+            self.conn.execute("BEGIN IMMEDIATE")
+            self._depth = 1
+            try:
+                yield
+                self.conn.execute("COMMIT")
+            except BaseException:
+                self._depth = 0
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
+            self._depth = 0
+            self.flush_outbox()
+
+    def emit(self, topic: str, payload: dict) -> None:
+        """Queue an event in the outbox. Inside atomic() it commits with the business data."""
+        with self._lock:
+            self.conn.execute("INSERT INTO outbox (topic, payload) VALUES (?,?)", (topic, json.dumps(payload)))
+            if self._depth == 0:
+                self.flush_outbox()
+
+    def flush_outbox(self) -> None:
+        with self._lock:
+            if self._depth > 0:
+                return
+            rows = self.conn.execute("SELECT id, topic, payload FROM outbox WHERE published=0 ORDER BY id").fetchall()
+            for r in rows:
+                try:
+                    self.bus.publish(r["topic"], json.loads(r["payload"]), event_id=f"ob-{r['id']}")
+                except Exception as exc:        # the business data is already committed; retry on the next flush
+                    print(f"WARNING: event relay failed ({exc}); {len(rows)} event(s) stay queued in the outbox", flush=True)
+                    return
+                self.conn.execute("DELETE FROM outbox WHERE id=?", (r["id"],))
+
+    # ---- accounts -------------------------------------------------------
+    def ensure_account(self, account_id: str, owner_id: str, kind: str, currency: str) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO accounts VALUES (?,?,?,?)", (account_id, owner_id, kind, currency)
+        )
+
+    def open_player_accounts(self, player_id: str, currency: str) -> None:
+        for kind in ("cash", "pending_withdrawal"):
+            self.ensure_account(f"player:{player_id}:{kind}", player_id, kind, currency)
+        for acct in HOUSE_ACCOUNTS:
+            self.ensure_account(f"{acct}:{currency}", "house", acct.split(":")[1], currency)
+
+    def _ensure_balance_row(self, account_id: str) -> None:
+        # First touch of an account (or a database from before this table existed): seed from the postings.
+        if self.conn.execute("SELECT 1 FROM account_balances WHERE account_id=?", (account_id,)).fetchone():
+            return
+        self.conn.execute(
+            "INSERT OR IGNORE INTO account_balances SELECT ?, COALESCE(SUM(amount),0) FROM postings WHERE account_id=?",
+            (account_id, account_id),
+        )
+
+    def balance(self, account_id: str) -> int:
+        self._ensure_balance_row(account_id)
+        row = self.conn.execute("SELECT balance FROM account_balances WHERE account_id=?", (account_id,)).fetchone()
+        return int(row["balance"])
+
+    def recompute_balance(self, account_id: str) -> int:
+        """Slow path straight from the postings, for audits and tests."""
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(amount),0) AS b FROM postings WHERE account_id=?", (account_id,)
+        ).fetchone()
+        return int(row["b"])
+
+    def player_balance(self, player_id: str) -> int:
+        return self.balance(f"player:{player_id}:cash")
+
+    # ---- transactions ---------------------------------------------------
+    def post(
+        self,
+        *,
+        idempotency_key: str,
+        txn_type: str,
+        currency: str,
+        legs: list[tuple[str, int]],
+        ref_id: str | None = None,
+        player_id: str | None = None,
+        jurisdiction: str | None = None,
+        no_overdraft: tuple[str, ...] = (),
+    ) -> dict:
+        if sum(a for _, a in legs) != 0:
+            raise LedgerError(f"unbalanced transaction {txn_type}: {legs}")
+        if any(a == 0 for _, a in legs):
+            raise LedgerError("zero-amount leg")
+
+        with self.atomic():
+            existing = self.conn.execute(
+                "SELECT txn_id FROM transactions WHERE idempotency_key=?", (idempotency_key,)
+            ).fetchone()
+            if existing:
+                return self._load(existing["txn_id"], replayed=True)
+
+            for acct in no_overdraft:
+                delta = sum(a for acc, a in legs if acc == acct)
+                if self.balance(acct) + delta < 0:
+                    raise InsufficientFunds(acct)
+
+            txn_id = str(uuid.uuid4())
+            now = self.clock.now().isoformat()
+            self.conn.execute(
+                "INSERT INTO transactions VALUES (?,?,?,?,?,?,?,?)",
+                (txn_id, idempotency_key, txn_type, ref_id, player_id, jurisdiction, currency, now),
+            )
+            for account_id, amount in legs:
+                self._ensure_balance_row(account_id)   # seeds from postings *before* this leg is added
+                last = self.conn.execute(
+                    "SELECT seq, hash FROM postings WHERE account_id=? ORDER BY seq DESC LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+                seq = (last["seq"] + 1) if last else 1
+                prev_hash = last["hash"] if last else "GENESIS"
+                digest = hashlib.sha256(
+                    f"{prev_hash}|{txn_id}|{account_id}|{amount}|{seq}".encode()
+                ).hexdigest()
+                self.conn.execute(
+                    "INSERT INTO postings VALUES (?,?,?,?,?,?,?)",
+                    (str(uuid.uuid4()), txn_id, account_id, amount, seq, prev_hash, digest),
+                )
+                self.conn.execute(
+                    "UPDATE account_balances SET balance = balance + ? WHERE account_id=?", (amount, account_id)
+                )
+            txn = self._load(txn_id)
+            self.emit("wallet.transaction", txn)
+        return txn
+
+    def _load(self, txn_id: str, replayed: bool = False) -> dict:
+        t = self.conn.execute("SELECT * FROM transactions WHERE txn_id=?", (txn_id,)).fetchone()
+        legs = self.conn.execute(
+            "SELECT account_id, amount FROM postings WHERE txn_id=? ORDER BY account_id", (txn_id,)
+        ).fetchall()
+        out = dict(t)
+        out["postings"] = [dict(r) for r in legs]
+        if replayed:
+            out["replayed"] = True
+        return out
+
+    # ---- integrity --------------------------------------------------------
+    def verify_chain(self) -> list[str]:
+        """Return the accounts whose hash chain does not verify."""
+        bad = []
+        for (acct,) in self.conn.execute("SELECT account_id FROM accounts").fetchall():
+            prev = "GENESIS"
+            for r in self.conn.execute(
+                "SELECT * FROM postings WHERE account_id=? ORDER BY seq", (acct,)
+            ).fetchall():
+                expect = hashlib.sha256(
+                    f"{prev}|{r['txn_id']}|{acct}|{r['amount']}|{r['seq']}".encode()
+                ).hexdigest()
+                if r["prev_hash"] != prev or r["hash"] != expect:
+                    bad.append(acct)
+                    break
+                prev = r["hash"]
+        return bad
+
+    def trial_balance(self) -> int:
+        """Sum of every posting. Must always be zero."""
+        return int(self.conn.execute("SELECT COALESCE(SUM(amount),0) FROM postings").fetchone()[0])
+
+    def dump(self) -> str:
+        rows = self.conn.execute("SELECT account_id, SUM(amount) b FROM postings GROUP BY 1").fetchall()
+        return json.dumps({r[0]: r[1] for r in rows}, indent=2)

@@ -1,0 +1,7 @@
+{'gid': 'fruit-fiesta-100', 'base_line': 0.39882, 'scatter': 0.12812, 'base': 0.52694, 'E_free_spins': 0.59109, 'free_per_spin': 1.05388, 'rtp_before_floor': 1.14988, 'P_trigger': 0.04522}
+{'gid': 'cherry-spark-5', 'base_line': 0.81456, 'scatter': 0.03904, 'base': 0.8536, 'E_free_spins': 0.06114, 'free_per_spin': 1.7072, 'rtp_before_floor': 0.95798, 'P_trigger': 0.00942}
+{'gid': 'neon-sevens', 'base_line': 0.81451, 'scatter': 0.03897, 'base': 0.85349, 'E_free_spins': 0.06117, 'free_per_spin': 1.70697, 'rtp_before_floor': 0.95789, 'P_trigger': 0.00942}
+{'gid': 'cherry-express', 'base_line': 0.8201, 'scatter': 0.01343, 'base': 0.83354, 'E_free_spins': 0.07095, 'free_per_spin': 1.66707, 'rtp_before_floor': 0.95181, 'P_trigger': 0.00817}
+{'gid': 'bell-frenzy', 'base_line': 0.77238, 'scatter': 0.03387, 'base': 0.80625, 'E_free_spins': 0.06114, 'free_per_spin': 2.41876, 'rtp_before_floor': 0.95413, 'P_trigger': 0.00942}
+{'gid': 'clover-blitz', 'base_line': 0.46465, 'scatter': 0.07945, 'base': 0.5441, 'E_free_spins': 0.38779, 'free_per_spin': 1.0882, 'rtp_before_floor': 0.96609, 'P_trigger': 0.02787}
+lucky-777 skipped (wild mult / expand)

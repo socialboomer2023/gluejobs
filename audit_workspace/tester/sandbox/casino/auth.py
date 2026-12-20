@@ -1,0 +1,76 @@
+"""Accounts and sessions for the web UI.
+
+Passwords are stored as PBKDF2-SHA256 hashes with a per-user salt. Sessions are random bearer
+tokens with an expiry; only their SHA-256 is stored. Production would use a managed identity service (e.g. Cognito) with MFA.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+from datetime import timedelta
+
+from .compliance import ComplianceError
+from .security import hash_token
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    username  TEXT PRIMARY KEY,
+    player_id TEXT NOT NULL UNIQUE,
+    salt      TEXT NOT NULL,
+    pw_hash   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token      TEXT PRIMARY KEY,
+    player_id  TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+"""
+ITERATIONS = 200_000
+SESSION_HOURS = 12
+
+
+def _hash(password: str, salt: str) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), ITERATIONS).hex()
+
+
+class AuthService:
+    def __init__(self, conn, clock):
+        self.conn, self.clock = conn, clock
+        conn.executescript(SCHEMA)
+
+    def create_user(self, username: str, password: str, player_id: str) -> None:
+        username = username.strip().lower()
+        if len(username) < 3 or len(password) < 8:
+            raise ComplianceError("weak_credentials", "username needs 3+ characters, password 8+")
+        if self.conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+            raise ComplianceError("username_taken")
+        salt = secrets.token_hex(16)
+        self.conn.execute("INSERT INTO users VALUES (?,?,?,?)", (username, player_id, salt, _hash(password, salt)))
+
+    def username_free(self, username: str) -> bool:
+        return not self.conn.execute("SELECT 1 FROM users WHERE username=?", (username.strip().lower(),)).fetchone()
+
+    def login(self, username: str, password: str) -> str:
+        row = self.conn.execute("SELECT * FROM users WHERE username=?", (username.strip().lower(),)).fetchone()
+        if not row or not hmac.compare_digest(row["pw_hash"], _hash(password, row["salt"])):
+            raise ComplianceError("bad_credentials", "wrong username or password")
+        token = secrets.token_urlsafe(32)
+        expires = self.clock.now() + timedelta(hours=SESSION_HOURS)
+        # only the SHA-256 of the token is stored: a leaked database cannot be used to log in
+        self.conn.execute("DELETE FROM sessions WHERE expires_at < ?", (self.clock.now().isoformat(),))
+        self.conn.execute("INSERT INTO sessions VALUES (?,?,?)", (hash_token(token), row["player_id"], expires.isoformat()))
+        return token
+
+    def player_for(self, token: str | None) -> str:
+        from datetime import datetime
+
+        if not token:
+            raise ComplianceError("not_logged_in")
+        row = self.conn.execute("SELECT * FROM sessions WHERE token=?", (hash_token(token),)).fetchone()
+        if not row or datetime.fromisoformat(row["expires_at"]) < self.clock.now():
+            raise ComplianceError("not_logged_in", "session expired, please log in again")
+        return row["player_id"]
+
+    def logout(self, token: str) -> None:
+        self.conn.execute("DELETE FROM sessions WHERE token=?", (hash_token(token),))

@@ -1,0 +1,10 @@
+fruit-fiesta-100     seed=A1 n= 250000 RTP=1.1385 ±0.0182
+fruit-fiesta-100     seed=B2 n= 125000 RTP=1.1590 ±0.0271
+cherry-spark-5       seed=A1 n= 150000 RTP=0.9810 ±0.0203
+cherry-spark-5       seed=B2 n=  75000 RTP=0.9395 ±0.0226
+sunny-orchard-20     seed=A1 n= 150000 RTP=0.9651 ±0.0170
+sunny-orchard-20     seed=B2 n=  75000 RTP=0.9865 ±0.0273
+harvest-moon-30      seed=A1 n= 150000 RTP=0.9657 ±0.0141
+harvest-moon-30      seed=B2 n=  75000 RTP=0.9371 ±0.0179
+inferno-orchard-40   seed=A1 n= 150000 RTP=0.9598 ±0.0152
+inferno-orchard-40   seed=B2 n=  75000 RTP=0.9430 ±0.0202

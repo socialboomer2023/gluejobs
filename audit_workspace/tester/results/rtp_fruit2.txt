@@ -1,0 +1,3 @@
+fruit-fiesta-100 stake=100 n=60000 RTP=1.1069 ±0.0357
+fruit-fiesta-100 stake=10000 n=60000 RTP=1.1093 ±0.0357
+fruit-fiesta-100 stake=50000 n=60000 RTP=1.1093 ±0.0357

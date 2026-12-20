@@ -1,0 +1,9 @@
+audit_workspace/**/venv/
+audit_workspace/**/__pycache__/
+audit_workspace/**/.pytest_cache/
+audit_workspace/**/demo-data/
+audit_workspace/**/spark-warehouse/
+*.pyc
+audit_workspace/**/*.db
+audit_workspace/**/*.db-wal
+audit_workspace/**/*.db-shm

@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Back office</title>
+<meta name="robots" content="noindex,nofollow">
+<style>
+:root{--bg:#0e1117;--panel:#161b24;--panel2:#1d2430;--line:#2a3342;--text:#e6e9ef;--muted:#8b95a7;--ok:#2fbf71;--warn:#e8a93a;--bad:#ef5b5b;--info:#5b9cf0;--accent:#7c8cff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{display:flex;align-items:center;gap:16px;padding:12px 24px;border-bottom:1px solid var(--line);background:var(--panel);position:sticky;top:0;z-index:5}
+header h1{font-size:16px;margin:0;letter-spacing:.3px}header .sp{flex:1}
+nav{display:flex;gap:4px;padding:0 24px;background:var(--panel);border-bottom:1px solid var(--line);overflow-x:auto}
+nav button{background:none;border:0;color:var(--muted);padding:12px 14px;font-size:14px;cursor:pointer;border-bottom:2px solid transparent;white-space:nowrap}
+nav button.on{color:var(--text);border-color:var(--accent)}nav button .n{background:var(--bad);color:#fff;border-radius:9px;padding:0 6px;font-size:11px;margin-left:6px}
+main{padding:20px 24px;max-width:1280px;margin:0 auto}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+.card h2{font-size:14px;margin:0 0 12px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;font-weight:600}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+.stat{background:var(--panel2);border-radius:8px;padding:12px}.stat b{display:block;font-size:20px;margin-top:2px}.stat span{color:var(--muted);font-size:12px}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);font-size:13px;vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.5px}td.r,th.r{text-align:right;font-variant-numeric:tabular-nums}
+.tbl{overflow-x:auto}
+input,select,button.btn{font:inherit;color:var(--text);background:var(--panel2);border:1px solid var(--line);border-radius:7px;padding:8px 10px}
+input:focus,select:focus{outline:2px solid var(--accent);outline-offset:-1px}
+button.btn{cursor:pointer;background:var(--accent);border-color:transparent;color:#0b0e18;font-weight:600}button.btn.ghost{background:var(--panel2);color:var(--text);border-color:var(--line)}
+button.btn.bad{background:var(--bad);color:#fff}button.btn.ok{background:var(--ok);color:#06210f}button.btn:disabled{opacity:.5;cursor:not-allowed}
+label{display:block;color:var(--muted);font-size:12px;margin-bottom:4px}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
+.pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11px;font-weight:600}
+.pill.critical{background:rgba(239,91,91,.18);color:var(--bad)}.pill.warning{background:rgba(232,169,58,.18);color:var(--warn)}.pill.info{background:rgba(91,156,240,.18);color:var(--info)}.pill.ok{background:rgba(47,191,113,.18);color:var(--ok)}
+.alert{border-left:3px solid var(--line);padding:8px 12px;margin:6px 0;background:var(--panel2);border-radius:0 6px 6px 0}.alert.critical{border-color:var(--bad)}.alert.warning{border-color:var(--warn)}.alert.info{border-color:var(--info)}
+.alert small{display:block;color:var(--muted)}.muted{color:var(--muted)}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+.msg{margin-top:10px;padding:9px 12px;border-radius:7px;display:none}.msg.show{display:block}.msg.ok{background:rgba(47,191,113,.12);border:1px solid var(--ok)}.msg.err{background:rgba(239,91,91,.12);border:1px solid var(--bad)}
+#login{max-width:360px;margin:12vh auto}#login .card{padding:24px}#login input{width:100%;margin-bottom:12px}
+.hidden{display:none!important}code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12px;word-break:break-all}
+a.lnk{color:var(--accent);cursor:pointer;text-decoration:underline}
+</style></head><body>
+<div id="login" class="hidden"><div class="card"><h1 style="margin:0 0 4px;font-size:18px">Back office</h1><p class="muted" style="margin:0 0 16px">Staff sign-in</p>
+<label>Username</label><input id="lu" autocomplete="username"><label>Password</label><input id="lp" type="password" autocomplete="current-password">
+<button class="btn" id="lgo" style="width:100%">Sign in</button><div id="lmsg" class="msg"></div></div></div>
+
+<div id="app" class="hidden">
+<header><h1>🎰 Back office</h1><span id="who" class="muted"></span><span class="sp"></span><span id="stamp" class="muted"></span><button class="btn ghost" id="refresh">Refresh</button><button class="btn ghost" id="logout">Sign out</button></header>
+<nav id="tabs"></nav><main id="main"></main></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money = (c, cur = '') => (c < 0 ? '-' : '') + (Math.abs(c) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + (cur ? ' ' + esc(cur) : '');
+const RANK = { viewer: 0, support: 1, finance: 2, admin: 3 };
+let FRESH = false, ME = null, TAB = 'overview', TIMER = null;
+const tok = () => sessionStorage.getItem('staff_token');
+async function api(path, body, method) {
+  const r = await fetch(path, { method: method || (body === undefined ? 'GET' : 'POST'), headers: { 'Content-Type': 'application/json', ...(tok() ? { Authorization: 'Bearer ' + tok() } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  if (r.status === 401 && tok()) { sessionStorage.removeItem('staff_token'); location.reload(); }
+  if (!r.ok) throw new Error(typeof d.detail === 'string' ? d.detail.replace(/^[a-z_]+: /, '') : (d.error || r.statusText));
+  return d;
+}
+const can = role => ME && RANK[ME.role] >= RANK[role];
+function msg(id, text, ok) { const e = $(id); if (!e) return; e.textContent = text; e.className = 'msg show ' + (ok ? 'ok' : 'err'); }
+function tbl(rows, cols, fmt = {}) {
+  if (!rows || !rows.length) return '<p class="muted">none</p>';
+  cols = cols || Object.keys(rows[0]);
+  const num = c => typeof rows[0][c] === 'number';
+  const HEAD = { old_bp: 'from', new_bp: 'to' };
+  return `<div class="tbl"><table><thead><tr>${cols.map(c => `<th class="${num(c) ? 'r' : ''}">${esc(HEAD[c] || c.replace(/_/g, ' '))}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${cols.map(c => `<td class="${num(c) ? 'r' : ''}">${fmt[c] ? fmt[c](r[c], r) : esc(r[c])}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+const pct = v => v == null ? '–' : (v * 100).toFixed(2) + '%';
+
+/* ---------- login ---------- */
+async function boot() {
+  if (!tok()) { $('login').classList.remove('hidden'); $('app').classList.add('hidden'); return; }
+  try { ME = await api('/api/staff/me'); } catch (e) { sessionStorage.removeItem('staff_token'); return boot(); }
+  $('login').classList.add('hidden'); $('app').classList.remove('hidden'); $('who').textContent = `${ME.username} · ${ME.role}`;
+  drawTabs(); show(TAB);
+}
+$('lgo').onclick = async () => {
+  try { const r = await api('/api/staff/login', { username: $('lu').value, password: $('lp').value }); sessionStorage.setItem('staff_token', r.token); $('lp').value = ''; boot(); }
+  catch (e) { msg('lmsg', e.message, false); }
+};
+$('lp').onkeydown = e => { if (e.key === 'Enter') $('lgo').click(); };
+$('logout').onclick = async () => { try { await api('/api/staff/logout', {}); } catch (e) {} sessionStorage.removeItem('staff_token'); location.reload(); };
+$('refresh').onclick = async () => { FRESH = true; try { await show(TAB); } finally { FRESH = false; } };
+
+const TABS = [['overview', 'Overview', 'viewer'], ['money', 'Money & games', 'viewer'], ['players', 'Players', 'viewer'], ['approvals', 'Withdrawals & approvals', 'finance'], ['prizes', 'Prizes & free entry', 'support'], ['sweeps', 'Sweepstakes settings', 'viewer'], ['rtp', 'RTP', 'viewer'], ['audit', 'Audit & fairness', 'admin'], ['pipeline', 'Data pipeline', 'admin']];
+function drawTabs(counts = {}) {
+  $('tabs').innerHTML = TABS.filter(t => can(t[2])).map(t => `<button data-t="${t[0]}" class="${t[0] === TAB ? 'on' : ''}">${t[1]}${counts[t[0]] ? `<span class="n">${counts[t[0]]}</span>` : ''}</button>`).join('');
+  $('tabs').querySelectorAll('button').forEach(b => b.onclick = () => { TAB = b.dataset.t; drawTabs(counts); show(TAB); });
+}
+async function show(t) {
+  clearInterval(TIMER);
+  const m = $('main');
+  try { await ({ overview, money: moneyTab, players, approvals, prizes, sweeps, rtp, audit, pipeline }[t])(m); }
+  catch (e) { m.innerHTML = `<div class="card"><div class="msg show err">${esc(e.message)}</div></div>`; }
+}
+
+/* ---------- overview / health ---------- */
+async function overview(m) {
+  const draw = async () => {
+    const h = await api('/api/backoffice/health' + (FRESH ? '?fresh=true' : '')), s = h.system, me = h.metrics, l = h.ledger;
+    $('stamp').textContent = 'checked ' + (h.checked_at || '–');
+    const crit = h.alerts.filter(a => a.severity === 'critical').length;
+    m.innerHTML = `
+    <div class="card"><h2>Alerts ${crit ? `<span class="pill critical">${crit} critical</span>` : '<span class="pill ok">all clear</span>'}</h2>
+      ${h.alerts.length ? h.alerts.map(a => `<div class="alert ${esc(a.severity)}"><b>${esc(a.title)}</b><small>${esc(a.detail)}</small></div>`).join('') : '<p class="muted" style="margin:0">Nothing needs attention.</p>'}
+      <p class="muted" style="margin:10px 0 0">${h.notifications_configured ? 'Critical and warning alerts are also sent to your webhook / email.' : '⚠ No alert delivery is set up: nobody is told when something breaks unless they look here. Set CASINO_ALERT_WEBHOOK (Slack) or the SMTP variables.'}</p></div>
+    <div class="card"><h2>Live (last 5 minutes)</h2><div class="grid">
+      <div class="stat"><span>Shots / plays per minute</span><b>${me.plays_per_min}</b></div>
+      <div class="stat"><span>Time per play (avg · p95 · max)</span><b class="${me.play_ms_avg > 120 ? 'warn' : ''}">${me.play_ms_avg} · ${me.play_ms_p95} · ${me.play_ms_max} ms</b></div>
+      <div class="stat"><span>Waiting for the server</span><b class="${me.waiting_now > 5 ? 'warn' : ''}">${me.waiting_now}</b></div>
+      <div class="stat"><span>Server errors</span><b class="${me.errors_5xx ? 'bad' : 'ok'}">${me.errors_5xx} <small class="muted">of ${me.requests}</small></b></div></div></div>
+    <div class="card"><h2>System</h2><div class="grid">
+      <div class="stat"><span>Database</span><b>${s.db_mb} MB</b></div><div class="stat"><span>Event files</span><b>${s.event_files_mb} MB</b></div>
+      <div class="stat"><span>Disk free</span><b class="${s.disk_free_pct < 15 ? 'warn' : ''}">${s.disk_free_gb} GB (${s.disk_free_pct}%)</b></div>
+      <div class="stat"><span>Uptime</span><b>${Math.floor(me.uptime_s / 3600)}h ${Math.floor(me.uptime_s % 3600 / 60)}m</b></div></div></div>
+    <div class="card"><h2>Ledger integrity</h2><div class="grid">
+      <div class="stat"><span>Trial balance (must be 0)</span><b class="${l.trial_balance === 0 ? 'ok' : 'bad'}">${l.trial_balance}</b></div>
+      <div class="stat"><span>Broken hash chains</span><b class="${l.broken_chains.length ? 'bad' : 'ok'}">${l.broken_chains.length}</b><span>checked ${esc(l.chain_checked_at || '–')}</span></div>
+      <div class="stat"><span>Cached balance mismatches</span><b class="${l.cache_drift.length ? 'bad' : 'ok'}">${l.cache_drift.length}</b></div>
+      <div class="stat"><span>Negative player balances</span><b class="${l.negative_balances.length ? 'bad' : 'ok'}">${l.negative_balances.length}</b></div>
+      <div class="stat"><span>Audit log chain</span><b class="${h.audit_chain_ok ? 'ok' : 'bad'}">${h.audit_chain_ok ? 'intact' : 'BROKEN'}</b></div></div></div>`;
+  };
+  await draw(); TIMER = setInterval(() => draw().catch(() => {}), 15000);
+}
+
+/* ---------- money & games ---------- */
+async function moneyTab(m) {
+  const h = await api('/api/backoffice/health?fresh=true'), mo = h.money || {};
+  m.innerHTML = `<div class="card"><h2>Money (all time)</h2><div class="grid">
+    ${[['Deposits', mo.deposits], ['Withdrawals paid', mo.withdrawals_paid], ['Withdrawals held', mo.withdrawals_held], ['Staff credits', mo.staff_credits], ['Player liability', mo.player_liability], ['Stakes', mo.stakes], ['Payouts', mo.payouts], ['GGR (stakes − payouts)', (mo.stakes || 0) - (mo.payouts || 0)]].map(([k, v]) => `<div class="stat"><span>${k}</span><b>${money(v || 0)}</b></div>`).join('')}</div></div>
+  <div class="card"><h2>Return by game — observed vs expected</h2><p class="muted" style="margin-top:0">A game is only checked once it has 3,000 rounds; below that, swings are normal. The z score says how many standard errors the result is from expected (beyond ±4 raises an alert).</p>
+    ${tbl(h.games, ['game_id', 'rounds', 'stakes', 'payouts', 'ggr', 'observed_rtp', 'expected_rtp', 'z', 'biggest_win'], { stakes: v => money(v), payouts: v => money(v), ggr: v => money(v), biggest_win: v => money(v), observed_rtp: pct, expected_rtp: pct, z: (v, r) => r.checked ? `<span class="${Math.abs(v) > 4 ? 'bad' : 'ok'}">${v}</span>` : '<span class="muted">too few rounds</span>' })}</div>
+  <div class="card"><h2>Biggest wins</h2>${tbl(mo.biggest_wins, ['created_at', 'game_id', 'player_id', 'stake', 'payout'], { stake: v => money(v), payout: v => money(v), player_id: v => `<a class="lnk" onclick="openPlayer('${esc(v)}')">${esc(v.slice(0, 8))}…</a>` })}</div>`;
+}
+
+/* ---------- players ---------- */
+async function players(m) {
+  m.innerHTML = `<div class="card"><h2>Find a player</h2><div class="row"><div><label>Username, name or id</label><input id="pq" style="min-width:280px"></div><button class="btn" id="pgo">Search</button></div></div><div id="plist"></div><div id="pdetail"></div>`;
+  const run = async () => { const r = await api('/api/backoffice/players?q=' + encodeURIComponent($('pq').value)); $('plist').innerHTML = `<div class="card">${tbl(r, ['username', 'name', 'jurisdiction', 'kyc_status', 'gc', 'sc', 'balance', 'suspended_reason', 'player_id'], { gc: v => v == null ? '' : money(v), sc: v => v == null ? '' : money(v), balance: (v, r) => r.gc != null ? '' : money(v, r.currency), suspended_reason: v => v ? `<span class="pill critical">suspended</span>` : '', player_id: v => `<a class="lnk" onclick="openPlayer('${esc(v)}')">open</a>` })}</div>`; };
+  $('pgo').onclick = run; $('pq').onkeydown = e => { if (e.key === 'Enter') run(); }; await run();
+}
+async function openPlayer(id) {
+  if (TAB !== 'players') { TAB = 'players'; drawTabs(); await show('players'); }
+  const p = await api('/api/backoffice/players/' + encodeURIComponent(id)), c = p.currency;
+  $('pdetail').innerHTML = `<div class="card"><h2>${esc(p.username || p.name)} ${p.suspended_reason ? '<span class="pill critical">suspended</span>' : ''}</h2>
+    <div class="grid">${p.sweeps ? `<div class="stat"><span>Gold Coins</span><b>${money(p.sweeps.balances.gc)}</b></div><div class="stat"><span>Sweeps Coins (total · redeemable · bonus)</span><b>${money(p.sweeps.balances.sc)} · ${money(p.sweeps.balances.sc_redeemable)} · ${money(p.sweeps.balances.sc_locked)}</b></div>
+      <div class="stat"><span>Play-through</span><b class="${p.sweeps.playthrough.met ? 'ok' : 'warn'}">${p.sweeps.playthrough.met ? 'met' : 'needs ' + money(p.sweeps.playthrough.remaining) + ' SC'}</b></div><div class="stat"><span>State · VIP</span><b>${esc(p.sweeps.state)} · ${esc(p.sweeps.vip.name)}</b></div>` : `<div class="stat"><span>Balance</span><b>${money(p.balance, c)}</b></div><div class="stat"><span>Pending withdrawal</span><b>${money(p.pending_withdrawal, c)}</b></div>`}
+    <div class="stat"><span>Deposited · withdrawn</span><b>${money(p.deposits)} · ${money(p.withdrawals)}</b></div><div class="stat"><span>Rounds · staked · paid</span><b>${p.rounds} · ${money(p.stakes)} · ${money(p.payouts)}</b></div>
+    <div class="stat"><span>KYC</span><b>${esc(p.kyc_status)}</b></div><div class="stat"><span>Daily deposit limit</span><b>${money(p.daily_deposit_limit)}</b></div>
+    <div class="stat"><span>Self-excluded until</span><b>${esc(p.self_excluded_until || '–')}</b></div><div class="stat"><span>Joined</span><b>${esc((p.created_at || '').slice(0, 10))}</b></div></div>
+    <p class="muted">${esc(p.name)} · born ${esc(p.dob)} · ${esc(p.jurisdiction)} · <code>${esc(p.player_id)}</code> ${p.suspended_reason ? '· reason: ' + esc(p.suspended_reason) : ''}</p>
+    ${p.open_aml_cases.length ? `<div class="alert warning"><b>${p.open_aml_cases.length} open AML case(s)</b><small>${p.open_aml_cases.map(x => esc(x.rule + ' ' + (x.detail || ''))).join(' · ')}</small></div>` : ''}
+    ${can('support') ? `<div class="row" style="margin:12px 0"><div><label>Reason</label><input id="susr" style="min-width:260px" placeholder="why?"></div>
+      ${p.suspended_reason ? `<button class="btn ok" onclick="suspend('${esc(p.player_id)}', false)">Reinstate</button>` : `<button class="btn bad" onclick="suspend('${esc(p.player_id)}', true)">Suspend player</button>`}</div>` : ''}
+    ${can('finance') ? `<div class="row" style="margin:12px 0">${p.sweeps ? '<div><label>Coin</label><select id="crc"><option>GC</option><option>SC</option></select></div>' : ''}<div><label>Credit amount (${p.sweeps ? 'coins' : esc(c)})</label><input id="cra" type="number" min="0.01" step="0.01" style="width:140px"></div><div><label>Reason</label><input id="crr" style="min-width:260px"></div><button class="btn" onclick="credit('${esc(p.username || p.player_id)}')">Credit player</button></div>
+      <p class="muted" style="margin-top:0">Staff credits must be wagered like a deposit before they can be withdrawn. Large credits need a second admin to approve.</p>` : ''}
+    ${p.sweeps ? `<h2 style="margin-top:16px">Redemptions</h2>${tbl(p.sweeps.redemptions, ['created_at', 'amount', 'status', 'hold_reason', 'decided_by'], { amount: v => money(v) })}` : ''}
+    <div id="pmsg" class="msg"></div>
+    <h2 style="margin-top:16px">Ledger (last 50)</h2>${tbl(p.ledger, ['created_at', 'txn_type', 'amount'], { amount: v => `<span class="${v < 0 ? 'bad' : 'ok'}">${money(v)}</span>` })}
+    <h2 style="margin-top:16px">Recent rounds</h2>${tbl(p.recent_rounds, ['created_at', 'game_id', 'stake', 'payout'], { stake: v => money(v), payout: v => money(v) })}</div>`;
+  $('pdetail').scrollIntoView({ behavior: 'smooth' });
+}
+async function suspend(id, on) { try { await api(`/api/backoffice/players/${id}/suspend`, { suspend: on, reason: $('susr').value }); await openPlayer(id); msg('pmsg', on ? 'Player suspended.' : 'Player reinstated.', true); } catch (e) { msg('pmsg', e.message, false); } }
+async function credit(ref) {
+  const amt = Math.round(Number($('cra').value) * 100); if (!(amt > 0)) return msg('pmsg', 'Enter an amount above 0.', false);
+  try { const r = await api('/api/backoffice/credit', { player: ref, amount: amt, reason: $('crr').value, idempotency_key: crypto.randomUUID(), coin: $('crc') ? $('crc').value : undefined });
+    msg('pmsg', r.pending_approval ? `Needs a second person's approval: ${r.summary}` : `Credited ${money(r.amount)}. New balance ${money(r.balance)}.`, true); }
+  catch (e) { msg('pmsg', e.message, false); }
+}
+
+/* ---------- withdrawals & approvals ---------- */
+async function approvals(m) {
+  const [s, ap] = await Promise.all([api('/api/backoffice/summary'), api('/api/backoffice/approvals')]);
+  const pend = ap.filter(a => a.status === 'pending');
+  m.innerHTML = `<div class="card"><h2>Withdrawals held for review</h2>${s.withdrawals_held.length ? s.withdrawals_held.map(w => `<div class="row" style="margin:8px 0;align-items:center"><span><b>${money(w.amount)}</b> · player <a class="lnk" onclick="openPlayer('${esc(w.player_id)}')">${esc(w.player_id.slice(0, 8))}…</a> · ${esc(w.created_at.slice(0, 16))}</span>
+      <button class="btn ok" onclick="review('${esc(w.payment_id)}', true)">Approve &amp; pay</button><button class="btn bad" onclick="review('${esc(w.payment_id)}', false)">Reject (return to balance)</button></div>`).join('') : '<p class="muted">none</p>'}<div id="wmsg" class="msg"></div></div>
+    <div class="card"><h2>AML cases</h2>${tbl(s.aml_cases)}</div>
+    <div class="card"><h2>Waiting for a second person ${pend.length ? `<span class="pill warning">${pend.length}</span>` : ''}</h2>
+      ${pend.length ? pend.map(a => `<div class="alert warning"><b>${esc(a.summary)}</b><small>requested by ${esc(a.requested_by)} · ${esc(a.requested_at.slice(0, 16))}</small>
+        ${can('admin') ? (a.requested_by === ME.username ? '<small>You made this request; another admin must decide.</small>' : `<div class="row" style="margin-top:8px"><input id="note-${esc(a.approval_id)}" placeholder="note (optional)"><button class="btn ok" onclick="decide('${esc(a.approval_id)}', true)">Approve</button><button class="btn bad" onclick="decide('${esc(a.approval_id)}', false)">Reject</button></div>`) : ''}</div>`).join('') : '<p class="muted">none</p>'}<div id="amsg" class="msg"></div></div>
+    <div class="card"><h2>History</h2>${tbl(ap.filter(a => a.status !== 'pending'), ['requested_at', 'summary', 'requested_by', 'status', 'decided_by', 'note'])}</div>`;
+}
+async function review(id, ok) { try { await api(`/api/backoffice/withdrawals/${id}/review`, { approve: ok }); await show('approvals'); } catch (e) { msg('wmsg', e.message, false); } }
+async function decide(id, ok) { try { await api('/api/backoffice/approvals/' + id, { approve: ok, note: ($('note-' + id) || {}).value || '' }); await show('approvals'); } catch (e) { msg('amsg', e.message, false); } }
+
+
+/* ---------- prizes & free entry ---------- */
+async function prizes(m) {
+  const [s, rd, am] = await Promise.all([api('/api/backoffice/summary'), can('finance') ? api('/api/backoffice/redemptions?status=open') : [], api('/api/backoffice/amoe')]);
+  const w = s.sweeps, usd = v => '$' + money(v || 0);
+  m.innerHTML = `<div class="card"><h2>Sweepstakes at a glance</h2><div class="grid">
+    ${[['Gold Coin sales', usd(w.purchases_usd)], ['Purchases', w.purchases_n], ['Prizes paid out', usd(w.redeemed_usd)], ['Redemptions waiting', w.redemptions_open + ' (' + usd(w.redemptions_open_usd) + ')'], ['SC owed to players (redeemable + pending)', money(w.sc_liability || 0) + ' SC'], ['Bonus SC outstanding (not redeemable)', money(w.sc_locked_outstanding || 0) + ' SC'], ['GC in circulation', money(w.gc_outstanding || 0)], ['Free-entry requests waiting', w.amoe_waiting]].map(([k, v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join('')}</div>
+    <p class="muted" style="margin-bottom:0">Players by state: ${w.players_by_state.map(x => esc(x.us_state) + ' ' + x.n).join(' · ') || 'none yet'}</p></div>
+    ${can('finance') ? `<div class="card"><h2>Redemptions waiting for review</h2>${rd.length ? rd.map(r => `<div class="row" style="margin:8px 0;align-items:center"><span><b>${money(r.amount)} SC</b> ($${money(r.amount)}) · ${esc(r.username || r.player_id.slice(0, 8))} · ${esc(r.created_at.slice(0, 16))} ${r.status === 'held' ? '<span class="pill warning">held: ' + esc(r.hold_reason) + '</span>' : ''} <a class="lnk" onclick="openPlayer('${esc(r.player_id)}')">player</a></span>
+      <button class="btn ok" onclick="redemption('${esc(r.redemption_id)}', true)">Approve &amp; pay</button><button class="btn bad" onclick="redemption('${esc(r.redemption_id)}', false)">Reject (return coins)</button></div>`).join('') : '<p class="muted">none</p>'}<div id="rmsg2" class="msg"></div></div>` : ''}
+    <div class="card"><h2>Mail-in free-entry requests (issued, not yet received)</h2>
+      <p class="muted" style="margin-top:0">When a card arrives and matches the code and username, approve it to credit the Sweeps Coins. Reject if it is invalid.</p>
+      ${am.length ? am.map(a => `<div class="row" style="margin:8px 0;align-items:center"><span><b>${esc(a.code)}</b> · ${esc(a.username || a.player_id.slice(0, 8))} · ${money(a.sc)} SC · issued ${esc(a.created_at.slice(0, 10))}</span>
+      ${can('finance') ? `<button class="btn ok" onclick="amoeReview('${esc(a.request_id)}', true)">Card received: credit</button><button class="btn bad" onclick="amoeReview('${esc(a.request_id)}', false)">Reject</button>` : '<span class="muted">finance role decides</span>'}</div>`).join('') : '<p class="muted">none</p>'}<div id="amsg2" class="msg"></div></div>`;
+}
+async function redemption(id, ok) { try { await api(`/api/backoffice/redemptions/${id}/review`, { approve: ok }); await show('prizes'); } catch (e) { msg('rmsg2', e.message, false); } }
+async function amoeReview(id, ok) { try { await api(`/api/backoffice/amoe/${id}/review`, { approve: ok, note: '' }); await show('prizes'); } catch (e) { msg('amsg2', e.message, false); } }
+
+/* ---------- sweepstakes settings ---------- */
+const SETTING_HELP = {
+  blocked_states: 'Two-letter state codes where play and sign-up are refused. Existing players in a newly blocked state are locked out at once. Have counsel confirm this list.',
+  signup_bonus: 'gc and sc in minor units (100 = 1.00). sc_locked true = the bonus SC can be played but never redeemed; winnings can.',
+  packages: 'Gold Coin packages. price in cents; gc and sc in minor units. SC are never sold: sc here is the free bonus that comes with the package.',
+  playthrough_x: 'Times a Sweeps Coin must be played before redemption (1 = once).',
+  redemption: 'min_sc, daily_base_usd and tier_step_usd are in cents; weekly_multiplier x daily; manual_review true = staff approve every redemption; fee_pct 0-100.',
+  amoe: 'Mail-in free entry: sc credited per card, per_day requests, the mailing address players see, and card instructions. SET THE ADDRESS BEFORE INVITING PLAYERS.',
+  wheel: 'Daily wheel prizes with weights w. gc/sc in minor units.',
+  streak: 'Login streak: gc_per_day x min(day, max_days_scaling); sc_every_7_days on every 7th day.',
+  tasks: 'One-time tasks: metric rounds or purchases, target, rewards.',
+  referral: 'Reward (SC) for the referrer once the friend has bought min_friend_purchases_usd in total and played.',
+  vip: '8 tiers by SC played (minor units) with level-up, weekly, monthly and birthday rewards. Redemption limits rise per tier by tier_step_usd.',
+  age_min: 'Reserved. The sign-up age check uses the licence file (18).',
+};
+async function sweeps(m) {
+  const r = await api('/api/backoffice/sweeps/settings');
+  m.innerHTML = `<div class="card"><h2>Sweepstakes settings</h2><p class="muted" style="margin-top:0">Every number below is live: it applies to the next action. ${r.two_person ? 'Changes to <b>' + r.two_person_keys.join(', ') + '</b> need a second admin to approve; the rest apply at once.' : ''} All changes are written to the audit log. Amounts are in minor units (100 = 1.00).</p>
+    ${can('admin') ? '' : '<p class="muted"><b>View only: admin role needed to change.</b></p>'}</div>` +
+    Object.entries(r.settings).map(([k, v]) => `<div class="card"><h2>${esc(k)}</h2><p class="muted" style="margin-top:0">${esc(SETTING_HELP[k] || '')}</p>
+      <textarea id="set-${esc(k)}" style="width:100%;min-height:${typeof v === 'object' ? 140 : 40}px;font-family:monospace;font-size:12px" ${can('admin') ? '' : 'readonly'}>${esc(JSON.stringify(v, null, 2))}</textarea>
+      ${can('admin') ? `<div class="row" style="margin-top:8px"><button class="btn" onclick="saveSetting('${esc(k)}')">Save</button></div>` : ''}<div id="smsg-${esc(k)}" class="msg"></div></div>`).join('');
+}
+async function saveSetting(k) {
+  let v; try { v = JSON.parse($('set-' + k).value); } catch (e) { return msg('smsg-' + k, 'That is not valid JSON: ' + e.message, false); }
+  if (!confirm(`Save '${k}'?`)) return;
+  try { const r = await api('/api/backoffice/sweeps/settings', { key: k, value: v }); msg('smsg-' + k, r.pending_approval ? 'Requested. A second admin must approve it under "Withdrawals & approvals".' : 'Saved.', true); }
+  catch (e) { msg('smsg-' + k, e.message, false); }
+}
+
+/* ---------- RTP ---------- */
+async function rtp(m) {
+  const r = await api('/api/backoffice/rtp');
+  m.innerHTML = `<div class="card"><h2>Return to player: shooters, slots and scratch card</h2>
+    <p class="muted" style="margin-top:0">Shooters: each target's hit chance is RTP ÷ prize. Slots and the scratch card are designed at about 96% (it differs slightly per game); the setting scales every pay by setting ÷ 96, so 80% pays five-sixths of the designed amount. Players are not shown these figures. Allowed range <b>75.00% – 96.00%</b>. A change applies from the next shot; rounds already played are never touched, and every round records the RTP it was played at.${r.two_person ? ' <b>A second admin must approve each change.</b>' : ''}</p>
+    ${can('admin') ? `<div class="row" style="margin:10px 0 18px;align-items:center;padding:10px;border:1px solid #334155;border-radius:8px"><b style="width:170px">All slots + scratch card</b><span style="width:100px" class="muted">designed ≈ 96%</span><input id="rtp-@slots" type="number" min="75" max="96" step="0.01" value="96.00" style="width:110px"> %<button class="btn" onclick="setRtp('@slots')">${r.two_person ? 'Request change' : 'Set all'}</button><span class="muted">Scales every win on ${r.games.filter(g => g.kind === 'scale').length} games by setting ÷ 96. Table games are not affected.</span></div>` : ''}
+    ${r.games.map(g => `<div class="row" style="margin:10px 0;align-items:center"><b style="width:170px">${esc(g.name)}</b><span style="width:100px">now <b>${g.rtp_percent.toFixed(2)}%</b></span>
+      ${can('admin') ? `<input id="rtp-${esc(g.game_id)}" type="number" min="75" max="96" step="0.01" value="${g.rtp_percent.toFixed(2)}" style="width:110px"> %<button class="btn" onclick="setRtp('${esc(g.game_id)}')">${r.two_person ? 'Request change' : 'Set'}</button>` : '<span class="muted">admin only</span>'}</div>`).join('')}
+    <div id="rmsg" class="msg"></div></div>
+    <div class="card"><h2>Change history</h2>${tbl(r.history, ['changed_at', 'game_id', 'old_bp', 'new_bp', 'changed_by', 'approved_by'], { old_bp: v => (v / 100).toFixed(2) + '%', new_bp: v => (v / 100).toFixed(2) + '%' })}</div>`;
+}
+async function setRtp(g) {
+  const v = Number($('rtp-' + g).value), bp = Math.round(v * 100);
+  if (!(v >= 75 && v <= 96)) return msg('rmsg', 'RTP must be between 75.00 and 96.00.', false);
+  if (!confirm(g === '@slots' ? `Set ALL slots and the scratch card to ${v.toFixed(2)}% RTP?` : `Set ${g} to ${v.toFixed(2)}% RTP?`)) return;
+  try { const r = await api('/api/backoffice/rtp', { game_id: g, rtp_bp: bp }); msg('rmsg', r.pending_approval ? 'Requested. A second admin must approve it under "Withdrawals & approvals".' : `Saved: ${g} is now ${(r.rtp_bp / 100).toFixed(2)}%.`, true); if (!r.pending_approval) setTimeout(() => show('rtp'), 800); }
+  catch (e) { msg('rmsg', e.message, false); }
+}
+
+/* ---------- audit & fairness ---------- */
+async function audit(m) {
+  const [a, f] = await Promise.all([api('/api/backoffice/audit'), api('/api/fairness')]);
+  m.innerHTML = `<div class="card"><h2>Fairness seeds</h2><p class="muted" style="margin-top:0">Players see only the hash of the active seed. Rotating reveals the old seed so any past round can be recomputed and checked. Refused while a round is open.</p>
+    <p>Active seed hash: <code>${esc(f.active_seed_hash)}</code></p><button class="btn" id="rot">Rotate &amp; reveal old seed</button><div id="fmsg" class="msg"></div>
+    ${tbl(f.seeds, ['seed_id', 'seed_hash', 'created_at', 'revealed_at', 'seed'])}</div>
+    <div class="card"><h2>Staff audit log ${a.chain_ok ? '<span class="pill ok">chain intact</span>' : '<span class="pill critical">CHAIN BROKEN</span>'}</h2>${tbl(a.rows, ['ts', 'staff', 'action', 'detail'], { detail: v => `<code>${esc(JSON.stringify(v))}</code>` })}</div>`;
+  $('rot').onclick = async () => { if (!confirm('Reveal the current seed and start a new one?')) return; try { const r = await api('/api/backoffice/rotate-seed', {}); msg('fmsg', `Revealed seed #${r.revealed_seed_id}.`, true); setTimeout(() => show('audit'), 900); } catch (e) { msg('fmsg', e.message, false); } };
+}
+
+/* ---------- pipeline ---------- */
+async function pipeline(m) {
+  m.innerHTML = `<div class="card"><h2>Data pipeline (PySpark)</h2><p class="muted" style="margin-top:0">Builds the regulator report, GGR, AML and responsible-gaming tables from the event files. Needs Java. <b>It pauses all play while it runs (30–60 s), so run it when nobody is playing.</b></p><button class="btn" id="run">Run pipeline</button><div id="pout"></div></div>`;
+  $('run').onclick = async () => {
+    if (!confirm('This pauses all players for up to a minute. Continue?')) return; $('run').disabled = true; $('pout').innerHTML = '<p class="muted">Running…</p>';
+    try { const r = await api('/api/backoffice/run-pipeline', {}); const bad = r.dq.filter(d => !d.passed);
+      $('pout').innerHTML = `<p>Data-quality rules: <b class="ok">${r.dq.length - bad.length} passed</b>${bad.length ? `, <b class="bad">${bad.length} flagged</b>` : ''}</p>${bad.length ? tbl(bad) : ''}<h2>Regulator report</h2>${tbl(r.regulatory_daily)}<h2>GGR</h2>${tbl(r.ggr_daily)}<h2>AML alerts</h2>${tbl(r.aml_alerts)}<h2>Responsible gaming alerts</h2>${tbl(r.rg_alerts)}<h2>PSP reconciliation breaks</h2>${tbl(r.recon_breaks)}`;
+    } catch (e) { $('pout').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+    $('run').disabled = false;
+  };
+}
+boot();
+</script></body></html>
