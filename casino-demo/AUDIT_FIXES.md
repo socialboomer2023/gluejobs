@@ -67,3 +67,8 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 
 ## Tests
 - `tests/test_audit_fixes.py`: 50 tests (adds credit-splitting caps, segregation of duties, stuck withdrawal/deposit/redemption resolution in both PSP outcomes, idempotency, ambiguity refusal, maker-checker).
+
+## Collateral updates (needed by the fixes above)
+- `casino/api.py`: simulator-only legacy review route takes `?aml_override=true` (refused in prod); `simulator/simulate.py` uses it for the large-depositor release. Spark e2e: 13 passed.
+- `tools/e2e_audit.py` (the 286-check audit script): fixture funding now uses `admin_credit` (FM-006 caps repeated `bo_credit`); AMOE setting change goes through second-admin approval (FM-005); AML release no longer closes the case, an explicit admin resolve does (FM-007); whale funding raised because outcomes are now player-specific (FM-001). Result: 288/288 checks pass (two checks added).
+- Final status: pytest 214 passed (excl. Spark e2e) + Spark e2e 13 passed + e2e_audit 288/288.

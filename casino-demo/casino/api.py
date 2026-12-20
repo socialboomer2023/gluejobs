@@ -696,8 +696,9 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
             return P.payments.request_withdrawal(body.player_id, body.amount, x_geo_country, idempotency_key)
 
         @app.post("/backoffice/withdrawals/{payment_id}/review")
-        def legacy_review(payment_id: str, body: ReviewIn):
-            return P.payments.review_withdrawal(payment_id, body.approve)
+        def legacy_review(payment_id: str, body: ReviewIn, aml_override: bool = False):
+            # simulator-only (refused in prod): `aml_override=true` plays the role of an admin releasing an AML-held payout (FM-007)
+            return P.payments.review_withdrawal(payment_id, body.approve, aml_override=aml_override)
 
         @app.post("/games/dice/rounds", status_code=201)
         def legacy_dice(body: RoundIn, x_geo_country: str = Header(...)):

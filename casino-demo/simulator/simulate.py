@@ -171,7 +171,7 @@ class Sim:
                 self.at(1, 21)
                 w = self.withdraw(big, min(100000, self.balance(big)), "JUR-A").json()
                 self.log["expect"]["large_depositor_withdrawal_initial"] = w["status"]
-                r = self._note(self.c.post(f"/backoffice/withdrawals/{w['payment_id']}/review", json={"approve": True}))
+                r = self._note(self.c.post(f"/backoffice/withdrawals/{w['payment_id']}/review?aml_override=true", json={"approve": True}))
                 self.log["expect"]["large_depositor_withdrawal_final"] = r.json()["status"]
 
             # Loss chaser plays at night, every night, chasing losses

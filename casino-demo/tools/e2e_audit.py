@@ -307,9 +307,12 @@ def main():
     hv, pv = E.player("whale")
     P.sweeps.coins.issue  # noqa
     for n in range(8):
-        P.bo_credit("fiona", "whale", 100000, "test fund", f"wf{n}", "SC")   # 4 x 1,000 SC, each at the approval threshold (immediate)
+        # fixture funding: since the FM-006 cumulative cap, repeated bo_credit calls by one person need approval, so fund directly
+        P.admin_credit(pv, 100000, "test fund", operator="fiona", idempotency_key=f"wf{n}", coin="SC")
     chk("staff SC credits land as redeemable SC", E.bal(hv)["sc_redeemable"] == 800000, str(E.bal(hv)))
-    chk("staff credit sets a play-through requirement", E.me(hv)["sweeps"]["playthrough"]["required"] == 800000)
+    for n in range(8, 16):      # outcomes are now player-specific (FM-001), so give the whale ample headroom over the daily limit
+        P.admin_credit(pv, 100000, "test fund", operator="fiona", idempotency_key=f"wf{n}", coin="SC")
+    chk("staff credit sets a play-through requirement", E.me(hv)["sweeps"]["playthrough"]["required"] == 1600000)
     r = c.post("/api/redeem", json={"amount": 350000, "idempotency_key": "w1"}, headers=hv)
     chk("redemption before play-through is refused", r.status_code in (409, 429), f"{r.status_code} {r.text[:120]}")
     # clear play-through: wager 4000 SC
@@ -335,7 +338,9 @@ def main():
     chk("finance cannot release a redemption held by an AML case", r.status_code == 403 and len(P.players.open_cases(pv)) == 1, f"{r.status_code}")
     chk("finance CAN reject a held redemption", True)
     r = c.post(f"/api/backoffice/redemptions/{hold_id}/review", json={"approve": True}, headers=S["alice"])
-    chk("an admin can release it, and the case closes under the admin's name", r.status_code == 200 and any(x for x in P.conn.execute("SELECT status FROM aml_cases WHERE status LIKE 'cleared_by_alice'").fetchall()), r.text[:120])
+    chk("an admin can release it, but the case stays open until resolved (FM-007)", r.status_code == 200 and len(P.players.open_cases(pv)) == 1, r.text[:120])
+    r = c.post(f"/api/backoffice/aml-cases/{cid}/resolve", json={"outcome": "cleared", "note": "audit test resolved"}, headers=S["alice"])
+    chk("an admin resolves the case explicitly, under the admin's name", r.status_code == 200 and any(x for x in P.conn.execute("SELECT status FROM aml_cases WHERE status LIKE 'cleared_by_alice'").fetchall()), r.text[:120])
     # suspension
     r = c.post(f"/api/backoffice/players/{pv}/suspend", json={"suspend": True, "reason": "audit"}, headers=S["sam"])
     chk("support can suspend a player", r.status_code == 200)
@@ -461,7 +466,9 @@ def main():
     cur = c.get("/api/backoffice/sweeps/settings", headers=S["vera"]).json()["settings"]["amoe"]
     cur = dict(cur); cur["address"] = "Windfall Promotions, PO Box 1, Las Vegas NV 89101"
     r = c.post("/api/backoffice/sweeps/settings", json={"key": "amoe", "value": cur}, headers=S["alice"])
-    chk("AMOE address change applies at once and is shown to players", r.status_code == 200 and "PO Box 1" in c.post("/api/amoe", headers=E.player("mailtwo")[0]).text)
+    chk("AMOE address change needs a second admin (FM-005)", r.status_code == 200 and "pending_approval" in r.json())
+    c.post(f"/api/backoffice/approvals/{r.json()['pending_approval']}", json={"approve": True, "note": "ok"}, headers=S["bob"])
+    chk("AMOE address change applies once approved and is shown to players", "PO Box 1" in c.post("/api/amoe", headers=E.player("mailtwo")[0]).text)
     # RTP
     r = c.post("/api/backoffice/rtp", json={"game_id": "@slots", "rtp_bp": 8000}, headers=S["alice"])
     chk("return change needs second admin", "pending_approval" in r.json(), r.text[:120])
