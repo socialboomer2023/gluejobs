@@ -547,9 +547,8 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             raise ComplianceError("not_pending", f"redemption is {r['status']}")
         p = self.players.get(r["player_id"])
         if approve:
-            if self.players.open_cases(r["player_id"]) and r["status"] == "held":
-                for c in self.players.open_cases(r["player_id"]):
-                    self.players.close_case(c["case_id"], f"cleared_by_{staff}")
+            # Releasing a held redemption does NOT close the player's AML cases (audit FM-007); they stay open and keep
+            # holding later redemptions until an admin resolves each one explicitly.
             self.conn.execute("UPDATE sweeps_redemptions SET status='approved', decided_at=?, decided_by=? WHERE redemption_id=?",
                               (self.clock.now().isoformat(), staff, rid))
             self._pay(rid, staff)

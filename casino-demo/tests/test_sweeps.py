@@ -451,4 +451,8 @@ def test_only_an_admin_can_release_a_redemption_held_by_an_aml_case(sweeps_clien
     assert c.post(f"/api/backoffice/redemptions/{rid}/review", json={"approve": True}, headers=fin).status_code == 403
     assert len(P.players.open_cases(pid)) == 1
     assert c.post(f"/api/backoffice/redemptions/{rid}/review", json={"approve": True}, headers=adm).status_code == 200
+    # releasing the redemption does not close the AML case (audit FM-007); it stays open until an admin resolves it
+    assert P.conn.execute("SELECT status FROM aml_cases").fetchone()[0] == "open"
+    cid = P.players.open_cases(pid)[0]["case_id"]
+    assert c.post(f"/api/backoffice/aml-cases/{cid}/resolve", json={"outcome": "cleared", "note": "reviewed"}, headers=adm).status_code == 200
     assert P.conn.execute("SELECT status FROM aml_cases").fetchone()[0] == "cleared_by_adm8"

@@ -148,7 +148,7 @@ async function openPlayer(id) {
     <div class="stat"><span>KYC</span><b>${esc(p.kyc_status)}</b></div><div class="stat"><span>Daily deposit limit</span><b>${money(p.daily_deposit_limit)}</b></div>
     <div class="stat"><span>Self-excluded until</span><b>${esc(p.self_excluded_until || '–')}</b></div><div class="stat"><span>Joined</span><b>${esc((p.created_at || '').slice(0, 10))}</b></div></div>
     <p class="muted">${esc(p.name)} · born ${esc(p.dob)} · ${esc(p.jurisdiction)} · <code>${esc(p.player_id)}</code> ${p.suspended_reason ? '· reason: ' + esc(p.suspended_reason) : ''}</p>
-    ${p.open_aml_cases.length ? `<div class="alert warning"><b>${p.open_aml_cases.length} open AML case(s)</b><small>${p.open_aml_cases.map(x => esc(x.rule + ' ' + (x.detail || ''))).join(' · ')}</small></div>` : ''}
+    ${p.open_aml_cases.length ? `<div class="alert warning"><b>${p.open_aml_cases.length} open AML case(s)</b><small>${p.open_aml_cases.map(x => esc(x.rule + ' ' + (x.detail || '')) + (can('admin') ? ` <a class="lnk" onclick="resolveCase(${ja(x.case_id)}, 'cleared', ${ja(p.player_id)})">[clear]</a> <a class="lnk" onclick="resolveCase(${ja(x.case_id)}, 'reported', ${ja(p.player_id)})">[mark reported]</a>` : '')).join('<br>')}</small></div>` : ''}
     ${can('support') ? `<div class="row" style="margin:12px 0"><div><label>Reason</label><input id="susr" style="min-width:260px" placeholder="why?"></div>
       ${p.suspended_reason ? `<button class="btn ok" onclick="suspend(${ja(p.player_id)}, false)">Reinstate</button>` : `<button class="btn bad" onclick="suspend(${ja(p.player_id)}, true)">Suspend player</button>`}</div>` : ''}
     ${can('finance') ? `<div class="row" style="margin:12px 0">${p.sweeps ? '<div><label>Coin</label><select id="crc"><option>GC</option><option>SC</option></select></div>' : ''}<div><label>Credit amount (${p.sweeps ? 'coins' : esc(c)})</label><input id="cra" type="number" min="0.01" step="0.01" style="width:140px"></div><div><label>Reason</label><input id="crr" style="min-width:260px"></div><button class="btn" onclick="credit(${ja(p.username || p.player_id)})">Credit player</button></div>
@@ -160,6 +160,10 @@ async function openPlayer(id) {
   $('pdetail').scrollIntoView({ behavior: 'smooth' });
 }
 async function suspend(id, on) { try { await api(`/api/backoffice/players/${id}/suspend`, { suspend: on, reason: $('susr').value }); await openPlayer(id); msg('pmsg', on ? 'Player suspended.' : 'Player reinstated.', true); } catch (e) { msg('pmsg', e.message, false); } }
+async function resolveCase(caseId, outcome, playerId) {
+  const note = prompt('Note for the audit log (required): why is this case ' + outcome + '?'); if (!note) return;
+  try { await api(`/api/backoffice/aml-cases/${caseId}/resolve`, { outcome, note }); await openPlayer(playerId); msg('pmsg', 'AML case resolved.', true); } catch (e) { msg('pmsg', e.message, false); }
+}
 async function credit(ref) {
   const amt = Math.round(Number($('cra').value) * 100); if (!(amt > 0)) return msg('pmsg', 'Enter an amount above 0.', false);
   try { const r = await api('/api/backoffice/credit', { player: ref, amount: amt, reason: $('crr').value, idempotency_key: crypto.randomUUID(), coin: $('crc') ? $('crc').value : undefined });

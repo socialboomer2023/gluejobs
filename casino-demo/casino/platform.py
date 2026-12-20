@@ -233,11 +233,23 @@ class Platform:
         self.staff.close_approval(approval_id, "approved", staff, note)
         return {"approval_id": approval_id, "status": "approved", "result": result}
 
-    def bo_review_withdrawal(self, staff: str, payment_id: str, approve: bool) -> dict:
-        r = self.payments.review_withdrawal(payment_id, approve)
+    def bo_review_withdrawal(self, staff: str, payment_id: str, approve: bool, aml_override: bool = False) -> dict:
+        w = self.payments._get(payment_id)
+        cases = [c["case_id"] for c in self.players.open_cases(w["player_id"])]
+        r = self.payments.review_withdrawal(payment_id, approve, aml_override=aml_override)
         self.staff.audit(staff, "withdrawal_approved" if approve else "withdrawal_rejected",
-                         {"payment_id": payment_id, "player_id": r["player_id"], "amount": r["amount"]})
+                         {"payment_id": payment_id, "player_id": r["player_id"], "amount": r["amount"],
+                          "aml_cases_open_at_decision": cases, "aml_override": bool(approve and cases and aml_override)})
         return r
+
+    def bo_resolve_aml_case(self, staff: str, case_id: str, outcome: str, note: str) -> dict:
+        from .compliance import ComplianceError
+        if len((note or "").strip()) < 3:
+            raise ComplianceError("reason_required", "give a note explaining the decision")
+        c = self.players.resolve_case(case_id, staff, outcome)
+        self.staff.audit(staff, "aml_case_resolved", {"case_id": case_id, "player_id": c["player_id"],
+                                                      "outcome": outcome, "note": note.strip()[:300]})
+        return c
 
     def bo_suspend(self, staff: str, player_id: str, suspend: bool, reason: str) -> dict:
         from .compliance import ComplianceError

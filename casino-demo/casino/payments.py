@@ -179,16 +179,23 @@ class PaymentService:
             self._payout(payment_id)
         return self._get(payment_id)
 
-    def review_withdrawal(self, payment_id: str, approve: bool) -> dict:
+    def review_withdrawal(self, payment_id: str, approve: bool, aml_override: bool = False) -> dict:
+        """Approving or rejecting a withdrawal never closes AML cases (audit FM-007). Paying out while a case is open needs
+        an explicit `aml_override`, which the API grants only to admins; the case stays open and keeps blocking."""
         w = self._get(payment_id)
         if w["status"] != "held":
             raise ComplianceError("not_held")
-        for case in self.players.open_cases(w["player_id"]):
-            self.players.close_case(case["case_id"], "cleared" if approve else "escalated")
+        if approve and self.players.open_cases(w["player_id"]) and not aml_override:
+            raise ComplianceError("aml_case_open", "an open AML case holds this withdrawal; an admin must release it")
         if approve:
             self._set_status(payment_id, "approved")
             self._payout(payment_id)
         else:
+            # A rejection returns the funds, so the automatic low-wagering hold for THIS request has served its purpose (the
+            # wagering ratio is re-checked on every new request). Every other AML case stays open and keeps blocking.
+            for case in self.players.open_cases(w["player_id"]):
+                if case["rule"] == "low_wagering_before_withdrawal":
+                    self.players.close_case(case["case_id"], "closed_withdrawal_rejected")
             with self.wallet.atomic():
                 self.wallet.post(
                     idempotency_key=f"wdr-rev:{payment_id}", txn_type="withdrawal_reversal", currency=w["currency"],

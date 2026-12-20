@@ -189,3 +189,144 @@ def test_fm003_ja_encoding_survives_attribute_decoding():
     out = subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout
     res = json.loads(out)
     assert res["got"] == payload and res["pwn"] == 0
+
+
+# ---------------------------------------------------------------- FM-004: half-open request must not freeze the app
+def _serve(tmp_path):
+    import socket, threading, time
+    import uvicorn
+    from casino.api import create_app
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
+    server = uvicorn.Server(uvicorn.Config(create_app(P), host="127.0.0.1", port=port, log_level="critical"))
+    t = threading.Thread(target=server.run, daemon=True); t.start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.05)
+    return server, t, port
+
+
+def test_fm004_half_open_post_does_not_block_other_requests(tmp_path):
+    import socket, time, urllib.request
+    server, t, port = _serve(tmp_path)
+    try:
+        s = socket.create_connection(("127.0.0.1", port))
+        s.sendall(b"POST /api/login HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"user")
+        time.sleep(0.5)
+        t0 = time.perf_counter()
+        # an API call that needs the global lock must still be served while the half-open request is pending
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/config")
+        assert urllib.request.urlopen(req, timeout=3).status == 200
+        assert urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3).status == 200
+        assert time.perf_counter() - t0 < 2.0
+        s.close()
+    finally:
+        server.should_exit = True; t.join(timeout=5)
+
+
+def test_fm004_oversized_body_is_refused(tmp_path):
+    import socket
+    server, t, port = _serve(tmp_path)
+    try:
+        s = socket.create_connection(("127.0.0.1", port))
+        s.sendall(b"POST /api/login HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2000000\r\n\r\n")
+        s.settimeout(3)
+        assert s.recv(100).startswith(b"HTTP/1.1 413")
+        s.close()
+    finally:
+        server.should_exit = True; t.join(timeout=5)
+
+
+# ---------------------------------------------------------------- FM-008: self-exclusion is extend-only
+def test_fm008_self_exclusion_cannot_be_shortened(tmp_path):
+    from datetime import datetime
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    long_ = P.players.self_exclude(pid, 3650)["self_excluded_until"]
+    short = P.players.self_exclude(pid, 1)["self_excluded_until"]
+    assert datetime.fromisoformat(short) == datetime.fromisoformat(long_)
+    longer_still = P.players.self_exclude(pid, 3650)["self_excluded_until"]
+    assert datetime.fromisoformat(longer_still) >= datetime.fromisoformat(long_)
+
+
+def test_fm008_exclusion_can_be_extended_but_expired_one_can_be_replaced(tmp_path):
+    from datetime import datetime
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    a = P.players.self_exclude(pid, 7)["self_excluded_until"]
+    b = P.players.self_exclude(pid, 30)["self_excluded_until"]
+    assert datetime.fromisoformat(b) > datetime.fromisoformat(a)
+    P.clock.advance(hours=24 * 31)                      # exclusion has expired
+    c = P.players.self_exclude(pid, 1)["self_excluded_until"]
+    assert datetime.fromisoformat(c) > P.clock.now()
+
+
+# ---------------------------------------------------------------- FM-007: AML holds
+def _held_withdrawal(P):
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    P.payments.deposit(pid, 10_000, "tok_visa", "AA", "k1")
+    w = P.payments.request_withdrawal(pid, 9_000, "AA", "w1")
+    assert w["status"] == "held"
+    return pid, w
+
+
+def test_fm007_approval_requires_override_and_does_not_close_cases(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, w = _held_withdrawal(P)
+    n = len(P.players.open_cases(pid))
+    assert n >= 1
+    with pytest.raises(ComplianceError, match="aml_case_open"):
+        P.payments.review_withdrawal(w["payment_id"], True)
+    P.payments.review_withdrawal(w["payment_id"], True, aml_override=True)     # admin path
+    assert len(P.players.open_cases(pid)) == n                                  # cases are NOT cleared by paying
+
+
+def test_fm007_rejection_does_not_release_the_hold(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, w = _held_withdrawal(P)
+    n = len(P.players.open_cases(pid))
+    other = P.players.open_case(pid, "large_deposit", "source of funds")
+    P.payments.review_withdrawal(w["payment_id"], False)
+    assert [c["case_id"] for c in P.players.open_cases(pid)] == [other]           # other cases are NOT cleared by a rejection
+    w2 = P.payments.request_withdrawal(pid, 1_000, "AA", "w2")
+    assert w2["status"] == "held"                                                # still blocked by the open case
+
+
+def test_fm007_escalated_cases_still_block(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    cid = P.players.open_case(pid, "r", "d")
+    P.conn.execute("UPDATE aml_cases SET status='escalated' WHERE case_id=?", (cid,))
+    assert [c["case_id"] for c in P.players.open_cases(pid)] == [cid]
+
+
+def test_fm007_only_explicit_admin_resolution_closes_a_case(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    cid = P.players.open_case(pid, "r", "d")
+    with pytest.raises(ComplianceError):
+        P.bo_resolve_aml_case("admin-a", cid, "cleared", "x")                   # note required
+    P.bo_resolve_aml_case("admin-a", cid, "cleared", "documents checked")
+    assert P.players.open_cases(pid) == []
+    assert any(r["action"] == "aml_case_resolved" for r in P.staff.audit_rows())
+    with pytest.raises(ComplianceError):
+        P.bo_resolve_aml_case("admin-a", cid, "cleared", "again")               # cannot be resolved twice
+
+
+def test_fm007_api_roles(tmp_path):
+    from fastapi.testclient import TestClient
+    from casino.api import create_app
+    from conftest import staff_headers
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    c = TestClient(create_app(P))
+    pid, w = _held_withdrawal(P)
+    fin, adm = staff_headers(c, "finance", "fin1"), staff_headers(c, "admin", "adm1")
+    assert c.post(f"/api/backoffice/withdrawals/{w['payment_id']}/review", json={"approve": True}, headers=fin).status_code == 403
+    case_id = P.players.open_cases(pid)[0]["case_id"]
+    assert c.post(f"/api/backoffice/aml-cases/{case_id}/resolve", json={"outcome": "cleared", "note": "ok ok"}, headers=fin).status_code == 403
+    assert c.post(f"/api/backoffice/withdrawals/{w['payment_id']}/review", json={"approve": True}, headers=adm).status_code == 200
+    assert P.players.open_cases(pid)                                            # paid, but the case is still open
+    assert c.post(f"/api/backoffice/aml-cases/{case_id}/resolve", json={"outcome": "cleared", "note": "ok ok"}, headers=adm).status_code == 200

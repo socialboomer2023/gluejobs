@@ -34,3 +34,21 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 - `tests/test_audit_fixes.py`: 27 tests (RNG, RTP, XSS encoding executed in node, username validation, two-person coverage, caps, audit values).
 - `tests/test_sweeps.py::test_http_signup_play_store_redeem` was outcome-dependent on the old shared seed; it now derives the expected balance from the round result.
 - Full suite excl. Spark e2e: all pass after these adaptations. Spark e2e not re-run.
+
+## FM-004: one half-open POST froze the whole platform
+- `casino/api.py` `serialize` middleware now reads the full request body BEFORE taking the global lock (10 s timeout -> 408, >1,000,000 bytes -> 413, client disconnect handled) and exempts `/healthz` from the lock. Verified live against uvicorn with the Tester's probe: `/healthz` 0.0036 s while a half-open POST is pending (was an 8 s timeout).
+- Also closes TS-028 (no body-size limit). Not covered: slow *headers* are handled by the server/proxy, not by this code; a reverse proxy with request timeouts is still recommended.
+- The lock itself remains (SQLite single-writer); it is still the only thing masking EV-014 (double payout across processes), so do not run multiple workers.
+
+## FM-007: AML hold control defeated
+- `casino/payments.py`: approving or rejecting a withdrawal no longer closes all AML cases. Approving while any case is open raises `aml_case_open` unless `aml_override=True`; the API grants that only to admins (finance still cannot release an AML-held cash withdrawal). Rejecting closes only the automatic `low_wagering_before_withdrawal` case for that request (funds are returned; the ratio is re-checked on each request); all other cases stay open.
+- `casino/sweeps.py`: releasing a held redemption no longer closes cases.
+- `casino/compliance.py`: `escalated` cases still block (`open_cases` includes them); new `resolve_case` is the only way to close a case (`cleared_by_<staff>` / `reported_by_<staff>`), exposed as admin-only `POST /api/backoffice/aml-cases/{id}/resolve` with a mandatory note, audited. Monitor counts open+escalated.
+- Back office: admins get [clear] / [mark reported] links on a player's open cases.
+- Behaviour change to be aware of: after an override-approved payout the case stays open and holds that player's later withdrawals until an admin resolves it.
+
+## FM-008: self-exclusion could be shortened
+- `casino/compliance.py` `self_exclude`: extend-only (`until = max(new, current)`). No path lifts an exclusion; an expired one can be replaced. Any "revoke exclusion" feature should be a deliberate, staff-approved, cooling-off flow.
+
+## Tests
+- `tests/test_audit_fixes.py` now has 36 tests (adds half-open/oversize requests against a live uvicorn thread, extend-only exclusion, AML override/case semantics, API roles). `tests/test_sweeps.py` AML test updated for the new semantics.

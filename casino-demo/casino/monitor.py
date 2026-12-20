@@ -163,7 +163,7 @@ class HealthMonitor:
             games = self._games(conn, add)
             money = self._money(conn)
             held = conn.execute("SELECT COUNT(*) FROM payments WHERE direction='withdrawal' AND status='held'").fetchone()[0]
-            cases = conn.execute("SELECT COUNT(*) FROM aml_cases WHERE status='open'").fetchone()[0]
+            cases = conn.execute("SELECT COUNT(*) FROM aml_cases WHERE status IN ('open','escalated')").fetchone()[0]
             stuck = conn.execute("SELECT COUNT(*) FROM payments WHERE status IN ('pending','paying') AND "
                                  "created_at < ?", (self._ago(600),)).fetchone()[0]
             outbox = conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]

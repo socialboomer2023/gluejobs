@@ -158,6 +158,12 @@ class PlayerService:
     def self_exclude(self, player_id: str, days: int) -> dict:
         p = self.get(player_id)
         until = self.clock.now() + timedelta(days=days)
+        # Extend-only (audit FM-008): a player who is already excluded can lengthen the exclusion but can never shorten or
+        # cancel it by calling this again. Lifting an exclusion is not possible through this service.
+        if p["self_excluded_until"]:
+            current = datetime.fromisoformat(p["self_excluded_until"])
+            if current > until:
+                until = current
         self.conn.execute("UPDATE players SET self_excluded_until=? WHERE player_id=?", (until.isoformat(), player_id))
         self.bus.publish("rg.self_excluded", {
             "player_id": player_id, "jurisdiction": p["jurisdiction"], "days": days, "until": until.isoformat(),
@@ -186,9 +192,27 @@ class PlayerService:
         return case_id
 
     def open_cases(self, player_id: str) -> list[dict]:
+        # 'escalated' cases still block: escalating a case never releases the player's funds (audit FM-007)
         return [dict(r) for r in self.conn.execute(
-            "SELECT * FROM aml_cases WHERE player_id=? AND status='open'", (player_id,)
+            "SELECT * FROM aml_cases WHERE player_id=? AND status IN ('open','escalated')", (player_id,)
         ).fetchall()]
+
+    def get_case(self, case_id: str) -> dict:
+        r = self.conn.execute("SELECT * FROM aml_cases WHERE case_id=?", (case_id,)).fetchone()
+        if not r:
+            raise ComplianceError("not_found", "no such AML case")
+        return dict(r)
+
+    def resolve_case(self, case_id: str, staff: str, outcome: str) -> dict:
+        """The ONLY way a case leaves 'open'. Decided per case by an admin (the API enforces the role), never as a side
+        effect of approving or rejecting a payment."""
+        c = self.get_case(case_id)
+        if c["status"] not in ("open", "escalated"):
+            raise ComplianceError("not_open", f"case is already {c['status']}")
+        if outcome not in ("cleared", "reported"):
+            raise ComplianceError("invalid_params", "outcome must be 'cleared' or 'reported'")
+        self.close_case(case_id, f"{outcome}_by_{staff}")
+        return self.get_case(case_id)
 
     def close_case(self, case_id: str, outcome: str) -> None:
         self.conn.execute(

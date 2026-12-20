@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, Field
 
 from .compliance import ComplianceError
@@ -77,6 +78,11 @@ class ExclusionIn(BaseModel):
 
 class ReviewIn(BaseModel):
     approve: bool
+
+
+class CaseResolveIn(BaseModel):
+    outcome: str = Field(pattern="^(cleared|reported)$")
+    note: str = Field(min_length=3, max_length=300)
 
 
 class SignupIn(BaseModel):
@@ -184,8 +190,34 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
                 return fwd.split(",")[0].strip()
         return request.client.host if request.client else "unknown"
 
+    MAX_BODY_BYTES = 1_000_000          # request bodies above this are refused (audit TS-028)
+    BODY_READ_TIMEOUT_S = 10.0          # a client that trickles its body is dropped before it can take the lock (FM-004)
+
     @app.middleware("http")
     async def serialize(request: Request, call_next):
+        # Read the whole request body BEFORE taking the global lock. Previously the lock was held while the route read the
+        # body, so one half-open POST froze every other request (audit FM-004). /healthz needs neither body nor lock.
+        if request.url.path == "/healthz":
+            return await call_next(request)
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+            return JSONResponse({"error": "body_too_large"}, status_code=413)
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            try:
+                async def _read() -> bytes:
+                    buf = bytearray()
+                    async for chunk in request.stream():
+                        buf += chunk
+                        if len(buf) > MAX_BODY_BYTES:
+                            raise OverflowError
+                    return bytes(buf)
+                request._body = await asyncio.wait_for(_read(), BODY_READ_TIMEOUT_S)   # cached: route handlers re-use it
+            except asyncio.TimeoutError:
+                return JSONResponse({"error": "request_timeout"}, status_code=408)
+            except OverflowError:
+                return JSONResponse({"error": "body_too_large"}, status_code=413)
+            except ClientDisconnect:
+                return JSONResponse({"error": "client_disconnected"}, status_code=400)
         t0 = time.perf_counter()
         P.metrics.waiting += 1
         try:
@@ -553,7 +585,17 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     @app.post("/api/backoffice/withdrawals/{payment_id}/review")
     def bo_review(payment_id: str, body: ReviewIn, authorization: str | None = Header(None)):
         s = staff_for(authorization, "finance")
-        return P.bo_review_withdrawal(s["username"], payment_id, body.approve)
+        override = False
+        w = P.payments._get(payment_id)
+        if body.approve and P.players.open_cases(w["player_id"]):
+            s = staff_for(authorization, "admin")       # paying out past an open AML case is an admin decision (FM-007)
+            override = True
+        return P.bo_review_withdrawal(s["username"], payment_id, body.approve, aml_override=override)
+
+    @app.post("/api/backoffice/aml-cases/{case_id}/resolve")
+    def bo_aml_resolve(case_id: str, body: CaseResolveIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "admin")
+        return P.bo_resolve_aml_case(s["username"], case_id, body.outcome, body.note)
 
     @app.get("/api/backoffice/rtp")
     def bo_rtp(authorization: str | None = Header(None)):
