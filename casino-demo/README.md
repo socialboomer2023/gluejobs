@@ -281,6 +281,7 @@ Roles: `viewer` (read) < `support` (suspend players) < `finance` (review withdra
 | `CASINO_GEO_HEADER=CF-IPCountry` | Header your proxy/CDN sets to the visitor's country. It MUST overwrite any copy sent by the client |
 | `CASINO_TRUST_PROXY=1` | Use `X-Forwarded-For` for rate limits (only behind your own proxy) |
 | `CASINO_TRUSTED_PROXY_HOPS=1` | Number of proxies in front of the app; the client address is that many entries from the right of `X-Forwarded-For` |
+| `CASINO_PLAYS_PER_MINUTE=240`, `CASINO_MONEY_OPS_PER_MINUTE=20` | Per-player throttles on rounds and on deposits/withdrawals/purchases/redemptions (raise only for load tests such as `tools/stress_test.py`) |
 | `CASINO_LEDGER_KEY` | Secret that keys the ledger hash chain. If unset, a random key is created in `<data dir>/ledger.key`. Back it up separately from the database |
 | `CASINO_TWO_PERSON=1` (default) | Second-admin approval for RTP changes and large credits |
 | `CASINO_ALERT_WEBHOOK` | Slack-style webhook for alerts |

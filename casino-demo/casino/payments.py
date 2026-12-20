@@ -1,8 +1,10 @@
 """Payments: deposits, withdrawals and a mock payment service provider (PSP).
 
-Card data never reaches the platform: the client sends a PSP token (`tok_...`), which keeps the
-platform in PCI DSS SAQ-A scope. The mock PSP declines `tok_decline` and keeps its own record of
-every movement so the ETL can reconcile the PSP's daily settlement file against the ledger.
+The platform only ever receives a PSP token (`tok_...`); the server never sees a card number. SAQ-A scope additionally
+requires that card data is entered in PSP-hosted fields (iframe/redirect). The demo checkout page is a stand-in form that renders
+card fields itself and only sends the token for a fixed set of test cards; replace it with the PSP's hosted fields before real
+payments (audit FM-049). The mock PSP declines `tok_decline` and keeps its own record of every movement so the ETL can reconcile
+the PSP's daily settlement file against the ledger.
 """
 from __future__ import annotations
 

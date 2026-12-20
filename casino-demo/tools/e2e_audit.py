@@ -38,7 +38,7 @@ def hdr(tok):
 class Env:
     def __init__(self, two_person=True):
         self.dir = tempfile.mkdtemp(prefix="e2e-")
-        self.P = Platform(Path(self.dir), server_seed="audit-seed", config=Config(two_person=two_person, sweeps_only=True, signups_per_hour=100000))
+        self.P = Platform(Path(self.dir), server_seed="audit-seed", config=Config(two_person=two_person, sweeps_only=True, signups_per_hour=100000, plays_per_minute=10**9, money_ops_per_minute=10**9))
         self.c = TestClient(create_app(self.P))
         self.staff = {}
         for role, user in (("viewer", "vera"), ("support", "sam"), ("finance", "fiona"), ("admin", "alice"), ("admin", "bob")):

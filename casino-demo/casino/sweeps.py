@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sqlite3
 import re
 import secrets
 import uuid
@@ -328,7 +329,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             try:
                 self.conn.execute("INSERT INTO sweeps_claims VALUES (?,?,?,?,?,?,?)",
                                   (player_id, kind, period, gc, sc, detail, self.clock.now().isoformat()))
-            except Exception:
+            except sqlite3.IntegrityError:      # only the primary-key clash means "already claimed"; other faults must surface (FM-053)
                 raise ComplianceError("already_claimed", "you already claimed this")
             key = f"claim:{player_id}:{kind}:{period}"
             if gc:
@@ -412,7 +413,10 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
                 raise ComplianceError("not_available", "your birthday bonus opens on your birthday")
             return self._claim(player_id, "birthday", str(now.year), t["birthday_gc"], t["birthday_sc"])
         if kind.startswith("level:"):
-            i = int(kind.split(":")[1])
+            try:
+                i = int(kind.split(":", 1)[1])
+            except ValueError:
+                raise ComplianceError("invalid_params", "unknown VIP level")
             tiers = cfg["vip"]
             if not 0 < i < len(tiers) or i > self.vip(player_id)["index"]:
                 raise ComplianceError("not_available", "you have not reached that VIP level yet")

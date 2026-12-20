@@ -893,3 +893,101 @@ def test_fm023_revealed_seed_matches_the_published_hash_and_replays_rounds(tmp_p
     listed = {s["seed_id"]: s for s in P.games.fairness()["seeds"]}
     assert listed[rev["revealed_seed_id"]]["seed"] == rev["revealed_seed"]
     assert [s for s in listed.values() if s["revealed_at"] is None][0]["seed"] is None        # active seed stays hidden
+
+
+# ---------------------------------------------------------------- LOW items: FM-046 / 047 / 048 / 050 / 053 / 055 / 058
+def test_fm048_fm055_money_fields_are_strict_and_bounded(tmp_path):
+    c, P = _client(tmp_path)
+    h = {"Authorization": "Bearer " + _signup(c, "fuzzer1").json()["token"]}
+    for bad in (True, False, 1.5, "100", 2**70, -5, 0, None):
+        r = c.post("/api/play", json={"game_id": "coin-flip", "stake": bad, "params": {"pick": "heads"}}, headers=h)
+        assert r.status_code == 422, (bad, r.status_code)
+        r = c.post("/api/deposit", json={"amount": bad, "idempotency_key": "k"}, headers=h)
+        assert r.status_code == 422, (bad, r.status_code)
+    assert c.post("/api/deposit-limit", json={"daily_deposit_limit": 2**70}, headers=h).status_code == 422
+    assert c.post("/api/self-exclusion", json={"days": True}, headers=h).status_code == 422
+
+
+def test_fm048_malformed_claim_kinds_are_client_errors(tmp_path):
+    from casino.api import create_app
+    from fastapi.testclient import TestClient
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False, sweeps_only=True))
+    c = TestClient(create_app(P))
+    r = c.post("/api/signup", json={"username": "claimer1", "password": "correct-horse-1", "name": "C", "dob": "1990-01-01",
+                                    "jurisdiction": "US-SWEEPS", "state": "TX"})
+    h = {"Authorization": "Bearer " + r.json()["token"]}
+    for kind in ("level:abc", "level:", "level:99999999999999999999999", "level:-1", "task:", "task:zzz", "nonsense", ""):
+        assert c.post("/api/rewards/claim", json={"kind": kind}, headers=h).status_code in (404, 409, 422, 403), kind
+
+
+def test_fm047_security_headers_include_csp(tmp_path):
+    c, P = _client(tmp_path)
+    for path in ("/", "/backoffice", "/api/config"):
+        csp = c.get(path).headers["content-security-policy"]
+        assert "object-src 'none'" in csp and "frame-ancestors 'none'" in csp and "default-src 'self'" in csp
+
+
+def test_fm046_failed_registration_publishes_nothing_and_creates_nothing(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    before = P.conn.execute("SELECT COUNT(*) FROM players").fetchone()[0]
+    real = P.sweeps.enroll
+    def boom(*a, **k):
+        raise RuntimeError("enrolment failed")
+    P.sweeps.enroll = boom
+    published = []
+    real_pub = P.bus.publish
+    P.bus.publish = lambda topic, payload, **kw: (published.append(topic), real_pub(topic, payload, **kw))[1]
+    with pytest.raises(RuntimeError):
+        P.register("Sw", "1990-01-01", "US", "US-SWEEPS", "TX")
+    assert P.conn.execute("SELECT COUNT(*) FROM players").fetchone()[0] == before          # rolled back
+    assert not [t for t in published if t.startswith("player.")]                           # and no event escaped
+    P.sweeps.enroll = real
+    P.register("Sw", "1990-01-01", "US", "US-SWEEPS", "TX")
+    assert "player.registered" in published
+
+
+def test_fm053_claim_only_translates_duplicate_key_errors(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = _sw(P, "S")
+    P.sweeps._claim(pid, "wheel", "2030-01-01", 0, 0)
+    with pytest.raises(ComplianceError, match="already_claimed"):
+        P.sweeps._claim(pid, "wheel", "2030-01-01", 0, 0)
+    import sqlite3 as _s
+    real = P.sweeps.conn
+    class Broken:
+        def __getattr__(self, n): return getattr(real, n)
+        def execute(self, sql, *a):
+            if "sweeps_claims" in sql:
+                raise _s.OperationalError("disk I/O error")
+            return real.execute(sql, *a)
+    P.sweeps.conn = Broken()
+    with pytest.raises(_s.OperationalError):                                               # a real fault is no longer reported as "already claimed"
+        P.sweeps._claim(pid, "wheel", "2030-01-02", 0, 0)
+
+
+def test_fm058_per_player_throttles(tmp_path):
+    c, P = _client(tmp_path, plays_per_minute=5, money_ops_per_minute=3)
+    h = {"Authorization": "Bearer " + _signup(c, "botuser1").json()["token"]}
+    codes = [c.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"pick": "heads"}}, headers=h).status_code for _ in range(7)]
+    assert codes[:5].count(201) + codes[:5].count(402) == 5 and codes[5:] == [429, 429]
+    codes = [c.post("/api/deposit", json={"amount": 100, "idempotency_key": f"k{i}"}, headers=h).status_code for i in range(5)]
+    assert codes[3:] == [429, 429]
+    other = {"Authorization": "Bearer " + _signup(c, "botuser2").json()["token"]}
+    assert c.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"pick": "heads"}}, headers=other).status_code in (201, 402)   # others unaffected
+
+
+def test_fm050_staff_reset_rules(tmp_path):
+    import subprocess, sys, os
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    P.staff.create_user("opsadmin", "a-long-staff-password", "admin")
+    P.conn.execute("UPDATE staff_users SET active=0 WHERE username='opsadmin'")
+    env = {**os.environ, "CASINO_DATA_DIR": str(tmp_path)}
+    def run(*args, pw="another-long-password"):
+        return subprocess.run([sys.executable, "tools/create_staff.py", "--data-dir", str(tmp_path), *args], input=f"{pw}\n{pw}\n",
+                              capture_output=True, text=True, env=env)
+    out = run("--username", "ghostuser", "--reset")
+    assert out.returncode != 0 and "No staff account" in (out.stdout + out.stderr)
+    out = run("--username", "opsadmin", "--reset")
+    assert out.returncode != 0 and "disabled" in (out.stdout + out.stderr)

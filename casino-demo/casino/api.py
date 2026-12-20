@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.requests import ClientDisconnect
+from typing import Annotated
 from pydantic import BaseModel, Field
 
 from .compliance import ComplianceError
@@ -50,6 +51,11 @@ def _mask_name(name: str | None) -> str:
     return " ".join(p[:1] + "***" for p in parts) or "***"
 
 
+# Whole-number money fields: JSON true/false and floats are rejected (strict) and absurdly large values are refused instead of
+# overflowing downstream (audit FM-048 / FM-055).
+Minor = Annotated[int, Field(strict=True, gt=0, le=10**12)]
+
+
 class RegisterIn(BaseModel):
     name: str
     dob: str = Field(description="YYYY-MM-DD")
@@ -59,28 +65,28 @@ class RegisterIn(BaseModel):
 
 class DepositIn(BaseModel):
     player_id: str
-    amount: int = Field(gt=0, description="minor units")
+    amount: Minor = Field(description="minor units")
     card_token: str = "tok_visa"
 
 
 class WithdrawalIn(BaseModel):
     player_id: str
-    amount: int = Field(gt=0)
+    amount: Minor
 
 
 class RoundIn(BaseModel):
     player_id: str
-    stake: int = Field(gt=0)
-    target: int
+    stake: Minor
+    target: Annotated[int, Field(strict=True, ge=0, le=10**6)]
     client_seed: str = "demo"
 
 
 class LimitIn(BaseModel):
-    daily_deposit_limit: int = Field(gt=0, description="minor units")
+    daily_deposit_limit: Minor = Field(description="minor units")
 
 
 class ExclusionIn(BaseModel):
-    days: int = Field(gt=0, le=3650)
+    days: int = Field(strict=True, gt=0, le=3650)
 
 
 class ReviewIn(BaseModel):
@@ -129,7 +135,7 @@ class SettingIn(BaseModel):
 
 class CreditIn(BaseModel):
     player: str = Field(max_length=80, description="username or player_id")
-    amount: int = Field(gt=0, description="minor units")
+    amount: Minor = Field(description="minor units")
     reason: str = Field(default="Top-up", max_length=200)
     idempotency_key: str | None = Field(default=None, max_length=80)
     coin: str | None = Field(default=None, max_length=3, description="GC or SC for sweepstakes players")
@@ -147,13 +153,13 @@ class LoginIn(BaseModel):
 
 
 class AmountIn(BaseModel):
-    amount: int = Field(gt=0, description="minor units (cents)")
+    amount: Minor = Field(description="minor units (cents)")
     idempotency_key: str = Field(max_length=80)
 
 
 class PlayIn(BaseModel):
-    game_id: str
-    stake: int = Field(gt=0)
+    game_id: str = Field(max_length=60)
+    stake: Minor
     params: dict = {}
     client_seed: str = Field(default="demo", max_length=64)
     coin: str | None = Field(default=None, max_length=4, description="GC or SC")
@@ -257,6 +263,13 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
+        if request.url.path not in ("/docs", "/openapi.json"):      # Swagger UI (dev only) loads its own assets from a CDN
+            # The pages are self-contained but use inline script/style, so 'unsafe-inline' stays until they are refactored;
+            # everything else (other origins, plugins, framing, base-tag injection, form posts elsewhere) is shut (audit FM-047).
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; object-src 'none'; "
+                "base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         if prod:
@@ -274,6 +287,11 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     @app.exception_handler(InsufficientFunds)
     async def insufficient(_: Request, exc: InsufficientFunds):
         return JSONResponse(status_code=402, content={"error": "insufficient_funds"})
+
+    def throttle(limiter, key: str) -> None:
+        """Count this request against a per-player window and refuse it when the window is full (audit FM-058)."""
+        limiter.check(key)
+        limiter.fail(key)
 
     # ---- who is calling, and from where --------------------------------------------------
     def bearer(authorization: str | None) -> str | None:
@@ -432,6 +450,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     @app.post("/api/deposit", status_code=201)
     def ui_deposit(body: AmountIn, request: Request, authorization: str | None = Header(None)):
         p = me(authorization)
+        throttle(P.money_limiter, p["player_id"])
         if sweeps(p):
             raise ComplianceError("not_available", "buy Gold Coins in the Store")
         return P.payments.deposit(p["player_id"], body.amount, "tok_visa", where(p, request), body.idempotency_key)
@@ -439,6 +458,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     @app.post("/api/withdraw", status_code=201)
     def ui_withdraw(body: AmountIn, request: Request, authorization: str | None = Header(None)):
         p = me(authorization)
+        throttle(P.money_limiter, p["player_id"])
         if sweeps(p):
             raise ComplianceError("not_available", "redeem Sweeps Coins from your account page")
         return P.payments.request_withdrawal(p["player_id"], body.amount, where(p, request), body.idempotency_key)
@@ -446,12 +466,14 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     @app.post("/api/play", status_code=201)
     def ui_play(body: PlayIn, request: Request, authorization: str | None = Header(None)):
         p = me(authorization)
+        throttle(P.play_limiter, p["player_id"])
         return P.games.play_game(p["player_id"], body.game_id, body.stake, body.params, where(p, request),
                                  body.client_seed, coin=body.coin)
 
     @app.post("/api/act")
     def ui_act(body: ActIn, request: Request, authorization: str | None = Header(None)):
         p = me(authorization)
+        throttle(P.play_limiter, p["player_id"])
         return P.games.act(p["player_id"], body.round_id, body.action, body.params, where(p, request))
 
     @app.get("/api/open-round")
@@ -472,6 +494,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     @app.post("/api/store/purchase", status_code=201)
     def ui_purchase(body: PurchaseIn, request: Request, authorization: str | None = Header(None)):
         p = sweeps_player(authorization)
+        throttle(P.money_limiter, p["player_id"])
         r = P.sweeps.purchase(p["player_id"], body.package_id, body.card_token, where(p, request), body.idempotency_key)
         return {**r, "balances": P.coins.balances(p["player_id"])}
 
@@ -496,6 +519,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     @app.post("/api/redeem", status_code=201)
     def ui_redeem(body: AmountIn, request: Request, authorization: str | None = Header(None)):
         p = sweeps_player(authorization)
+        throttle(P.money_limiter, p["player_id"])
         return P.sweeps.redeem(p["player_id"], body.amount, where(p, request), body.idempotency_key)
 
     @app.get("/api/redemptions")

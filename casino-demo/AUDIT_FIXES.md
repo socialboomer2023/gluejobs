@@ -162,3 +162,17 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 
 ## Tests
 - Status: pytest 307 passed (incl. Spark e2e and the exact-RTP suite), `tools/e2e_audit.py` 288/288.
+
+---
+# LOW and INFO items
+
+- **FM-046** compliance events (registration, KYC result, limits, exclusion, suspension, AML cases) now go through the wallet outbox. `Platform.register` runs player creation, accounts and sweepstakes enrolment in ONE transaction, so a failed enrolment leaves no player row and publishes no event.
+- **FM-047** `Content-Security-Policy` header on every page and API response (self-only sources, no plugins, no framing, no base tag, forms only to self). It still allows inline script/style because both pages use them; moving them to files and dropping `'unsafe-inline'` is the remaining work. The player session token is still in `localStorage` (cookie-based sessions would need CSRF protection); the player-name escaping was done in batch 1.
+- **FM-048 / FM-055** money fields are strict integers (JSON `true`, floats and strings are refused) with an upper bound of 10^12 minor units; malformed VIP/claim kinds return 4xx instead of 500.
+- **FM-049** the payments docstring no longer overstates SAQ-A: it says hosted PSP fields are required and the demo checkout form is a stand-in.
+- **FM-050** `tools/create_staff.py --reset` fails for unknown usernames, refuses to touch a disabled account unless `--reactivate` is given, and audits as `os:<operator>` instead of `system`.
+- **FM-051 / FM-052** already fixed earlier (fee limit; request-body cap).
+- **FM-053** `_claim` only turns a duplicate-key error into "already claimed"; other database faults surface.
+- **FM-058** per-player throttles: 240 rounds/actions per minute and 20 money operations per minute (`CASINO_PLAYS_PER_MINUTE`, `CASINO_MONEY_OPS_PER_MINUTE`). `tools/stress_test.py` needs these raised.
+- **FM-054 / FM-056 / FM-057** informational (design choice, strengths, front-end review): nothing to change.
+- Status: pytest 314 passed, `tools/e2e_audit.py` 288/288 (it now runs with the throttles lifted).

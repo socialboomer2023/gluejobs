@@ -26,6 +26,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--username", default=None)
     ap.add_argument("--role", choices=ROLES, default="admin")
+    ap.add_argument("--reactivate", action="store_true", help="with --reset: also re-enable a disabled account")
     ap.add_argument("--data-dir", default=os.environ.get("CASINO_DATA_DIR", "demo-data"))
     ap.add_argument("--reset", action="store_true", help="set a new password for an existing account")
     ap.add_argument("--disable", action="store_true", help="switch the account off and end its sessions")
@@ -58,11 +59,18 @@ def main() -> None:
             import secrets
             if len(pw) < 12:
                 raise SystemExit("Password must be 12+ characters.")
+            name = a.username.lower()
+            row = P.conn.execute("SELECT active FROM staff_users WHERE username=?", (name,)).fetchone()
+            if not row:
+                raise SystemExit(f"No staff account named {a.username}.")
+            if not row["active"] and not a.reactivate:
+                raise SystemExit("That account is disabled. Re-run with --reactivate only if you really mean to re-enable it.")
             salt = secrets.token_hex(16)
-            P.conn.execute("UPDATE staff_users SET salt=?, pw_hash=?, active=1 WHERE username=?", (salt, _hash(pw, salt), a.username.lower()))
-            P.conn.execute("DELETE FROM staff_sessions WHERE username=?", (a.username.lower(),))
-            P.staff.audit("system", "staff_password_reset", {"username": a.username})
-            print(f"Password for {a.username} reset.")
+            P.conn.execute("UPDATE staff_users SET salt=?, pw_hash=?, active=1 WHERE username=?", (salt, _hash(pw, salt), name))
+            P.conn.execute("DELETE FROM staff_sessions WHERE username=?", (name,))
+            operator = f"os:{getpass.getuser()}"          # who ran the tool on the server, not an anonymous 'system'
+            P.staff.audit(operator, "staff_password_reset", {"username": name, "reactivated": not row["active"]})
+            print(f"Password for {a.username} reset" + (" and the account re-enabled." if not row["active"] else "."))
         else:
             P.staff.create_user(a.username, pw, a.role)
             print(f"Created {a.role} account {a.username} (saved in {Path(a.data_dir).resolve()}). Staff accounts now: {P.staff.count()}. Sign in at /backoffice")

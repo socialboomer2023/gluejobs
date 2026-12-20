@@ -30,6 +30,8 @@ class Config:
     credit_approval_threshold: int = 100_000  # minor units: credits above this need approval (1,000.00)
     geo_header: str | None = None             # header set by YOUR trusted proxy/CDN with the visitor's country
     trust_proxy: bool = False                 # use X-Forwarded-For for the client address (only behind a proxy)
+    plays_per_minute: int = 240               # rounds / round actions per player per minute (bot and speed-of-play brake)
+    money_ops_per_minute: int = 20            # deposits, withdrawals, purchases, redemptions per player per minute
     trusted_proxy_hops: int = 1               # proxies in front of the app; the client address is that many entries from the RIGHT
     allow_mock_psp: bool = False
     allow_mock_kyc: bool = False
@@ -47,6 +49,8 @@ class Config:
                    credit_approval_threshold=int(e("CASINO_CREDIT_APPROVAL_THRESHOLD", "100000")),
                    geo_header=e("CASINO_GEO_HEADER") or None, trust_proxy=flag("CASINO_TRUST_PROXY", "0"),
                    trusted_proxy_hops=int(e("CASINO_TRUSTED_PROXY_HOPS", "1")),
+                   plays_per_minute=int(e("CASINO_PLAYS_PER_MINUTE", "240")),
+                   money_ops_per_minute=int(e("CASINO_MONEY_OPS_PER_MINUTE", "20")),
                    allow_mock_psp=flag("CASINO_ALLOW_MOCK_PSP", "0"), allow_mock_kyc=flag("CASINO_ALLOW_MOCK_KYC", "0"), allow_no_geo=flag("CASINO_ALLOW_NO_GEO", "0"),
                    signups_per_hour=int(e("CASINO_SIGNUPS_PER_HOUR", "20")),
                    sweeps_only=flag("CASINO_SWEEPS_ONLY", "1" if e("CASINO_ENV", "prod").lower() == "prod" else "0"))
@@ -84,7 +88,7 @@ class Platform:
         self.conn = connect(self.data_dir / "casino.db")
         self.bus = EventBus(self.lake, self.clock, duplicate_every=duplicate_every)
         self.wallet = Wallet(self.conn, self.bus, self.clock, ledger_key=self._ledger_key())
-        self.players = PlayerService(self.conn, self.bus, self.clock, self.jurisdictions)
+        self.players = PlayerService(self.conn, self.bus, self.clock, self.jurisdictions, emit=self.wallet.emit)
         self.psp = MockPSP(self.conn, self.clock)
         self.payments = PaymentService(self.conn, self.bus, self.clock, self.wallet, self.players, self.psp,
                                        self.jurisdictions)
@@ -104,6 +108,8 @@ class Platform:
         self.ip_limiter = RateLimiter(30, 15 * 60)
         self.staff_limiter = RateLimiter(5, 15 * 60)
         self.signup_limiter = RateLimiter(self.config.signups_per_hour, 3600, "too_many_signups")
+        self.play_limiter = RateLimiter(self.config.plays_per_minute, 60, "too_many_requests")       # per player (FM-058)
+        self.money_limiter = RateLimiter(self.config.money_ops_per_minute, 60, "too_many_requests")
         self.log_limiter = RateLimiter(20, 60, "too_many_requests")
 
     def _ledger_key(self) -> bytes:
@@ -138,10 +144,11 @@ class Platform:
             today = self.clock.now().date()
             if born > today or _age_on(born, today) < max(self.sweeps.settings()["age_min"], self.jurisdictions[jurisdiction]["min_age"]):
                 raise ComplianceError("underage", "you must be at least 18 to play")
-        p = self.players.register(name, dob, country, jurisdiction)
-        self.wallet.open_player_accounts(p["player_id"], p["currency"])
-        if sweeps:
-            self.sweeps.enroll(p, st, ref)
+        with self.wallet.atomic():           # player, accounts, enrolment and their events succeed or fail together (FM-046)
+            p = self.players.register(name, dob, country, jurisdiction)
+            self.wallet.open_player_accounts(p["player_id"], p["currency"])
+            if sweeps:
+                self.sweeps.enroll(p, st, ref)
         return p
 
     # ---- back office ----------------------------------------------------------------------

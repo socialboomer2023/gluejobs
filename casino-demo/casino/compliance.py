@@ -56,8 +56,11 @@ def _age_on(dob: date, today: date) -> int:
 
 
 class PlayerService:
-    def __init__(self, conn: sqlite3.Connection, bus: EventBus, clock: Clock, jurisdictions: dict):
+    def __init__(self, conn: sqlite3.Connection, bus: EventBus, clock: Clock, jurisdictions: dict, emit=None):
         self.conn, self.bus, self.clock, self.jur = conn, bus, clock, jurisdictions
+        # Compliance events (registration, limits, exclusion, suspension, AML cases) go through the wallet's outbox so that
+        # inside a business transaction they commit with the data and are never published for work that rolled back (FM-046).
+        self.emit = emit or bus.publish
         self.gates: list = []        # extra checks (e.g. the sweepstakes blocked-state list); each takes the player dict
         conn.executescript(SCHEMA)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(players)").fetchall()}
@@ -80,11 +83,11 @@ class PlayerService:
              cfg["default_daily_deposit_limit"], None, None, None, now.isoformat()),
         )
         # PII (name, dob) stays in the operational store; events carry only what analytics needs.
-        self.bus.publish("player.registered", {
+        self.emit("player.registered", {
             "player_id": player_id, "jurisdiction": jurisdiction, "country": country,
             "currency": cfg["currency"], "birth_year": int(dob[:4]),
         })
-        self.bus.publish("player.kyc_result", {
+        self.emit("player.kyc_result", {
             "player_id": player_id, "jurisdiction": jurisdiction, "status": status, "reason": reason,
         })
         return self.get(player_id)
@@ -139,7 +142,7 @@ class PlayerService:
                 "UPDATE players SET pending_limit=?, pending_limit_at=? WHERE player_id=?",
                 (new_limit, effective_at.isoformat(), player_id),
             )
-        self.bus.publish("rg.limit_changed", {
+        self.emit("rg.limit_changed", {
             "player_id": player_id, "jurisdiction": p["jurisdiction"], "old_limit": p["daily_deposit_limit"],
             "new_limit": new_limit, "direction": "decrease" if new_limit <= p["daily_deposit_limit"] else "increase",
             "effective_at": effective_at.isoformat(),
@@ -165,7 +168,7 @@ class PlayerService:
             if current > until:
                 until = current
         self.conn.execute("UPDATE players SET self_excluded_until=? WHERE player_id=?", (until.isoformat(), player_id))
-        self.bus.publish("rg.self_excluded", {
+        self.emit("rg.self_excluded", {
             "player_id": player_id, "jurisdiction": p["jurisdiction"], "days": days, "until": until.isoformat(),
         })
         return self.get(player_id)
@@ -174,7 +177,7 @@ class PlayerService:
     def set_suspended(self, player_id: str, reason: str | None) -> dict:
         p = self.get(player_id)
         self.conn.execute("UPDATE players SET suspended_reason=? WHERE player_id=?", (reason, player_id))
-        self.bus.publish("rg.suspension", {"player_id": player_id, "jurisdiction": p["jurisdiction"],
+        self.emit("rg.suspension", {"player_id": player_id, "jurisdiction": p["jurisdiction"],
                                            "suspended": bool(reason)})
         return self.get(player_id)
 
@@ -186,7 +189,7 @@ class PlayerService:
             "INSERT INTO aml_cases VALUES (?,?,?,?,?,?,?)",
             (case_id, player_id, rule, detail, "open", self.clock.now().isoformat(), None),
         )
-        self.bus.publish("aml.case_opened", {
+        self.emit("aml.case_opened", {
             "case_id": case_id, "player_id": player_id, "jurisdiction": p["jurisdiction"], "rule": rule, "detail": detail,
         })
         return case_id
