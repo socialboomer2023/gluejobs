@@ -1,0 +1,197 @@
+"""Player accounts plus the compliance services: KYC, geolocation, responsible gaming (RG) and AML.
+
+The vendors (KYC provider, sanctions screening, geolocation) are mocks with deterministic rules
+so tests are repeatable. Production swaps each mock for a vendor adapter behind the same method.
+"""
+from __future__ import annotations
+
+import sqlite3
+import uuid
+from datetime import date, datetime, timedelta
+
+from .infra import Clock, EventBus
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS players (
+    player_id            TEXT PRIMARY KEY,
+    name                 TEXT NOT NULL,
+    dob                  TEXT NOT NULL,
+    country              TEXT NOT NULL,
+    jurisdiction         TEXT NOT NULL,
+    currency             TEXT NOT NULL,
+    kyc_status           TEXT NOT NULL,
+    kyc_reason           TEXT,
+    daily_deposit_limit  INTEGER NOT NULL,
+    pending_limit        INTEGER,
+    pending_limit_at     TEXT,
+    self_excluded_until  TEXT,
+    created_at           TEXT NOT NULL,
+    suspended_reason     TEXT
+);
+CREATE TABLE IF NOT EXISTS aml_cases (
+    case_id    TEXT PRIMARY KEY,
+    player_id  TEXT NOT NULL,
+    rule       TEXT NOT NULL,
+    detail     TEXT,
+    status     TEXT NOT NULL,
+    opened_at  TEXT NOT NULL,
+    closed_at  TEXT
+);
+"""
+
+# Mock sanctions / PEP list. Production: a screening vendor (e.g. ComplyAdvantage, Refinitiv).
+SANCTIONS_LIST = {"ivan sanctioned", "olga blocked"}
+
+
+class ComplianceError(Exception):
+    """Raised when a compliance rule blocks an action. `code` is machine-readable."""
+
+    def __init__(self, code: str, message: str = ""):
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code = code
+
+
+def _age_on(dob: date, today: date) -> int:
+    return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+
+
+class PlayerService:
+    def __init__(self, conn: sqlite3.Connection, bus: EventBus, clock: Clock, jurisdictions: dict):
+        self.conn, self.bus, self.clock, self.jur = conn, bus, clock, jurisdictions
+        self.gates: list = []        # extra checks (e.g. the sweepstakes blocked-state list); each takes the player dict
+        conn.executescript(SCHEMA)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(players)").fetchall()}
+        if "suspended_reason" not in cols:      # database from before suspension existed
+            conn.execute("ALTER TABLE players ADD COLUMN suspended_reason TEXT")
+
+    # ---- registration + KYC -------------------------------------------------
+    def register(self, name: str, dob: str, country: str, jurisdiction: str) -> dict:
+        if jurisdiction not in self.jur:
+            raise ComplianceError("unknown_jurisdiction")
+        cfg = self.jur[jurisdiction]
+        player_id = str(uuid.uuid4())
+        now = self.clock.now()
+        status, reason = self._kyc_check(name, date.fromisoformat(dob), cfg, now.date())
+        self.conn.execute(
+            "INSERT INTO players (player_id, name, dob, country, jurisdiction, currency, kyc_status, kyc_reason, "
+            "daily_deposit_limit, pending_limit, pending_limit_at, self_excluded_until, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (player_id, name, dob, country, jurisdiction, cfg["currency"], status, reason,
+             cfg["default_daily_deposit_limit"], None, None, None, now.isoformat()),
+        )
+        # PII (name, dob) stays in the operational store; events carry only what analytics needs.
+        self.bus.publish("player.registered", {
+            "player_id": player_id, "jurisdiction": jurisdiction, "country": country,
+            "currency": cfg["currency"], "birth_year": int(dob[:4]),
+        })
+        self.bus.publish("player.kyc_result", {
+            "player_id": player_id, "jurisdiction": jurisdiction, "status": status, "reason": reason,
+        })
+        return self.get(player_id)
+
+    @staticmethod
+    def _kyc_check(name: str, dob: date, cfg: dict, today: date) -> tuple[str, str | None]:
+        if _age_on(dob, today) < cfg["min_age"]:
+            return "rejected", "underage"
+        if name.strip().lower() in SANCTIONS_LIST:
+            return "rejected", "sanctions_match"
+        return "verified", None
+
+    def get(self, player_id: str) -> dict:
+        row = self.conn.execute("SELECT * FROM players WHERE player_id=?", (player_id,)).fetchone()
+        if not row:
+            raise ComplianceError("player_not_found")
+        return self._apply_pending_limit(dict(row))
+
+    # ---- geolocation ------------------------------------------------------
+    def check_geo(self, player: dict, country: str) -> None:
+        if country not in self.jur[player["jurisdiction"]]["allowed_countries"]:
+            raise ComplianceError("geo_blocked", f"{country} not permitted for {player['jurisdiction']}")
+
+    # ---- gate used by payments and games ------------------------------------
+    def assert_can_play(self, player: dict, country: str) -> None:
+        if player["kyc_status"] != "verified":
+            raise ComplianceError("kyc_not_verified")
+        if player.get("suspended_reason"):
+            raise ComplianceError("account_suspended", "your account is suspended; contact support")
+        self.check_geo(player, country)
+        for gate in self.gates:
+            gate(player)
+        if player["self_excluded_until"] and datetime.fromisoformat(player["self_excluded_until"]) > self.clock.now():
+            raise ComplianceError("self_excluded")
+
+    # ---- responsible gaming ------------------------------------------------
+    def set_deposit_limit(self, player_id: str, new_limit: int) -> dict:
+        p = self.get(player_id)
+        now = self.clock.now()
+        if new_limit <= p["daily_deposit_limit"]:
+            # Decreases apply immediately.
+            self.conn.execute(
+                "UPDATE players SET daily_deposit_limit=?, pending_limit=NULL, pending_limit_at=NULL WHERE player_id=?",
+                (new_limit, player_id),
+            )
+            effective_at = now
+        else:
+            # Increases wait out the jurisdiction's cooling-off period.
+            hours = self.jur[p["jurisdiction"]]["limit_increase_cooling_off_hours"]
+            effective_at = now + timedelta(hours=hours)
+            self.conn.execute(
+                "UPDATE players SET pending_limit=?, pending_limit_at=? WHERE player_id=?",
+                (new_limit, effective_at.isoformat(), player_id),
+            )
+        self.bus.publish("rg.limit_changed", {
+            "player_id": player_id, "jurisdiction": p["jurisdiction"], "old_limit": p["daily_deposit_limit"],
+            "new_limit": new_limit, "direction": "decrease" if new_limit <= p["daily_deposit_limit"] else "increase",
+            "effective_at": effective_at.isoformat(),
+        })
+        return self.get(player_id)
+
+    def _apply_pending_limit(self, p: dict) -> dict:
+        if p["pending_limit"] and datetime.fromisoformat(p["pending_limit_at"]) <= self.clock.now():
+            self.conn.execute(
+                "UPDATE players SET daily_deposit_limit=pending_limit, pending_limit=NULL, pending_limit_at=NULL WHERE player_id=?",
+                (p["player_id"],),
+            )
+            p["daily_deposit_limit"], p["pending_limit"], p["pending_limit_at"] = p["pending_limit"], None, None
+        return p
+
+    def self_exclude(self, player_id: str, days: int) -> dict:
+        p = self.get(player_id)
+        until = self.clock.now() + timedelta(days=days)
+        self.conn.execute("UPDATE players SET self_excluded_until=? WHERE player_id=?", (until.isoformat(), player_id))
+        self.bus.publish("rg.self_excluded", {
+            "player_id": player_id, "jurisdiction": p["jurisdiction"], "days": days, "until": until.isoformat(),
+        })
+        return self.get(player_id)
+
+    # ---- staff controls ----------------------------------------------------
+    def set_suspended(self, player_id: str, reason: str | None) -> dict:
+        p = self.get(player_id)
+        self.conn.execute("UPDATE players SET suspended_reason=? WHERE player_id=?", (reason, player_id))
+        self.bus.publish("rg.suspension", {"player_id": player_id, "jurisdiction": p["jurisdiction"],
+                                           "suspended": bool(reason)})
+        return self.get(player_id)
+
+    # ---- AML case management ----------------------------------------------
+    def open_case(self, player_id: str, rule: str, detail: str) -> str:
+        case_id = str(uuid.uuid4())
+        p = self.get(player_id)
+        self.conn.execute(
+            "INSERT INTO aml_cases VALUES (?,?,?,?,?,?,?)",
+            (case_id, player_id, rule, detail, "open", self.clock.now().isoformat(), None),
+        )
+        self.bus.publish("aml.case_opened", {
+            "case_id": case_id, "player_id": player_id, "jurisdiction": p["jurisdiction"], "rule": rule, "detail": detail,
+        })
+        return case_id
+
+    def open_cases(self, player_id: str) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM aml_cases WHERE player_id=? AND status='open'", (player_id,)
+        ).fetchall()]
+
+    def close_case(self, case_id: str, outcome: str) -> None:
+        self.conn.execute(
+            "UPDATE aml_cases SET status=?, closed_at=? WHERE case_id=?",
+            (outcome, self.clock.now().isoformat(), case_id),
+        )
