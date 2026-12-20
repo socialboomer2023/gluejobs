@@ -89,7 +89,7 @@ class Platform:
         self.payments = PaymentService(self.conn, self.bus, self.clock, self.wallet, self.players, self.psp,
                                        self.jurisdictions)
         self.games = GameService(self.bus, self.clock, self.wallet, self.players, self.jurisdictions,
-                                 server_seed=server_seed)
+                                 server_seed=server_seed, seed_key=self.wallet._key)
         self.coins = self.games.coins
         self.sweeps = SweepsService(self.conn, self.bus, self.clock, self.wallet, self.players, self.psp, self.coins,
                                     self.jurisdictions)

@@ -254,6 +254,14 @@ class HealthMonitor:
                 if abs(z) > RTP_Z_LIMIT:
                     add(f"rtp:{gid}", "warning", f"{gid}: return is outside the expected range",
                         f"observed {r['mean_r']:.4f} vs expected {expected:.4f} over {n} rounds (z={z:.1f})")
+            # Table-free safety net (audit FM-028): EXPECTED_RTP covers only a few games, so also flag ANY game whose return is
+            # significantly ABOVE 100% - the house is losing money on it, whatever its designed return was.
+            if n >= MIN_ROUNDS_FOR_RTP_CHECK:
+                var1 = max(r["mean_r2"] - r["mean_r"] ** 2, 1e-12)
+                z_house = (r["mean_r"] - 1.0) / math.sqrt(var1 / n)
+                if z_house > RTP_Z_LIMIT:
+                    add(f"house_negative:{gid}", "critical", f"{gid}: players are winning more than they stake",
+                        f"observed return {r['mean_r']:.4f} over {n} rounds (z={z_house:.1f} above 100%)")
             out.append({"game_id": gid, "rounds": n, "stakes": r["stakes"], "payouts": r["payouts"],
                         "ggr": r["stakes"] - r["payouts"], "observed_rtp": round(observed, 4) if observed is not None else None,
                         "expected_rtp": round(expected, 4) if expected is not None else None,

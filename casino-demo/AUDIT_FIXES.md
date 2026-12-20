@@ -127,3 +127,38 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 
 ## Tests
 - `tests/test_audit_fixes.py`: 73 tests. Status: pytest 250 passed (incl. Spark e2e), `tools/e2e_audit.py` 288/288.
+
+---
+# Medium findings, batch 3 (reconciliation, reporting, game economics, monitoring)
+
+## FM-016 PSP reconciliation (etl/jobs/recon_psp_settlement.py)
+- Adds break types `duplicate_at_psp` (two different PSP references for one payment), `direction_mismatch`, `currency_mismatch` (besides missing/amount). Everything except `missing_at_psp` (possibly just settlement lag) is now a CRITICAL data-quality failure that stops the pipeline; `missing_at_psp` stays a warning. Tests (`tests/test_recon.py`) cover clean, duplicate payout, unknown PSP record, and lag.
+- Still circular in one respect: the "our side" is built from our own events; a true bank-statement/clearing reconciliation (FM-020) is separate and not done.
+
+## FM-021 / FM-030 gold tables
+- `gold.player_balances` now pivots GC, redeemable SC, locked SC and SC pending redemption, and `customer_liability` includes redeemable + pending SC (GC and locked SC reported but not counted).
+- AML `wagered` / `wager_to_deposit_ratio` count cash rounds only (GC/SC stakes no longer inflate it). FM-029's currency mixing in the regulatory report is per-jurisdiction by design (a sweepstakes jurisdiction only has SC), so it was left as is; its "GGR vs ledger" check is still partly circular.
+
+## FM-022 max win (casino/games.py)
+- Every round's payout is capped at `max_win` per jurisdiction (default 200 x the maximum stake); capped rounds are flagged `capped`/`uncapped_payout` in the outcome. Not done: the progressive jackpot pool is still not in the ledger, and when a jackpot win is capped the pool is still reduced by the uncapped amount; the house account can still go negative (alerted, see below).
+
+## FM-023 server seed at rest (casino/games.py)
+- New server seeds are `HMAC(ledger key, salt)`; only `enc1:<salt>` is stored, so a database copy no longer reveals upcoming outcomes. Existing plaintext seeds keep working and are replaced at the next rotation (rotate the seed after deploying). The key file/env var must therefore be protected like a signing key and backed up separately.
+
+## FM-027 / FM-028 tests and monitoring
+- New `tests/test_slot_rtp_exact.py`: exact RTP of all 47 classic-blitz/fruit slots must be 90-99% (this would have caught the 114.99% game; ~90 s). Bespoke slot engines, table games, hold & spin, bingo are still only sampled.
+- Monitor: new table-free critical alert `house_negative:<game>` when any game's observed return is significantly above 100% (z > 4 after 3,000 rounds), regardless of whether it has an expected-RTP entry.
+- Not done: house-negative balance, issuance-velocity and round-to-ledger reconciliation alerts.
+
+## FM-035 supply chain
+- `requirements.lock.txt` pins the exact tested versions. Not done (needs your decision): CI (the repo has Jenkinsfiles), migration tooling to replace ad-hoc ALTERs, and a multi-writer database.
+
+## Not done in this batch, and why
+- FM-020 (bank reconciliation / SC liability accounting / fund safeguarding) and FM-024 (RTP disclosure and certification): business/legal/accounting decisions.
+- FM-036 (multi-accounting): needs real identity verification (document uniqueness, device signals); a name+DOB check is trivially evaded.
+- FM-037, FM-038, FM-039, FM-042, FM-044: product, legal or business policy (redemption rights for restricted players, responsible-gaming feature set, AMOE evidence process, package pricing, sweepstakes structure) - for you and counsel.
+- FM-015: the double-payout race is only live if the global lock is removed or several processes share one database; documented, not coded (needs compare-and-set status transitions plus a multi-writer database).
+- FM-029 (partly), FM-046, FM-047 (CSP), FM-048 and the LOW/INFO items are untouched.
+
+## Tests
+- Status: pytest 307 passed (incl. Spark e2e and the exact-RTP suite), `tools/e2e_audit.py` 288/288.

@@ -832,3 +832,64 @@ def test_fm034_config_defaults_fail_closed(monkeypatch):
     assert cfg.startup_problems(staff_count=0)                         # unconfirmed mocks / no staff -> refuses to start
     monkeypatch.setenv("CASINO_ENV", "dev")
     assert Config.from_env().env == "dev"
+
+
+# ---------------------------------------------------------------- FM-028: monitor catches a game that pays more than 100%
+def _fill_rounds(P, pid, game_id, n, payout_for):
+    for i in range(n):
+        P.games._record_round(f"r-{game_id}-{i}", pid, game_id, 1_000, payout_for(i), {}, {}, P.clock.now().isoformat(),
+                              "h", i, "cs", None, "cash")
+
+
+def test_fm028_monitor_flags_any_game_returning_more_than_100_percent(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    with P.wallet.atomic():
+        _fill_rounds(P, pid, "leaky-slot", 4_000, lambda i: 2_300 if i % 10 < 5 else 0)     # ~115% return, no EXPECTED_RTP entry
+        _fill_rounds(P, pid, "fair-slot", 4_000, lambda i: 1_900 if i % 20 < 10 else 100)   # ~100% exactly: no alert
+        _fill_rounds(P, pid, "tight-slot", 4_000, lambda i: 1_920 if i % 20 < 10 else 0)    # ~96%: no alert
+    keys = {a["key"] for a in P.monitor.run_once()["alerts"]}
+    assert "house_negative:leaky-slot" in keys
+    assert "house_negative:tight-slot" not in keys and "house_negative:fair-slot" not in keys
+
+
+# ---------------------------------------------------------------- FM-022: per-round max win
+def test_fm022_win_is_capped_at_200x_max_stake(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    cfg = P.jurisdictions["JUR-A"]
+    cap = cfg["max_stake"] * 200
+    out = {}
+    assert P.games._cap_payout(cfg, cap + 12_345, out) == cap and out["capped"] and out["uncapped_payout"] == cap + 12_345
+    out2 = {}
+    assert P.games._cap_payout(cfg, cap - 1, out2) == cap - 1 and "capped" not in out2
+    custom = {**cfg, "max_win": 5_000}
+    assert P.games._cap_payout(custom, 9_999, {}) == 5_000
+
+
+# ---------------------------------------------------------------- FM-023: server seed is not stored in the database
+def test_fm023_server_seed_is_not_in_the_database_and_is_stable_across_restarts(tmp_path):
+    import hashlib
+    P = Platform(tmp_path, config=Config(two_person=False))                  # real (random) seed
+    stored = P.conn.execute("SELECT seed, seed_hash FROM server_seeds").fetchone()
+    assert stored["seed"].startswith("enc1:")                                # only a salt is on disk
+    assert P.games.server_seed not in str(P.conn.execute("SELECT * FROM server_seeds").fetchall())
+    assert hashlib.sha256(P.games.server_seed.encode()).hexdigest() == stored["seed_hash"]
+    pid = _sw(P, "S")
+    r1 = P.games.play_game(pid, "coin-flip", 100, {"pick": "heads"}, "US", client_seed="x", coin="GC")
+    P2 = Platform(tmp_path, config=Config(two_person=False))                 # restart: same seed re-derived from the key file
+    assert P2.games.server_seed == P.games.server_seed and P2.games.server_seed_hash == r1["server_seed_hash"]
+
+
+def test_fm023_revealed_seed_matches_the_published_hash_and_replays_rounds(tmp_path):
+    import hashlib
+    from casino.games import roll
+    P = Platform(tmp_path, config=Config(two_person=False))
+    pid = _sw(P, "S")
+    r = P.games.play_game(pid, "dice-over-under", 100, {"target": 50}, "US", client_seed="mine", coin="GC")
+    rev = P.games.rotate_seed()
+    assert hashlib.sha256(rev["revealed_seed"].encode()).hexdigest() == r["server_seed_hash"]
+    assert roll(rev["revealed_seed"], f"{pid}|mine", r["nonce"]) == r["outcome"]["roll"]
+    listed = {s["seed_id"]: s for s in P.games.fairness()["seeds"]}
+    assert listed[rev["revealed_seed_id"]]["seed"] == rev["revealed_seed"]
+    assert [s for s in listed.values() if s["revealed_at"] is None][0]["seed"] is None        # active seed stays hidden

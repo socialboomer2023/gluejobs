@@ -26,3 +26,4 @@ FM-004, FM-007, FM-008 fixed in casino-demo (see AUDIT_FIXES.md). Full suite exc
 FM-006, FM-009 fixed (see casino-demo/AUDIT_FIXES.md). pytest 214 + spark e2e 13 + e2e_audit 288/288.
 Medium batch 1 done: FM-017,018(partial),019,025,026,040,041,045. pytest 242, e2e_audit 288/288.
 Medium batch 2 done: FM-031,032(partial),033,034,043(partial).
+Medium batch 3 done: FM-016,021,022,023,027(part),028(part),030,035(part). pytest 307, e2e_audit 288/288.

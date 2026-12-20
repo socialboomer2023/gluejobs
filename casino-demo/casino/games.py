@@ -232,13 +232,15 @@ BULK_SLOTS = "@slots"                      # one change for every adjustable slo
 GAME_ID = "dice-over-under"
 
 
+MAX_WIN_STAKES = 200          # default per-round win cap, as a multiple of the jurisdiction's maximum stake
 MIN_STAKE_DEFAULT = 100       # minor units (1.00): smallest stake at which every game's integer payout rounding is negligible
 
 
 class GameService:
     def __init__(self, bus: EventBus, clock: Clock, wallet: Wallet, players: PlayerService, jurisdictions: dict,
-                 server_seed: str | None = None):
+                 server_seed: str | None = None, seed_key: bytes | None = None):
         self.bus, self.clock, self.wallet, self.players, self.jur = bus, clock, wallet, players, jurisdictions
+        self._seed_key = seed_key               # secret outside the database: with it, server seeds are derived, not stored
         wallet.conn.executescript(SCHEMA)
         self._migrate()
         self.coins = CoinBook(wallet)
@@ -266,13 +268,25 @@ class GameService:
             row = self.wallet.conn.execute(
                 "SELECT * FROM server_seeds WHERE revealed_at IS NULL ORDER BY seed_id DESC LIMIT 1").fetchone()
             if not row:
-                seed = secrets.token_hex(32)
+                if self._seed_key:      # store only a salt; the seed itself = HMAC(secret key, salt) and never touches the disk
+                    stored = "enc1:" + secrets.token_hex(16)
+                    seed = self._derive_seed(stored)
+                else:
+                    stored = seed = secrets.token_hex(32)
                 self.wallet.conn.execute(
                     "INSERT INTO server_seeds (seed, seed_hash, created_at) VALUES (?,?,?)",
-                    (seed, hashlib.sha256(seed.encode()).hexdigest(), self.clock.now().isoformat()))
+                    (stored, hashlib.sha256(seed.encode()).hexdigest(), self.clock.now().isoformat()))
                 row = self.wallet.conn.execute("SELECT * FROM server_seeds ORDER BY seed_id DESC LIMIT 1").fetchone()
-            self.seed_id, self.server_seed = row["seed_id"], row["seed"]
+            self.seed_id, self.server_seed = row["seed_id"], self._derive_seed(row["seed"])
         self.server_seed_hash = hashlib.sha256(self.server_seed.encode()).hexdigest()
+
+    def _derive_seed(self, stored: str) -> str:
+        """Seeds created before this change are stored in the clear and used as-is; new ones are 'enc1:<salt>' (audit FM-023)."""
+        if not stored.startswith("enc1:"):
+            return stored
+        if not self._seed_key:
+            raise ComplianceError("invalid_params", "the ledger key is needed to read the server seed")
+        return hmac.new(self._seed_key, ("serverseed|" + stored).encode(), hashlib.sha256).hexdigest()
 
     OPEN_ROUND_TTL_HOURS = 24
 
@@ -311,7 +325,8 @@ class GameService:
         rows = self.wallet.conn.execute(
             "SELECT seed_id, seed_hash, created_at, revealed_at, CASE WHEN revealed_at IS NULL THEN NULL ELSE seed END seed "
             "FROM server_seeds ORDER BY seed_id DESC LIMIT 50").fetchall()
-        return {"active_seed_hash": self.server_seed_hash, "seeds": [dict(r) for r in rows],
+        seeds = [{**dict(r), "seed": self._derive_seed(r["seed"]) if r["seed"] else None} for r in rows]
+        return {"active_seed_hash": self.server_seed_hash, "seeds": seeds,
                 "method": "HMAC_SHA256(server_seed, '<player_id>|<client_seed>':nonce); nonce counts the player's rounds on this seed"}
 
     @staticmethod
@@ -438,6 +453,7 @@ class GameService:
             except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError):
                 raise ComplianceError("invalid_params", "those game options are not valid")
 
+            payout = self._cap_payout(cfg, payout, outcome)
             cur = p["currency"] if coin == "cash" else coin
             self._take(p, coin, round_id, stake, "bet")
             self._bump_nonce(player_id, nonce)
@@ -495,7 +511,18 @@ class GameService:
     def _bet(self, p, round_id, amount, key, coin="cash"):
         self._take(p, coin, round_id, amount, key)
 
+    def _cap_payout(self, cfg: dict, payout: int, outcome: dict) -> int:
+        """Per-round maximum win (jurisdiction `max_win`, default 200x the maximum stake). Rare games could otherwise promise
+        payouts of billions of units and drive the house account arbitrarily negative (audit FM-022)."""
+        cap = cfg.get("max_win", cfg["max_stake"] * MAX_WIN_STAKES)
+        if payout > cap:
+            outcome["capped"] = True
+            outcome["uncapped_payout"] = payout
+            return cap
+        return payout
+
     def _settle(self, p, game_id, round_id, stake, payout, params, outcome, client_seed, nonce, coin="cash"):
+        payout = self._cap_payout(self.jur[p["jurisdiction"]], payout, outcome)
         cur = p["currency"] if coin == "cash" else coin
         self._pay(p, coin, round_id, payout)
         now = self.clock.now().isoformat()

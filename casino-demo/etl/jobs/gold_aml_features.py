@@ -44,7 +44,10 @@ def run(spark: SparkSession, lake_root: str, config_path: str) -> None:
     wdr_feats = wdrs.groupBy("player_id").agg(
         F.sum(F.when(F.col("status") == "paid", F.col("amount")).otherwise(0)).alias("withdrawals_paid"),
         F.sum(F.when(F.col("status").isin("held", "rejected"), 1).otherwise(0)).alias("withdrawals_held_or_rejected"))
-    wager = rounds.groupBy("player_id").agg(F.sum("stake").alias("wagered"), F.sum("payout").alias("won"))
+    # Wagering is compared with CASH deposits, so only cash rounds count: GC / SC stakes are a different unit and used to inflate
+    # the ratio, hiding sweepstakes players from the low-wagering flag (audit FM-030).
+    wager = (rounds.filter(~F.col("currency").isin("GC", "SC"))
+             .groupBy("player_id").agg(F.sum("stake").alias("wagered"), F.sum("payout").alias("won")))
 
     feats = (
         players.join(dep_feats, "player_id", "left").join(wdr_feats, "player_id", "left")
