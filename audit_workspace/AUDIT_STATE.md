@@ -28,3 +28,10 @@ Medium batch 1 done: FM-017,018(partial),019,025,026,040,041,045. pytest 242, e2
 Medium batch 2 done: FM-031,032(partial),033,034,043(partial).
 Medium batch 3 done: FM-016,021,022,023,027(part),028(part),030,035(part). pytest 307, e2e_audit 288/288.
 LOW items done (FM-046..058). Next: user asked to RE-RUN the 3-agent audit cycle on casino-demo (fixed code) in audit_workspace_v2 with same guidelines.
+
+=== ROUND 2 AUDIT (user request: re-run 3 subagents, same cycle and guidelines, on the FIXED code) ===
+Workspace: /home/user/gluejobs/audit_workspace_v2/ (src_fixed = read-only snapshot of casino-demo at commit 4c0b379 minus AUDIT_FIXES.md; evaluator/, tester/ sandboxes; debate/; techlead/).
+Rules: fresh agents; Evaluator+Tester parallel and must NOT read audit_workspace/ (round 1) ; Tester independent first, then validates Evaluator; debate rounds; clerk consolidates; Tech Lead only afterwards (may read round 1 FINAL_MASTER_FINDINGS to verify remediation: fixed/partial/not fixed/regressed + new findings). Same deliverable names as round 1 inside v2 dirs. Same severity defs, 17 financial questions, no code changes without user authorization, safety rules.
+Status log (update below):
+- R2 phase 1 launching Evaluator+Tester (agent ids to be recorded)
+- R2 Phase 1 LAUNCHED: Evaluator agent aa2aa4aac88e2210f, Tester agent a70b821e04ad35087 (running). Next: when both finish -> SendMessage Tester (validate EV2 findings -> TESTER_VALIDATION_REPORT.md), then debate rounds 1-4 (debate/ROUND1_EVALUATOR.md, ROUND2_TESTER.md, ROUND3_EVALUATOR_FINAL.md, ROUND4_TESTER_FINAL.md), clerk (fresh agent) -> AGENT_DEBATE_AND_RESOLUTION.md + CONSOLIDATED_FINDINGS_FOR_TECH_LEAD.md, then fresh Tech Lead -> techlead/*.md incl. remediation verification vs round1 audit_workspace/techlead/FINAL_MASTER_FINDINGS.md. LOW items FM-046..058 were fixed + pushed before this (commit 4c0b379 snapshot).
