@@ -21,3 +21,4 @@ Phase 7 STARTED: Tech Lead agent launched (fresh) -> techlead/{TECH_LEAD_FINAL_R
 Phase 7-8 DONE: Tech Lead a576e7345dc893963 finished; techlead/*.md written; verdict NOT READY FOR PRODUCTION; 58 FM findings (2 crit,12 high,29 med,10 low,4 info,1 counsel) + TL-001..004 (FM-003 stored XSS in backoffice). Phase 9: final output to user pending/delivered.
 
 FIXES (user authorized 'yes' to fix criticals): FM-001 + FM-002 fixed in /home/user/gluejobs/casino-demo (copy; src_original untouched); see casino-demo/AUDIT_FIXES.md. Committed locally; push blocked by 403 (GitHub App not installed). FM-003..058 not fixed.
+FM-003, FM-005 fixed in casino-demo (see AUDIT_FIXES.md); pushed.
