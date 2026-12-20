@@ -345,6 +345,7 @@ def test_monitor_flags_a_tampered_ledger_and_a_clean_one_is_quiet(platform):
     st = platform.monitor.run_once()
     assert [a for a in st["alerts"] if a["severity"] == "critical"] == []
     assert st["ledger"]["trial_balance"] == 0 and st["system"]["disk_free_gb"] > 0
+    platform.conn.execute("DROP TRIGGER postings_no_update")     # an attacker with DDL rights; the hash chain must still catch it
     platform.conn.execute("UPDATE postings SET amount = amount + 1 WHERE rowid = (SELECT MIN(rowid) FROM postings)")
     platform.monitor._last_chain_check = 0
     keys = {a["key"] for a in platform.monitor.run_once()["alerts"] if a["severity"] == "critical"}

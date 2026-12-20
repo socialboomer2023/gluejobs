@@ -73,7 +73,7 @@ def test_gc_and_sc_rounds_keep_the_ledger_balanced(platform):
     platform.coins.issue(pid, "SC", 500_00, key="seed-sc", txn_type="reward")
     for coin in ("GC", "SC"):
         for _ in range(60):
-            r = play(platform, pid, coin, 50)
+            r = play(platform, pid, coin, 100)
             assert r["coin"] == coin
     h = platform.games.history(pid, 5)
     assert {x["coin"] for x in h} <= {"GC", "SC"}
@@ -247,7 +247,7 @@ def test_daily_wheel_streak_and_tasks(platform):
     with pytest.raises(ComplianceError):
         P.sweeps.claim(pid, "task:play10")                                          # not done yet
     for _ in range(10):
-        play(P, pid, "GC", 10)
+        play(P, pid, "GC", 100)
     P.sweeps.claim(pid, "task:play10")
     with pytest.raises(ComplianceError):
         P.sweeps.claim(pid, "task:play10")

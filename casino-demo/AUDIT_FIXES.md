@@ -72,3 +72,32 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 - `casino/api.py`: simulator-only legacy review route takes `?aml_override=true` (refused in prod); `simulator/simulate.py` uses it for the large-depositor release. Spark e2e: 13 passed.
 - `tools/e2e_audit.py` (the 286-check audit script): fixture funding now uses `admin_credit` (FM-006 caps repeated `bo_credit`); AMOE setting change goes through second-admin approval (FM-005); AML release no longer closes the case, an explicit admin resolve does (FM-007); whale funding raised because outcomes are now player-specific (FM-001). Result: 288/288 checks pass (two checks added).
 - Final status: pytest 214 passed (excl. Spark e2e) + Spark e2e 13 passed + e2e_audit 288/288.
+
+---
+# Medium findings, batch 1 (ledger, payments, game rounds)
+
+## FM-017 ledger tamper-evidence, FM-018 idempotency, FM-045 currency (casino/wallet.py, platform.py, monitor.py)
+- Append-only at the DB: triggers refuse UPDATE/DELETE on `postings` and `transactions`.
+- Keyed hash chain (HMAC-SHA256, version 1): the key is `CASINO_LEDGER_KEY` or a random `<data_dir>/ledger.key` (0600) created on first start; it must be kept out of the database and backed up separately (losing it makes new-format chains unverifiable). The hash now also covers transaction metadata (type, currency, ref, player, idempotency key). Legacy rows (`hv=0`) still verify with the old formula, so existing databases keep working; new rows are version 1.
+- Signed per-account chain heads (`chain_heads`) detect a truncated tail and forged heads.
+- The monitor shares the same verifier (`verify_chains`) instead of a second, unkeyed copy.
+- Residual risk: someone with both database write access AND the key (or DDL rights plus the key) can still rewrite history; the key must be protected like any signing secret, and an off-box anchor (periodic signed head export) is still recommended.
+- FM-018: reusing an idempotency key with a different type/amount/player/legs now raises `IdempotencyConflict` (HTTP 409) instead of silently returning the old transaction. A true replay still returns the original. Still open: no idempotency key on `/api/play` (rounds), staff-supplied credit keys share the global key space.
+- FM-045: a posting whose currency differs from its account's currency is refused.
+
+## FM-019 failed payments (casino/payments.py, sweeps.py)
+- Declined/unconfirmed deposits and purchases are recorded in a permanent `payment_attempts` table (player, kind, amount, outcome, reason, ref; no card data) instead of being deleted.
+
+## FM-025 minimum stake (casino/games.py)
+- Stakes below 1.00 (`min_stake` per jurisdiction, default 100 minor units) are refused; below that, integer payout rounding pushed effective RTP far under the stated one.
+
+## FM-026 open rounds (casino/games.py)
+- Abandoned multi-step rounds forfeit after 24 h (`OPEN_ROUND_TTL_HOURS`; payout 0, stake kept, recorded as `{"expired": true}`) when seed rotation or a new multi-step round is attempted, so they no longer block rotation. Policy choice: forfeiture rather than refund, since a refund would let a player void a losing hand. Tell players about it in the rules. There is no background sweeper yet.
+
+## FM-040 / FM-041 payouts (casino/payments.py, sweeps.py, api.py, back office)
+- Approving a held withdrawal/redemption re-checks suspension and refuses (rejecting is still allowed).
+- The hold reason is persisted on the payment (`hold_reason`, added by an automatic ALTER for old databases) and the back-office queue now shows hold reason, suspension and the number of open AML cases.
+
+## Tests / collateral
+- `tests/test_audit_fixes.py`: 65 tests. Two existing tamper tests now DROP the append-only trigger first (they simulate an attacker with DDL rights) and still require the chain to flag it. Two sweeps tests use stakes of 1.00 (the new minimum).
+- Status: pytest 242 passed (incl. Spark e2e) and `tools/e2e_audit.py` 288/288.

@@ -103,7 +103,8 @@ class Notifier:
 
 class HealthMonitor:
     def __init__(self, db_path: Path, data_dir: Path, metrics: Metrics, notifier: Notifier | None = None,
-                 get_held=None):
+                 get_held=None, ledger_key: bytes | None = None):
+        self.ledger_key = ledger_key
         self.db_path, self.data_dir, self.metrics = Path(db_path), Path(data_dir), metrics
         self.notifier = notifier or Notifier()
         self.state: dict = {"checked_at": None, "alerts": [], "system": {}, "ledger": {}, "games": []}
@@ -232,20 +233,9 @@ class HealthMonitor:
         return {"trial_balance": trial, "cache_drift": drift, "negative_balances": negative,
                 "broken_chains": self._chain["broken"], "chain_checked_at": self._chain["checked_at"]}
 
-    @staticmethod
-    def _verify_chain(conn) -> list[str]:
-        import hashlib
-        bad, prev, cur = [], "GENESIS", None
-        for r in conn.execute("SELECT account_id, txn_id, amount, seq, prev_hash, hash FROM postings ORDER BY account_id, seq"):
-            if r["account_id"] != cur:
-                cur, prev = r["account_id"], "GENESIS"
-            if cur in bad:
-                continue
-            expect = hashlib.sha256(f"{prev}|{r['txn_id']}|{cur}|{r['amount']}|{r['seq']}".encode()).hexdigest()
-            if r["prev_hash"] != prev or r["hash"] != expect:
-                bad.append(cur)
-            prev = r["hash"]
-        return bad
+    def _verify_chain(self, conn) -> list[str]:
+        from .wallet import verify_chains
+        return verify_chains(conn, self.ledger_key)
 
     def _games(self, conn, add) -> list[dict]:
         out = []

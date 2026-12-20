@@ -42,6 +42,7 @@ def test_tampering_breaks_the_hash_chain(platform):
     pid = _player(platform)
     platform.payments.deposit(pid, 1_000, "tok_visa", "AA", "k")
     assert platform.wallet.verify_chain() == []
+    platform.conn.execute("DROP TRIGGER postings_no_update")     # an attacker with DDL rights; the hash chain must still catch it
     platform.conn.execute("UPDATE postings SET amount = 999999 WHERE account_id = ?", (f"player:{pid}:cash",))
     assert f"player:{pid}:cash" in platform.wallet.verify_chain()
 

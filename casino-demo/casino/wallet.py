@@ -14,6 +14,7 @@ Rules
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import sqlite3
 import threading
@@ -62,6 +63,19 @@ CREATE TABLE IF NOT EXISTS account_balances (
     account_id TEXT PRIMARY KEY,
     balance    INTEGER NOT NULL
 );
+-- Signed head of every account's chain: lets verify_chain() notice a truncated tail (audit FM-017).
+CREATE TABLE IF NOT EXISTS chain_heads (
+    account_id TEXT PRIMARY KEY,
+    seq        INTEGER NOT NULL,
+    hash       TEXT NOT NULL,
+    mac        TEXT NOT NULL
+);
+-- The ledger is append-only at the database level too (audit FM-017). An attacker with DDL rights can drop these triggers,
+-- which is exactly what the keyed hash chain and signed heads are there to catch.
+CREATE TRIGGER IF NOT EXISTS postings_no_update BEFORE UPDATE ON postings BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS postings_no_delete BEFORE DELETE ON postings BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS transactions_no_update BEFORE UPDATE ON transactions BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS transactions_no_delete BEFORE DELETE ON transactions BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
 CREATE TABLE IF NOT EXISTS outbox (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     topic     TEXT NOT NULL,
@@ -69,6 +83,45 @@ CREATE TABLE IF NOT EXISTS outbox (
     published INTEGER NOT NULL DEFAULT 0
 );
 """
+
+
+def chain_digest(key, hv: int, prev: str, txn_id: str, account_id: str, amount: int, seq: int, meta: tuple) -> str:
+    if hv == 0:
+        return hashlib.sha256(f"{prev}|{txn_id}|{account_id}|{amount}|{seq}".encode()).hexdigest()
+    msg = "|".join(["v1", prev, txn_id, account_id, str(amount), str(seq), *[str(m) for m in meta]])
+    return hmac.new(key, msg.encode(), hashlib.sha256).hexdigest()
+
+
+def head_mac(key, account_id: str, seq: int, h: str) -> str:
+    return hmac.new(key, f"head|{account_id}|{seq}|{h}".encode(), hashlib.sha256).hexdigest()
+
+
+def verify_chains(conn, key: bytes | None) -> list[str]:
+    """Return the accounts whose hash chain does not verify: a changed/removed/reordered posting, edited transaction metadata,
+    a truncated tail, or a forged head. Version-1 hashes are keyed, so recomputing them needs the secret (audit FM-017)."""
+    bad = []
+    for (acct,) in conn.execute("SELECT account_id FROM accounts").fetchall():
+        prev, last_seq, last_hash, ok = "GENESIS", 0, None, True
+        rows = conn.execute(
+            "SELECT p.*, t.txn_type, t.currency, t.ref_id, t.player_id, t.idempotency_key FROM postings p "
+            "LEFT JOIN transactions t USING (txn_id) WHERE p.account_id=? ORDER BY p.seq", (acct,)).fetchall()
+        for r in rows:
+            if r["hv"] == 1 and not key:
+                ok = False
+                break                                                  # cannot verify keyed hashes without the key
+            expect = chain_digest(key, r["hv"], prev, r["txn_id"], acct, r["amount"], r["seq"],
+                                  (r["txn_type"], r["currency"], r["ref_id"], r["player_id"], r["idempotency_key"]))
+            if r["prev_hash"] != prev or r["hash"] != expect or r["seq"] != last_seq + 1:
+                ok = False
+                break
+            prev, last_seq, last_hash = r["hash"], r["seq"], r["hash"]
+        if ok and key and rows and rows[-1]["hv"] == 1:
+            head = conn.execute("SELECT * FROM chain_heads WHERE account_id=?", (acct,)).fetchone()
+            ok = bool(head) and head["seq"] == last_seq and head["hash"] == last_hash \
+                and hmac.compare_digest(head["mac"], head_mac(key, acct, last_seq, last_hash))
+        if not ok:
+            bad.append(acct)
+    return bad
 
 
 class InsufficientFunds(Exception):
@@ -79,15 +132,32 @@ class LedgerError(Exception):
     pass
 
 
+class IdempotencyConflict(LedgerError):
+    """The same idempotency key was used again with a different request (audit FM-018)."""
+
+
 class Wallet:
-    def __init__(self, conn: sqlite3.Connection, bus: EventBus, clock: Clock):
+    def __init__(self, conn: sqlite3.Connection, bus: EventBus, clock: Clock, ledger_key: bytes | None = None):
         self.conn = conn
         self.bus = bus
         self.clock = clock
+        # Secret that keys the hash chain. It must NOT live in the database: whoever can edit the database can recompute an
+        # unkeyed chain, but not a keyed one. Without a key the legacy unkeyed chain (version 0) is written (tests only).
+        self._key = ledger_key
+        self._hv = 1 if ledger_key else 0
         self._lock = threading.RLock()
         self._depth = 0
         conn.executescript(SCHEMA)
+        if "hv" not in {r[1] for r in conn.execute("PRAGMA table_info(postings)").fetchall()}:
+            # ALTER is not blocked by the triggers; existing rows stay version 0 (legacy unkeyed hashes)
+            conn.execute("ALTER TABLE postings ADD COLUMN hv INTEGER NOT NULL DEFAULT 0")
         self.flush_outbox()
+
+    def _digest(self, hv, prev, txn_id, account_id, amount, seq, meta):
+        return chain_digest(self._key, hv, prev, txn_id, account_id, amount, seq, meta)
+
+    def _head_mac(self, account_id, seq, h):
+        return head_mac(self._key, account_id, seq, h)
 
     # ---- atomic units of work ---------------------------------------------
     @contextmanager
@@ -189,7 +259,16 @@ class Wallet:
                 "SELECT txn_id FROM transactions WHERE idempotency_key=?", (idempotency_key,)
             ).fetchone()
             if existing:
-                return self._load(existing["txn_id"], replayed=True)
+                prior = self._load(existing["txn_id"], replayed=True)
+                same = (prior["txn_type"] == txn_type and prior["currency"] == currency and prior["player_id"] == player_id
+                        and sorted((r["account_id"], r["amount"]) for r in prior["postings"]) == sorted(legs))
+                if not same:
+                    raise IdempotencyConflict(f"idempotency key {idempotency_key!r} was already used for a different request")
+                return prior
+            for account_id, _ in legs:
+                row = self.conn.execute("SELECT currency FROM accounts WHERE account_id=?", (account_id,)).fetchone()
+                if row and row["currency"] != currency:
+                    raise LedgerError(f"account {account_id} is in {row['currency']}, not {currency}")
 
             for acct in no_overdraft:
                 delta = sum(a for acc, a in legs if acc == acct)
@@ -210,13 +289,15 @@ class Wallet:
                 ).fetchone()
                 seq = (last["seq"] + 1) if last else 1
                 prev_hash = last["hash"] if last else "GENESIS"
-                digest = hashlib.sha256(
-                    f"{prev_hash}|{txn_id}|{account_id}|{amount}|{seq}".encode()
-                ).hexdigest()
+                digest = self._digest(self._hv, prev_hash, txn_id, account_id, amount, seq,
+                                      (txn_type, currency, ref_id, player_id, idempotency_key))
                 self.conn.execute(
-                    "INSERT INTO postings VALUES (?,?,?,?,?,?,?)",
-                    (str(uuid.uuid4()), txn_id, account_id, amount, seq, prev_hash, digest),
+                    "INSERT INTO postings (posting_id, txn_id, account_id, amount, seq, prev_hash, hash, hv) VALUES (?,?,?,?,?,?,?,?)",
+                    (str(uuid.uuid4()), txn_id, account_id, amount, seq, prev_hash, digest, self._hv),
                 )
+                if self._hv:
+                    self.conn.execute("INSERT OR REPLACE INTO chain_heads VALUES (?,?,?,?)",
+                                      (account_id, seq, digest, self._head_mac(account_id, seq, digest)))
                 self.conn.execute(
                     "UPDATE account_balances SET balance = balance + ? WHERE account_id=?", (amount, account_id)
                 )
@@ -237,21 +318,8 @@ class Wallet:
 
     # ---- integrity --------------------------------------------------------
     def verify_chain(self) -> list[str]:
-        """Return the accounts whose hash chain does not verify."""
-        bad = []
-        for (acct,) in self.conn.execute("SELECT account_id FROM accounts").fetchall():
-            prev = "GENESIS"
-            for r in self.conn.execute(
-                "SELECT * FROM postings WHERE account_id=? ORDER BY seq", (acct,)
-            ).fetchall():
-                expect = hashlib.sha256(
-                    f"{prev}|{r['txn_id']}|{acct}|{r['amount']}|{r['seq']}".encode()
-                ).hexdigest()
-                if r["prev_hash"] != prev or r["hash"] != expect:
-                    bad.append(acct)
-                    break
-                prev = r["hash"]
-        return bad
+        """Accounts whose hash chain does not verify (see verify_chains)."""
+        return verify_chains(self.conn, self._key)
 
     def trial_balance(self) -> int:
         """Sum of every posting. Must always be zero."""

@@ -28,7 +28,7 @@ TABLE_IDS = {"blackjack", "roulette", "video-poker", "peg-drop", "gem-mines", "b
              "pairs-blackjack", "pharaoh-mines", "reef-blaster", "mob-hilo", "sky-ace", "koi-catch"}
 from .infra import RealClock
 from .platform import Config, Platform
-from .wallet import InsufficientFunds
+from .wallet import IdempotencyConflict, InsufficientFunds
 
 STATUS_FOR = {
     "player_not_found": 404, "not_held": 409, "invalid_amount": 422, "invalid_target": 422,
@@ -39,6 +39,8 @@ STATUS_FOR = {
     "account_suspended": 403, "invalid_pick": 422, "invalid_cashout": 422, "unknown_game": 404, "invalid_params": 422, "reason_required": 422, "round_in_progress": 409, "round_not_open": 409, "invalid_action": 422,
     "underage": 403, "code_expired": 409, "region_blocked": 403, "invalid_state": 422, "already_claimed": 409, "not_available": 409, "amoe_limit": 429,
     "playthrough_not_met": 409, "insufficient_redeemable": 422, "below_minimum": 422, "daily_limit": 429, "weekly_limit": 429,
+    "aml_case_open": 409, "segregation_of_duties": 403, "not_stuck": 409, "not_open": 409, "psp_ambiguous": 409, "psp_mismatch": 409,
+    "payment_unconfirmed": 502, "payout_unconfirmed": 502,
 }
 WEB = Path(__file__).resolve().parent / "web"
 
@@ -249,6 +251,10 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     @app.exception_handler(ComplianceError)
     async def compliance_error(_: Request, exc: ComplianceError):
         return JSONResponse(status_code=STATUS_FOR.get(exc.code, 403), content={"error": exc.code, "detail": str(exc)})
+
+    @app.exception_handler(IdempotencyConflict)
+    async def idem_conflict(_: Request, exc: IdempotencyConflict):
+        return JSONResponse(status_code=409, content={"error": "idempotency_conflict", "detail": "that key was already used for a different request"})
 
     @app.exception_handler(InsufficientFunds)
     async def insufficient(_: Request, exc: InsufficientFunds):
@@ -507,8 +513,10 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
             "games": q("SELECT game_id, COUNT(*) rounds, SUM(stake) stakes, SUM(payout) payouts, "
                        "SUM(stake) - SUM(payout) ggr FROM game_rounds GROUP BY 1 ORDER BY 1"),
             "aml_cases": q("SELECT rule, status, COUNT(*) n FROM aml_cases GROUP BY 1, 2"),
-            "withdrawals_held": q("SELECT payment_id, player_id, amount, created_at FROM payments "
-                                  "WHERE direction='withdrawal' AND status='held' ORDER BY created_at"),
+            "withdrawals_held": q("SELECT p.payment_id, p.player_id, p.amount, p.created_at, p.hold_reason, pl.suspended_reason, "
+                                  "(SELECT COUNT(*) FROM aml_cases c WHERE c.player_id=p.player_id AND c.status IN ('open','escalated')) AS open_aml_cases "
+                                  "FROM payments p JOIN players pl ON pl.player_id=p.player_id "
+                                  "WHERE p.direction='withdrawal' AND p.status='held' ORDER BY p.created_at"),
             "sweeps": P.sweeps.summary(),
         }
 

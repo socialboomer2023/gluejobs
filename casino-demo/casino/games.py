@@ -30,6 +30,7 @@ import hmac
 import json
 import secrets
 import uuid
+from datetime import timedelta
 
 from .coins import COINS, CoinBook
 from .compliance import ComplianceError, PlayerService
@@ -231,6 +232,9 @@ BULK_SLOTS = "@slots"                      # one change for every adjustable slo
 GAME_ID = "dice-over-under"
 
 
+MIN_STAKE_DEFAULT = 100       # minor units (1.00): smallest stake at which every game's integer payout rounding is negligible
+
+
 class GameService:
     def __init__(self, bus: EventBus, clock: Clock, wallet: Wallet, players: PlayerService, jurisdictions: dict,
                  server_seed: str | None = None):
@@ -270,11 +274,29 @@ class GameService:
             self.seed_id, self.server_seed = row["seed_id"], row["seed"]
         self.server_seed_hash = hashlib.sha256(self.server_seed.encode()).hexdigest()
 
+    OPEN_ROUND_TTL_HOURS = 24
+
+    def expire_open_rounds(self, ttl_hours: float | None = None) -> int:
+        """Settle abandoned multi-step rounds as forfeited (payout 0, stake kept) so they cannot block seed rotation or hold
+        funds forever (audit FM-026). The round is recorded like any other, with outcome {"expired": true}."""
+        ttl = self.OPEN_ROUND_TTL_HOURS if ttl_hours is None else ttl_hours
+        cutoff = (self.clock.now() - timedelta(hours=ttl)).isoformat()
+        n = 0
+        with self.wallet.atomic():
+            for row in self.wallet.conn.execute("SELECT * FROM open_rounds WHERE created_at <= ?", (cutoff,)).fetchall():
+                p = self.players.get(row["player_id"])
+                self._settle(p, row["game_id"], row["round_id"], row["stake"], 0, json.loads(row["params"]),
+                             {"expired": True, "note": "round abandoned; stake forfeited"}, row["client_seed"], row["nonce"],
+                             row["coin"] or "cash")
+                n += 1
+        return n
+
     def rotate_seed(self) -> dict:
         """Reveal the current server seed (players can now recompute every round made with it) and start a new one.
         Refused while a multi-step round is open, because revealing the seed would reveal its hidden cards."""
         if self._fixed_seed:
             raise ComplianceError("invalid_params", "fixed test seed cannot be rotated")
+        self.expire_open_rounds()
         with self.wallet.atomic():
             if self.wallet.conn.execute("SELECT 1 FROM open_rounds LIMIT 1").fetchone():
                 raise ComplianceError("round_in_progress", "wait until no round is open, then rotate")
@@ -379,8 +401,9 @@ class GameService:
             cfg = self.jur[p["jurisdiction"]]
             if game_id not in cfg["allowed_games"]:
                 raise ComplianceError("game_not_licensed")
-            if stake <= 0 or stake > cfg["max_stake"]:
-                raise ComplianceError("stake_out_of_range")
+            if stake <= 0 or stake > cfg["max_stake"] or stake < cfg.get("min_stake", MIN_STAKE_DEFAULT):
+                # below the minimum, integer rounding of payouts pushes the effective RTP far under the stated one (audit FM-025)
+                raise ComplianceError("stake_out_of_range", f"stake must be between {cfg.get('min_stake', MIN_STAKE_DEFAULT) / 100:.2f} and {cfg['max_stake'] / 100:.2f}")
 
             round_id = round_id or str(uuid.uuid4())
             nonce = self._next_nonce(player_id)
@@ -498,6 +521,7 @@ class GameService:
                 "status": status, "outcome": public, "coin": coin, "balance": self.coins.balance(p["player_id"], coin)}
 
     def _start_multi(self, p, game_id, stake, params, client_seed, round_id, nonce, coin="cash", entropy=None):
+        self.expire_open_rounds()
         if self.wallet.conn.execute("SELECT 1 FROM open_rounds WHERE player_id=? AND game_id=?",
                                     (p["player_id"], game_id)).fetchone():
             raise ComplianceError("round_in_progress", "finish the round in progress first")

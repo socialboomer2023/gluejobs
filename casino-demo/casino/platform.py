@@ -79,7 +79,7 @@ class Platform:
         self.jurisdictions = load_jurisdictions(jurisdictions_path or ROOT / "config" / "jurisdictions.json")
         self.conn = connect(self.data_dir / "casino.db")
         self.bus = EventBus(self.lake, self.clock, duplicate_every=duplicate_every)
-        self.wallet = Wallet(self.conn, self.bus, self.clock)
+        self.wallet = Wallet(self.conn, self.bus, self.clock, ledger_key=self._ledger_key())
         self.players = PlayerService(self.conn, self.bus, self.clock, self.jurisdictions)
         self.psp = MockPSP(self.conn, self.clock)
         self.payments = PaymentService(self.conn, self.bus, self.clock, self.wallet, self.players, self.psp,
@@ -94,12 +94,27 @@ class Platform:
         self.conn.execute("CREATE TABLE IF NOT EXISTS staff_credits (id INTEGER PRIMARY KEY AUTOINCREMENT, staff TEXT NOT NULL, "
                           "approved_by TEXT, player_id TEXT NOT NULL, norm_amount INTEGER NOT NULL, created_at TEXT NOT NULL)")
         self.metrics = Metrics()
-        self.monitor = HealthMonitor(self.data_dir / "casino.db", self.data_dir, self.metrics)
+        self.monitor = HealthMonitor(self.data_dir / "casino.db", self.data_dir, self.metrics, ledger_key=self.wallet._key)
         self.login_limiter = RateLimiter(5, 15 * 60)            # wrong passwords per username / per address
         self.ip_limiter = RateLimiter(30, 15 * 60)
         self.staff_limiter = RateLimiter(5, 15 * 60)
         self.signup_limiter = RateLimiter(self.config.signups_per_hour, 3600, "too_many_signups")
         self.log_limiter = RateLimiter(20, 60, "too_many_requests")
+
+    def _ledger_key(self) -> bytes:
+        """Secret keying the ledger hash chain. CASINO_LEDGER_KEY wins; otherwise a random key is created once in
+        <data_dir>/ledger.key (mode 0600). Keep it OUTSIDE the database backups' reach; losing it makes new-format
+        chains unverifiable (audit FM-017)."""
+        import secrets as _s
+        env = os.environ.get("CASINO_LEDGER_KEY")
+        if env:
+            return env.encode()
+        path = self.data_dir / "ledger.key"
+        if not path.exists():
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(_s.token_hex(32))
+        return path.read_text().strip().encode()
 
     def register(self, name: str, dob: str, country: str, jurisdiction: str, state: str | None = None,
                  ref: str | None = None) -> dict:

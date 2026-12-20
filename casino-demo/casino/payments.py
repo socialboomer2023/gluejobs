@@ -29,6 +29,17 @@ CREATE TABLE IF NOT EXISTS payments (
     created_at    TEXT NOT NULL,
     idempotency_key TEXT UNIQUE
 );
+CREATE TABLE IF NOT EXISTS payment_attempts (
+    attempt_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+    player_id   TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    amount      INTEGER NOT NULL,
+    currency    TEXT NOT NULL,
+    outcome     TEXT NOT NULL,
+    reason      TEXT,
+    ref_id      TEXT,
+    created_at  TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS psp_ledger (
     psp_reference TEXT PRIMARY KEY,
     merchant_ref  TEXT NOT NULL,
@@ -38,6 +49,14 @@ CREATE TABLE IF NOT EXISTS psp_ledger (
     settled_at    TEXT NOT NULL
 );
 """
+
+
+def record_attempt(conn, clock, player_id: str, kind: str, amount: int, currency: str, outcome: str, reason: str | None,
+                   ref_id: str | None = None) -> None:
+    """Permanent record of a payment attempt that did not complete (declined / unconfirmed). Failed attempts used to be deleted,
+    which erased fraud-relevant history such as card testing (audit FM-019). No card data is ever stored."""
+    conn.execute("INSERT INTO payment_attempts (player_id, kind, amount, currency, outcome, reason, ref_id, created_at) "
+                 "VALUES (?,?,?,?,?,?,?,?)", (player_id, kind, amount, currency, outcome, reason, ref_id, clock.now().isoformat()))
 
 
 class MockPSP:
@@ -100,6 +119,8 @@ class PaymentService:
         self.conn, self.bus, self.clock, self.wallet, self.players, self.psp, self.jur = (
             conn, bus, clock, wallet, players, psp, jurisdictions)
         conn.executescript(SCHEMA)
+        if "hold_reason" not in {r[1] for r in conn.execute("PRAGMA table_info(payments)").fetchall()}:   # databases from before FM-041
+            conn.execute("ALTER TABLE payments ADD COLUMN hold_reason TEXT")
 
     # ---- deposits ------------------------------------------------------------
     def deposit(self, player_id: str, amount: int, token: str, country: str, idempotency_key: str) -> dict:
@@ -124,11 +145,13 @@ class PaymentService:
         self._insert(payment_id, p, "deposit", amount, "pending", None, idempotency_key, publish=False)
         try:
             psp_ref = self.psp.charge(token, amount, p["currency"], payment_id)
-        except ComplianceError:
+        except ComplianceError as e:
             self.conn.execute("DELETE FROM payments WHERE payment_id=?", (payment_id,))
+            record_attempt(self.conn, self.clock, player_id, "deposit", amount, p["currency"], "declined", getattr(e, "code", str(e))[:100], payment_id)
             raise
         except Exception as e:
             # The PSP may or may not have charged the card: leave the row 'pending' for resolve_stuck(), never guess.
+            record_attempt(self.conn, self.clock, player_id, "deposit", amount, p["currency"], "unconfirmed", type(e).__name__, payment_id)
             raise ComplianceError("payment_unconfirmed", "we could not confirm this payment; it is queued for review") from e
         self._complete_deposit(payment_id, p, player_id, amount, psp_ref)
         return self._get(payment_id)
@@ -186,6 +209,8 @@ class PaymentService:
             )
             self._insert(payment_id, p, "withdrawal", amount, "held" if hold_reason else "approved", None,
                          idempotency_key)
+            if hold_reason:                      # persist WHY it is held so a reviewer can see it (audit FM-041)
+                self.conn.execute("UPDATE payments SET hold_reason=? WHERE payment_id=?", (hold_reason, payment_id))
         if hold_reason == "low_wagering_before_withdrawal":
             self.players.open_case(player_id, hold_reason, f"funded={funded} wagered={wagered}")
         if not hold_reason:
@@ -198,6 +223,9 @@ class PaymentService:
         w = self._get(payment_id)
         if w["status"] != "held":
             raise ComplianceError("not_held")
+        if approve and self.players.get(w["player_id"]).get("suspended_reason"):
+            # re-check at decision time: a player suspended after the withdrawal was held must not be paid (audit FM-040)
+            raise ComplianceError("account_suspended", "the player is suspended; reinstate them before approving, or reject")
         if approve and self.players.open_cases(w["player_id"]) and not aml_override:
             raise ComplianceError("aml_case_open", "an open AML case holds this withdrawal; an admin must release it")
         if approve:
@@ -287,7 +315,8 @@ class PaymentService:
     def _insert(self, payment_id, p, direction, amount, status, psp_ref, key, publish=True):
         # Idempotency keys are scoped to the player, so one player can never read or replay another's payment.
         self.conn.execute(
-            "INSERT INTO payments VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO payments (payment_id, player_id, jurisdiction, direction, amount, currency, status, psp_reference, "
+            "created_at, idempotency_key) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (payment_id, p["player_id"], p["jurisdiction"], direction, amount, p["currency"], status, psp_ref,
              self.clock.now().isoformat(), f"{p['player_id']}:{key}"),
         )

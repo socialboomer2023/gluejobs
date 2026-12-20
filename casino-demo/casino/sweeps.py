@@ -294,8 +294,10 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
                            self.clock.now().isoformat(), k))
         try:
             ref = self.psp.charge(token, pk["price"], "USD", pid_)
-        except ComplianceError:
+        except ComplianceError as e:
             self.conn.execute("DELETE FROM sweeps_purchases WHERE purchase_id=?", (pid_,))
+            from .payments import record_attempt
+            record_attempt(self.conn, self.clock, player_id, "purchase", pk["price"], "USD", "declined", getattr(e, "code", str(e))[:100], pid_)
             raise
         with self.wallet.atomic():
             self.coins.open_accounts(player_id)
@@ -548,6 +550,8 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         if r["status"] not in ("pending_review", "held"):
             raise ComplianceError("not_pending", f"redemption is {r['status']}")
         p = self.players.get(r["player_id"])
+        if approve and p.get("suspended_reason"):
+            raise ComplianceError("account_suspended", "the player is suspended; reinstate them before approving, or reject")   # FM-040
         if approve:
             # Releasing a held redemption does NOT close the player's AML cases (audit FM-007); they stay open and keep
             # holding later redemptions until an admin resolves each one explicitly.

@@ -175,7 +175,7 @@ async function credit(ref) {
 async function approvals(m) {
   const [s, ap] = await Promise.all([api('/api/backoffice/summary'), api('/api/backoffice/approvals')]);
   const pend = ap.filter(a => a.status === 'pending');
-  m.innerHTML = `<div class="card"><h2>Withdrawals held for review</h2>${s.withdrawals_held.length ? s.withdrawals_held.map(w => `<div class="row" style="margin:8px 0;align-items:center"><span><b>${money(w.amount)}</b> · player <a class="lnk" onclick="openPlayer(${ja(w.player_id)})">${esc(w.player_id.slice(0, 8))}…</a> · ${esc(w.created_at.slice(0, 16))}</span>
+  m.innerHTML = `<div class="card"><h2>Withdrawals held for review</h2>${s.withdrawals_held.length ? s.withdrawals_held.map(w => `<div class="row" style="margin:8px 0;align-items:center"><span><b>${money(w.amount)}</b> · player <a class="lnk" onclick="openPlayer(${ja(w.player_id)})">${esc(w.player_id.slice(0, 8))}…</a> · ${esc(w.created_at.slice(0, 16))} ${w.hold_reason ? '<span class="pill warning">held: ' + esc(w.hold_reason) + '</span>' : ''}${w.suspended_reason ? ' <span class="pill critical">player suspended</span>' : ''}${w.open_aml_cases ? ' <span class="pill warning">' + esc(w.open_aml_cases) + ' open AML case(s)</span>' : ''}</span>
       <button class="btn ok" onclick="review(${ja(w.payment_id)}, true)">Approve &amp; pay</button><button class="btn bad" onclick="review(${ja(w.payment_id)}, false)">Reject (return to balance)</button></div>`).join('') : '<p class="muted">none</p>'}<div id="wmsg" class="msg"></div></div>
     <div class="card"><h2>AML cases</h2>${tbl(s.aml_cases)}</div>
     <div class="card"><h2>Waiting for a second person ${pend.length ? `<span class="pill warning">${pend.length}</span>` : ''}</h2>
