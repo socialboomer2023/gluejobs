@@ -330,3 +330,203 @@ def test_fm007_api_roles(tmp_path):
     assert c.post(f"/api/backoffice/withdrawals/{w['payment_id']}/review", json={"approve": True}, headers=adm).status_code == 200
     assert P.players.open_cases(pid)                                            # paid, but the case is still open
     assert c.post(f"/api/backoffice/aml-cases/{case_id}/resolve", json={"outcome": "cleared", "note": "ok ok"}, headers=adm).status_code == 200
+
+
+# ---------------------------------------------------------------- FM-006: credit splitting + segregation of duties
+def _tp_cash(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=True))
+    for n in ("fin-a", "adm-a", "adm-b"):
+        P.staff.create_user(n, "a-long-staff-password", "finance" if n.startswith("fin") else "admin")
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    return P, pid
+
+
+def test_fm006_split_credits_are_capped_cumulatively(tmp_path):
+    P, pid = _tp_cash(tmp_path)
+    limit = P.config.credit_approval_threshold
+    r1 = P.bo_credit("fin-a", pid, limit, "bonus one", "k1")
+    assert "txn_id" in r1                                                   # first credit at the threshold goes straight through
+    r2 = P.bo_credit("fin-a", pid, 100_00, "bonus two", "k2")
+    assert "pending_approval" in r2                                         # any more in 24h needs a second person
+    for i in range(3, 10):
+        assert "pending_approval" in P.bo_credit("fin-a", pid, 100_00, f"bonus {i}", f"k{i}")
+    assert P.wallet.player_balance(pid) == limit
+
+
+def test_fm006_per_player_cap_applies_across_different_staff(tmp_path):
+    P, pid = _tp_cash(tmp_path)
+    limit = P.config.credit_approval_threshold
+    assert "txn_id" in P.bo_credit("fin-a", pid, limit, "one", "k1")
+    assert "pending_approval" in P.bo_credit("adm-a", pid, 100_00, "two", "k2")
+
+
+def test_fm006_cap_window_rolls_after_24h(tmp_path):
+    P, pid = _tp_cash(tmp_path)
+    limit = P.config.credit_approval_threshold
+    P.bo_credit("fin-a", pid, limit, "one", "k1")
+    P.clock.advance(hours=25)
+    assert "txn_id" in P.bo_credit("fin-a", pid, 100_00, "two", "k2")
+
+
+def test_fm006_approved_credits_do_not_consume_the_unapproved_cap(tmp_path):
+    P, pid = _tp_cash(tmp_path)
+    big = P.bo_credit("fin-a", pid, P.config.credit_approval_threshold + 1, "large", "k1")
+    assert "pending_approval" in big
+    P.bo_decide("adm-b", big["pending_approval"], True, "ok")
+    assert P._unapproved_credit_total(staff="fin-a") == 0
+
+
+def test_fm006_funder_and_approver_cannot_release_the_payout(tmp_path):
+    from casino.compliance import ComplianceError
+    P, pid = _tp_cash(tmp_path)
+    P.bo_credit("fin-a", pid, 50_000, "stake money", "k1")
+    big = P.bo_credit("fin-a", pid, 200_000, "large credit", "k2")
+    P.bo_decide("adm-a", big["pending_approval"], True, "ok")              # adm-a approved a credit to this player
+    w = P.payments.request_withdrawal(pid, 100_000, "AA", "w1")
+    assert w["status"] == "held"
+    with pytest.raises(ComplianceError, match="segregation_of_duties"):
+        P.bo_review_withdrawal("fin-a", w["payment_id"], True, aml_override=True)      # maker
+    with pytest.raises(ComplianceError, match="segregation_of_duties"):
+        P.bo_review_withdrawal("adm-a", w["payment_id"], True, aml_override=True)      # approver
+    P.bo_review_withdrawal("fin-a", w["payment_id"], False)                              # rejecting (returning funds) is allowed
+    w2 = P.payments.request_withdrawal(pid, 10_000, "AA", "w2")
+    assert P.bo_review_withdrawal("adm-b", w2["payment_id"], True, aml_override=True)["status"] == "paid"   # an independent person
+
+
+# ---------------------------------------------------------------- FM-009: stuck payments
+def _flaky(P, after_psp: bool):
+    """Make the PSP raise on payout: before it records anything (after_psp=False) or after it has paid (after_psp=True)."""
+    real = P.psp.payout
+    def payout(amount, currency, ref):
+        if after_psp:
+            real(amount, currency, ref)
+        raise ConnectionError("PSP timeout")
+    P.psp.payout = payout
+    return real
+
+
+def _cash_withdrawal_ready(P):
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    P.payments.deposit(pid, 10_000, "tok_visa", "AA", "k1")
+    for _ in range(11):
+        P.games.play_game(pid, "coin-flip", 1_000, {"pick": "heads"}, "AA")
+    return pid
+
+
+def _stuck_withdrawal(P, after_psp):
+    from casino.compliance import ComplianceError
+    pid = _cash_withdrawal_ready(P)
+    bal = P.wallet.player_balance(pid)
+    real = _flaky(P, after_psp)
+    with pytest.raises(ComplianceError, match="payout_unconfirmed"):
+        P.payments.request_withdrawal(pid, bal, "AA", "w1")
+    P.psp.payout = real
+    row = P.conn.execute("SELECT * FROM payments WHERE direction='withdrawal'").fetchone()
+    assert row["status"] == "paying"
+    return pid, row["payment_id"], bal
+
+
+def test_fm009_payout_never_reached_psp_funds_return_to_player(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, payment_id, bal = _stuck_withdrawal(P, after_psp=False)
+    assert P.wallet.balance(f"player:{pid}:pending_withdrawal") == bal
+    assert P.bo_resolve_stuck("adm-a", "payment", payment_id)["status"] == "failed"
+    assert P.wallet.balance(f"player:{pid}:pending_withdrawal") == 0 and P.wallet.player_balance(pid) >= bal
+    assert P.wallet.trial_balance() == 0
+
+
+def test_fm009_payout_reached_psp_is_booked_not_repaid(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, payment_id, bal = _stuck_withdrawal(P, after_psp=True)
+    n_psp = P.conn.execute("SELECT COUNT(*) FROM psp_ledger WHERE direction='withdrawal'").fetchone()[0]
+    r = P.bo_resolve_stuck("adm-a", "payment", payment_id)
+    assert r["status"] == "paid" and r["psp_reference"]
+    assert P.conn.execute("SELECT COUNT(*) FROM psp_ledger WHERE direction='withdrawal'").fetchone()[0] == n_psp   # no second payout
+    assert P.wallet.balance(f"player:{pid}:pending_withdrawal") == 0
+
+
+def test_fm009_resolution_is_idempotent_and_only_for_stuck_rows(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    _, payment_id, _ = _stuck_withdrawal(P, after_psp=True)
+    P.bo_resolve_stuck("adm-a", "payment", payment_id)
+    with pytest.raises(ComplianceError, match="not_stuck"):
+        P.bo_resolve_stuck("adm-a", "payment", payment_id)
+
+
+def test_fm009_ambiguous_psp_records_are_refused(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    _, payment_id, _ = _stuck_withdrawal(P, after_psp=True)
+    P.psp.payout(1, "USD", payment_id)                       # a second PSP record for the same merchant reference
+    with pytest.raises(ComplianceError, match="psp_(ambiguous|mismatch)"):
+        P.bo_resolve_stuck("adm-a", "payment", payment_id)
+
+
+def test_fm009_stuck_deposit_charged_is_credited_and_uncharged_is_failed(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    real = P.psp.charge
+    def charge_then_fail(token, amount, cur, ref):
+        real(token, amount, cur, ref); raise ConnectionError("timeout after charge")
+    P.psp.charge = charge_then_fail
+    with pytest.raises(ComplianceError, match="payment_unconfirmed"):
+        P.payments.deposit(pid, 5_000, "tok_visa", "AA", "d1")
+    P.psp.charge = lambda *a: (_ for _ in ()).throw(ConnectionError("timeout before charge"))
+    with pytest.raises(ComplianceError, match="payment_unconfirmed"):
+        P.payments.deposit(pid, 3_000, "tok_visa", "AA", "d2")
+    P.psp.charge = real
+    assert P.wallet.player_balance(pid) == 0
+    pending = {r["amount"]: r["payment_id"] for r in P.conn.execute("SELECT * FROM payments WHERE status='pending'")}
+    assert P.bo_resolve_stuck("adm-a", "payment", pending[5_000])["status"] == "completed"
+    assert P.bo_resolve_stuck("adm-a", "payment", pending[3_000])["status"] == "failed"
+    assert P.wallet.player_balance(pid) == 5_000
+
+
+def _sweeps_redemption_stuck(P, after_psp):
+    from casino.compliance import ComplianceError
+    pid = _sw(P, "R")
+    with P.wallet.atomic():
+        P.coins.issue(pid, "SC", 10_00, key="grant", txn_type="reward", counts_toward_playthrough=False)
+    P.sweeps.set_setting("redemption", {"manual_review": False})
+    real = _flaky(P, after_psp)
+    with pytest.raises(ComplianceError, match="payout_unconfirmed"):
+        P.sweeps.redeem(pid, 5_00, "US", "r1")
+    P.psp.payout = real
+    row = P.conn.execute("SELECT * FROM sweeps_redemptions").fetchone()
+    assert row["status"] == "paying"
+    return pid, row["redemption_id"]
+
+
+def test_fm009_stuck_redemption_not_paid_returns_coins(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, rid = _sweeps_redemption_stuck(P, after_psp=False)
+    before = P.coins.balances(pid)["sc_redeemable"]
+    assert P.bo_resolve_stuck("adm-a", "redemption", rid)["status"] == "failed"
+    assert P.coins.balances(pid)["sc_redeemable"] == before + 5_00
+
+
+def test_fm009_stuck_redemption_paid_is_booked(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, rid = _sweeps_redemption_stuck(P, after_psp=True)
+    assert P.bo_resolve_stuck("adm-a", "redemption", rid)["status"] == "paid"
+    assert P.conn.execute("SELECT COUNT(*) FROM psp_ledger WHERE direction='withdrawal'").fetchone()[0] == 1
+
+
+def test_fm009_resolution_needs_a_second_admin_when_two_person_is_on(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=True))
+    P.staff.create_user("adm-a", "a-long-staff-password", "admin"); P.staff.create_user("adm-b", "a-long-staff-password", "admin")
+    _, payment_id, _ = _stuck_withdrawal(P, after_psp=True)
+    req = P.bo_resolve_stuck("adm-a", "payment", payment_id)
+    assert "pending_approval" in req
+    assert P.conn.execute("SELECT status FROM payments WHERE payment_id=?", (payment_id,)).fetchone()[0] == "paying"
+    P.bo_decide("adm-b", req["pending_approval"], True, "checked with PSP")
+    assert P.conn.execute("SELECT status FROM payments WHERE payment_id=?", (payment_id,)).fetchone()[0] == "paid"
+
+
+def test_fm009_redemption_fee_cannot_be_100_percent(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    with pytest.raises(ComplianceError):
+        P.sweeps.set_setting("redemption", {"fee_pct": 100})

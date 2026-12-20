@@ -153,6 +153,8 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             if set(v) - set(base):
                 bad("unknown field " + ", ".join(sorted(set(v) - set(base))))
             v = {**base, **v}
+            if key == "redemption" and not (isinstance(v.get("fee_pct"), int) and 0 <= v["fee_pct"] <= 50):
+                bad("fee_pct must be a whole number from 0 to 50")
             for k, d in base.items():
                 if isinstance(d, bool):
                     if not isinstance(v[k], bool):
@@ -571,7 +573,14 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         usd = r["amount"] - r["amount"] * fee_pct // 100        # 1 SC = $1, so SC units equal cents
         # 'paying' is committed before the PSP is called, exactly like cash withdrawals: a crash never re-pays.
         self.conn.execute("UPDATE sweeps_redemptions SET status='paying' WHERE redemption_id=?", (rid,))
-        ref = self.psp.payout(usd, "USD", rid)
+        try:
+            ref = self.psp.payout(usd, "USD", rid)
+        except Exception as e:
+            # Outcome unknown: stay 'paying' (coins remain in sc_pending) for resolve_stuck(); never re-pay blindly (FM-009).
+            raise ComplianceError("payout_unconfirmed", "the payout could not be confirmed; it is queued for review") from e
+        self._finish_pay(r, p, usd, rid, ref, who)
+
+    def _finish_pay(self, r, p, usd, rid, ref, who):
         with self.wallet.atomic():
             self.wallet.post(idempotency_key=f"redeem-pay:{rid}", txn_type="redemption_paid", currency="SC", ref_id=rid,
                              player_id=r["player_id"], jurisdiction=p["jurisdiction"],
@@ -585,6 +594,37 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
                                                     "direction": "withdrawal", "amount": usd, "currency": "USD",
                                                     "status": "paid", "psp_reference": ref})
             self.wallet.emit("sweeps.redemption", {"redemption_id": rid, "player_id": r["player_id"], "amount": r["amount"], "status": "paid"})
+
+    def stuck_redemptions(self, older_than_minutes: int = 10) -> list[dict]:
+        cutoff = (self.clock.now() - timedelta(minutes=older_than_minutes)).isoformat()
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM sweeps_redemptions WHERE status='paying' AND created_at <= ? ORDER BY created_at", (cutoff,)).fetchall()]
+
+    def resolve_stuck(self, rid: str, who: str) -> dict:
+        """Ask the PSP what happened to a redemption stuck in 'paying': paid -> book it; no payout -> return the coins to the
+        player with a compensating entry. Same idempotency keys as the normal path (audit FM-009)."""
+        r = self.get_redemption(rid)
+        if r["status"] != "paying":
+            raise ComplianceError("not_stuck", f"redemption is {r['status']}")
+        fee_pct = self.settings()["redemption"]["fee_pct"]
+        usd = r["amount"] - r["amount"] * fee_pct // 100
+        records = self.psp.lookup(rid, "withdrawal")
+        if len(records) > 1:
+            raise ComplianceError("psp_ambiguous", "the PSP shows more than one payout for this redemption; handle it manually")
+        if records and (records[0]["amount"] != usd or records[0]["currency"] != "USD"):
+            raise ComplianceError("psp_mismatch", "the PSP amount or currency differs from our record; handle it manually")
+        p = self.players.get(r["player_id"])
+        if records:
+            self._finish_pay(r, p, usd, rid, records[0]["psp_reference"], who)
+        else:
+            with self.wallet.atomic():
+                self.wallet.post(idempotency_key=f"redeem-rev:{rid}", txn_type="redemption_reversal", currency="SC", ref_id=rid,
+                                 player_id=r["player_id"], jurisdiction=p["jurisdiction"],
+                                 legs=[(acct(r["player_id"], "SC", "pending"), -r["amount"]), (acct(r["player_id"], "SC"), r["amount"])])
+                self.conn.execute("UPDATE sweeps_redemptions SET status='failed', decided_at=COALESCE(decided_at,?), decided_by=COALESCE(decided_by,?) "
+                                  "WHERE redemption_id=?", (self.clock.now().isoformat(), who, rid))
+                self.wallet.emit("sweeps.redemption", {"redemption_id": rid, "player_id": r["player_id"], "amount": r["amount"], "status": "failed"})
+        return self.get_redemption(rid)
 
     def redemptions_for(self, player_id: str, limit: int = 20) -> list[dict]:
         return [dict(r) for r in self.conn.execute(

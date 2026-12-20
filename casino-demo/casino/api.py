@@ -80,6 +80,11 @@ class ReviewIn(BaseModel):
     approve: bool
 
 
+class StuckIn(BaseModel):
+    kind: str = Field(pattern="^(payment|redemption)$")
+    id: str = Field(min_length=8, max_length=64)
+
+
 class CaseResolveIn(BaseModel):
     outcome: str = Field(pattern="^(cleared|reported)$")
     note: str = Field(min_length=3, max_length=300)
@@ -591,6 +596,16 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
             s = staff_for(authorization, "admin")       # paying out past an open AML case is an admin decision (FM-007)
             override = True
         return P.bo_review_withdrawal(s["username"], payment_id, body.approve, aml_override=override)
+
+    @app.get("/api/backoffice/stuck-payments")
+    def bo_stuck(authorization: str | None = Header(None)):
+        staff_for(authorization, "finance")
+        return P.bo_stuck_payments()
+
+    @app.post("/api/backoffice/stuck-payments/resolve")
+    def bo_stuck_resolve(body: StuckIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "admin")
+        return P.bo_resolve_stuck(s["username"], body.kind, body.id)
 
     @app.post("/api/backoffice/aml-cases/{case_id}/resolve")
     def bo_aml_resolve(case_id: str, body: CaseResolveIn, authorization: str | None = Header(None)):

@@ -52,3 +52,18 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 
 ## Tests
 - `tests/test_audit_fixes.py` now has 36 tests (adds half-open/oversize requests against a live uvicorn thread, extend-only exclusion, AML override/case semantics, API roles). `tests/test_sweeps.py` AML test updated for the new semantics.
+
+## FM-006: finance segregation of duties
+- `casino/platform.py`: unapproved staff credits are now capped cumulatively, not per call. In any rolling 24 h, one staff member's unapproved credits and one player's unapproved credits (any staff) may total at most `credit_approval_threshold` (1,000.00; GC on sweepstakes counted at 1/100); anything beyond that needs a second admin (the existing approval flow, which already blocks self-approval). Approved credits do not consume the cap. New `staff_credits` table (created automatically) records maker and approver.
+- Segregation of duties: whoever credited a player (or approved a credit to them) cannot approve that player's cash withdrawal or redemption (`segregation_of_duties`). Rejecting is still allowed (it only returns funds). Applies when `two_person` is on.
+- Not done: a per-staff hard daily ceiling even with approvals, reason taxonomy, issuance-rate alerts (FM-028), identity uniqueness / multi-account (FM-036).
+
+## FM-009: stuck payouts and deposits
+- Unexpected PSP failures no longer surface as a bare 500 with a silent stuck row: deposits stay `pending`, payouts stay `paying` (funds stay ring-fenced) and the caller gets `payment_unconfirmed` / `payout_unconfirmed`.
+- New resolver (`PaymentService.resolve_stuck`, `SweepsService.resolve_stuck`, `Platform.bo_resolve_stuck`): asks the PSP what actually happened (`psp.lookup(merchant_ref, direction)`; a real adapter must implement it against the provider's status API) and books it with the SAME idempotency keys as the normal path: PSP paid -> booked as paid; PSP has no payout -> compensating reversal returns funds (status `failed`); deposit charged -> credited; not charged -> `failed`. More than one PSP record, or an amount/currency mismatch -> refused for manual handling. Never retries a payout blindly.
+- API: `GET /api/backoffice/stuck-payments` (finance), `POST /api/backoffice/stuck-payments/resolve` (admin); with `two_person` on it needs a second admin's approval (approval kind `stuck_payment`) and is audited.
+- Also: `fee_pct` is validated to 0-50 (TS-016: a 100% fee wedged a payout).
+- Not done: sweeps *purchases* stuck in `pending` after a PSP charge are not covered by the resolver; no back-office UI for the stuck queue yet (API only); no automatic timeout/scheduler; the MockPSP lookup stands in for a real provider status API.
+
+## Tests
+- `tests/test_audit_fixes.py`: 50 tests (adds credit-splitting caps, segregation of duties, stuck withdrawal/deposit/redemption resolution in both PSP outcomes, idempotency, ambiguity refusal, maker-checker).

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from datetime import timedelta
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -90,6 +91,8 @@ class Platform:
                                     self.jurisdictions)
         self.auth = AuthService(self.conn, self.clock)
         self.staff = StaffService(self.conn, self.clock)
+        self.conn.execute("CREATE TABLE IF NOT EXISTS staff_credits (id INTEGER PRIMARY KEY AUTOINCREMENT, staff TEXT NOT NULL, "
+                          "approved_by TEXT, player_id TEXT NOT NULL, norm_amount INTEGER NOT NULL, created_at TEXT NOT NULL)")
         self.metrics = Metrics()
         self.monitor = HealthMonitor(self.data_dir / "casino.db", self.data_dir, self.metrics)
         self.login_limiter = RateLimiter(5, 15 * 60)            # wrong passwords per username / per address
@@ -125,7 +128,7 @@ class Platform:
     MAX_ADMIN_CREDIT = 1_000_000_00   # 1,000,000.00 per adjustment
 
     def admin_credit(self, player_id: str, amount: int, reason: str, operator: str = "backoffice",
-                     idempotency_key: str | None = None, coin: str | None = None) -> dict:
+                     idempotency_key: str | None = None, coin: str | None = None, approved_by: str | None = None) -> dict:
         """Add money to a player by hand. Not a deposit: it skips the PSP and the deposit limit, and is booked
         as an `admin_adjustment` from a house account so it shows in the ledger and audit. It carries the same
         wagering requirement as a deposit before it can be withdrawn."""
@@ -151,6 +154,7 @@ class Platform:
                                                                "currency": coin, "reason": reason.strip()[:200], "operator": operator})
                     self.staff.audit(operator, "credit", {"player_id": player_id, "amount": amount, "coin": coin,
                                                           "reason": reason.strip()[:200], "txn_id": txn["txn_id"]})
+                    self._log_staff_credit(operator, approved_by, player_id, amount // 100 if coin == "GC" else amount)
             return {"txn_id": txn["txn_id"], "player_id": player_id, "amount": amount, "currency": coin, "coin": coin,
                     "balance": self.coins.balance(player_id, coin)}
         with self.wallet.atomic():
@@ -165,6 +169,7 @@ class Platform:
                                                            "currency": cur, "reason": reason.strip()[:200], "operator": operator})
                 self.staff.audit(operator, "credit", {"player_id": player_id, "amount": amount, "reason": reason.strip()[:200],
                                                       "txn_id": txn["txn_id"]})
+                self._log_staff_credit(operator, approved_by, player_id, amount)
         return {"txn_id": txn["txn_id"], "player_id": player_id, "amount": amount, "currency": cur,
                 "balance": self.wallet.player_balance(player_id)}
 
@@ -176,6 +181,33 @@ class Platform:
         self.players.get(pid)                       # raises player_not_found
         return pid
 
+    # ---- segregation of duties for staff credits (audit FM-006) -----------------------------------
+    CREDIT_WINDOW_HOURS = 24
+
+    def _log_staff_credit(self, staff: str, approved_by: str | None, player_id: str, norm_amount: int) -> None:
+        self.conn.execute("INSERT INTO staff_credits (staff, approved_by, player_id, norm_amount, created_at) VALUES (?,?,?,?,?)",
+                          (staff, approved_by, player_id, norm_amount, self.clock.now().isoformat()))
+
+    def _unapproved_credit_total(self, *, staff: str | None = None, player_id: str | None = None) -> int:
+        """Credits in the last 24h that no second person approved, in money-equivalent minor units (GC / 100)."""
+        since = (self.clock.now() - timedelta(hours=self.CREDIT_WINDOW_HOURS)).isoformat()
+        sql, args = "SELECT COALESCE(SUM(norm_amount),0) FROM staff_credits WHERE approved_by IS NULL AND created_at >= ?", [since]
+        if staff:
+            sql += " AND staff=?"; args.append(staff)
+        if player_id:
+            sql += " AND player_id=?"; args.append(player_id)
+        return int(self.conn.execute(sql, args).fetchone()[0])
+
+    def _assert_not_funder(self, staff: str, player_id: str) -> None:
+        """Whoever put staff money into a player's account (or approved it) must not also release that player's payout."""
+        from .compliance import ComplianceError
+        if not self.config.two_person:
+            return
+        hit = self.conn.execute("SELECT 1 FROM staff_credits WHERE player_id=? AND (staff=? OR approved_by=?) LIMIT 1",
+                                (player_id, staff, staff)).fetchone()
+        if hit:
+            raise ComplianceError("segregation_of_duties", "you credited this player (or approved a credit); another person must release the payout")
+
     def bo_credit(self, staff: str, player_ref: str, amount: int, reason: str, key: str | None, coin: str | None = None) -> dict:
         from .compliance import ComplianceError
         pid = self.resolve_player(player_ref)
@@ -185,11 +217,34 @@ class Platform:
             raise ComplianceError("reason_required", "give a reason for the adjustment")
         # Gold Coins have no cash value, so their approval threshold is 100x higher than for money and Sweeps Coins
         limit = self.config.credit_approval_threshold * (100 if (coin or "GC") == "GC" and self.jurisdictions[self.players.get(pid)["jurisdiction"]].get("model") == "sweepstakes" else 1)
-        if self.config.two_person and amount > limit:
+        norm = amount // 100 if limit != self.config.credit_approval_threshold else amount     # GC on sweepstakes: money-equivalent
+        cumulative = self.config.two_person and (
+            self._unapproved_credit_total(staff=staff) + norm > self.config.credit_approval_threshold
+            or self._unapproved_credit_total(player_id=pid) + norm > self.config.credit_approval_threshold)
+        if self.config.two_person and (amount > limit or cumulative):
             summary = f"credit {amount / 100:,.2f} {coin or ''} to {player_ref} — {reason.strip()[:80]}".replace("  ", " ")
             return self.staff.request_approval("credit", {"player_id": pid, "amount": amount, "reason": reason,
                                                           "key": key, "coin": coin}, summary, staff)
         return self.admin_credit(pid, amount, reason, operator=staff, idempotency_key=key, coin=coin)
+
+    # ---- stuck payments (audit FM-009) ---------------------------------------------------
+    def bo_stuck_payments(self, older_than_minutes: int = 10) -> dict:
+        return {"payments": self.payments.stuck(older_than_minutes), "redemptions": self.sweeps.stuck_redemptions(older_than_minutes)}
+
+    def _resolve_stuck(self, staff: str, kind: str, ref_id: str) -> dict:
+        r = self.payments.resolve_stuck(ref_id) if kind == "payment" else self.sweeps.resolve_stuck(ref_id, staff)
+        self.staff.audit(staff, "stuck_payment_resolved", {"kind": kind, "id": ref_id, "status": r["status"],
+                                                           "psp_reference": r.get("psp_reference")})
+        return r
+
+    def bo_resolve_stuck(self, staff: str, kind: str, ref_id: str) -> dict:
+        from .compliance import ComplianceError
+        if kind not in ("payment", "redemption"):
+            raise ComplianceError("invalid_params", "kind must be 'payment' or 'redemption'")
+        if self.config.two_person:       # maker-checker: the outcome is decided by the PSP's answer, but a second admin releases it
+            return self.staff.request_approval("stuck_payment", {"kind": kind, "id": ref_id},
+                                               f"resolve stuck {kind} {ref_id[:8]} from the PSP's record", staff)
+        return self._resolve_stuck(staff, kind, ref_id)
 
     def bo_set_rtp(self, staff: str, game_id: str, rtp_bp: int) -> dict:
         from .compliance import ComplianceError
@@ -219,10 +274,13 @@ class Platform:
         pl = a["payload"]
         if a["kind"] == "credit":
             result = self.admin_credit(pl["player_id"], pl["amount"], pl["reason"], operator=a["requested_by"],
-                                       idempotency_key=pl.get("key") or f"adj-appr:{approval_id}", coin=pl.get("coin"))
+                                       idempotency_key=pl.get("key") or f"adj-appr:{approval_id}", coin=pl.get("coin"),
+                                       approved_by=staff)
         elif a["kind"] == "rtp":
             result = self.games.set_rtp(pl["game_id"], pl["rtp_bp"], a["requested_by"], approved_by=staff)
             self.staff.audit(a["requested_by"], "rtp_changed", {**result, "approved_by": staff})
+        elif a["kind"] == "stuck_payment":
+            result = self._resolve_stuck(staff, pl["kind"], pl["id"])
         elif a["kind"] == "sweeps_setting":
             old = self.sweeps.settings().get(pl["key"])
             result = self.sweeps.set_setting(pl["key"], pl["value"])
@@ -235,6 +293,8 @@ class Platform:
 
     def bo_review_withdrawal(self, staff: str, payment_id: str, approve: bool, aml_override: bool = False) -> dict:
         w = self.payments._get(payment_id)
+        if approve:
+            self._assert_not_funder(staff, w["player_id"])
         cases = [c["case_id"] for c in self.players.open_cases(w["player_id"])]
         r = self.payments.review_withdrawal(payment_id, approve, aml_override=aml_override)
         self.staff.audit(staff, "withdrawal_approved" if approve else "withdrawal_rejected",
@@ -274,6 +334,8 @@ class Platform:
         return r
 
     def bo_review_redemption(self, staff: str, rid: str, approve: bool) -> dict:
+        if approve:
+            self._assert_not_funder(staff, self.sweeps.get_redemption(rid)["player_id"])
         r = self.sweeps.review_redemption(staff, rid, approve)
         self.staff.audit(staff, "redemption_approved" if approve else "redemption_rejected",
                          {"redemption_id": rid, "player_id": r["player_id"], "amount": r["amount"]})

@@ -63,6 +63,12 @@ class MockPSP:
         )
         return ref
 
+    def lookup(self, merchant_ref: str, direction: str) -> list[dict]:
+        """What the PSP actually did for this merchant reference. A real adapter calls the provider's status API; the answer
+        decides how a stuck payment is resolved (audit FM-009), so it must never be guessed."""
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM psp_ledger WHERE merchant_ref=? AND direction=?", (merchant_ref, direction)).fetchall()]
+
     def inject_missing_from_settlement(self, merchant_ref: str) -> None:
         """Demo hook: make the PSP 'forget' a transaction so reconciliation has a break to find."""
         self._drop_from_settlement.add(merchant_ref)
@@ -121,6 +127,14 @@ class PaymentService:
         except ComplianceError:
             self.conn.execute("DELETE FROM payments WHERE payment_id=?", (payment_id,))
             raise
+        except Exception as e:
+            # The PSP may or may not have charged the card: leave the row 'pending' for resolve_stuck(), never guess.
+            raise ComplianceError("payment_unconfirmed", "we could not confirm this payment; it is queued for review") from e
+        self._complete_deposit(payment_id, p, player_id, amount, psp_ref)
+        return self._get(payment_id)
+
+    def _complete_deposit(self, payment_id, p, player_id, amount, psp_ref):
+        cfg = self.jur[p["jurisdiction"]]
         with self.wallet.atomic():
             self.wallet.post(
                 idempotency_key=f"dep:{payment_id}", txn_type="deposit", currency=p["currency"],
@@ -134,7 +148,6 @@ class PaymentService:
         # Real-time AML rule: large single deposit opens a source-of-funds case.
         if amount >= cfg["aml_large_deposit_threshold"]:
             self.players.open_case(player_id, "large_deposit", f"amount={amount}")
-        return self._get(payment_id)
 
     # ---- withdrawals ----------------------------------------------------------
     def request_withdrawal(self, player_id: str, amount: int, country: str, idempotency_key: str) -> dict:
@@ -213,7 +226,14 @@ class PaymentService:
         if w["status"] not in ("approved",):
             raise ComplianceError("not_held", f"withdrawal is {w['status']}")
         self._set_status(payment_id, "paying")
-        psp_ref = self.psp.payout(w["amount"], w["currency"], payment_id)
+        try:
+            psp_ref = self.psp.payout(w["amount"], w["currency"], payment_id)
+        except Exception as e:
+            # Outcome unknown: stay 'paying' (funds remain ring-fenced) and let resolve_stuck() ask the PSP. Never re-pay blindly.
+            raise ComplianceError("payout_unconfirmed", "the payout could not be confirmed; it is queued for review") from e
+        self._finish_payout(w, payment_id, psp_ref)
+
+    def _finish_payout(self, w, payment_id, psp_ref):
         with self.wallet.atomic():
             self.wallet.post(
                 idempotency_key=f"wdr-pay:{payment_id}", txn_type="withdrawal_paid", currency=w["currency"],
@@ -222,6 +242,46 @@ class PaymentService:
             )
             self.conn.execute("UPDATE payments SET status='paid', psp_reference=? WHERE payment_id=?", (psp_ref, payment_id))
             self._publish(self._get(payment_id))
+
+    # ---- stuck payments (audit FM-009) ---------------------------------------------------
+    def stuck(self, older_than_minutes: int = 10) -> list[dict]:
+        cutoff = (self.clock.now() - timedelta(minutes=older_than_minutes)).isoformat()
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM payments WHERE status IN ('pending','paying') AND created_at <= ? ORDER BY created_at", (cutoff,)).fetchall()]
+
+    def resolve_stuck(self, payment_id: str) -> dict:
+        """Ask the PSP what really happened, then book the matching entries with the SAME idempotency keys the normal path
+        uses (so nothing can be posted twice):
+          deposit    pending: PSP charged -> credit the player; PSP has no charge -> mark failed (no ledger entry)
+          withdrawal paying : PSP paid    -> book the payout;   PSP has no payout -> return funds to the player (compensating entry)
+        Ambiguous answers (more than one PSP record) are refused for manual handling."""
+        w = self._get(payment_id)
+        if w["status"] not in ("pending", "paying"):
+            raise ComplianceError("not_stuck", f"payment is {w['status']}")
+        direction = "deposit" if w["direction"] == "deposit" else "withdrawal"
+        records = self.psp.lookup(payment_id, direction)
+        if len(records) > 1:
+            raise ComplianceError("psp_ambiguous", "the PSP shows more than one record for this payment; handle it manually")
+        if records and (records[0]["amount"] != w["amount"] or records[0]["currency"] != w["currency"]):
+            raise ComplianceError("psp_mismatch", "the PSP amount or currency differs from our record; handle it manually")
+        p = self.players.get(w["player_id"])
+        if w["direction"] == "deposit":
+            if records:
+                self._complete_deposit(payment_id, p, w["player_id"], w["amount"], records[0]["psp_reference"])
+            else:
+                self._set_status(payment_id, "failed")
+        else:
+            if records:
+                self._finish_payout(w, payment_id, records[0]["psp_reference"])
+            else:
+                with self.wallet.atomic():
+                    self.wallet.post(
+                        idempotency_key=f"wdr-rev:{payment_id}", txn_type="withdrawal_reversal", currency=w["currency"],
+                        ref_id=payment_id, player_id=w["player_id"], jurisdiction=w["jurisdiction"],
+                        legs=[(f"player:{w['player_id']}:pending_withdrawal", -w["amount"]), (f"player:{w['player_id']}:cash", w["amount"])])
+                    self._set_status(payment_id, "failed")
+                    self._publish(self._get(payment_id))
+        return self._get(payment_id)
 
     # ---- helpers ----------------------------------------------------------------
     def _insert(self, payment_id, p, direction, amount, status, psp_ref, key, publish=True):
