@@ -22,3 +22,4 @@ Phase 7-8 DONE: Tech Lead a576e7345dc893963 finished; techlead/*.md written; ver
 
 FIXES (user authorized 'yes' to fix criticals): FM-001 + FM-002 fixed in /home/user/gluejobs/casino-demo (copy; src_original untouched); see casino-demo/AUDIT_FIXES.md. Committed locally; push blocked by 403 (GitHub App not installed). FM-003..058 not fixed.
 FM-003, FM-005 fixed in casino-demo (see AUDIT_FIXES.md); pushed.
+FM-004, FM-007, FM-008 fixed in casino-demo (see AUDIT_FIXES.md). Full suite excl. Spark e2e: 200 pass.
