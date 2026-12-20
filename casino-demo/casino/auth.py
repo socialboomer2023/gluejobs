@@ -27,12 +27,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at TEXT NOT NULL
 );
 """
-ITERATIONS = 200_000
+ITERATIONS = 600_000            # for new passwords; older accounts keep their stored count until their next login
+LEGACY_ITERATIONS = 200_000
 SESSION_HOURS = 12
+MIN_PASSWORD = 10
 
 
-def _hash(password: str, salt: str) -> str:
-    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), ITERATIONS).hex()
+def _hash(password: str, salt: str, iters: int = ITERATIONS) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), iters).hex()
 
 
 USERNAME_RE = re.compile(r"[a-z0-9._-]{3,32}")
@@ -42,25 +44,35 @@ class AuthService:
     def __init__(self, conn, clock):
         self.conn, self.clock = conn, clock
         conn.executescript(SCHEMA)
+        if "iters" not in {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}:
+            conn.execute(f"ALTER TABLE users ADD COLUMN iters INTEGER NOT NULL DEFAULT {LEGACY_ITERATIONS}")
 
     def create_user(self, username: str, password: str, player_id: str) -> None:
         username = username.strip().lower()
-        if len(username) < 3 or len(password) < 8:
-            raise ComplianceError("weak_credentials", "username needs 3+ characters, password 8+")
+        if len(username) < 3 or len(password) < MIN_PASSWORD:
+            raise ComplianceError("weak_credentials", f"username needs 3+ characters, password {MIN_PASSWORD}+")
         if not USERNAME_RE.fullmatch(username):      # defence in depth against HTML/JS injection (audit FM-003)
             raise ComplianceError("weak_credentials", "username may use only letters, digits, '.', '_' and '-' (3-32 characters)")
         if self.conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
             raise ComplianceError("username_taken")
         salt = secrets.token_hex(16)
-        self.conn.execute("INSERT INTO users VALUES (?,?,?,?)", (username, player_id, salt, _hash(password, salt)))
+        self.conn.execute("INSERT INTO users (username, player_id, salt, pw_hash, iters) VALUES (?,?,?,?,?)",
+                          (username, player_id, salt, _hash(password, salt), ITERATIONS))
 
     def username_free(self, username: str) -> bool:
         return not self.conn.execute("SELECT 1 FROM users WHERE username=?", (username.strip().lower(),)).fetchone()
 
     def login(self, username: str, password: str) -> str:
         row = self.conn.execute("SELECT * FROM users WHERE username=?", (username.strip().lower(),)).fetchone()
-        if not row or not hmac.compare_digest(row["pw_hash"], _hash(password, row["salt"])):
+        # always do the hash work, so response time does not reveal whether the username exists (audit FM-032)
+        iters = row["iters"] if row else ITERATIONS
+        ok = hmac.compare_digest(row["pw_hash"] if row else "x" * 64, _hash(password, row["salt"] if row else "00" * 16, iters))
+        if not row or not ok:
             raise ComplianceError("bad_credentials", "wrong username or password")
+        if iters < ITERATIONS:              # upgrade an old hash while we hold the plaintext
+            salt = secrets.token_hex(16)
+            self.conn.execute("UPDATE users SET salt=?, pw_hash=?, iters=? WHERE username=?",
+                              (salt, _hash(password, salt), ITERATIONS, row["username"]))
         token = secrets.token_urlsafe(32)
         expires = self.clock.now() + timedelta(hours=SESSION_HOURS)
         # only the SHA-256 of the token is stored: a leaked database cannot be used to log in
@@ -80,3 +92,21 @@ class AuthService:
 
     def logout(self, token: str) -> None:
         self.conn.execute("DELETE FROM sessions WHERE token=?", (hash_token(token),))
+
+    def logout_everywhere(self, player_id: str, keep_token: str | None = None) -> int:
+        """Revoke every session of a player (optionally keeping the current one). Audit FM-043."""
+        keep = hash_token(keep_token) if keep_token else ""
+        return self.conn.execute("DELETE FROM sessions WHERE player_id=? AND token != ?", (player_id, keep)).rowcount
+
+    def change_password(self, player_id: str, old: str, new: str, keep_token: str | None = None) -> int:
+        """Verify the old password, set the new one, and revoke every other session. Returns the number revoked."""
+        row = self.conn.execute("SELECT * FROM users WHERE player_id=?", (player_id,)).fetchone()
+        if not row or not hmac.compare_digest(row["pw_hash"], _hash(old, row["salt"], row["iters"])):
+            raise ComplianceError("bad_credentials", "wrong username or password")
+        if len(new) < MIN_PASSWORD:
+            raise ComplianceError("weak_credentials", f"password {MIN_PASSWORD}+ characters")
+        if new == old:
+            raise ComplianceError("weak_credentials", "choose a different password")
+        salt = secrets.token_hex(16)
+        self.conn.execute("UPDATE users SET salt=?, pw_hash=?, iters=? WHERE player_id=?", (salt, _hash(new, salt), ITERATIONS, player_id))
+        return self.logout_everywhere(player_id, keep_token)

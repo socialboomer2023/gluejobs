@@ -30,6 +30,7 @@ class Config:
     credit_approval_threshold: int = 100_000  # minor units: credits above this need approval (1,000.00)
     geo_header: str | None = None             # header set by YOUR trusted proxy/CDN with the visitor's country
     trust_proxy: bool = False                 # use X-Forwarded-For for the client address (only behind a proxy)
+    trusted_proxy_hops: int = 1               # proxies in front of the app; the client address is that many entries from the RIGHT
     allow_mock_psp: bool = False
     allow_mock_kyc: bool = False
     allow_no_geo: bool = False
@@ -40,12 +41,15 @@ class Config:
     def from_env(cls) -> "Config":
         e = os.environ.get
         flag = lambda k, d: e(k, d).strip().lower() in ("1", "true", "yes", "on")
-        return cls(env=e("CASINO_ENV", "dev").lower(), two_person=flag("CASINO_TWO_PERSON", "1"),
+        # Fail closed: with CASINO_ENV unset the app behaves as production (start-up checks on, docs hidden). Local demos must
+        # say CASINO_ENV=dev explicitly (run.bat and `make api` do). Audit FM-034.
+        return cls(env=e("CASINO_ENV", "prod").lower(), two_person=flag("CASINO_TWO_PERSON", "1"),
                    credit_approval_threshold=int(e("CASINO_CREDIT_APPROVAL_THRESHOLD", "100000")),
                    geo_header=e("CASINO_GEO_HEADER") or None, trust_proxy=flag("CASINO_TRUST_PROXY", "0"),
+                   trusted_proxy_hops=int(e("CASINO_TRUSTED_PROXY_HOPS", "1")),
                    allow_mock_psp=flag("CASINO_ALLOW_MOCK_PSP", "0"), allow_mock_kyc=flag("CASINO_ALLOW_MOCK_KYC", "0"), allow_no_geo=flag("CASINO_ALLOW_NO_GEO", "0"),
                    signups_per_hour=int(e("CASINO_SIGNUPS_PER_HOUR", "20")),
-                   sweeps_only=flag("CASINO_SWEEPS_ONLY", "1" if e("CASINO_ENV", "dev").lower() == "prod" else "0"))
+                   sweeps_only=flag("CASINO_SWEEPS_ONLY", "1" if e("CASINO_ENV", "prod").lower() == "prod" else "0"))
 
     def startup_problems(self, staff_count: int) -> list[str]:
         """Things that must be true before real players are let in. Empty list = good to go."""
@@ -96,6 +100,7 @@ class Platform:
         self.metrics = Metrics()
         self.monitor = HealthMonitor(self.data_dir / "casino.db", self.data_dir, self.metrics, ledger_key=self.wallet._key)
         self.login_limiter = RateLimiter(5, 15 * 60)            # wrong passwords per username / per address
+        self.login_user_limiter = RateLimiter(100, 15 * 60)       # distributed guessing against one username (FM-031)
         self.ip_limiter = RateLimiter(30, 15 * 60)
         self.staff_limiter = RateLimiter(5, 15 * 60)
         self.signup_limiter = RateLimiter(self.config.signups_per_hour, 3600, "too_many_signups")

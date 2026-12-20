@@ -101,3 +101,29 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 ## Tests / collateral
 - `tests/test_audit_fixes.py`: 65 tests. Two existing tamper tests now DROP the append-only trigger first (they simulate an attacker with DDL rights) and still require the chain to flag it. Two sweeps tests use stakes of 1.00 (the new minimum).
 - Status: pytest 242 passed (incl. Spark e2e) and `tools/e2e_audit.py` 288/288.
+
+---
+# Medium findings, batch 2 (authentication, access control, defaults)
+
+## FM-031 rate limits / proxy trust (casino/api.py, platform.py)
+- `X-Forwarded-For` is read from the RIGHT: the client address is the Nth entry from the right, N = `CASINO_TRUSTED_PROXY_HOPS` (default 1). Forged leftmost entries no longer let a client dodge limits.
+- Login lockout is keyed by username AND address, so a stranger cannot lock a victim (or a staff member) out from their own address; a looser per-username ceiling (100 per 15 min; 50 for staff) still slows distributed guessing.
+- Not done: limiter state is still in-memory per process (needs a shared store such as Redis before running more than one process).
+
+## FM-032 authentication (casino/auth.py)
+- Player passwords: 10+ characters (was 8); new hashes use PBKDF2 600,000 iterations; older accounts verify with their stored count (`iters` column, added automatically) and are re-hashed on their next successful login.
+- Login does the hash work for unknown usernames, removing the timing difference.
+- Not done: staff MFA/TOTP, breached-password screening, signup `username_taken` still reveals which usernames exist (inherent to username-based signup; use email-based signup with enumeration-safe responses in production).
+
+## FM-033 viewer role (casino/api.py)
+- The read-only `viewer` role now gets masked names (`A*** S***`), year-only date of birth, and no transaction list/recent rounds; `support` and above keep full detail. Not done: PII is still stored in plaintext in the database (encryption at rest / field-level encryption is a deployment decision).
+
+## FM-034 insecure defaults (platform.py, Makefile, run.bat, reset.bat, README)
+- `Config.from_env()` now defaults to `CASINO_ENV=prod` (fail closed; start-up checks on, docs hidden). Local demos must set `CASINO_ENV=dev` (`run.bat` and `make api` do).
+- `make demo` simulates into its own `demo-sim-data` folder instead of wiping the folder `make api` uses; `make clean` and `reset.bat` now ask before deleting.
+
+## FM-043 player account security (casino/auth.py, api.py)
+- `POST /api/change-password` (verifies the old password, enforces the minimum, revokes every other session) and `POST /api/logout-everywhere`. Not done: password reset / recovery (needs a verified email or phone, which signup does not collect) and a button for these in the player UI.
+
+## Tests
+- `tests/test_audit_fixes.py`: 73 tests. Status: pytest 250 passed (incl. Spark e2e), `tools/e2e_audit.py` 288/288.

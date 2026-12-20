@@ -45,6 +45,11 @@ STATUS_FOR = {
 WEB = Path(__file__).resolve().parent / "web"
 
 
+def _mask_name(name: str | None) -> str:
+    parts = (name or "").split()
+    return " ".join(p[:1] + "***" for p in parts) or "***"
+
+
 class RegisterIn(BaseModel):
     name: str
     dob: str = Field(description="YYYY-MM-DD")
@@ -90,6 +95,11 @@ class StuckIn(BaseModel):
 class CaseResolveIn(BaseModel):
     outcome: str = Field(pattern="^(cleared|reported)$")
     note: str = Field(min_length=3, max_length=300)
+
+
+class PasswordChangeIn(BaseModel):
+    old_password: str = Field(max_length=200)
+    new_password: str = Field(max_length=200)
 
 
 class SignupIn(BaseModel):
@@ -194,7 +204,12 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         if cfg.trust_proxy:
             fwd = request.headers.get("x-forwarded-for")
             if fwd:
-                return fwd.split(",")[0].strip()
+                # Count from the RIGHT: each trusted proxy appends the address it saw, so entries to the left of that are
+                # client-supplied and can be forged (audit FM-031). `trusted_proxy_hops` = number of proxies in front of us.
+                parts = [x.strip() for x in fwd.split(",") if x.strip()]
+                idx = len(parts) - max(1, cfg.trusted_proxy_hops)
+                if idx >= 0:
+                    return parts[idx]
         return request.client.host if request.client else "unknown"
 
     MAX_BODY_BYTES = 1_000_000          # request bodies above this are refused (audit TS-028)
@@ -362,16 +377,36 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     @app.post("/api/login")
     def login(body: LoginIn, request: Request):
         ip, user = client_ip(request), body.username.strip().lower()
-        P.login_limiter.check(user)
+        # Keyed by username AND address: an attacker cannot lock a victim out from their own address (audit FM-031).
+        # A much looser per-username ceiling still slows a distributed guessing run.
+        pair = f"{user}|{ip}"
+        P.login_limiter.check(pair)
+        P.login_user_limiter.check(user)
         P.ip_limiter.check(ip)
         try:
             token = P.auth.login(body.username, body.password)
         except ComplianceError:
-            P.login_limiter.fail(user)
+            P.login_limiter.fail(pair)
+            P.login_user_limiter.fail(user)
             P.ip_limiter.fail(ip)
             raise
-        P.login_limiter.reset(user)
+        P.login_limiter.reset(pair)
         return {"token": token}
+
+    @app.post("/api/change-password")
+    def change_password(body: PasswordChangeIn, authorization: str | None = Header(None)):
+        pid = me(authorization)["player_id"]
+        P.login_limiter.check(f"pw|{pid}")
+        try:
+            n = P.auth.change_password(pid, body.old_password, body.new_password, keep_token=bearer(authorization))
+        except ComplianceError:
+            P.login_limiter.fail(f"pw|{pid}")
+            raise
+        return {"ok": True, "other_sessions_revoked": n}
+
+    @app.post("/api/logout-everywhere")
+    def logout_everywhere(authorization: str | None = Header(None)):
+        return {"ok": True, "revoked": P.auth.logout_everywhere(me(authorization)["player_id"], keep_token=bearer(authorization))}
 
     @app.post("/api/logout")
     def logout(authorization: str | None = Header(None)):
@@ -482,13 +517,16 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     # ---- staff login --------------------------------------------------------------------------
     @app.post("/api/staff/login")
     def staff_login(body: LoginIn, request: Request):
-        ip, key = client_ip(request), "staff:" + body.username.strip().lower()
+        ip, user = client_ip(request), body.username.strip().lower()
+        key = f"staff:{user}|{ip}"                    # username AND address, so a stranger cannot lock a staff member out (FM-031)
         P.staff_limiter.check(key)
+        P.staff_limiter.check("staffuser:" + user, 50)
         P.staff_limiter.check("staffip:" + ip)
         try:
             return P.staff.login(body.username, body.password)
         except ComplianceError:
             P.staff_limiter.fail(key)
+            P.staff_limiter.fail("staffuser:" + user)
             P.staff_limiter.fail("staffip:" + ip)
             raise
 
@@ -530,7 +568,8 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
 
     @app.get("/api/backoffice/players")
     def bo_players(q: str = "", authorization: str | None = Header(None)):
-        staff_for(authorization, "viewer")
+        s = staff_for(authorization, "viewer")
+        mask = not P.staff.allowed(s["role"], "support")
         like = f"%{q.strip().lower()}%"
         rows = P.conn.execute(
             "SELECT u.username, p.player_id, p.name, p.jurisdiction, p.currency, p.kyc_status, p.suspended_reason FROM players p "
@@ -543,13 +582,19 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
             if P.coins.has_accounts(r["player_id"]):
                 b = P.coins.balances(r["player_id"])
                 d.update(gc=b["gc"], sc=b["sc"], balance=b["gc"])
+            if mask:
+                d["name"] = _mask_name(d["name"])
             out.append(d)
         return out
 
     @app.get("/api/backoffice/players/{player_id}")
     def bo_player(player_id: str, authorization: str | None = Header(None)):
-        staff_for(authorization, "viewer")
-        return P.player_profile(player_id)
+        s = staff_for(authorization, "viewer")
+        prof = P.player_profile(player_id)
+        if not P.staff.allowed(s["role"], "support"):
+            # the read-only viewer role sees aggregates, not identity or the transaction list (audit FM-033)
+            prof = {**prof, "name": _mask_name(prof["name"]), "dob": (prof.get("dob") or "")[:4] + "-**-**", "ledger": [], "recent_rounds": []}
+        return prof
 
     @app.post("/api/backoffice/players/{player_id}/suspend")
     def bo_suspend(player_id: str, body: SuspendIn, authorization: str | None = Header(None)):

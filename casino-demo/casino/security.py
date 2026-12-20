@@ -31,11 +31,11 @@ class RateLimiter:
             q.popleft()
         return q
 
-    def check(self, key: str) -> None:
+    def check(self, key: str, max_events: int | None = None) -> None:
         with self._lock:
             now = time.monotonic()
             q = self._trim(key, now)
-            if len(q) >= self.max:
+            if len(q) >= (max_events or self.max):
                 wait = int(self.window - (now - q[0])) + 1
                 raise ComplianceError(self.code, f"too many attempts, try again in {wait // 60 + 1} minute(s)")
 

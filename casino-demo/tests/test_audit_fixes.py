@@ -722,3 +722,113 @@ def test_fm041_hold_reason_is_persisted_and_shown_to_reviewers(tmp_path):
     c = TestClient(create_app(P))
     held = c.get("/api/backoffice/summary", headers=staff_headers(c, "viewer", "viewer1")).json()["withdrawals_held"]
     assert held[0]["hold_reason"] == "low_wagering_before_withdrawal" and held[0]["open_aml_cases"] == 1
+
+
+# ---------------------------------------------------------------- batch 2: FM-031 / FM-032 / FM-033 / FM-034 / FM-043
+def _client(tmp_path, **cfg):
+    from fastapi.testclient import TestClient
+    from casino.api import create_app
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False, **cfg))
+    return TestClient(create_app(P)), P
+
+
+def _signup(c, name="alice", pw="correct-horse-1", **kw):
+    return c.post("/api/signup", json={"username": name, "password": pw, "name": name.title(), "dob": "1990-01-01",
+                                       "jurisdiction": "JUR-A", **kw})
+
+
+def test_fm031_xff_leftmost_is_ignored_behind_one_trusted_proxy(tmp_path):
+    c, P = _client(tmp_path, trust_proxy=True, trusted_proxy_hops=1, signups_per_hour=3)
+    for i in range(3):                                     # attacker rotates the forged leftmost XFF entry
+        r = c.post("/api/signup", json={"username": f"u{i}abc", "password": "correct-horse-1", "name": "A", "dob": "1990-01-01",
+                                        "jurisdiction": "JUR-A"}, headers={"X-Forwarded-For": f"9.9.9.{i}, 1.2.3.4"})
+        assert r.status_code == 201
+    r = c.post("/api/signup", json={"username": "u9abc", "password": "correct-horse-1", "name": "A", "dob": "1990-01-01",
+                                    "jurisdiction": "JUR-A"}, headers={"X-Forwarded-For": "8.8.8.8, 1.2.3.4"})
+    assert r.status_code == 429                            # same real client (rightmost entry) -> limited despite rotating the left
+
+
+def test_fm031_stranger_cannot_lock_out_a_victim(tmp_path):
+    c, P = _client(tmp_path, trust_proxy=True, trusted_proxy_hops=1)
+    assert _signup(c, "victim1").status_code == 201
+    for _ in range(8):                                     # attacker from address A hammers the victim's username
+        c.post("/api/login", json={"username": "victim1", "password": "wrong-password-x"}, headers={"X-Forwarded-For": "6.6.6.6"})
+    ok = c.post("/api/login", json={"username": "victim1", "password": "correct-horse-1"}, headers={"X-Forwarded-For": "7.7.7.7"})
+    assert ok.status_code == 200                           # the real user, from another address, can still log in
+    locked = c.post("/api/login", json={"username": "victim1", "password": "correct-horse-1"}, headers={"X-Forwarded-For": "6.6.6.6"})
+    assert locked.status_code == 429                       # the attacker's own address stays blocked
+
+
+def test_fm032_password_minimum_and_hash_upgrade(tmp_path):
+    from casino.compliance import ComplianceError
+    c, P = _client(tmp_path)
+    assert _signup(c, "shorty", pw="123456789").status_code == 422          # 9 chars
+    assert _signup(c, "okuser", pw="1234567890").status_code == 201         # 10 chars
+    # an account from before the upgrade (200k iterations) verifies and is re-hashed at 600k on login
+    import hashlib, secrets
+    salt = secrets.token_hex(16)
+    legacy = hashlib.pbkdf2_hmac("sha256", b"legacy-password-1", bytes.fromhex(salt), 200_000).hex()
+    P.conn.execute("UPDATE users SET salt=?, pw_hash=?, iters=200000 WHERE username='okuser'", (salt, legacy))
+    assert c.post("/api/login", json={"username": "okuser", "password": "legacy-password-1"}).status_code == 200
+    assert P.conn.execute("SELECT iters FROM users WHERE username='okuser'").fetchone()[0] == 600_000
+    assert c.post("/api/login", json={"username": "okuser", "password": "legacy-password-1"}).status_code == 200
+
+
+def test_fm032_login_does_hash_work_for_unknown_usernames(tmp_path):
+    import time
+    c, P = _client(tmp_path)
+    _signup(c, "realone")
+    def t(user):
+        t0 = time.perf_counter()
+        c.post("/api/login", json={"username": user, "password": "wrong-password-x"}, headers={"X-Forwarded-For": user})
+        return time.perf_counter() - t0
+    known, unknown = min(t("realone") for _ in range(2)), min(t("nobodyhere") for _ in range(2))
+    assert unknown > known * 0.5, (known, unknown)         # an unknown name is not answered in a fraction of the time
+
+
+def test_fm043_change_password_revokes_other_sessions(tmp_path):
+    c, P = _client(tmp_path)
+    t1 = _signup(c, "pwuser1").json()["token"]
+    t2 = c.post("/api/login", json={"username": "pwuser1", "password": "correct-horse-1"}).json()["token"]
+    h1, h2 = {"Authorization": "Bearer " + t1}, {"Authorization": "Bearer " + t2}
+    assert c.post("/api/change-password", json={"old_password": "wrong-password-x", "new_password": "a-brand-new-pass"}, headers=h1).status_code == 401
+    assert c.post("/api/change-password", json={"old_password": "correct-horse-1", "new_password": "short"}, headers=h1).status_code == 422
+    r = c.post("/api/change-password", json={"old_password": "correct-horse-1", "new_password": "a-brand-new-pass"}, headers=h1)
+    assert r.status_code == 200 and r.json()["other_sessions_revoked"] == 1
+    assert c.get("/api/me", headers=h1).status_code == 200            # the session that changed it stays
+    assert c.get("/api/me", headers=h2).status_code == 401            # every other session is gone
+    assert c.post("/api/login", json={"username": "pwuser1", "password": "correct-horse-1"}).status_code == 401
+    assert c.post("/api/login", json={"username": "pwuser1", "password": "a-brand-new-pass"}).status_code == 200
+
+
+def test_fm043_logout_everywhere(tmp_path):
+    c, P = _client(tmp_path)
+    t1 = _signup(c, "pwuser2").json()["token"]
+    t2 = c.post("/api/login", json={"username": "pwuser2", "password": "correct-horse-1"}).json()["token"]
+    h1, h2 = {"Authorization": "Bearer " + t1}, {"Authorization": "Bearer " + t2}
+    assert c.post("/api/logout-everywhere", headers=h1).json()["revoked"] == 1
+    assert c.get("/api/me", headers=h2).status_code == 401 and c.get("/api/me", headers=h1).status_code == 200
+
+
+def test_fm033_viewer_sees_masked_identity_and_no_ledger(tmp_path):
+    from conftest import staff_headers
+    c, P = _client(tmp_path)
+    pid = P.register("Ann Smith", "1985-06-15", "AA", "JUR-A")["player_id"]
+    P.payments.deposit(pid, 5_000, "tok_visa", "AA", "k1")
+    viewer, support = staff_headers(c, "viewer", "viewer1"), staff_headers(c, "support", "support1")
+    v = c.get(f"/api/backoffice/players/{pid}", headers=viewer).json()
+    assert v["name"] == "A*** S***" and v["dob"] == "1985-**-**" and v["ledger"] == [] and v["recent_rounds"] == []
+    s = c.get(f"/api/backoffice/players/{pid}", headers=support).json()
+    assert s["name"] == "Ann Smith" and s["dob"] == "1985-06-15" and s["ledger"]
+    lst = c.get("/api/backoffice/players", headers=viewer).json()
+    assert all("Smith" not in (r["name"] or "") for r in lst)
+
+
+def test_fm034_config_defaults_fail_closed(monkeypatch):
+    for k in ("CASINO_ENV", "CASINO_SWEEPS_ONLY"):
+        monkeypatch.delenv(k, raising=False)
+    cfg = Config.from_env()
+    assert cfg.env == "prod" and cfg.sweeps_only is True
+    assert cfg.startup_problems(staff_count=0)                         # unconfirmed mocks / no staff -> refuses to start
+    monkeypatch.setenv("CASINO_ENV", "dev")
+    assert Config.from_env().env == "dev"

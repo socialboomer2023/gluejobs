@@ -10,6 +10,7 @@ if not exist .venv (
 call .venv\Scripts\activate.bat
 echo Installing requirements (first run takes a few minutes)...
 python -m pip install -q -r requirements.txt || goto :fail
+set CASINO_ENV=dev
 set CASINO_DATA_DIR=demo-data
 start "" http://127.0.0.1:8000/
 echo.
