@@ -1,0 +1,17 @@
+........................................................................ [ 22%]
+........................................................................ [ 45%]
+........................................................................ [ 68%]
+........................................................................ [ 91%]
+..........................                                               [100%]
+============================= slowest 10 durations =============================
+40.46s setup    tests/test_end_to_end.py::test_ledger_is_balanced_and_untampered
+13.82s call     tests/test_recon.py::test_clean_ledger_has_no_breaks
+9.74s call     tests/test_recon.py::test_missing_at_psp_stays_a_warning
+9.72s call     tests/test_recon.py::test_sweeps_liability_and_aml_wagering_use_the_right_units
+9.38s call     tests/test_slot_rtp_exact.py::test_exact_rtp_is_between_90_and_99_percent[fruit-fiesta-100]
+9.27s call     tests/test_recon.py::test_duplicate_psp_payout_is_a_critical_break
+8.55s call     tests/test_recon.py::test_psp_record_we_do_not_know_is_critical
+4.20s call     tests/test_security_ops.py::test_long_run_return_matches_the_setting_for_every_target[7500]
+4.06s call     tests/test_security_ops.py::test_long_run_return_matches_the_setting_for_every_target[9600]
+4.03s call     tests/test_security_ops.py::test_long_run_return_matches_the_setting_for_every_target[8200]
+314 passed in 306.40s (0:05:06)
