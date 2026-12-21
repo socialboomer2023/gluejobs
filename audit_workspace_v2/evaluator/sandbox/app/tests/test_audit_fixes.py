@@ -1,0 +1,993 @@
+"""Regression tests for audit findings FM-001 (RNG shared across accounts) and FM-002 (Fruit Fiesta 100 RTP > 100%)."""
+import hashlib
+import hmac
+import pytest
+
+from casino.platform import Config, Platform
+
+# Exact RTP (analytic enumeration) of simple blitz/fruit machines without wild multipliers or expanding wilds.
+# Cells of one payline lie on different reels => independent; each cell's marginal = strip symbol frequency.
+# Scatter count per reel from the strip window; free-spin chain DP with retrigger cap.
+import itertools
+from collections import Counter, defaultdict
+from casino.slots import SLOT_GAMES, ROWS, REELS
+
+def exact(gid):
+    g = SLOT_GAMES[gid]
+    assert g.wild_mult == 1 and not g.expand_reels
+    n_lines = len(g.lines)
+    # per-reel symbol marginal
+    marg = [Counter(s) for s in g.strips]
+    tot = [len(s) for s in g.strips]
+    # E[sum of line multiples] for one line (units of line_bet), iid over reels
+    syms = [sorted(m) for m in marg]
+    e1 = 0.0
+    for combo in itertools.product(*[list(m.items()) for m in marg]):
+        p = 1.0; s = []
+        for r, (sym, c) in enumerate(combo):
+            p *= c / tot[r]; s.append(sym)
+        sym_, n, pay, wm = g.line_win(s, [1]*5)
+        e1 += p * pay * wm
+    line_ev = e1 * n_lines           # in units of line_bet; line_bet = stake/n_lines  => fraction of stake = e1
+    line_frac = e1                   # E[line wins]/stake  (n_lines * line_bet = stake)
+    # scatter count distribution
+    dist = {0: 1.0}
+    for r, strip in enumerate(g.strips):
+        L = len(strip); pr = Counter()
+        for p0 in range(L):
+            pr[sum(1 for y in range(ROWS) if strip[(p0 + y) % L] == g.scatter)] += 1 / L
+        new = defaultdict(float)
+        for a, pa in dist.items():
+            for b, pb in pr.items(): new[a + b] += pa * pb
+        dist = new
+    sc_pay = sum(p * g.scatter_pay.get(k, 0) for k, p in dist.items())
+    base = line_frac + sc_pay
+    free = (line_frac + sc_pay) * g.fs_multiplier
+    cap = g.max_free_spins
+    # DP over (spins_played, awarded)
+    states = {(0, 0): 1.0}      # before first spin
+    exp_awarded = 0.0
+    done = defaultdict(float)
+    while states:
+        nxt = defaultdict(float)
+        for (played, awarded), p in states.items():
+            for k, pk in dist.items():
+                new_fs = g.free_spins.get(k, 0)
+                aw = awarded
+                if new_fs and aw < cap:
+                    aw += min(new_fs, cap - aw)
+                pl = played + 1
+                if pl >= 1 + aw:
+                    done[aw] += p * pk
+                else:
+                    nxt[(pl, aw)] += p * pk
+        states = nxt
+    EN = sum(a * p for a, p in done.items())
+    rtp = base + EN * free
+    return dict(gid=gid, base_line=line_frac, scatter=sc_pay, base=base, E_free_spins=EN, free_per_spin=free, rtp_before_floor=rtp, P_trigger=sum(p for k, p in dist.items() if g.free_spins.get(k)))
+
+
+
+@pytest.fixture
+def real(tmp_path):
+    # no fixed seed: a random server seed stored in the database, as in production
+    return Platform(tmp_path, config=Config(two_person=False))
+
+
+def _sw(P, name):
+    return P.register(name, "1990-01-01", "US", "US-SWEEPS", "TX")["player_id"]
+
+
+def test_fm001_same_client_seed_gives_different_streams_across_accounts(real):
+    P = real
+    a, b = _sw(P, "A"), _sw(P, "B")
+    ra, rb = [], []
+    for _ in range(20):
+        ra.append(P.games.play_game(a, "coin-flip", 100, {"side": "heads"}, "US", client_seed="demo", coin="GC")["outcome"])
+        rb.append(P.games.play_game(b, "coin-flip", 100, {"side": "heads"}, "US", client_seed="demo", coin="GC")["outcome"])
+    assert ra != rb, "two accounts with the same client_seed received an identical 20-round sequence"
+    same = sum(x == y for x, y in zip(ra, rb))
+    assert same < 20
+
+
+def test_fm001_round_is_still_verifiable_from_published_formula(real):
+    P = real
+    a = _sw(P, "A")
+    r = P.games.play_game(a, "dice-over-under", 100, {"target": 50}, "US", client_seed="mine", coin="GC")
+    revealed = P.games.rotate_seed()["revealed_seed"]
+    entropy = f"{a}|mine"
+    digest = hmac.new(revealed.encode(), f"{entropy}:{r['nonce']}".encode(), hashlib.sha256).hexdigest()
+    from casino.games import roll
+    assert roll(revealed, entropy, r["nonce"]) == r["outcome"]["roll"]
+    assert digest  # formula documented in fairness(): HMAC(server_seed, 'player_id|client_seed':nonce)
+    assert "player_id" in P.games.fairness()["method"]
+
+
+def test_fm002_fruit_fiesta_100_exact_rtp_is_below_100_percent():
+    r = exact("fruit-fiesta-100")
+    assert 0.94 < r["rtp_before_floor"] < 0.975, r
+
+
+# ---------------------------------------------------------------- FM-005: two-person approval + caps
+def _tp(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=True))
+    P.staff.create_user("admin-a", "a-long-staff-password", "admin")
+    P.staff.create_user("admin-b", "a-long-staff-password", "admin")
+    return P
+
+
+@pytest.mark.parametrize("key", ["wheel", "tasks", "streak", "amoe", "age_min", "blocked_states", "vip", "referral"])
+def test_fm005_every_sweeps_setting_needs_second_admin(tmp_path, key):
+    P = _tp(tmp_path)
+    before = P.sweeps.settings()[key]
+    r = P.bo_set_sweeps_setting("admin-a", key, P.sweeps.settings()[key])
+    assert "pending_approval" in r, r
+    assert P.sweeps.settings()[key] == before
+
+
+def test_fm005_all_defaults_keys_are_covered():
+    from casino.sweeps import DEFAULTS
+    assert set(DEFAULTS) <= set(Platform.TWO_PERSON_SETTINGS)
+
+
+def test_fm005_approval_applies_and_audit_records_old_and_new(tmp_path):
+    P = _tp(tmp_path)
+    new = [{"gc": 1_000_00, "sc": 0, "w": 1}]
+    req = P.bo_set_sweeps_setting("admin-a", "wheel", new)
+    P.bo_decide("admin-b", req["pending_approval"], True, "ok")
+    assert P.sweeps.settings()["wheel"] == new
+    rows = [r for r in P.staff.audit_rows() if r["action"] == "sweeps_setting_changed"]
+    assert rows and "old" in str(rows[0]["detail"]) and "new" in str(rows[0]["detail"])
+
+
+@pytest.mark.parametrize("key,value", [
+    ("wheel", [{"gc": 0, "sc": 1_000_000_00, "w": 1}]),
+    ("tasks", [{"id": "t", "metric": "rounds", "target": 1, "gc": 0, "sc": 1_000_000_00}]),
+    ("streak", {"sc_every_7_days": 1_000_000_00}),
+    ("referral", {"reward_sc": 1_000_000_00}),
+    ("amoe", {"sc": 1_000_000_00}),
+    ("signup_bonus", {"sc": 1_000_000_00}),
+])
+def test_fm005_hard_caps_on_single_grants(tmp_path, key, value):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    with pytest.raises(ComplianceError):
+        P.sweeps.set_setting(key, value)
+
+
+# ---------------------------------------------------------------- FM-003: stored XSS
+@pytest.mark.parametrize("name", ["x');alert(1);//", "<img src=x onerror=alert(1)>", "a b", "x\"y", "ab", "é"*5])
+def test_fm003_unsafe_usernames_are_rejected(tmp_path, name):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    with pytest.raises(ComplianceError):
+        P.auth.create_user(name, "long-enough-password", "pid-1")
+
+
+def test_fm003_backoffice_inline_handlers_never_embed_raw_strings():
+    import re
+    html = open("casino/web/backoffice.html", encoding="utf8").read()
+    for m in re.finditer(r'onclick="[^"]*"', html):
+        assert "'${" not in m.group(0), m.group(0)       # no data interpolated into a quoted JS string
+    assert "const ja = " in html
+
+
+def test_fm003_ja_encoding_survives_attribute_decoding():
+    """Executes the real esc/ja functions in node and checks that the decoded attribute value is exactly a JS string literal."""
+    import shutil, subprocess, json
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    html = open("casino/web/backoffice.html", encoding="utf8").read()
+    esc = next(l for l in html.splitlines() if l.startswith("const esc = "))
+    ja = next(l for l in html.splitlines() if l.startswith("const ja = "))
+    payload = "x');window.pwn=1;//\"<b>&#39;"
+    js = (esc + "\n" + ja + "\n" + "const attr = ja(%s);\n" % json.dumps(payload) +
+          "const decoded = attr.replace(/&quot;/g,'\"').replace(/&#39;/g,\"'\").replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&');\n"
+          "globalThis.pwn = 0; const r = new Function('openPlayer', 'openPlayer(' + decoded + ')');\n"
+          "let got; r(v => got = v); console.log(JSON.stringify({got, pwn: globalThis.pwn}));")
+    out = subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout
+    res = json.loads(out)
+    assert res["got"] == payload and res["pwn"] == 0
+
+
+# ---------------------------------------------------------------- FM-004: half-open request must not freeze the app
+def _serve(tmp_path):
+    import socket, threading, time
+    import uvicorn
+    from casino.api import create_app
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
+    server = uvicorn.Server(uvicorn.Config(create_app(P), host="127.0.0.1", port=port, log_level="critical"))
+    t = threading.Thread(target=server.run, daemon=True); t.start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.05)
+    return server, t, port
+
+
+def test_fm004_half_open_post_does_not_block_other_requests(tmp_path):
+    import socket, time, urllib.request
+    server, t, port = _serve(tmp_path)
+    try:
+        s = socket.create_connection(("127.0.0.1", port))
+        s.sendall(b"POST /api/login HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"user")
+        time.sleep(0.5)
+        t0 = time.perf_counter()
+        # an API call that needs the global lock must still be served while the half-open request is pending
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/config")
+        assert urllib.request.urlopen(req, timeout=3).status == 200
+        assert urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3).status == 200
+        assert time.perf_counter() - t0 < 2.0
+        s.close()
+    finally:
+        server.should_exit = True; t.join(timeout=5)
+
+
+def test_fm004_oversized_body_is_refused(tmp_path):
+    import socket
+    server, t, port = _serve(tmp_path)
+    try:
+        s = socket.create_connection(("127.0.0.1", port))
+        s.sendall(b"POST /api/login HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2000000\r\n\r\n")
+        s.settimeout(3)
+        assert s.recv(100).startswith(b"HTTP/1.1 413")
+        s.close()
+    finally:
+        server.should_exit = True; t.join(timeout=5)
+
+
+# ---------------------------------------------------------------- FM-008: self-exclusion is extend-only
+def test_fm008_self_exclusion_cannot_be_shortened(tmp_path):
+    from datetime import datetime
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    long_ = P.players.self_exclude(pid, 3650)["self_excluded_until"]
+    short = P.players.self_exclude(pid, 1)["self_excluded_until"]
+    assert datetime.fromisoformat(short) == datetime.fromisoformat(long_)
+    longer_still = P.players.self_exclude(pid, 3650)["self_excluded_until"]
+    assert datetime.fromisoformat(longer_still) >= datetime.fromisoformat(long_)
+
+
+def test_fm008_exclusion_can_be_extended_but_expired_one_can_be_replaced(tmp_path):
+    from datetime import datetime
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    a = P.players.self_exclude(pid, 7)["self_excluded_until"]
+    b = P.players.self_exclude(pid, 30)["self_excluded_until"]
+    assert datetime.fromisoformat(b) > datetime.fromisoformat(a)
+    P.clock.advance(hours=24 * 31)                      # exclusion has expired
+    c = P.players.self_exclude(pid, 1)["self_excluded_until"]
+    assert datetime.fromisoformat(c) > P.clock.now()
+
+
+# ---------------------------------------------------------------- FM-007: AML holds
+def _held_withdrawal(P):
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    P.payments.deposit(pid, 10_000, "tok_visa", "AA", "k1")
+    w = P.payments.request_withdrawal(pid, 9_000, "AA", "w1")
+    assert w["status"] == "held"
+    return pid, w
+
+
+def test_fm007_approval_requires_override_and_does_not_close_cases(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, w = _held_withdrawal(P)
+    n = len(P.players.open_cases(pid))
+    assert n >= 1
+    with pytest.raises(ComplianceError, match="aml_case_open"):
+        P.payments.review_withdrawal(w["payment_id"], True)
+    P.payments.review_withdrawal(w["payment_id"], True, aml_override=True)     # admin path
+    assert len(P.players.open_cases(pid)) == n                                  # cases are NOT cleared by paying
+
+
+def test_fm007_rejection_does_not_release_the_hold(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, w = _held_withdrawal(P)
+    n = len(P.players.open_cases(pid))
+    other = P.players.open_case(pid, "large_deposit", "source of funds")
+    P.payments.review_withdrawal(w["payment_id"], False)
+    assert [c["case_id"] for c in P.players.open_cases(pid)] == [other]           # other cases are NOT cleared by a rejection
+    w2 = P.payments.request_withdrawal(pid, 1_000, "AA", "w2")
+    assert w2["status"] == "held"                                                # still blocked by the open case
+
+
+def test_fm007_escalated_cases_still_block(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    cid = P.players.open_case(pid, "r", "d")
+    P.conn.execute("UPDATE aml_cases SET status='escalated' WHERE case_id=?", (cid,))
+    assert [c["case_id"] for c in P.players.open_cases(pid)] == [cid]
+
+
+def test_fm007_only_explicit_admin_resolution_closes_a_case(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    cid = P.players.open_case(pid, "r", "d")
+    with pytest.raises(ComplianceError):
+        P.bo_resolve_aml_case("admin-a", cid, "cleared", "x")                   # note required
+    P.bo_resolve_aml_case("admin-a", cid, "cleared", "documents checked")
+    assert P.players.open_cases(pid) == []
+    assert any(r["action"] == "aml_case_resolved" for r in P.staff.audit_rows())
+    with pytest.raises(ComplianceError):
+        P.bo_resolve_aml_case("admin-a", cid, "cleared", "again")               # cannot be resolved twice
+
+
+def test_fm007_api_roles(tmp_path):
+    from fastapi.testclient import TestClient
+    from casino.api import create_app
+    from conftest import staff_headers
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    c = TestClient(create_app(P))
+    pid, w = _held_withdrawal(P)
+    fin, adm = staff_headers(c, "finance", "fin1"), staff_headers(c, "admin", "adm1")
+    assert c.post(f"/api/backoffice/withdrawals/{w['payment_id']}/review", json={"approve": True}, headers=fin).status_code == 403
+    case_id = P.players.open_cases(pid)[0]["case_id"]
+    assert c.post(f"/api/backoffice/aml-cases/{case_id}/resolve", json={"outcome": "cleared", "note": "ok ok"}, headers=fin).status_code == 403
+    assert c.post(f"/api/backoffice/withdrawals/{w['payment_id']}/review", json={"approve": True}, headers=adm).status_code == 200
+    assert P.players.open_cases(pid)                                            # paid, but the case is still open
+    assert c.post(f"/api/backoffice/aml-cases/{case_id}/resolve", json={"outcome": "cleared", "note": "ok ok"}, headers=adm).status_code == 200
+
+
+# ---------------------------------------------------------------- FM-006: credit splitting + segregation of duties
+def _tp_cash(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=True))
+    for n in ("fin-a", "adm-a", "adm-b"):
+        P.staff.create_user(n, "a-long-staff-password", "finance" if n.startswith("fin") else "admin")
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    return P, pid
+
+
+def test_fm006_split_credits_are_capped_cumulatively(tmp_path):
+    P, pid = _tp_cash(tmp_path)
+    limit = P.config.credit_approval_threshold
+    r1 = P.bo_credit("fin-a", pid, limit, "bonus one", "k1")
+    assert "txn_id" in r1                                                   # first credit at the threshold goes straight through
+    r2 = P.bo_credit("fin-a", pid, 100_00, "bonus two", "k2")
+    assert "pending_approval" in r2                                         # any more in 24h needs a second person
+    for i in range(3, 10):
+        assert "pending_approval" in P.bo_credit("fin-a", pid, 100_00, f"bonus {i}", f"k{i}")
+    assert P.wallet.player_balance(pid) == limit
+
+
+def test_fm006_per_player_cap_applies_across_different_staff(tmp_path):
+    P, pid = _tp_cash(tmp_path)
+    limit = P.config.credit_approval_threshold
+    assert "txn_id" in P.bo_credit("fin-a", pid, limit, "one", "k1")
+    assert "pending_approval" in P.bo_credit("adm-a", pid, 100_00, "two", "k2")
+
+
+def test_fm006_cap_window_rolls_after_24h(tmp_path):
+    P, pid = _tp_cash(tmp_path)
+    limit = P.config.credit_approval_threshold
+    P.bo_credit("fin-a", pid, limit, "one", "k1")
+    P.clock.advance(hours=25)
+    assert "txn_id" in P.bo_credit("fin-a", pid, 100_00, "two", "k2")
+
+
+def test_fm006_approved_credits_do_not_consume_the_unapproved_cap(tmp_path):
+    P, pid = _tp_cash(tmp_path)
+    big = P.bo_credit("fin-a", pid, P.config.credit_approval_threshold + 1, "large", "k1")
+    assert "pending_approval" in big
+    P.bo_decide("adm-b", big["pending_approval"], True, "ok")
+    assert P._unapproved_credit_total(staff="fin-a") == 0
+
+
+def test_fm006_funder_and_approver_cannot_release_the_payout(tmp_path):
+    from casino.compliance import ComplianceError
+    P, pid = _tp_cash(tmp_path)
+    P.bo_credit("fin-a", pid, 50_000, "stake money", "k1")
+    big = P.bo_credit("fin-a", pid, 200_000, "large credit", "k2")
+    P.bo_decide("adm-a", big["pending_approval"], True, "ok")              # adm-a approved a credit to this player
+    w = P.payments.request_withdrawal(pid, 100_000, "AA", "w1")
+    assert w["status"] == "held"
+    with pytest.raises(ComplianceError, match="segregation_of_duties"):
+        P.bo_review_withdrawal("fin-a", w["payment_id"], True, aml_override=True)      # maker
+    with pytest.raises(ComplianceError, match="segregation_of_duties"):
+        P.bo_review_withdrawal("adm-a", w["payment_id"], True, aml_override=True)      # approver
+    P.bo_review_withdrawal("fin-a", w["payment_id"], False)                              # rejecting (returning funds) is allowed
+    w2 = P.payments.request_withdrawal(pid, 10_000, "AA", "w2")
+    assert P.bo_review_withdrawal("adm-b", w2["payment_id"], True, aml_override=True)["status"] == "paid"   # an independent person
+
+
+# ---------------------------------------------------------------- FM-009: stuck payments
+def _flaky(P, after_psp: bool):
+    """Make the PSP raise on payout: before it records anything (after_psp=False) or after it has paid (after_psp=True)."""
+    real = P.psp.payout
+    def payout(amount, currency, ref):
+        if after_psp:
+            real(amount, currency, ref)
+        raise ConnectionError("PSP timeout")
+    P.psp.payout = payout
+    return real
+
+
+def _cash_withdrawal_ready(P):
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    P.payments.deposit(pid, 10_000, "tok_visa", "AA", "k1")
+    for _ in range(11):
+        P.games.play_game(pid, "coin-flip", 1_000, {"pick": "heads"}, "AA")
+    return pid
+
+
+def _stuck_withdrawal(P, after_psp):
+    from casino.compliance import ComplianceError
+    pid = _cash_withdrawal_ready(P)
+    bal = P.wallet.player_balance(pid)
+    real = _flaky(P, after_psp)
+    with pytest.raises(ComplianceError, match="payout_unconfirmed"):
+        P.payments.request_withdrawal(pid, bal, "AA", "w1")
+    P.psp.payout = real
+    row = P.conn.execute("SELECT * FROM payments WHERE direction='withdrawal'").fetchone()
+    assert row["status"] == "paying"
+    return pid, row["payment_id"], bal
+
+
+def test_fm009_payout_never_reached_psp_funds_return_to_player(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, payment_id, bal = _stuck_withdrawal(P, after_psp=False)
+    assert P.wallet.balance(f"player:{pid}:pending_withdrawal") == bal
+    assert P.bo_resolve_stuck("adm-a", "payment", payment_id)["status"] == "failed"
+    assert P.wallet.balance(f"player:{pid}:pending_withdrawal") == 0 and P.wallet.player_balance(pid) >= bal
+    assert P.wallet.trial_balance() == 0
+
+
+def test_fm009_payout_reached_psp_is_booked_not_repaid(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, payment_id, bal = _stuck_withdrawal(P, after_psp=True)
+    n_psp = P.conn.execute("SELECT COUNT(*) FROM psp_ledger WHERE direction='withdrawal'").fetchone()[0]
+    r = P.bo_resolve_stuck("adm-a", "payment", payment_id)
+    assert r["status"] == "paid" and r["psp_reference"]
+    assert P.conn.execute("SELECT COUNT(*) FROM psp_ledger WHERE direction='withdrawal'").fetchone()[0] == n_psp   # no second payout
+    assert P.wallet.balance(f"player:{pid}:pending_withdrawal") == 0
+
+
+def test_fm009_resolution_is_idempotent_and_only_for_stuck_rows(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    _, payment_id, _ = _stuck_withdrawal(P, after_psp=True)
+    P.bo_resolve_stuck("adm-a", "payment", payment_id)
+    with pytest.raises(ComplianceError, match="not_stuck"):
+        P.bo_resolve_stuck("adm-a", "payment", payment_id)
+
+
+def test_fm009_ambiguous_psp_records_are_refused(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    _, payment_id, _ = _stuck_withdrawal(P, after_psp=True)
+    P.psp.payout(1, "USD", payment_id)                       # a second PSP record for the same merchant reference
+    with pytest.raises(ComplianceError, match="psp_(ambiguous|mismatch)"):
+        P.bo_resolve_stuck("adm-a", "payment", payment_id)
+
+
+def test_fm009_stuck_deposit_charged_is_credited_and_uncharged_is_failed(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    real = P.psp.charge
+    def charge_then_fail(token, amount, cur, ref):
+        real(token, amount, cur, ref); raise ConnectionError("timeout after charge")
+    P.psp.charge = charge_then_fail
+    with pytest.raises(ComplianceError, match="payment_unconfirmed"):
+        P.payments.deposit(pid, 5_000, "tok_visa", "AA", "d1")
+    P.psp.charge = lambda *a: (_ for _ in ()).throw(ConnectionError("timeout before charge"))
+    with pytest.raises(ComplianceError, match="payment_unconfirmed"):
+        P.payments.deposit(pid, 3_000, "tok_visa", "AA", "d2")
+    P.psp.charge = real
+    assert P.wallet.player_balance(pid) == 0
+    pending = {r["amount"]: r["payment_id"] for r in P.conn.execute("SELECT * FROM payments WHERE status='pending'")}
+    assert P.bo_resolve_stuck("adm-a", "payment", pending[5_000])["status"] == "completed"
+    assert P.bo_resolve_stuck("adm-a", "payment", pending[3_000])["status"] == "failed"
+    assert P.wallet.player_balance(pid) == 5_000
+
+
+def _sweeps_redemption_stuck(P, after_psp):
+    from casino.compliance import ComplianceError
+    pid = _sw(P, "R")
+    with P.wallet.atomic():
+        P.coins.issue(pid, "SC", 10_00, key="grant", txn_type="reward", counts_toward_playthrough=False)
+    P.sweeps.set_setting("redemption", {"manual_review": False})
+    real = _flaky(P, after_psp)
+    with pytest.raises(ComplianceError, match="payout_unconfirmed"):
+        P.sweeps.redeem(pid, 5_00, "US", "r1")
+    P.psp.payout = real
+    row = P.conn.execute("SELECT * FROM sweeps_redemptions").fetchone()
+    assert row["status"] == "paying"
+    return pid, row["redemption_id"]
+
+
+def test_fm009_stuck_redemption_not_paid_returns_coins(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, rid = _sweeps_redemption_stuck(P, after_psp=False)
+    before = P.coins.balances(pid)["sc_redeemable"]
+    assert P.bo_resolve_stuck("adm-a", "redemption", rid)["status"] == "failed"
+    assert P.coins.balances(pid)["sc_redeemable"] == before + 5_00
+
+
+def test_fm009_stuck_redemption_paid_is_booked(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, rid = _sweeps_redemption_stuck(P, after_psp=True)
+    assert P.bo_resolve_stuck("adm-a", "redemption", rid)["status"] == "paid"
+    assert P.conn.execute("SELECT COUNT(*) FROM psp_ledger WHERE direction='withdrawal'").fetchone()[0] == 1
+
+
+def test_fm009_resolution_needs_a_second_admin_when_two_person_is_on(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=True))
+    P.staff.create_user("adm-a", "a-long-staff-password", "admin"); P.staff.create_user("adm-b", "a-long-staff-password", "admin")
+    _, payment_id, _ = _stuck_withdrawal(P, after_psp=True)
+    req = P.bo_resolve_stuck("adm-a", "payment", payment_id)
+    assert "pending_approval" in req
+    assert P.conn.execute("SELECT status FROM payments WHERE payment_id=?", (payment_id,)).fetchone()[0] == "paying"
+    P.bo_decide("adm-b", req["pending_approval"], True, "checked with PSP")
+    assert P.conn.execute("SELECT status FROM payments WHERE payment_id=?", (payment_id,)).fetchone()[0] == "paid"
+
+
+def test_fm009_redemption_fee_cannot_be_100_percent(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    with pytest.raises(ComplianceError):
+        P.sweeps.set_setting("redemption", {"fee_pct": 100})
+
+
+# ---------------------------------------------------------------- FM-017 / FM-018 / FM-045: ledger
+import sqlite3
+
+
+def _ledger_platform(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    P.payments.deposit(pid, 5_000, "tok_visa", "AA", "k1")
+    P.games.play_game(pid, "coin-flip", 1_000, {"pick": "heads"}, "AA")
+    assert P.wallet.verify_chain() == []
+    return P, pid
+
+
+def test_fm017_ledger_is_append_only_in_the_database(tmp_path):
+    P, pid = _ledger_platform(tmp_path)
+    for sql in ("UPDATE postings SET amount = amount + 1", "DELETE FROM postings", "UPDATE transactions SET txn_type='x'",
+                "DELETE FROM transactions"):
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            P.conn.execute(sql)
+
+
+def _drop_triggers(P):
+    for (n,) in P.conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall():
+        P.conn.execute(f"DROP TRIGGER {n}")
+
+
+def test_fm017_unkeyed_recomputed_chain_is_detected(tmp_path):
+    """The attack from the audit: edit an amount, then recompute the old unkeyed sha256 chain. The keyed chain defeats it."""
+    import hashlib
+    P, pid = _ledger_platform(tmp_path)
+    _drop_triggers(P)
+    acct = f"player:{pid}:cash"
+    P.conn.execute("UPDATE postings SET amount = amount + 1000 WHERE account_id=? AND seq=1", (acct,))
+    prev = "GENESIS"
+    for r in P.conn.execute("SELECT rowid, * FROM postings WHERE account_id=? ORDER BY seq", (acct,)).fetchall():
+        h = hashlib.sha256(f"{prev}|{r['txn_id']}|{acct}|{r['amount']}|{r['seq']}".encode()).hexdigest()
+        P.conn.execute("UPDATE postings SET prev_hash=?, hash=? WHERE rowid=?", (prev, h, r["rowid"]))
+        prev = h
+    assert acct in P.wallet.verify_chain()
+
+
+def test_fm017_transaction_metadata_is_covered_by_the_hash(tmp_path):
+    P, pid = _ledger_platform(tmp_path)
+    _drop_triggers(P)
+    P.conn.execute("UPDATE transactions SET txn_type='admin_adjustment' WHERE txn_type='deposit'")
+    assert f"player:{pid}:cash" in P.wallet.verify_chain()
+
+
+def test_fm017_truncated_tail_is_detected(tmp_path):
+    P, pid = _ledger_platform(tmp_path)
+    _drop_triggers(P)
+    acct = f"player:{pid}:cash"
+    last = P.conn.execute("SELECT MAX(seq) FROM postings WHERE account_id=?", (acct,)).fetchone()[0]
+    P.conn.execute("DELETE FROM postings WHERE account_id=? AND seq=?", (acct, last))
+    assert acct in P.wallet.verify_chain()
+
+
+def test_fm017_forged_head_is_detected(tmp_path):
+    P, pid = _ledger_platform(tmp_path)
+    _drop_triggers(P)
+    acct = f"player:{pid}:cash"
+    last = P.conn.execute("SELECT MAX(seq) FROM postings WHERE account_id=?", (acct,)).fetchone()[0]
+    P.conn.execute("DELETE FROM postings WHERE account_id=? AND seq=?", (acct, last))
+    P.conn.execute("UPDATE chain_heads SET seq=?, hash=(SELECT hash FROM postings WHERE account_id=? AND seq=?) WHERE account_id=?",
+                   (last - 1, acct, last - 1, acct))
+    assert acct in P.wallet.verify_chain()                      # head MAC cannot be recomputed without the key
+
+
+def test_fm017_key_persists_and_old_unkeyed_rows_still_verify(tmp_path):
+    P, pid = _ledger_platform(tmp_path)
+    assert (tmp_path / "ledger.key").exists() and oct((tmp_path / "ledger.key").stat().st_mode)[-3:] == "600"
+    P2 = Platform(tmp_path, server_seed="s", config=Config(two_person=False))      # restart with the same key
+    assert P2.wallet.verify_chain() == []
+    # legacy rows (hv=0) written before keyed hashes keep verifying under the old formula
+    from casino.wallet import Wallet
+    from casino.infra import Clock, EventBus
+    from casino.infra import connect
+    conn = connect(tmp_path / "legacy.db")
+    w = Wallet(conn, EventBus(tmp_path / "lake2", Clock()), Clock(), ledger_key=None)
+    w.ensure_account("a", "o", "k", "USD"); w.ensure_account("b", "o", "k", "USD")
+    w.post(idempotency_key="x", txn_type="t", currency="USD", legs=[("a", 5), ("b", -5)])
+    assert w.verify_chain() == []
+
+
+def test_fm018_same_key_different_payload_is_refused(tmp_path):
+    from casino.wallet import IdempotencyConflict
+    P, pid = _ledger_platform(tmp_path)
+    a = P.admin_credit(pid, 1_000, "one", operator="x", idempotency_key="same")
+    assert P.admin_credit(pid, 1_000, "one", operator="x", idempotency_key="same")["txn_id"] == a["txn_id"]   # true replay is fine
+    with pytest.raises(IdempotencyConflict):
+        P.admin_credit(pid, 2_000, "different amount", operator="x", idempotency_key="same")
+    other = P.register("Bob", "1990-01-01", "AA", "JUR-A")["player_id"]
+    with pytest.raises(IdempotencyConflict):
+        P.admin_credit(other, 1_000, "different player", operator="x", idempotency_key="same")
+
+
+def test_fm045_cross_currency_posting_is_refused(tmp_path):
+    from casino.wallet import LedgerError
+    P, pid = _ledger_platform(tmp_path)
+    with pytest.raises(LedgerError, match="USD"):
+        P.wallet.post(idempotency_key="xc", txn_type="t", currency="EUR",
+                      legs=[(f"player:{pid}:cash", -1), ("house:psp_clearing:USD", 1)])
+
+
+# ---------------------------------------------------------------- FM-019: declined attempts are kept
+def test_fm019_declined_payment_attempts_are_recorded(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    for i in range(3):
+        with pytest.raises(ComplianceError):
+            P.payments.deposit(pid, 1_000, "tok_decline", "AA", f"d{i}")
+    rows = P.conn.execute("SELECT * FROM payment_attempts WHERE player_id=?", (pid,)).fetchall()
+    assert len(rows) == 3 and {r["outcome"] for r in rows} == {"declined"} and all(r["kind"] == "deposit" for r in rows)
+    assert P.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 0
+
+
+def test_fm019_declined_store_purchase_is_recorded(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = _sw(P, "S")
+    with pytest.raises(ComplianceError):
+        P.sweeps.purchase(pid, "p499", "tok_decline", "US", "b1")
+    assert P.conn.execute("SELECT kind, outcome FROM payment_attempts WHERE player_id=?", (pid,)).fetchone()[:] == ("purchase", "declined")
+
+
+# ---------------------------------------------------------------- FM-025 / FM-026 / FM-040 / FM-041
+def test_fm025_stake_below_minimum_is_refused(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = _sw(P, "S")
+    for stake in (1, 50, 99):
+        with pytest.raises(ComplianceError, match="stake_out_of_range"):
+            P.games.play_game(pid, "coin-flip", stake, {"pick": "heads"}, "US", coin="GC")
+    assert P.games.play_game(pid, "coin-flip", 100, {"pick": "heads"}, "US", coin="GC")["stake"] == 100
+
+
+def test_fm026_abandoned_multi_step_round_expires_and_unblocks_rotation(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, config=Config(two_person=False))                 # real random seed so rotation is allowed
+    pid = _sw(P, "S")
+    r = P.games.play_game(pid, "blackjack", 500, {}, "US", coin="GC")
+    if r["status"] != "open":
+        pytest.skip("blackjack dealt a natural; nothing left open")
+    with pytest.raises(ComplianceError, match="round_in_progress"):
+        P.games.rotate_seed()
+    P.clock.advance(hours=25)
+    assert P.games.rotate_seed()["revealed_seed_id"] is not None
+    row = P.conn.execute("SELECT payout, outcome FROM game_rounds WHERE round_id=?", (r["round_id"],)).fetchone()
+    assert row["payout"] == 0 and "expired" in row["outcome"]
+    assert P.conn.execute("SELECT COUNT(*) FROM open_rounds").fetchone()[0] == 0
+    assert P.wallet.trial_balance() == 0
+
+
+def test_fm040_suspended_player_cannot_be_paid_on_approval(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    P.payments.deposit(pid, 10_000, "tok_visa", "AA", "k1")
+    w = P.payments.request_withdrawal(pid, 9_000, "AA", "w1")
+    P.players.set_suspended(pid, "fraud review")
+    with pytest.raises(ComplianceError, match="account_suspended"):
+        P.payments.review_withdrawal(w["payment_id"], True, aml_override=True)
+    assert P.payments.review_withdrawal(w["payment_id"], False)["status"] == "rejected"      # rejecting returns the funds
+
+
+def test_fm040_suspended_player_redemption_cannot_be_approved(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = _sw(P, "S")
+    with P.wallet.atomic():
+        P.coins.issue(pid, "SC", 10_00, key="g", txn_type="reward", counts_toward_playthrough=False)
+    rid = P.sweeps.redeem(pid, 5_00, "US", "r1")["redemption_id"]
+    P.players.set_suspended(pid, "fraud review")
+    with pytest.raises(ComplianceError, match="account_suspended"):
+        P.sweeps.review_redemption("adm", rid, True)
+
+
+def test_fm041_hold_reason_is_persisted_and_shown_to_reviewers(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    P.payments.deposit(pid, 10_000, "tok_visa", "AA", "k1")
+    w = P.payments.request_withdrawal(pid, 9_000, "AA", "w1")
+    assert w["hold_reason"] == "low_wagering_before_withdrawal"
+    from fastapi.testclient import TestClient
+    from casino.api import create_app
+    from conftest import staff_headers
+    c = TestClient(create_app(P))
+    held = c.get("/api/backoffice/summary", headers=staff_headers(c, "viewer", "viewer1")).json()["withdrawals_held"]
+    assert held[0]["hold_reason"] == "low_wagering_before_withdrawal" and held[0]["open_aml_cases"] == 1
+
+
+# ---------------------------------------------------------------- batch 2: FM-031 / FM-032 / FM-033 / FM-034 / FM-043
+def _client(tmp_path, **cfg):
+    from fastapi.testclient import TestClient
+    from casino.api import create_app
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False, **cfg))
+    return TestClient(create_app(P)), P
+
+
+def _signup(c, name="alice", pw="correct-horse-1", **kw):
+    return c.post("/api/signup", json={"username": name, "password": pw, "name": name.title(), "dob": "1990-01-01",
+                                       "jurisdiction": "JUR-A", **kw})
+
+
+def test_fm031_xff_leftmost_is_ignored_behind_one_trusted_proxy(tmp_path):
+    c, P = _client(tmp_path, trust_proxy=True, trusted_proxy_hops=1, signups_per_hour=3)
+    for i in range(3):                                     # attacker rotates the forged leftmost XFF entry
+        r = c.post("/api/signup", json={"username": f"u{i}abc", "password": "correct-horse-1", "name": "A", "dob": "1990-01-01",
+                                        "jurisdiction": "JUR-A"}, headers={"X-Forwarded-For": f"9.9.9.{i}, 1.2.3.4"})
+        assert r.status_code == 201
+    r = c.post("/api/signup", json={"username": "u9abc", "password": "correct-horse-1", "name": "A", "dob": "1990-01-01",
+                                    "jurisdiction": "JUR-A"}, headers={"X-Forwarded-For": "8.8.8.8, 1.2.3.4"})
+    assert r.status_code == 429                            # same real client (rightmost entry) -> limited despite rotating the left
+
+
+def test_fm031_stranger_cannot_lock_out_a_victim(tmp_path):
+    c, P = _client(tmp_path, trust_proxy=True, trusted_proxy_hops=1)
+    assert _signup(c, "victim1").status_code == 201
+    for _ in range(8):                                     # attacker from address A hammers the victim's username
+        c.post("/api/login", json={"username": "victim1", "password": "wrong-password-x"}, headers={"X-Forwarded-For": "6.6.6.6"})
+    ok = c.post("/api/login", json={"username": "victim1", "password": "correct-horse-1"}, headers={"X-Forwarded-For": "7.7.7.7"})
+    assert ok.status_code == 200                           # the real user, from another address, can still log in
+    locked = c.post("/api/login", json={"username": "victim1", "password": "correct-horse-1"}, headers={"X-Forwarded-For": "6.6.6.6"})
+    assert locked.status_code == 429                       # the attacker's own address stays blocked
+
+
+def test_fm032_password_minimum_and_hash_upgrade(tmp_path):
+    from casino.compliance import ComplianceError
+    c, P = _client(tmp_path)
+    assert _signup(c, "shorty", pw="123456789").status_code == 422          # 9 chars
+    assert _signup(c, "okuser", pw="1234567890").status_code == 201         # 10 chars
+    # an account from before the upgrade (200k iterations) verifies and is re-hashed at 600k on login
+    import hashlib, secrets
+    salt = secrets.token_hex(16)
+    legacy = hashlib.pbkdf2_hmac("sha256", b"legacy-password-1", bytes.fromhex(salt), 200_000).hex()
+    P.conn.execute("UPDATE users SET salt=?, pw_hash=?, iters=200000 WHERE username='okuser'", (salt, legacy))
+    assert c.post("/api/login", json={"username": "okuser", "password": "legacy-password-1"}).status_code == 200
+    assert P.conn.execute("SELECT iters FROM users WHERE username='okuser'").fetchone()[0] == 600_000
+    assert c.post("/api/login", json={"username": "okuser", "password": "legacy-password-1"}).status_code == 200
+
+
+def test_fm032_login_does_hash_work_for_unknown_usernames(tmp_path):
+    import time
+    c, P = _client(tmp_path)
+    _signup(c, "realone")
+    def t(user):
+        t0 = time.perf_counter()
+        c.post("/api/login", json={"username": user, "password": "wrong-password-x"}, headers={"X-Forwarded-For": user})
+        return time.perf_counter() - t0
+    known, unknown = min(t("realone") for _ in range(2)), min(t("nobodyhere") for _ in range(2))
+    assert unknown > known * 0.5, (known, unknown)         # an unknown name is not answered in a fraction of the time
+
+
+def test_fm043_change_password_revokes_other_sessions(tmp_path):
+    c, P = _client(tmp_path)
+    t1 = _signup(c, "pwuser1").json()["token"]
+    t2 = c.post("/api/login", json={"username": "pwuser1", "password": "correct-horse-1"}).json()["token"]
+    h1, h2 = {"Authorization": "Bearer " + t1}, {"Authorization": "Bearer " + t2}
+    assert c.post("/api/change-password", json={"old_password": "wrong-password-x", "new_password": "a-brand-new-pass"}, headers=h1).status_code == 401
+    assert c.post("/api/change-password", json={"old_password": "correct-horse-1", "new_password": "short"}, headers=h1).status_code == 422
+    r = c.post("/api/change-password", json={"old_password": "correct-horse-1", "new_password": "a-brand-new-pass"}, headers=h1)
+    assert r.status_code == 200 and r.json()["other_sessions_revoked"] == 1
+    assert c.get("/api/me", headers=h1).status_code == 200            # the session that changed it stays
+    assert c.get("/api/me", headers=h2).status_code == 401            # every other session is gone
+    assert c.post("/api/login", json={"username": "pwuser1", "password": "correct-horse-1"}).status_code == 401
+    assert c.post("/api/login", json={"username": "pwuser1", "password": "a-brand-new-pass"}).status_code == 200
+
+
+def test_fm043_logout_everywhere(tmp_path):
+    c, P = _client(tmp_path)
+    t1 = _signup(c, "pwuser2").json()["token"]
+    t2 = c.post("/api/login", json={"username": "pwuser2", "password": "correct-horse-1"}).json()["token"]
+    h1, h2 = {"Authorization": "Bearer " + t1}, {"Authorization": "Bearer " + t2}
+    assert c.post("/api/logout-everywhere", headers=h1).json()["revoked"] == 1
+    assert c.get("/api/me", headers=h2).status_code == 401 and c.get("/api/me", headers=h1).status_code == 200
+
+
+def test_fm033_viewer_sees_masked_identity_and_no_ledger(tmp_path):
+    from conftest import staff_headers
+    c, P = _client(tmp_path)
+    pid = P.register("Ann Smith", "1985-06-15", "AA", "JUR-A")["player_id"]
+    P.payments.deposit(pid, 5_000, "tok_visa", "AA", "k1")
+    viewer, support = staff_headers(c, "viewer", "viewer1"), staff_headers(c, "support", "support1")
+    v = c.get(f"/api/backoffice/players/{pid}", headers=viewer).json()
+    assert v["name"] == "A*** S***" and v["dob"] == "1985-**-**" and v["ledger"] == [] and v["recent_rounds"] == []
+    s = c.get(f"/api/backoffice/players/{pid}", headers=support).json()
+    assert s["name"] == "Ann Smith" and s["dob"] == "1985-06-15" and s["ledger"]
+    lst = c.get("/api/backoffice/players", headers=viewer).json()
+    assert all("Smith" not in (r["name"] or "") for r in lst)
+
+
+def test_fm034_config_defaults_fail_closed(monkeypatch):
+    for k in ("CASINO_ENV", "CASINO_SWEEPS_ONLY"):
+        monkeypatch.delenv(k, raising=False)
+    cfg = Config.from_env()
+    assert cfg.env == "prod" and cfg.sweeps_only is True
+    assert cfg.startup_problems(staff_count=0)                         # unconfirmed mocks / no staff -> refuses to start
+    monkeypatch.setenv("CASINO_ENV", "dev")
+    assert Config.from_env().env == "dev"
+
+
+# ---------------------------------------------------------------- FM-028: monitor catches a game that pays more than 100%
+def _fill_rounds(P, pid, game_id, n, payout_for):
+    for i in range(n):
+        P.games._record_round(f"r-{game_id}-{i}", pid, game_id, 1_000, payout_for(i), {}, {}, P.clock.now().isoformat(),
+                              "h", i, "cs", None, "cash")
+
+
+def test_fm028_monitor_flags_any_game_returning_more_than_100_percent(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    with P.wallet.atomic():
+        _fill_rounds(P, pid, "leaky-slot", 4_000, lambda i: 2_300 if i % 10 < 5 else 0)     # ~115% return, no EXPECTED_RTP entry
+        _fill_rounds(P, pid, "fair-slot", 4_000, lambda i: 1_900 if i % 20 < 10 else 100)   # ~100% exactly: no alert
+        _fill_rounds(P, pid, "tight-slot", 4_000, lambda i: 1_920 if i % 20 < 10 else 0)    # ~96%: no alert
+    keys = {a["key"] for a in P.monitor.run_once()["alerts"]}
+    assert "house_negative:leaky-slot" in keys
+    assert "house_negative:tight-slot" not in keys and "house_negative:fair-slot" not in keys
+
+
+# ---------------------------------------------------------------- FM-022: per-round max win
+def test_fm022_win_is_capped_at_200x_max_stake(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    cfg = P.jurisdictions["JUR-A"]
+    cap = cfg["max_stake"] * 200
+    out = {}
+    assert P.games._cap_payout(cfg, cap + 12_345, out) == cap and out["capped"] and out["uncapped_payout"] == cap + 12_345
+    out2 = {}
+    assert P.games._cap_payout(cfg, cap - 1, out2) == cap - 1 and "capped" not in out2
+    custom = {**cfg, "max_win": 5_000}
+    assert P.games._cap_payout(custom, 9_999, {}) == 5_000
+
+
+# ---------------------------------------------------------------- FM-023: server seed is not stored in the database
+def test_fm023_server_seed_is_not_in_the_database_and_is_stable_across_restarts(tmp_path):
+    import hashlib
+    P = Platform(tmp_path, config=Config(two_person=False))                  # real (random) seed
+    stored = P.conn.execute("SELECT seed, seed_hash FROM server_seeds").fetchone()
+    assert stored["seed"].startswith("enc1:")                                # only a salt is on disk
+    assert P.games.server_seed not in str(P.conn.execute("SELECT * FROM server_seeds").fetchall())
+    assert hashlib.sha256(P.games.server_seed.encode()).hexdigest() == stored["seed_hash"]
+    pid = _sw(P, "S")
+    r1 = P.games.play_game(pid, "coin-flip", 100, {"pick": "heads"}, "US", client_seed="x", coin="GC")
+    P2 = Platform(tmp_path, config=Config(two_person=False))                 # restart: same seed re-derived from the key file
+    assert P2.games.server_seed == P.games.server_seed and P2.games.server_seed_hash == r1["server_seed_hash"]
+
+
+def test_fm023_revealed_seed_matches_the_published_hash_and_replays_rounds(tmp_path):
+    import hashlib
+    from casino.games import roll
+    P = Platform(tmp_path, config=Config(two_person=False))
+    pid = _sw(P, "S")
+    r = P.games.play_game(pid, "dice-over-under", 100, {"target": 50}, "US", client_seed="mine", coin="GC")
+    rev = P.games.rotate_seed()
+    assert hashlib.sha256(rev["revealed_seed"].encode()).hexdigest() == r["server_seed_hash"]
+    assert roll(rev["revealed_seed"], f"{pid}|mine", r["nonce"]) == r["outcome"]["roll"]
+    listed = {s["seed_id"]: s for s in P.games.fairness()["seeds"]}
+    assert listed[rev["revealed_seed_id"]]["seed"] == rev["revealed_seed"]
+    assert [s for s in listed.values() if s["revealed_at"] is None][0]["seed"] is None        # active seed stays hidden
+
+
+# ---------------------------------------------------------------- LOW items: FM-046 / 047 / 048 / 050 / 053 / 055 / 058
+def test_fm048_fm055_money_fields_are_strict_and_bounded(tmp_path):
+    c, P = _client(tmp_path)
+    h = {"Authorization": "Bearer " + _signup(c, "fuzzer1").json()["token"]}
+    for bad in (True, False, 1.5, "100", 2**70, -5, 0, None):
+        r = c.post("/api/play", json={"game_id": "coin-flip", "stake": bad, "params": {"pick": "heads"}}, headers=h)
+        assert r.status_code == 422, (bad, r.status_code)
+        r = c.post("/api/deposit", json={"amount": bad, "idempotency_key": "k"}, headers=h)
+        assert r.status_code == 422, (bad, r.status_code)
+    assert c.post("/api/deposit-limit", json={"daily_deposit_limit": 2**70}, headers=h).status_code == 422
+    assert c.post("/api/self-exclusion", json={"days": True}, headers=h).status_code == 422
+
+
+def test_fm048_malformed_claim_kinds_are_client_errors(tmp_path):
+    from casino.api import create_app
+    from fastapi.testclient import TestClient
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False, sweeps_only=True))
+    c = TestClient(create_app(P))
+    r = c.post("/api/signup", json={"username": "claimer1", "password": "correct-horse-1", "name": "C", "dob": "1990-01-01",
+                                    "jurisdiction": "US-SWEEPS", "state": "TX"})
+    h = {"Authorization": "Bearer " + r.json()["token"]}
+    for kind in ("level:abc", "level:", "level:99999999999999999999999", "level:-1", "task:", "task:zzz", "nonsense", ""):
+        assert c.post("/api/rewards/claim", json={"kind": kind}, headers=h).status_code in (404, 409, 422, 403), kind
+
+
+def test_fm047_security_headers_include_csp(tmp_path):
+    c, P = _client(tmp_path)
+    for path in ("/", "/backoffice", "/api/config"):
+        csp = c.get(path).headers["content-security-policy"]
+        assert "object-src 'none'" in csp and "frame-ancestors 'none'" in csp and "default-src 'self'" in csp
+
+
+def test_fm046_failed_registration_publishes_nothing_and_creates_nothing(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    before = P.conn.execute("SELECT COUNT(*) FROM players").fetchone()[0]
+    real = P.sweeps.enroll
+    def boom(*a, **k):
+        raise RuntimeError("enrolment failed")
+    P.sweeps.enroll = boom
+    published = []
+    real_pub = P.bus.publish
+    P.bus.publish = lambda topic, payload, **kw: (published.append(topic), real_pub(topic, payload, **kw))[1]
+    with pytest.raises(RuntimeError):
+        P.register("Sw", "1990-01-01", "US", "US-SWEEPS", "TX")
+    assert P.conn.execute("SELECT COUNT(*) FROM players").fetchone()[0] == before          # rolled back
+    assert not [t for t in published if t.startswith("player.")]                           # and no event escaped
+    P.sweeps.enroll = real
+    P.register("Sw", "1990-01-01", "US", "US-SWEEPS", "TX")
+    assert "player.registered" in published
+
+
+def test_fm053_claim_only_translates_duplicate_key_errors(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = _sw(P, "S")
+    P.sweeps._claim(pid, "wheel", "2030-01-01", 0, 0)
+    with pytest.raises(ComplianceError, match="already_claimed"):
+        P.sweeps._claim(pid, "wheel", "2030-01-01", 0, 0)
+    import sqlite3 as _s
+    real = P.sweeps.conn
+    class Broken:
+        def __getattr__(self, n): return getattr(real, n)
+        def execute(self, sql, *a):
+            if "sweeps_claims" in sql:
+                raise _s.OperationalError("disk I/O error")
+            return real.execute(sql, *a)
+    P.sweeps.conn = Broken()
+    with pytest.raises(_s.OperationalError):                                               # a real fault is no longer reported as "already claimed"
+        P.sweeps._claim(pid, "wheel", "2030-01-02", 0, 0)
+
+
+def test_fm058_per_player_throttles(tmp_path):
+    c, P = _client(tmp_path, plays_per_minute=5, money_ops_per_minute=3)
+    h = {"Authorization": "Bearer " + _signup(c, "botuser1").json()["token"]}
+    codes = [c.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"pick": "heads"}}, headers=h).status_code for _ in range(7)]
+    assert codes[:5].count(201) + codes[:5].count(402) == 5 and codes[5:] == [429, 429]
+    codes = [c.post("/api/deposit", json={"amount": 100, "idempotency_key": f"k{i}"}, headers=h).status_code for i in range(5)]
+    assert codes[3:] == [429, 429]
+    other = {"Authorization": "Bearer " + _signup(c, "botuser2").json()["token"]}
+    assert c.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"pick": "heads"}}, headers=other).status_code in (201, 402)   # others unaffected
+
+
+def test_fm050_staff_reset_rules(tmp_path):
+    import subprocess, sys, os
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    P.staff.create_user("opsadmin", "a-long-staff-password", "admin")
+    P.conn.execute("UPDATE staff_users SET active=0 WHERE username='opsadmin'")
+    env = {**os.environ, "CASINO_DATA_DIR": str(tmp_path)}
+    def run(*args, pw="another-long-password"):
+        return subprocess.run([sys.executable, "tools/create_staff.py", "--data-dir", str(tmp_path), *args], input=f"{pw}\n{pw}\n",
+                              capture_output=True, text=True, env=env)
+    out = run("--username", "ghostuser", "--reset")
+    assert out.returncode != 0 and "No staff account" in (out.stdout + out.stderr)
+    out = run("--username", "opsadmin", "--reset")
+    assert out.returncode != 0 and "disabled" in (out.stdout + out.stderr)
