@@ -245,3 +245,8 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 - **FM2-033 open rounds (compliance.py, games.py):** `act()` lets a player finish an ALREADY OPEN round after self-excluding or after their state became blocked (KYC, suspension and location still apply); nothing new can be started.
 - Not done: FM2-024 (jackpot pool is still an off-ledger counter and is reduced by an uncapped win), FM2-027 (cash-model withdrawal controls), FM2-030 (exact-RTP tests for the bespoke slot engines), and the informational items FM2-034..037.
 - Status: pytest 362 passed, `tools/e2e_audit.py` 288/288.
+
+---
+# Windows compatibility fix
+- The single-writer lock used `fcntl`, which does not exist on Windows (the app would have crashed at start-up there). It now uses `msvcrt.locking` on Windows. This path could not be run in the Linux build environment, so it is untested on a real Windows machine.
+- `run_trial.bat` sets `CASINO_REQUIRE_STAFF_MFA=0` so the closed-trial first login works (staff two-factor is on by default in `prod`).

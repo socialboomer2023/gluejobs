@@ -28,6 +28,9 @@ echo Tip: run create_staff.bat once more to add a SECOND admin (needed to approv
 :staff_ok
 echo.
 set "CASINO_ENV=prod"
+REM Staff two-factor sign-in is ON by default in prod. For this closed trial it is switched off so the first login works.
+REM To require it: remove the next line, then run:  .venv\Scripts\python tools\create_staff.py --enroll-mfa --username NAME
+set "CASINO_REQUIRE_STAFF_MFA=0"
 set "CASINO_ALLOW_MOCK_PSP=1"
 set "CASINO_ALLOW_MOCK_KYC=1"
 set "CASINO_ALLOW_NO_GEO=1"

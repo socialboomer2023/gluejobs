@@ -128,11 +128,17 @@ class Platform:
 
     def _acquire_writer_lock(self):
         """SQLite plus the in-process request lock only serialise ONE process. A second process on the same data folder would
-        defeat every check-then-write sequence, so refuse to start (audit FM2-002). Held for the life of the process."""
-        import fcntl
+        defeat every check-then-write sequence, so refuse to start (audit FM2-002). Held for the life of the process.
+        Uses fcntl on Linux/macOS and msvcrt on Windows; the operating system releases it if the process dies."""
         fh = open(self.data_dir / "writer.lock", "a+")
         try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                import fcntl
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except ImportError:                              # Windows
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
             fh.close()
             raise SystemExit(f"Another process is already running on {self.data_dir}. Run exactly one API process per data "
