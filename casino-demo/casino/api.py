@@ -27,6 +27,7 @@ from .table_games import FISH, PAIR_PAYS, SHOOTERS, PEG_TABLES, VP_PAYS
 
 TABLE_IDS = {"blackjack", "roulette", "video-poker", "peg-drop", "gem-mines", "baccarat", "multihand-blackjack",
              "pairs-blackjack", "pharaoh-mines", "reef-blaster", "mob-hilo", "sky-ace", "koi-catch"}
+from .auth import validate_credentials
 from .infra import RealClock
 from .platform import Config, Platform
 from .wallet import IdempotencyConflict, InsufficientFunds
@@ -137,7 +138,7 @@ class CreditIn(BaseModel):
     player: str = Field(max_length=80, description="username or player_id")
     amount: Minor = Field(description="minor units")
     reason: str = Field(default="Top-up", max_length=200)
-    idempotency_key: str | None = Field(default=None, max_length=80)
+    idempotency_key: str = Field(min_length=1, max_length=80, description="required: a retry with the same key can never credit twice")
     coin: str | None = Field(default=None, max_length=3, description="GC or SC for sweepstakes players")
 
 
@@ -164,6 +165,11 @@ class PlayIn(BaseModel):
     params: dict = {}
     client_seed: str = Field(default="demo", max_length=64, pattern=r"^[A-Za-z0-9_-]*$")
     coin: str | None = Field(default=None, max_length=4, description="GC or SC")
+    idempotency_key: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9_-]*$",
+                                        description="optional: sending the same key again returns the original round instead of a second one")
+
+    def round_key(self, player_id: str) -> str | None:
+        return f"{player_id}:{self.idempotency_key}" if self.idempotency_key else None
 
 
 class SuspendIn(BaseModel):
@@ -344,6 +350,8 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
             body = await request.json()
         except Exception:
             body = {}
+        if not isinstance(body, dict):
+            body = {"message": body}
         clean = lambda v, n: re.sub(r"[\x00-\x1f\x7f]", " ", str(v))[:n]
         print(f"BROWSER ERROR: {clean(body.get('message'), 500)} | {clean(body.get('agent'), 120)}", flush=True)
         return {"ok": True}
@@ -379,18 +387,18 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         P.signup_limiter.fail(ip)
         if not P.auth.username_free(body.username):
             raise ComplianceError("username_taken", "that username is taken")
-        if len(body.username.strip()) < 3 or len(body.password) < 8:
-            raise ComplianceError("weak_credentials", "username needs 3+ characters, password 8+")
+        validate_credentials(body.username, body.password)          # reject bad credentials BEFORE any player or bonus exists (FM2-021)
         jname = next((k for k, v in P.jurisdictions.items() if v.get("model") == "sweepstakes"), body.jurisdiction) \
             if cfg.sweeps_only else body.jurisdiction
         jur = P.jurisdictions.get(jname)
         if not jur:
             raise ComplianceError("unknown_jurisdiction")
         try:
-            p = P.register(body.name, body.dob, jur["allowed_countries"][0], jname, body.state, body.ref)
+            with P.wallet.atomic():          # player + bonus + login credentials: all of it, or none of it (FM2-021)
+                p = P.register(body.name, body.dob, jur["allowed_countries"][0], jname, body.state, body.ref)
+                P.auth.create_user(body.username, body.password, p["player_id"])
         except ValueError:
             raise ComplianceError("invalid_params", "date of birth must be YYYY-MM-DD")
-        P.auth.create_user(body.username, body.password, p["player_id"])
         return {"token": P.auth.login(body.username, body.password), "player": p}
 
     @app.post("/api/login")
@@ -438,8 +446,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         p = me(authorization)
         p["balance"] = P.wallet.player_balance(p["player_id"])
         if sweeps(p):
-            P.sweeps.check_referral(p["player_id"])
-            p["sweeps"] = P.sweeps.overview(p["player_id"])
+            p["sweeps"] = P.sweeps.overview(p["player_id"])          # a read never pays a reward (FM2-025); see ui_play / purchase
             p["balance"] = p["sweeps"]["balances"]["gc"]
             p["currency"] = "GC"
         p["pending_withdrawal"] = P.wallet.balance(f"player:{p['player_id']}:pending_withdrawal")
@@ -468,8 +475,11 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     def ui_play(body: PlayIn, request: Request, authorization: str | None = Header(None)):
         p = me(authorization)
         throttle(P.play_limiter, p["player_id"])
-        return P.games.play_game(p["player_id"], body.game_id, body.stake, body.params, where(p, request),
-                                 body.client_seed, coin=body.coin)
+        r = P.games.play_game(p["player_id"], body.game_id, body.stake, body.params, where(p, request),
+                              body.client_seed, coin=body.coin, round_id=body.round_key(p["player_id"]))
+        if sweeps(p):
+            P.sweeps.check_referral(p["player_id"])                   # the referral reward is earned by the friend's first round
+        return r
 
     @app.post("/api/act")
     def ui_act(body: ActIn, request: Request, authorization: str | None = Header(None)):
@@ -479,7 +489,9 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
 
     @app.get("/api/open-round")
     def ui_open_round(game_id: str, authorization: str | None = Header(None)):
-        return {"round": P.games.open_round(me(authorization)["player_id"], game_id)}
+        pid = me(authorization)["player_id"]
+        throttle(P.play_limiter, pid)
+        return {"round": P.games.open_round(pid, game_id)}
 
     @app.get("/api/jackpots")
     def ui_jackpots(coin: str = "cash"):

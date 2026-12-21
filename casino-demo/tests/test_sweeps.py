@@ -365,10 +365,10 @@ def test_http_back_office_for_sweeps(sweeps_client):
     for path in ("/api/backoffice/sweeps/settings", "/api/backoffice/redemptions", "/api/backoffice/amoe"):
         assert c.get(path).status_code == 401 and c.get(path, headers=h).status_code == 401, path
     # credit coins
-    x = c.post("/api/backoffice/credit", json={"player": "alice", "amount": 10_00, "coin": "SC", "reason": "trial top-up"}, headers=fin)
+    x = c.post("/api/backoffice/credit", json={"player": "alice", "amount": 10_00, "coin": "SC", "reason": "trial top-up", "idempotency_key": "sw1"}, headers=fin)
     assert x.status_code == 201 and x.json()["coin"] == "SC"
-    assert c.post("/api/backoffice/credit", json={"player": "alice", "amount": 10_00, "coin": "XX", "reason": "trial"}, headers=fin).status_code == 422
-    big = c.post("/api/backoffice/credit", json={"player": "alice", "amount": 500_000_00, "coin": "GC", "reason": "big credit"}, headers=fin)
+    assert c.post("/api/backoffice/credit", json={"player": "alice", "amount": 10_00, "coin": "XX", "reason": "trial", "idempotency_key": "sw2"}, headers=fin).status_code == 422
+    big = c.post("/api/backoffice/credit", json={"player": "alice", "amount": 500_000_00, "coin": "GC", "reason": "big credit", "idempotency_key": "sw3"}, headers=fin)
     assert big.status_code == 201 and big.json().get("pending_approval")
     aid = big.json()["pending_approval"]
     assert c.post(f"/api/backoffice/approvals/{aid}", json={"approve": True}, headers=fin).status_code == 403          # finance cannot approve

@@ -27,6 +27,9 @@ def run(spark: SparkSession, lake_root: str) -> None:
                 .withColumn("customer_liability", F.col("cash_balance") + F.col("pending_withdrawal_balance")
                             + F.col("sc_redeemable_balance") + F.col("sc_pending_redemption_balance")))
     DQ.check("gold.player_balances", "no negative cash balance", balances.filter("cash_balance < 0").count() == 0)
+    for col in ("pending_withdrawal_balance", "gc_balance", "sc_redeemable_balance", "sc_locked_balance", "sc_pending_redemption_balance"):
+        n = balances.filter(F.col(col) < 0).count()
+        DQ.check("gold.player_balances", f"no negative {col.replace('_', ' ')}", n == 0, f"rows={n}")      # FM2-029: the TS2-001 symptom
     write_table(balances, lake_root, "gold", "player_balances")
 
 

@@ -400,7 +400,10 @@ class PaymentService:
         self.conn.execute("UPDATE payments SET status=? WHERE payment_id=?", (status, payment_id))
 
     def _get(self, payment_id: str) -> dict:
-        return dict(self.conn.execute("SELECT * FROM payments WHERE payment_id=?", (payment_id,)).fetchone())
+        row = self.conn.execute("SELECT * FROM payments WHERE payment_id=?", (payment_id,)).fetchone()
+        if not row:
+            raise ComplianceError("not_found", "no such payment")
+        return dict(row)
 
     def _by_key(self, player_id: str, key: str) -> dict | None:
         r = self.conn.execute("SELECT * FROM payments WHERE idempotency_key=?", (f"{player_id}:{key}",)).fetchone()

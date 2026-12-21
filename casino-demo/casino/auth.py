@@ -40,6 +40,15 @@ def _hash(password: str, salt: str, iters: int = ITERATIONS) -> str:
 USERNAME_RE = re.compile(r"[a-z0-9._-]{3,32}")
 
 
+def validate_credentials(username: str, password: str) -> None:
+    """The same rules create_user enforces, usable BEFORE anything is created (audit FM2-021)."""
+    u = username.strip().lower()
+    if len(u) < 3 or len(password) < MIN_PASSWORD:
+        raise ComplianceError("weak_credentials", f"username needs 3+ characters, password {MIN_PASSWORD}+")
+    if not USERNAME_RE.fullmatch(u):
+        raise ComplianceError("weak_credentials", "username may use only letters, digits, '.', '_' and '-' (3-32 characters)")
+
+
 class AuthService:
     def __init__(self, conn, clock):
         self.conn, self.clock = conn, clock

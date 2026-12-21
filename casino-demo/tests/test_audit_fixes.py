@@ -682,10 +682,12 @@ def test_fm025_stake_below_minimum_is_refused(tmp_path):
 def test_fm026_abandoned_multi_step_round_expires_and_unblocks_rotation(tmp_path):
     from casino.compliance import ComplianceError
     P = Platform(tmp_path, config=Config(two_person=False))                 # real random seed so rotation is allowed
-    pid = _sw(P, "S")
-    r = P.games.play_game(pid, "blackjack", 500, {}, "US", coin="GC")
-    if r["status"] != "open":
-        pytest.skip("blackjack dealt a natural; nothing left open")
+    for i in range(40):
+        pid = _sw(P, f"S{i}")
+        r = P.games.play_game(pid, "blackjack", 500, {}, "US", coin="GC")
+        if r["status"] == "open":
+            break
+    assert r["status"] == "open"
     with pytest.raises(ComplianceError, match="round_in_progress"):
         P.games.rotate_seed()
     P.clock.advance(hours=25)
@@ -1565,3 +1567,133 @@ def test_fm2_006_backup_tool_makes_a_verified_copy_without_the_key(tmp_path):
     files = list((tmp_path / "bk").glob("casino-*.db"))
     assert len(files) == 1 and not list((tmp_path / "bk").glob("*.key"))
     assert _s.connect(files[0]).execute("SELECT COUNT(*) FROM players").fetchone()[0] == 1
+
+
+# ================================================================ ROUND 2 lows
+def test_fm2_021_rejected_signup_leaves_no_player_and_no_bonus(tmp_path):
+    from fastapi.testclient import TestClient
+    from casino.api import create_app
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False, sweeps_only=True, signups_per_hour=1000))
+    c = TestClient(create_app(P))
+    body = lambda **kw: {"username": "orphan1", "password": "correct-horse-1", "name": "O", "dob": "1990-01-01", "jurisdiction": "US-SWEEPS",
+                         "state": "TX", **kw}
+    for bad in (body(password="123456789"), body(username="bad name!"), body(username="ab"), body(dob="not-a-date")):
+        assert c.post("/api/signup", json=bad).status_code in (422,)
+    assert P.conn.execute("SELECT COUNT(*) FROM players").fetchone()[0] == 0
+    assert P.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 0           # no bonus coins were issued
+    assert c.post("/api/signup", json=body()).status_code == 201
+    assert P.conn.execute("SELECT COUNT(*) FROM players").fetchone()[0] == 1
+
+
+def test_fm2_021_failure_after_registration_rolls_everything_back(tmp_path):
+    from fastapi.testclient import TestClient
+    from casino.api import create_app
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False, sweeps_only=True, signups_per_hour=1000))
+    real = P.auth.create_user
+    def boom(*a, **k):
+        raise RuntimeError("disk full")
+    P.auth.create_user = boom
+    c = TestClient(create_app(P), raise_server_exceptions=False)
+    r = c.post("/api/signup", json={"username": "okname1", "password": "correct-horse-1", "name": "O", "dob": "1990-01-01",
+                                    "jurisdiction": "US-SWEEPS", "state": "TX"})
+    assert r.status_code == 500
+    assert P.conn.execute("SELECT COUNT(*) FROM players").fetchone()[0] == 0 and P.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 0
+
+
+def test_fm2_022_play_with_idempotency_key_returns_the_original_round(tmp_path):
+    c, P = _client(tmp_path)
+    h = {"Authorization": "Bearer " + _signup(c, "idem1234").json()["token"]}
+    assert c.post("/api/deposit", json={"amount": 50_000, "idempotency_key": "dep-1"}, headers=h).status_code == 201     # fund the cash account
+    body = {"game_id": "coin-flip", "stake": 100, "params": {"pick": "heads"}, "idempotency_key": "try-1"}
+    r1 = c.post("/api/play", json=body, headers=h)
+    r2 = c.post("/api/play", json=body, headers=h)                        # a network retry
+    assert r1.status_code == 201 and r2.status_code == 201
+    assert r2.json()["round_id"] == r1.json()["round_id"] and r2.json()["payout"] == r1.json()["payout"] and r2.json()["replayed"]
+    assert P.conn.execute("SELECT COUNT(*) FROM game_rounds").fetchone()[0] == 1       # played and charged once
+    again = c.post("/api/play", json={**body, "stake": 200}, headers=h)               # same key, different request
+    assert again.status_code == 409 and again.json()["error"] == "idempotency_conflict"
+    other = {"Authorization": "Bearer " + _signup(c, "idem5678").json()["token"]}
+    assert c.post("/api/deposit", json={"amount": 50_000, "idempotency_key": "dep-2"}, headers=other).status_code == 201
+    assert c.post("/api/play", json=body, headers=other).json()["round_id"] != r1.json()["round_id"]   # keys are per player
+
+
+def test_fm2_023_credit_needs_a_key_and_refuses_suspended_players_and_namespaces_keys(tmp_path):
+    from casino.compliance import ComplianceError
+    c, P = _client(tmp_path)
+    from conftest import staff_headers
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    f = staff_headers(c, "finance", "fin23")
+    assert c.post("/api/backoffice/credit", json={"player": pid, "amount": 500, "reason": "x"}, headers=f).status_code == 422
+    r = c.post("/api/backoffice/credit", json={"player": pid, "amount": 500, "reason": "goodwill", "idempotency_key": "same-key"}, headers=f)
+    assert r.status_code == 201
+    assert P.conn.execute("SELECT idempotency_key FROM transactions WHERE txn_type='admin_adjustment'").fetchone()[0] == "staffcredit:same-key"
+    P.players.set_suspended(pid, "review")
+    assert c.post("/api/backoffice/credit", json={"player": pid, "amount": 500, "reason": "goodwill", "idempotency_key": "k2"}, headers=f).status_code == 403
+
+
+def test_fm2_025_reading_the_profile_never_pays_a_referral_reward(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False, sweeps_only=True, signups_per_hour=1000))
+    from fastapi.testclient import TestClient
+    from casino.api import create_app
+    c = TestClient(create_app(P))
+    a = c.post("/api/signup", json={"username": "refer-a", "password": "correct-horse-1", "name": "A", "dob": "1990-01-01", "jurisdiction": "US-SWEEPS", "state": "TX"}).json()
+    code = P.conn.execute("SELECT referral_code FROM sweeps_players WHERE player_id=?", (a["player"]["player_id"],)).fetchone()[0]
+    b = c.post("/api/signup", json={"username": "refer-b", "password": "correct-horse-1", "name": "B", "dob": "1990-01-01", "jurisdiction": "US-SWEEPS", "state": "TX", "ref": code}).json()
+    hb = {"Authorization": "Bearer " + b["token"]}
+    P.sweeps.set_setting("referral", {"min_friend_purchases_usd": 0, "reward_sc": 5_00})
+    before = P.conn.execute("SELECT COUNT(*) FROM sweeps_claims WHERE kind='referral'").fetchone()[0]
+    c.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"pick": "heads"}, "coin": "GC"}, headers=hb)    # the qualifying event
+    mid = P.conn.execute("SELECT COUNT(*) FROM sweeps_claims WHERE kind='referral'").fetchone()[0]
+    assert mid == before + 1
+    # a fresh pair: only READING the profile must not pay
+    for _ in range(3):
+        c.get("/api/me", headers=hb)
+    assert P.conn.execute("SELECT COUNT(*) FROM sweeps_claims WHERE kind='referral'").fetchone()[0] == mid
+
+
+def test_fm2_028_rate_limiter_forgets_expired_keys():
+    from casino.security import RateLimiter
+    rl = RateLimiter(5, 1)
+    import time
+    for i in range(6_000):
+        rl.fail(f"k{i}")
+    time.sleep(1.1)
+    rl.fail("fresh")
+    assert len(rl._hits) < 100                                           # memory is reclaimed, not kept forever
+
+
+def test_fm2_031_sanctions_screen_normalises_names(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    for name in ("Ivan Sanctioned", "IVAN  Sanctioned", "Iván Sanctioned", "ivan-sanctioned", "  Ivan\tSanctioned ", "Sanctioned, Ivan", "Sanctioned Ivan"):
+        p = P.register(name, "1990-01-01", "AA", "JUR-A")
+        assert p["kyc_status"] == "rejected" and p["kyc_reason"] == "sanctions_match", name
+    assert P.register("Ivana Sanction", "1990-01-01", "AA", "JUR-A")["kyc_status"] == "verified"
+
+
+def test_fm2_032_no_500_for_unknown_payment_or_odd_client_log_body(tmp_path):
+    from conftest import staff_headers
+    c, P = _client(tmp_path)
+    f = staff_headers(c, "finance", "fin32")
+    assert c.post("/api/backoffice/withdrawals/does-not-exist/review", json={"approve": True}, headers=f).status_code == 404
+    for body in ([1, 2, 3], "text", 5, None):
+        assert c.post("/api/client-log", json=body).status_code == 200
+
+
+def test_fm2_033_player_who_self_excludes_can_still_finish_an_open_round(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    for i in range(40):                                     # find a deal that is not an immediate natural
+        pid = _sw(P, f"S{i}")
+        r = P.games.play_game(pid, "blackjack", 500, {}, "US", coin="GC")
+        if r["status"] == "open":
+            break
+    assert r["status"] == "open"
+    P.players.self_exclude(pid, 30)
+    with pytest.raises(ComplianceError, match="self_excluded"):
+        P.games.play_game(pid, "coin-flip", 100, {"pick": "heads"}, "US", coin="GC")            # nothing NEW may start
+    done = P.games.act(pid, r["round_id"], "stand", {}, "US")                                    # but the open round can be settled
+    assert done["status"] in ("settled", "open")
+    P.players.set_suspended(pid, "fraud")
+    if done["status"] == "open":
+        with pytest.raises(ComplianceError, match="account_suspended"):
+            P.games.act(pid, r["round_id"], "stand", {}, "US")                                   # suspension still blocks

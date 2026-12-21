@@ -43,6 +43,19 @@ CREATE TABLE IF NOT EXISTS aml_cases (
 SANCTIONS_LIST = {"ivan sanctioned", "olga blocked"}
 
 
+def _name_key(name: str) -> str:
+    """Comparison form of a name: accents removed, case-folded, punctuation and repeated spaces dropped, so 'IVAN  Sanctioned',
+    'Iván Sanctioned' or 'Ivan-Sanctioned' cannot slip past an exact-match list (audit FM2-031). Still a mock list: a real
+    screening vendor (with fuzzy matching, aliases and transliteration) is required before real money."""
+    import re
+    import unicodedata
+    base = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", base.casefold()).split())
+
+
+_SANCTIONS_KEYS = {_name_key(n) for n in SANCTIONS_LIST} | {" ".join(sorted(_name_key(n).split())) for n in SANCTIONS_LIST}
+
+
 class ComplianceError(Exception):
     """Raised when a compliance rule blocks an action. `code` is machine-readable."""
 
@@ -96,7 +109,8 @@ class PlayerService:
     def _kyc_check(name: str, dob: date, cfg: dict, today: date) -> tuple[str, str | None]:
         if _age_on(dob, today) < cfg["min_age"]:
             return "rejected", "underage"
-        if name.strip().lower() in SANCTIONS_LIST:
+        key = _name_key(name)
+        if key in _SANCTIONS_KEYS or " ".join(sorted(key.split())) in _SANCTIONS_KEYS:       # also catches reordered names
             return "rejected", "sanctions_match"
         return "verified", None
 
@@ -112,12 +126,17 @@ class PlayerService:
             raise ComplianceError("geo_blocked", f"{country} not permitted for {player['jurisdiction']}")
 
     # ---- gate used by payments and games ------------------------------------
-    def assert_can_play(self, player: dict, country: str) -> None:
+    def assert_can_play(self, player: dict, country: str, finishing_round: bool = False) -> None:
+        """`finishing_round=True` is for settling a round that was ALREADY open: KYC, suspension and location still apply, but a
+        player who has since self-excluded (or whose state became blocked) may still finish it instead of forfeiting the stake
+        (audit FM2-033). Starting anything new is still refused."""
         if player["kyc_status"] != "verified":
             raise ComplianceError("kyc_not_verified")
         if player.get("suspended_reason"):
             raise ComplianceError("account_suspended", "your account is suspended; contact support")
         self.check_geo(player, country)
+        if finishing_round:
+            return
         for gate in self.gates:
             gate(player)
         if player["self_excluded_until"] and datetime.fromisoformat(player["self_excluded_until"]) > self.clock.now():

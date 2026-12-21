@@ -229,3 +229,19 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 - **FM2-006 key lifecycle (tools/backup_db.py):** consistent online backup with an integrity check; the ledger key is deliberately not copied and must be backed up separately. (Silent key regeneration was fixed in the round-2 critical/high batch.)
 - Not done: FM2-014 identity de-duplication (needs real KYC: document uniqueness, device signals), FM2-015 package economics (business decision), FM2-003/004 gates; the low/informational round-2 items.
 - Status: pytest 354 passed, `tools/e2e_audit.py` 288/288.
+
+---
+# Round 2 audit: low findings
+
+- **FM2-021 signup atomicity (api.py, auth.py):** credentials are validated BEFORE anything is created (`validate_credentials`), and the player, bonus coins and login are created in ONE transaction, so a late failure leaves no orphan player or bonus.
+- **FM2-022 idempotency (api.py, games.py):** `/api/play` accepts an optional `idempotency_key`; a retry returns the original round (`replayed: true`) instead of playing and charging twice; the same key with a different game/stake is a 409. Staff credit keys are now namespaced (`staffcredit:<key>`) so they cannot collide with system ledger keys. Not done: other service-level replays still return the first record without comparing every field.
+- **FM2-023 credit tooling:** the credit API now requires an idempotency key (a retry without one used to credit twice) and refuses suspended players. Still credit-only: there is no debit/reversal tool.
+- **FM2-025 read-path side effect (api.py):** `/api/me` no longer pays referral rewards; they are paid when the friend's first round or purchase happens.
+- **FM2-026 (partly):** `/api/open-round` is throttled. Not done: booking the redemption-fee difference, and moving AML-case closure inside the money transaction.
+- **FM2-028 limiter memory (security.py):** expired keys are reclaimed. Not done: scale traps that need infrastructure (shared limiter store, multi-writer database, ETL off the request path).
+- **FM2-029 ETL gate (gold_player_balances.py):** the quality gate also rejects negative pending-withdrawal, GC, redeemable-SC, locked-SC and pending-redemption balances. (No dedicated Spark test was added for this.)
+- **FM2-031 sanctions screen (compliance.py):** names are normalised (accents, case, punctuation, repeated spaces, word order) before matching. Still a two-name mock list; a real screening vendor is required.
+- **FM2-032 unhandled 500s:** an unknown payment id returns 404; `/api/client-log` accepts any JSON body.
+- **FM2-033 open rounds (compliance.py, games.py):** `act()` lets a player finish an ALREADY OPEN round after self-excluding or after their state became blocked (KYC, suspension and location still apply); nothing new can be started.
+- Not done: FM2-024 (jackpot pool is still an off-ledger counter and is reduced by an uncapped win), FM2-027 (cash-model withdrawal controls), FM2-030 (exact-RTP tests for the bespoke slot engines), and the informational items FM2-034..037.
+- Status: pytest 362 passed, `tools/e2e_audit.py` 288/288.

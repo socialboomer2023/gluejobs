@@ -135,8 +135,8 @@ def test_admin_credit_bypasses_deposit_limit(platform):
     # same key again does not credit twice
     c.post("/api/backoffice/credit", json={"player": "broke", "amount": 500_000, "reason": "testing", "idempotency_key": "adj-1"}, headers=staff_headers(c))
     assert c.get("/api/me", headers=h).json()["balance"] == 600_000
-    assert c.post("/api/backoffice/credit", json={"player": "broke", "amount": 100, "reason": ""}, headers=staff_headers(c)).status_code == 422
-    assert c.post("/api/backoffice/credit", json={"player": "nobody", "amount": 100}, headers=staff_headers(c)).status_code == 404
+    assert c.post("/api/backoffice/credit", json={"player": "broke", "amount": 100, "reason": "", "idempotency_key": "adj-2"}, headers=staff_headers(c)).status_code == 422
+    assert c.post("/api/backoffice/credit", json={"player": "nobody", "amount": 100, "idempotency_key": "adj-3"}, headers=staff_headers(c)).status_code == 404
     assert any(p["username"] == "broke" for p in c.get("/api/backoffice/players", headers=staff_headers(c)).json())
     s = c.get("/api/backoffice/summary", headers=staff_headers(c)).json()
     assert s["ledger"] == {"trial_balance": 0, "broken_chains": []}

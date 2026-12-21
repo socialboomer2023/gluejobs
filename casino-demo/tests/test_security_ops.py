@@ -38,8 +38,8 @@ def test_back_office_needs_a_staff_token(client):
                          ("get", f"/api/backoffice/players/{pid}"), ("get", "/api/backoffice/rtp"), ("get", "/api/backoffice/audit")]:
         assert getattr(client, method)(path).status_code == 401, path          # nobody
         assert getattr(client, method)(path, headers=h).status_code == 401, path   # a PLAYER token is not a staff token
-    assert client.post("/api/backoffice/credit", json={"player": "alice", "amount": 100, "reason": "x"}).status_code == 401
-    assert client.post("/api/backoffice/credit", json={"player": "alice", "amount": 100, "reason": "x"}, headers=h).status_code == 401
+    assert client.post("/api/backoffice/credit", json={"player": "alice", "amount": 100, "reason": "x", "idempotency_key": "kk1"}).status_code == 401
+    assert client.post("/api/backoffice/credit", json={"player": "alice", "amount": 100, "reason": "x", "idempotency_key": "kk2"}, headers=h).status_code == 401
 
 
 def test_old_open_routes_are_gone(client):
@@ -53,7 +53,7 @@ def test_old_open_routes_are_gone(client):
 def test_roles_limit_what_staff_can_do(client):
     h, pid = signup(client)
     viewer, support, finance, admin = (staff_headers(client, r) for r in ("viewer", "support", "finance", "admin"))
-    body = {"player": "alice", "amount": 1000, "reason": "goodwill"}
+    body = {"player": "alice", "amount": 1000, "reason": "goodwill", "idempotency_key": "kk5"}
     assert client.get("/api/backoffice/summary", headers=viewer).status_code == 200
     assert client.post("/api/backoffice/credit", json=body, headers=viewer).status_code == 403
     assert client.post("/api/backoffice/credit", json=body, headers=support).status_code == 403
@@ -297,7 +297,7 @@ def test_large_credits_need_a_second_person(tmp_path):
     p = Platform(tmp_path, server_seed="s", config=Config(two_person=True, credit_approval_threshold=100_000))
     c = TestClient(create_app(p)); h, pid = signup(c)
     f, a = staff_headers(c, "finance", "fin"), staff_headers(c, "admin", "adm")
-    assert c.post("/api/backoffice/credit", json={"player": "alice", "amount": 100_000, "reason": "approved"}, headers=f).status_code == 201
+    assert c.post("/api/backoffice/credit", json={"player": "alice", "amount": 100_000, "reason": "approved", "idempotency_key": "kk3"}, headers=f).status_code == 201
     big = c.post("/api/backoffice/credit", json={"player": "alice", "amount": 100_001, "reason": "big", "idempotency_key": "k9"}, headers=f).json()
     assert "pending_approval" in big and c.get("/api/me", headers=h).json()["balance"] == 100_000
     assert c.post(f"/api/backoffice/approvals/{big['pending_approval']}", json={"approve": True}, headers=a).status_code == 200
@@ -377,7 +377,7 @@ def test_rtp_drift_alert_needs_enough_rounds(platform):
 def test_audit_log_is_tamper_evident_and_records_actions(client, platform):
     h, pid = signup(client)
     f = staff_headers(client, "finance")
-    client.post("/api/backoffice/credit", json={"player": "alice", "amount": 500, "reason": "audit me"}, headers=f)
+    client.post("/api/backoffice/credit", json={"player": "alice", "amount": 500, "reason": "audit me", "idempotency_key": "kk4"}, headers=f)
     rows = platform.staff.audit_rows()
     assert any(r["action"] == "credit" and r["detail"]["reason"] == "audit me" for r in rows)
     assert platform.staff.verify_audit()

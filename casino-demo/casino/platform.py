@@ -283,6 +283,10 @@ class Platform:
         # Gold Coins have no cash value, so their approval threshold is 100x higher than for money and Sweeps Coins
         limit = self.config.credit_approval_threshold * (100 if (coin or "GC") == "GC" and self.jurisdictions[self.players.get(pid)["jurisdiction"]].get("model") == "sweepstakes" else 1)
         norm = amount // 100 if limit != self.config.credit_approval_threshold else amount     # GC on sweepstakes: money-equivalent
+        if key:
+            key = f"staffcredit:{key}"       # staff-chosen keys live in their own namespace, never colliding with system ledger keys
+        if self.players.get(pid).get("suspended_reason"):
+            raise ComplianceError("account_suspended", "the player is suspended; reinstate them before crediting")
         cumulative = self.config.two_person and (
             self._unapproved_credit_total(staff=staff) + norm > self.config.credit_approval_threshold
             or self._unapproved_credit_total(player_id=pid) + norm > self.config.credit_approval_threshold)

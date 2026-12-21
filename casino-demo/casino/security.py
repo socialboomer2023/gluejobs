@@ -43,8 +43,8 @@ class RateLimiter:
         with self._lock:
             now = time.monotonic()
             self._trim(key, now).append(now)
-            if len(self._hits) > 50_000:                       # bound memory
-                for k in [k for k, v in self._hits.items() if not v][:10_000]:
+            if len(self._hits) > 5_000:                        # bound memory: forget keys whose window has fully expired
+                for k in [k for k, v in self._hits.items() if not v or now - v[-1] > self.window][:10_000]:
                     self._hits.pop(k, None)
 
     def reset(self, key: str) -> None:

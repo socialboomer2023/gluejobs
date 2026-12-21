@@ -40,7 +40,7 @@ from .slots import SLOT_GAMES, ClassicBlitz, jackpot_seed, stream, validate_slot
 from .money import scale
 from .table_games import (MULTI_GAMES, PLANES, KOI, SHOOTERS, _shooter, play_baccarat, play_fish, play_peg_drop,
                           play_roulette)
-from .wallet import Wallet
+from .wallet import IdempotencyConflict, Wallet
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS game_rounds (
@@ -424,6 +424,10 @@ class GameService:
             raise ComplianceError("unknown_game")
         if not isinstance(params, dict):
             raise ComplianceError("invalid_params")
+        if round_id:                    # a retry with the same idempotency key returns the original round (audit FM2-022)
+            prior = self._stored_round(round_id, player_id, game_id, stake)
+            if prior:
+                return prior
         client_seed = str(client_seed)
         if not rng_mod.CLIENT_SEED_RE.fullmatch(client_seed):
             raise ComplianceError("invalid_params", "client seed: up to 64 letters, digits, '_' or '-'")
@@ -529,6 +533,27 @@ class GameService:
     def _bet(self, p, round_id, amount, key, coin="cash"):
         self._take(p, coin, round_id, amount, key)
 
+    def _stored_round(self, round_id: str, player_id: str, game_id: str, stake: int) -> dict | None:
+        c = self.wallet.conn
+        row = c.execute("SELECT * FROM game_rounds WHERE round_id=?", (round_id,)).fetchone()
+        if row:
+            if row["player_id"] != player_id or row["game_id"] != game_id or row["stake"] != stake:
+                raise IdempotencyConflict("that idempotency key was already used for a different round")
+            coin = row["coin"] or "cash"
+            p = self.players.get(player_id)
+            return {"round_id": round_id, "player_id": player_id, "jurisdiction": p["jurisdiction"], "game_id": game_id,
+                    "currency": p["currency"] if coin == "cash" else coin, "stake": stake, "payout": row["payout"],
+                    "outcome": json.loads(row["outcome"]), "client_seed": row["client_seed"], "nonce": row["nonce"],
+                    "server_seed_hash": row["seed_hash"], "status": "settled", "coin": coin, "replayed": True,
+                    "balance": self.coins.balance(player_id, coin)}
+        row = c.execute("SELECT * FROM open_rounds WHERE round_id=?", (round_id,)).fetchone()
+        if row:
+            if row["player_id"] != player_id or row["game_id"] != game_id or row["stake"] != stake:
+                raise IdempotencyConflict("that idempotency key was already used for a different round")
+            return {**self._open_view(self.players.get(player_id), row, json.loads(row["state"]).get("_public"), coin=row["coin"] or "cash"),
+                    "replayed": True}
+        return None
+
     def _cap_payout(self, cfg: dict, payout: int, outcome: dict) -> int:
         """Per-round maximum win (jurisdiction `max_win`, default 200x the maximum stake). Rare games could otherwise promise
         payouts of billions of units and drive the house account arbitrarily negative (audit FM-022)."""
@@ -590,7 +615,7 @@ class GameService:
     def act(self, player_id: str, round_id: str, action: str, params: dict, country: str) -> dict:
         with self.wallet.atomic():
             p = self.players.get(player_id)
-            self.players.assert_can_play(p, country)
+            self.players.assert_can_play(p, country, finishing_round=True)       # a started round can always be finished (FM2-033)
             row = self.wallet.conn.execute("SELECT * FROM open_rounds WHERE round_id=? AND player_id=?",
                                            (round_id, player_id)).fetchone()
             if not row:
