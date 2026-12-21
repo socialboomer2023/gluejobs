@@ -107,6 +107,8 @@ class Platform:
         self.staff = StaffService(self.conn, self.clock)
         self.conn.execute("CREATE TABLE IF NOT EXISTS staff_credits (id INTEGER PRIMARY KEY AUTOINCREMENT, staff TEXT NOT NULL, "
                           "approved_by TEXT, player_id TEXT NOT NULL, norm_amount INTEGER NOT NULL, created_at TEXT NOT NULL)")
+        if "kind" not in {r[1] for r in self.conn.execute("PRAGMA table_info(staff_credits)").fetchall()}:
+            self.conn.execute("ALTER TABLE staff_credits ADD COLUMN kind TEXT NOT NULL DEFAULT 'credit'")
         self.metrics = Metrics()
         self.monitor = HealthMonitor(self.data_dir / "casino.db", self.data_dir, self.metrics, ledger_key=self.wallet._key)
         self.login_limiter = RateLimiter(5, 15 * 60)            # wrong passwords per username / per address
@@ -240,14 +242,15 @@ class Platform:
     # ---- segregation of duties for staff credits (audit FM-006) -----------------------------------
     CREDIT_WINDOW_HOURS = 24
 
-    def _log_staff_credit(self, staff: str, approved_by: str | None, player_id: str, norm_amount: int) -> None:
-        self.conn.execute("INSERT INTO staff_credits (staff, approved_by, player_id, norm_amount, created_at) VALUES (?,?,?,?,?)",
-                          (staff, approved_by, player_id, norm_amount, self.clock.now().isoformat()))
+    def _log_staff_credit(self, staff: str, approved_by: str | None, player_id: str, norm_amount: int, kind: str = "credit") -> None:
+        self.conn.execute("INSERT INTO staff_credits (staff, approved_by, player_id, norm_amount, created_at, kind) VALUES (?,?,?,?,?,?)",
+                          (staff, approved_by, player_id, norm_amount, self.clock.now().isoformat(), kind))
 
     def _unapproved_credit_total(self, *, staff: str | None = None, player_id: str | None = None) -> int:
         """Credits in the last 24h that no second person approved, in money-equivalent minor units (GC / 100)."""
         since = (self.clock.now() - timedelta(hours=self.CREDIT_WINDOW_HOURS)).isoformat()
-        sql, args = "SELECT COALESCE(SUM(norm_amount),0) FROM staff_credits WHERE approved_by IS NULL AND created_at >= ?", [since]
+        # free-entry (AMOE) approvals are logged for segregation of duties but are routine, so they do not use up the credit cap
+        sql, args = "SELECT COALESCE(SUM(norm_amount),0) FROM staff_credits WHERE approved_by IS NULL AND kind='credit' AND created_at >= ?", [since]
         if staff:
             sql += " AND staff=?"; args.append(staff)
         if player_id:
@@ -382,23 +385,31 @@ class Platform:
     def bo_set_sweeps_setting(self, staff: str, key: str, value) -> dict:
         self.sweeps._validate(key, value)                       # reject bad values before queuing anything
         if self.config.two_person and key in self.TWO_PERSON_SETTINGS:
-            return self.staff.request_approval("sweeps_setting", {"key": key, "value": value},
-                                               f"change sweepstakes setting '{key}'", staff)
+            import json as _j
+            cur, new = (_j.dumps(v, sort_keys=True, separators=(",", ":")) for v in (self.sweeps.settings().get(key), value))
+            clip = lambda t: t if len(t) <= 300 else t[:297] + "..."
+            # the approver must see WHAT is being approved, not just which setting (audit FM2-008)
+            return self.staff.request_approval("sweeps_setting", {"key": key, "value": value, "current": self.sweeps.settings().get(key)},
+                                               f"change sweepstakes setting '{key}': {clip(cur)} -> {clip(new)}", staff)
         old = self.sweeps.settings().get(key)
         r = self.sweeps.set_setting(key, value)
         self.staff.audit(staff, "sweeps_setting_changed", {"key": key, "old": old, "new": r[key]})
         return r
 
-    def bo_review_redemption(self, staff: str, rid: str, approve: bool) -> dict:
+    def bo_review_redemption(self, staff: str, rid: str, approve: bool, aml_override: bool = False) -> dict:
         if approve:
             self._assert_not_funder(staff, self.sweeps.get_redemption(rid)["player_id"])
-        r = self.sweeps.review_redemption(staff, rid, approve)
+        r = self.sweeps.review_redemption(staff, rid, approve, aml_override=aml_override)
         self.staff.audit(staff, "redemption_approved" if approve else "redemption_rejected",
                          {"redemption_id": rid, "player_id": r["player_id"], "amount": r["amount"]})
         return r
 
     def bo_review_amoe(self, staff: str, request_id: str, approve: bool, note: str) -> dict:
         r = self.sweeps.amoe_review(staff, request_id, approve, note)
+        if approve:
+            # An approved free-entry request mints redeemable SC just like a staff credit, so whoever approved it must not also
+            # release that player's payout (audit FM2-011).
+            self._log_staff_credit(staff, None, r["player_id"], r["sc"], kind="amoe")
         self.staff.audit(staff, "amoe_approved" if approve else "amoe_rejected", {"request_id": request_id, "player_id": r["player_id"], "sc": r["sc"]})
         return r
 

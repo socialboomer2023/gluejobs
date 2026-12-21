@@ -63,6 +63,12 @@ CREATE TABLE IF NOT EXISTS account_balances (
     account_id TEXT PRIMARY KEY,
     balance    INTEGER NOT NULL
 );
+-- Signed facts about the ledger itself, e.g. how many postings predate keyed hashing (audit FM2-005).
+CREATE TABLE IF NOT EXISTS ledger_meta (
+    name  TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    mac   TEXT NOT NULL
+);
 -- Signed head of every account's chain: lets verify_chain() notice a truncated tail (audit FM-017).
 CREATE TABLE IF NOT EXISTS chain_heads (
     account_id TEXT PRIMARY KEY,
@@ -96,29 +102,69 @@ def head_mac(key, account_id: str, seq: int, h: str) -> str:
     return hmac.new(key, f"head|{account_id}|{seq}|{h}".encode(), hashlib.sha256).hexdigest()
 
 
+def meta_mac(key, name: str, value: str) -> str:
+    return hmac.new(key, f"meta|{name}|{value}".encode(), hashlib.sha256).hexdigest()
+
+
 def verify_chains(conn, key: bytes | None) -> list[str]:
-    """Return the accounts whose hash chain does not verify: a changed/removed/reordered posting, edited transaction metadata,
-    a truncated tail, or a forged head. Version-1 hashes are keyed, so recomputing them needs the secret (audit FM-017)."""
+    """Return the accounts whose ledger state does not verify: a changed/removed/reordered posting, edited transaction metadata,
+    a truncated tail, a forged head, a keyed chain downgraded to the legacy unkeyed format, an emptied account, or a cached
+    balance that no longer equals the sum of its postings. Version-1 hashes are keyed, so recomputing them needs the secret.
+
+    The whole check runs inside ONE read transaction (a consistent snapshot in WAL mode), so a monitor connection verifying
+    while another connection is committing sees a coherent ledger and cannot raise a false alarm (audit FM2-007)."""
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")
+    try:
+        return _verify_snapshot(conn, key)
+    finally:
+        if own:
+            conn.execute("COMMIT")
+
+
+def _verify_snapshot(conn, key: bytes | None) -> list[str]:
     bad = []
-    for (acct,) in conn.execute("SELECT account_id FROM accounts").fetchall():
-        prev, last_seq, last_hash, ok = "GENESIS", 0, None, True
+    cutoff = None
+    if key:
+        meta = conn.execute("SELECT value, mac FROM ledger_meta WHERE name='legacy_cutoff'").fetchone()
+        if not meta or not hmac.compare_digest(meta["mac"], meta_mac(key, "legacy_cutoff", meta["value"])):
+            bad.append("ledger_meta")                        # cutoff missing or forged: the downgrade guard cannot be trusted
+        else:
+            cutoff = int(meta["value"])
+    sums = {r[0]: r[1] for r in conn.execute("SELECT account_id, COALESCE(SUM(amount),0) FROM postings GROUP BY account_id")}
+    cached = {r[0]: r[1] for r in conn.execute("SELECT account_id, balance FROM account_balances")}
+    heads = {r["account_id"]: r for r in conn.execute("SELECT * FROM chain_heads")}
+    accounts = [r[0] for r in conn.execute("SELECT account_id FROM accounts")]
+    for acct in sorted(set(accounts) | set(heads)):
+        prev, last_seq, last_hash, ok, last_hv = "GENESIS", 0, None, True, 0
         rows = conn.execute(
-            "SELECT p.*, t.txn_type, t.currency, t.ref_id, t.player_id, t.idempotency_key FROM postings p "
+            "SELECT p.rowid AS rid, p.*, t.txn_type, t.currency, t.ref_id, t.player_id, t.idempotency_key FROM postings p "
             "LEFT JOIN transactions t USING (txn_id) WHERE p.account_id=? ORDER BY p.seq", (acct,)).fetchall()
         for r in rows:
             if r["hv"] == 1 and not key:
                 ok = False
                 break                                                  # cannot verify keyed hashes without the key
+            if key and r["hv"] < last_hv:
+                ok = False                                             # keyed rows followed by legacy ones: a downgrade
+                break
+            if key and cutoff is not None and r["hv"] == 0 and r["rid"] > cutoff:
+                ok = False                                             # written after keyed hashing started, yet unkeyed
+                break
             expect = chain_digest(key, r["hv"], prev, r["txn_id"], acct, r["amount"], r["seq"],
                                   (r["txn_type"], r["currency"], r["ref_id"], r["player_id"], r["idempotency_key"]))
             if r["prev_hash"] != prev or r["hash"] != expect or r["seq"] != last_seq + 1:
                 ok = False
                 break
-            prev, last_seq, last_hash = r["hash"], r["seq"], r["hash"]
-        if ok and key and rows and rows[-1]["hv"] == 1:
-            head = conn.execute("SELECT * FROM chain_heads WHERE account_id=?", (acct,)).fetchone()
-            ok = bool(head) and head["seq"] == last_seq and head["hash"] == last_hash \
-                and hmac.compare_digest(head["mac"], head_mac(key, acct, last_seq, last_hash))
+            prev, last_seq, last_hash, last_hv = r["hash"], r["seq"], r["hash"], r["hv"]
+        if ok and key and acct in heads:
+            h = heads[acct]
+            ok = (hmac.compare_digest(h["mac"], head_mac(key, acct, h["seq"], h["hash"])) and h["seq"] == last_seq
+                  and (h["hash"] == last_hash if last_seq > 0 else True))       # also catches an emptied account
+        elif ok and key and rows and rows[-1]["hv"] == 1:
+            ok = False                                                 # keyed postings but no signed head
+        if ok and sums.get(acct, 0) != cached.get(acct, 0) and (acct in cached or acct in sums):
+            ok = False                                                 # cached balance drifted from the postings
         if not ok:
             bad.append(acct)
     return bad
@@ -151,6 +197,11 @@ class Wallet:
         if "hv" not in {r[1] for r in conn.execute("PRAGMA table_info(postings)").fetchall()}:
             # ALTER is not blocked by the triggers; existing rows stay version 0 (legacy unkeyed hashes)
             conn.execute("ALTER TABLE postings ADD COLUMN hv INTEGER NOT NULL DEFAULT 0")
+        if self._key and not conn.execute("SELECT 1 FROM ledger_meta WHERE name='legacy_cutoff'").fetchone():
+            # Everything written before keyed hashing existed is 'legacy' (hv=0). From now on EVERY posting must be keyed, so a
+            # row rewritten as hv=0 with a recomputed plain SHA-256 can no longer pass (audit FM2-005).
+            cutoff = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM postings").fetchone()[0]
+            conn.execute("INSERT INTO ledger_meta VALUES ('legacy_cutoff', ?, ?)", (str(cutoff), meta_mac(self._key, "legacy_cutoff", str(cutoff))))
         self.flush_outbox()
 
     def _digest(self, hv, prev, txn_id, account_id, amount, seq, meta):

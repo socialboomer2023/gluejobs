@@ -650,9 +650,11 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     def bo_redemption_review(rid: str, body: ReviewIn, authorization: str | None = Header(None)):
         s = staff_for(authorization, "finance")
         r = P.sweeps.get_redemption(rid)
-        if body.approve and r["status"] == "held":
-            s = staff_for(authorization, "admin")       # releasing a redemption that an open AML case is holding is an admin decision
-        return P.bo_review_redemption(s["username"], rid, body.approve)
+        override = False
+        if body.approve and (r["status"] == "held" or P.players.open_cases(r["player_id"])):
+            s = staff_for(authorization, "admin")       # releasing a redemption past an open AML case is an admin decision (FM-007, FM2-012)
+            override = True
+        return P.bo_review_redemption(s["username"], rid, body.approve, aml_override=override)
 
     @app.get("/api/backoffice/amoe")
     def bo_amoe(status: str = "issued", authorization: str | None = Header(None)):

@@ -206,3 +206,14 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 
 ## Tests
 - `tests/test_audit_fixes.py`: 99 tests. Status: pytest 329 passed (incl. Spark e2e and the exact-RTP suite), `tools/e2e_audit.py` 288/288.
+
+---
+# Round 2 audit: medium findings, batch A (ledger verification, resolver, approvals)
+
+- **FM2-005 ledger downgrade (wallet.py):** `ledger_meta` stores a signed `legacy_cutoff` (the last posting that predates keyed hashing). Every posting after it must be keyed; keyed rows may not be followed by legacy rows; a forged cutoff, a missing signed head, an emptied account or a cached balance that differs from the sum of its postings all make `verify_chain()` report the account. Existing unkeyed databases are adopted at first start with a key and keep verifying.
+- **FM2-007 false monitor alarms (wallet.py):** the whole chain check runs in one read transaction (a snapshot), so a monitor connection verifying while another connection commits sees a coherent ledger. The regression test (250 plays with a concurrent verifier) shows 123 false alarms on the pre-fix code and 0 now.
+- **FM2-008 approver sees the value (platform.py, back office):** a setting-change request now carries `current` and `value`, its summary reads `change sweepstakes setting 'x': <old> -> <new>` (clipped), and the approval card shows both.
+- **FM2-010 stuck-payment resolver (payments.py, sweeps.py):** "the PSP has no record" is only acted on after 15 minutes (`too_recent` otherwise) and after the reference is cancelled at the PSP (`psp.cancel`, new `psp_cancelled` table in the mock; a real adapter must call the provider's void/cancel API). A late execution of a cancelled reference is refused.
+- **FM2-011 AMOE segregation (platform.py):** approving a free-entry request is logged (`staff_credits.kind='amoe'`), so the same person cannot then approve that player's redemption. AMOE does not consume the staff-credit cap.
+- **FM2-012 redemption AML re-check (sweeps.py, api.py):** approving a `pending_review` redemption now re-checks AML cases opened after the request; with an open case it needs an admin (`aml_override`), as for cash withdrawals. The case stays open.
+- Status: pytest 338 passed, `tools/e2e_audit.py` 288/288.

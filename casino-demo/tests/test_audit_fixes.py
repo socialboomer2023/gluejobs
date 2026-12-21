@@ -432,7 +432,13 @@ def test_fm009_payout_never_reached_psp_funds_return_to_player(tmp_path):
     P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
     pid, payment_id, bal = _stuck_withdrawal(P, after_psp=False)
     assert P.wallet.balance(f"player:{pid}:pending_withdrawal") == bal
+    from casino.compliance import ComplianceError
+    with pytest.raises(ComplianceError, match="too_recent"):                      # FM2-010: not before the grace period
+        P.bo_resolve_stuck("adm-a", "payment", payment_id)
+    P.clock.advance(minutes=20)
     assert P.bo_resolve_stuck("adm-a", "payment", payment_id)["status"] == "failed"
+    with pytest.raises(ComplianceError, match="psp_cancelled"):                   # and a late execution is refused by the PSP
+        P.psp.payout(bal, "USD", payment_id)
     assert P.wallet.balance(f"player:{pid}:pending_withdrawal") == 0 and P.wallet.player_balance(pid) >= bal
     assert P.wallet.trial_balance() == 0
 
@@ -481,6 +487,7 @@ def test_fm009_stuck_deposit_charged_is_credited_and_uncharged_is_failed(tmp_pat
     P.psp.charge = real
     assert P.wallet.player_balance(pid) == 0
     pending = {r["amount"]: r["payment_id"] for r in P.conn.execute("SELECT * FROM payments WHERE status='pending'")}
+    P.clock.advance(minutes=20)
     assert P.bo_resolve_stuck("adm-a", "payment", pending[5_000])["status"] == "completed"
     assert P.bo_resolve_stuck("adm-a", "payment", pending[3_000])["status"] == "failed"
     assert P.wallet.player_balance(pid) == 5_000
@@ -505,6 +512,7 @@ def test_fm009_stuck_redemption_not_paid_returns_coins(tmp_path):
     P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
     pid, rid = _sweeps_redemption_stuck(P, after_psp=False)
     before = P.coins.balances(pid)["sc_redeemable"]
+    P.clock.advance(minutes=20)
     assert P.bo_resolve_stuck("adm-a", "redemption", rid)["status"] == "failed"
     assert P.coins.balances(pid)["sc_redeemable"] == before + 5_00
 
@@ -1170,3 +1178,150 @@ def test_fm2_006_missing_ledger_key_is_not_silently_replaced(tmp_path, monkeypat
     (tmp_path / "ledger.key").unlink()
     with pytest.raises(SystemExit, match="missing"):
         Platform(tmp_path, config=Config(two_person=False))
+
+
+# ================================================================ ROUND 2 mediums, batch A
+# ---- FM2-005: keyed-chain downgrade, drifted cache, emptied account
+def _drop_all_triggers(P):
+    for (n,) in P.conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall():
+        P.conn.execute(f"DROP TRIGGER {n}")
+
+
+def test_fm2_005_downgrading_a_posting_to_unkeyed_format_is_detected(tmp_path):
+    import hashlib
+    P, pid = _ledger_platform(tmp_path)
+    _drop_all_triggers(P)
+    acct = f"player:{pid}:cash"
+    prev = "GENESIS"
+    P.conn.execute("UPDATE postings SET amount = amount + 5000 WHERE account_id=? AND seq=1", (acct,))
+    for r in P.conn.execute("SELECT rowid, * FROM postings WHERE account_id=? ORDER BY seq", (acct,)).fetchall():
+        h = hashlib.sha256(f"{prev}|{r['txn_id']}|{acct}|{r['amount']}|{r['seq']}".encode()).hexdigest()
+        P.conn.execute("UPDATE postings SET prev_hash=?, hash=?, hv=0 WHERE rowid=?", (prev, h, r["rowid"]))   # whole account downgraded
+        prev = h
+    P.conn.execute("DELETE FROM chain_heads WHERE account_id=?", (acct,))
+    assert acct in P.wallet.verify_chain()
+
+
+def test_fm2_005_a_forged_legacy_cutoff_is_detected(tmp_path):
+    P, pid = _ledger_platform(tmp_path)
+    _drop_all_triggers(P)
+    P.conn.execute("UPDATE ledger_meta SET value='999999999' WHERE name='legacy_cutoff'")      # pretend everything is legacy
+    assert "ledger_meta" in P.wallet.verify_chain()
+
+
+def test_fm2_005_cached_balance_drift_and_emptied_accounts_are_detected(tmp_path):
+    P, pid = _ledger_platform(tmp_path)
+    acct = f"player:{pid}:cash"
+    P.conn.execute("UPDATE account_balances SET balance = balance + 4000000 WHERE account_id=?", (acct,))
+    assert acct in P.wallet.verify_chain()                                                       # inflated cache
+    P.conn.execute("UPDATE account_balances SET balance = balance - 4000000 WHERE account_id=?", (acct,))
+    assert P.wallet.verify_chain() == []
+    _drop_all_triggers(P)
+    P.conn.execute("DELETE FROM postings WHERE account_id=?", (acct,))
+    P.conn.execute("DELETE FROM account_balances WHERE account_id=?", (acct,))
+    assert acct in P.wallet.verify_chain()                                                       # whole history removed
+
+
+def test_fm2_005_legacy_database_upgrade_still_verifies(tmp_path):
+    """A database written without a key (hv=0) is adopted: its rows are legacy, new rows are keyed, and it still verifies."""
+    from casino.infra import connect, Clock, EventBus
+    from casino.wallet import Wallet
+    conn = connect(tmp_path / "legacy2.db")
+    w0 = Wallet(conn, EventBus(tmp_path / "lk", Clock()), Clock(), ledger_key=None)
+    w0.ensure_account("a", "o", "k", "USD"); w0.ensure_account("b", "o", "k", "USD")
+    w0.post(idempotency_key="x1", txn_type="t", currency="USD", legs=[("a", 5), ("b", -5)])
+    w1 = Wallet(conn, EventBus(tmp_path / "lk", Clock()), Clock(), ledger_key=b"k" * 32)
+    w1.post(idempotency_key="x2", txn_type="t", currency="USD", legs=[("a", 7), ("b", -7)])
+    assert w1.verify_chain() == []
+    assert [r[0] for r in conn.execute("SELECT hv FROM postings WHERE account_id='a' ORDER BY seq")] == [0, 1]
+    conn.execute("DROP TRIGGER postings_no_update")
+    conn.execute("UPDATE postings SET hv=0 WHERE account_id='a' AND seq=2")                      # downgrade the keyed row
+    assert "a" in w1.verify_chain()
+
+
+# ---- FM2-007: no false alarms from a concurrent verifier
+def test_fm2_007_concurrent_verification_never_flags_an_untampered_ledger(tmp_path):
+    import threading
+    from casino.infra import connect
+    from casino.wallet import verify_chains
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = _sw(P, "S")
+    stop, false_alarms, checks = threading.Event(), [], [0]
+    key = P.wallet._key
+    def verifier():
+        conn = connect(tmp_path / "casino.db")                      # a separate connection, like the monitor
+        while not stop.is_set():
+            bad = verify_chains(conn, key)
+            checks[0] += 1
+            if bad:
+                false_alarms.append(bad)
+    t = threading.Thread(target=verifier); t.start()
+    try:
+        for i in range(250):
+            P.games.play_game(pid, "coin-flip", 100, {"pick": "heads"}, "US", client_seed=f"s{i}", coin="GC")
+    finally:
+        stop.set(); t.join()
+    assert checks[0] > 20 and false_alarms == []
+
+
+# ---- FM2-008 / FM2-010 / FM2-011 / FM2-012
+def test_fm2_008_approver_sees_current_and_proposed_values(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=True))
+    P.staff.create_user("adm-a", "a-long-staff-password", "admin")
+    new = [{"gc": 5_000_00, "sc": 99_00, "w": 1}]
+    req = P.bo_set_sweeps_setting("adm-a", "wheel", new)
+    a = P.staff.get_approval(req["pending_approval"])
+    assert "99" in a["summary"] and "->" in a["summary"]                          # summary carries old -> new
+    assert a["payload"]["value"] == new and a["payload"]["current"] == P.sweeps.settings()["wheel"]
+    assert any(x["payload"].get("current") is not None for x in P.staff.list_approvals("pending"))
+
+
+def test_fm2_011_amoe_approver_cannot_release_that_players_payout(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=True))
+    pid = _sw(P, "Fin")
+    P.sweeps.set_setting("playthrough_x", 0)                                         # keep this test about segregation, not play-through
+    P.conn.execute("INSERT INTO sweeps_amoe (request_id, player_id, code, status, sc, created_at) VALUES ('rq1', ?, 'CODE1', 'issued', 500, ?)",
+                   (pid, P.clock.now().isoformat()))
+    P.bo_review_amoe("fin-x", "rq1", True, "card received")
+    with P.wallet.atomic():
+        P.coins.issue(pid, "SC", 10_00, key="g1", txn_type="reward", counts_toward_playthrough=False)
+    rid = P.sweeps.redeem(pid, 5_00, "US", "r1")["redemption_id"]
+    with pytest.raises(ComplianceError, match="segregation_of_duties"):
+        P.bo_review_redemption("fin-x", rid, True)                                  # the same person who minted the SC
+    assert P.bo_review_redemption("fin-y", rid, True)["status"] == "paid"           # an independent person can
+    assert P._unapproved_credit_total(staff="fin-x") == 0                           # AMOE does not eat the staff-credit cap
+
+
+def test_fm2_012_pending_review_redemption_rechecks_aml_cases(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = _sw(P, "Aml")
+    with P.wallet.atomic():
+        P.coins.issue(pid, "SC", 10_00, key="g", txn_type="reward", counts_toward_playthrough=False)
+    rid = P.sweeps.redeem(pid, 5_00, "US", "r1")["redemption_id"]                    # no case yet: pending_review
+    assert P.sweeps.get_redemption(rid)["status"] == "pending_review"
+    P.players.open_case(pid, "manual", "opened after the request")
+    with pytest.raises(ComplianceError, match="aml_case_open"):
+        P.sweeps.review_redemption("fin", rid, True)
+    assert P.sweeps.review_redemption("adm", rid, True, aml_override=True)["status"] == "paid"
+    assert P.players.open_cases(pid)                                                 # still open afterwards
+
+
+def test_fm2_012_api_requires_admin_when_a_case_exists(tmp_path):
+    from fastapi.testclient import TestClient
+    from casino.api import create_app
+    from conftest import staff_headers
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False, sweeps_only=True))
+    c = TestClient(create_app(P))
+    r = c.post("/api/signup", json={"username": "amlpl1", "password": "correct-horse-1", "name": "A", "dob": "1990-01-01",
+                                    "jurisdiction": "US-SWEEPS", "state": "TX"})
+    pid = r.json()["player"]["player_id"]
+    h = {"Authorization": "Bearer " + r.json()["token"]}
+    with P.wallet.atomic():
+        P.coins.issue(pid, "SC", 10_00, key="g", txn_type="reward", counts_toward_playthrough=False)
+    rid = c.post("/api/redeem", json={"amount": 5_00, "idempotency_key": "k1"}, headers=h).json()["redemption_id"]
+    P.players.open_case(pid, "manual", "x")
+    fin, adm = staff_headers(c, "finance", "fin12"), staff_headers(c, "admin", "adm12")
+    assert c.post(f"/api/backoffice/redemptions/{rid}/review", json={"approve": True}, headers=fin).status_code == 403
+    assert c.post(f"/api/backoffice/redemptions/{rid}/review", json={"approve": True}, headers=adm).status_code == 200

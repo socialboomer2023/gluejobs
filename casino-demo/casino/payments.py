@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS payment_attempts (
     ref_id      TEXT,
     created_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS psp_cancelled (
+    merchant_ref TEXT NOT NULL,
+    direction    TEXT NOT NULL,
+    PRIMARY KEY (merchant_ref, direction)
+);
 CREATE TABLE IF NOT EXISTS psp_ledger (
     psp_reference TEXT PRIMARY KEY,
     merchant_ref  TEXT NOT NULL,
@@ -79,6 +84,8 @@ class MockPSP:
     def _idempotent(self, merchant_ref: str, direction: str, amount: int, currency: str) -> str:
         """The merchant reference is the PSP idempotency key (audit FM2-002): asking twice for the same payment returns the
         original PSP reference instead of moving money twice. A real adapter must send it as the provider's idempotency key."""
+        if self.conn.execute("SELECT 1 FROM psp_cancelled WHERE merchant_ref=? AND direction=?", (merchant_ref, direction)).fetchone():
+            raise ComplianceError("psp_cancelled", "this payment reference was cancelled and can no longer be executed")
         row = self.conn.execute("SELECT psp_reference, amount, currency FROM psp_ledger WHERE merchant_ref=? AND direction=?",
                                 (merchant_ref, direction)).fetchone()
         if row:
@@ -94,6 +101,11 @@ class MockPSP:
             (ref, merchant_ref, direction, amount, currency, self.clock.now().isoformat()),
         )
         return ref
+
+    def cancel(self, merchant_ref: str, direction: str) -> None:
+        """Tell the PSP that this payment reference must never be executed (a late or in-flight request is refused).
+        A real adapter calls the provider's cancel/void API; the resolver does this BEFORE it refunds a player (audit FM2-010)."""
+        self.conn.execute("INSERT OR IGNORE INTO psp_cancelled VALUES (?,?)", (merchant_ref, direction))
 
     def lookup(self, merchant_ref: str, direction: str) -> list[dict]:
         """What the PSP actually did for this merchant reference. A real adapter calls the provider's status API; the answer
@@ -294,6 +306,13 @@ class PaymentService:
             self._publish(self._get(payment_id))
 
     # ---- stuck payments (audit FM-009) ---------------------------------------------------
+    RESOLVE_MIN_AGE_MINUTES = 15
+
+    def assert_old_enough(self, created_at: str) -> None:
+        if self.clock.now() - datetime.fromisoformat(created_at) < timedelta(minutes=self.RESOLVE_MIN_AGE_MINUTES):
+            raise ComplianceError("too_recent", f"wait at least {self.RESOLVE_MIN_AGE_MINUTES} minutes after the request before "
+                                  "concluding that the PSP did not execute it")
+
     def stuck(self, older_than_minutes: int = 10) -> list[dict]:
         cutoff = (self.clock.now() - timedelta(minutes=older_than_minutes)).isoformat()
         return [dict(r) for r in self.conn.execute(
@@ -315,6 +334,11 @@ class PaymentService:
         if records and (records[0]["amount"] != w["amount"] or records[0]["currency"] != w["currency"]):
             raise ComplianceError("psp_mismatch", "the PSP amount or currency differs from our record; handle it manually")
         p = self.players.get(w["player_id"])
+        if not records:
+            # "The PSP has no record" only means "not YET": a request may still be in flight. Wait out a grace period, then
+            # cancel the reference at the PSP so a late execution is refused, and only then return/void (audit FM2-010).
+            self.assert_old_enough(w["created_at"])
+            self.psp.cancel(payment_id, direction)
         if w["direction"] == "deposit":
             if records:
                 self._complete_deposit(payment_id, p, w["player_id"], w["amount"], records[0]["psp_reference"])

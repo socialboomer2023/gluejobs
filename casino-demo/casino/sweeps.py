@@ -560,13 +560,16 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             raise ComplianceError("not_found", "no such redemption")
         return dict(r)
 
-    def review_redemption(self, staff: str, rid: str, approve: bool) -> dict:
+    def review_redemption(self, staff: str, rid: str, approve: bool, aml_override: bool = False) -> dict:
         r = self.get_redemption(rid)
         if r["status"] not in ("pending_review", "held"):
             raise ComplianceError("not_pending", f"redemption is {r['status']}")
         p = self.players.get(r["player_id"])
         if approve and p.get("suspended_reason"):
             raise ComplianceError("account_suspended", "the player is suspended; reinstate them before approving, or reject")   # FM-040
+        if approve and self.players.open_cases(r["player_id"]) and not aml_override:
+            # a case opened AFTER the request (status pending_review) is re-checked at decision time, like cash withdrawals (FM2-012)
+            raise ComplianceError("aml_case_open", "an open AML case exists for this player; an admin must release it")
         if approve:
             # Releasing a held redemption does NOT close the player's AML cases (audit FM-007); they stay open and keep
             # holding later redemptions until an admin resolves each one explicitly.
@@ -641,6 +644,11 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         if records and (records[0]["amount"] != usd or records[0]["currency"] != "USD"):
             raise ComplianceError("psp_mismatch", "the PSP amount or currency differs from our record; handle it manually")
         p = self.players.get(r["player_id"])
+        if not records:                       # same grace period + PSP-side cancel as cash payments (audit FM2-010)
+            from .payments import PaymentService
+            if self.clock.now() - datetime.fromisoformat(r["created_at"]) < timedelta(minutes=PaymentService.RESOLVE_MIN_AGE_MINUTES):
+                raise ComplianceError("too_recent", "wait before concluding that the PSP did not execute this payout")
+            self.psp.cancel(rid, "withdrawal")
         if records:
             self._finish_pay(r, p, usd, rid, records[0]["psp_reference"], who)
         else:
