@@ -251,3 +251,4 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 - The single-writer lock used `fcntl`, which does not exist on Windows (the app would have crashed at start-up there). It now uses `msvcrt.locking` on Windows. This path could not be run in the Linux build environment, so it is untested on a real Windows machine.
 - `run_trial.bat` sets `CASINO_REQUIRE_STAFF_MFA=0` so the closed-trial first login works (staff two-factor is on by default in `prod`).
 - `run_trial.bat` / `run.bat` check whether the port is free (default 8000, override with `set CASINO_PORT=8001`) and print the owning process id instead of a bind error.
+- Reef Blaster "Out of ammo" banner: for sweepstakes accounts it now names the coin, offers "Open the Store" instead of the cash-model "Add 1,000.00", and offers "Play with Gold Coins" when the Gold Coin balance still covers a shot.

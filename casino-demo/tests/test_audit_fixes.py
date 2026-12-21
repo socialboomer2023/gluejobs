@@ -1697,3 +1697,9 @@ def test_fm2_033_player_who_self_excludes_can_still_finish_an_open_round(tmp_pat
     if done["status"] == "open":
         with pytest.raises(ComplianceError, match="account_suspended"):
             P.games.act(pid, r["round_id"], "stand", {}, "US")                                   # suspension still blocks
+
+
+def test_shooter_out_of_ammo_banner_is_coin_aware_for_sweepstakes_accounts():
+    html = open("casino/web/index.html", encoding="utf8").read()
+    assert 'id="shSwitchCoin"' in html and "Open the Store" in html                  # sweepstakes: store / switch to Gold Coins
+    assert "ME.sweeps" in html[html.index("noFunds(stake)"):html.index("noFunds(stake)") + 900]

@@ -2791,7 +2791,7 @@ GAMEDEF['reef-blaster'] = {
   stage(id) { return `${stageHead(id)}<div class="reef ${this.bgCls}"><canvas id="reefCv"></canvas><div class="reef-msg" id="reefMsg">${this.hint}</div>
     <div class="sh-bar"><button class="sh-b" id="shMinus" title="Lower cannon power">−</button><div class="sh-bet"><small>BET PER SHOT</small><b id="shBet">–</b></div><button class="sh-b" id="shPlus" title="Raise cannon power">+</button></div>
     <div class="sh-side"><button class="sh-t" id="shAuto">AUTO<small>off</small></button><button class="sh-t" id="shLock">🎯 LOCK<small>off</small></button></div>
-    <div class="sh-nofunds" id="shNoFunds"><b>Out of ammo</b><p id="shNoFundsTxt"></p><div><button class="btn gold" id="shAddFunds">💳 Add 1,000.00</button><button class="btn ghost" id="shLower">Lower bet</button></div></div></div>`; },
+    <div class="sh-nofunds" id="shNoFunds"><b>Out of ammo</b><p id="shNoFundsTxt"></p><div><button class="btn gold" id="shAddFunds">💳 Add 1,000.00</button><button class="btn ghost" id="shSwitchCoin" style="display:none">🪙 Play with Gold Coins</button><button class="btn ghost" id="shLower">Lower bet</button></div></div></div>`; },
   init() {
     if (this.hasOwnProperty('raf')) cancelAnimationFrame(this.raf);
     Object.assign(this, { raf: 0, reserved: 0, waitFunds: false, gid: GAME, fish: [], bullets: [], fx: [], nets: [], q: Promise.resolve(), inflight: 0, auto: false, lockMode: false, lock: null, lockKind: null, firing: false, last: 0, ang: 0, ptr: { x: 600, y: 220 } });
@@ -2822,7 +2822,13 @@ GAMEDEF['reef-blaster'] = {
   showBal() { const v = shownBalance - (this.reserved || 0), cur = ME ? ' ' + ME.currency : ''; $('balance').textContent = money(v) + cur; if ($('gbBal')) $('gbBal').textContent = money(v) + cur; },
   noFunds(stake) {
     this.auto = this.firing = false; this.ui(); const el = $('shNoFunds'); if (!el || el.classList.contains('show')) return;
-    $('shNoFundsTxt').textContent = `Your balance (${money(shownBalance - this.reserved)}) can't cover a ${money(stake)} shot. Add play money or lower the bet to keep firing.`;
+    const left = money(shownBalance - this.reserved), sw = !!(ME && ME.sweeps), canGC = sw && COIN === 'SC' && ME.gc >= stake;
+    $('shAddFunds').textContent = sw ? '🛒 Open the Store' : '💳 Add 1,000.00';
+    $('shSwitchCoin').style.display = canGC ? '' : 'none';
+    $('shSwitchCoin').onclick = () => { SFX.click(); $('shNoFunds').classList.remove('show'); const b = document.querySelector('#coinSeg button[data-coin="GC"]'); if (b) b.click(); };
+    $('shNoFundsTxt').textContent = sw
+      ? `Your ${COIN} balance (${left}) can't cover a ${money(stake)} shot.` + (canGC ? ' You still have Gold Coins: switch to them to keep playing for fun, or open the Store for more coins.' : ' Open the Store for more coins, or lower the bet.')
+      : `Your balance (${left}) can't cover a ${money(stake)} shot. Add play money or lower the bet to keep firing.`;
     el.classList.add('show'); SFX.error();
   },
   stakeC() { return Math.round(Number($('stake').value) * 100); },
