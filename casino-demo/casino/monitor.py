@@ -162,11 +162,14 @@ class HealthMonitor:
         try:
             ledger = self._ledger(conn, add)
             games = self._games(conn, add)
+            self._players(conn, add)
             money = self._money(conn)
             held = conn.execute("SELECT COUNT(*) FROM payments WHERE direction='withdrawal' AND status='held'").fetchone()[0]
             cases = conn.execute("SELECT COUNT(*) FROM aml_cases WHERE status IN ('open','escalated')").fetchone()[0]
-            stuck = conn.execute("SELECT COUNT(*) FROM payments WHERE status IN ('pending','paying') AND "
-                                 "created_at < ?", (self._ago(600),)).fetchone()[0]
+            cutoff = self._ago(600)
+            stuck = (conn.execute("SELECT COUNT(*) FROM payments WHERE status IN ('pending','paying') AND created_at < ?", (cutoff,)).fetchone()[0]
+                     + conn.execute("SELECT COUNT(*) FROM sweeps_purchases WHERE status='pending' AND created_at < ?", (cutoff,)).fetchone()[0]
+                     + conn.execute("SELECT COUNT(*) FROM sweeps_redemptions WHERE status='paying' AND created_at < ?", (cutoff,)).fetchone()[0])   # FM2-009
             outbox = conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
         finally:
             conn.close()
@@ -236,6 +239,21 @@ class HealthMonitor:
     def _verify_chain(self, conn) -> list[str]:
         from .wallet import verify_chains
         return verify_chains(conn, self.ledger_key)
+
+    PLAYER_MIN_ROUNDS = 20            # per-player outcome check (audit FM2-019): a player who has won at least twice what they
+    PLAYER_MIN_RETURN = 2.0           # staked, with a meaningful net profit, is listed for review. Aggregate per-game RTP checks
+    PLAYER_MIN_PROFIT = 5_000         # cannot see a few hundred accounts that each win a little too much.
+
+    def _players(self, conn, add) -> None:
+        rows = conn.execute(
+            "SELECT player_id, coin, COUNT(*) n, SUM(stake) st, SUM(payout) po FROM game_rounds GROUP BY player_id, coin "
+            "HAVING n >= ? AND po >= ? * st AND po - st >= ? ORDER BY po - st DESC LIMIT 10",
+            (self.PLAYER_MIN_ROUNDS, self.PLAYER_MIN_RETURN, self.PLAYER_MIN_PROFIT)).fetchall()
+        for r in rows:
+            coin = r["coin"] or "cash"
+            add(f"player_anomaly:{r['player_id']}:{coin}", "info" if coin == "GC" else "warning",
+                f"a player has won {r['po'] / r['st']:.1f}x what they staked ({coin})",
+                f"player {r['player_id'][:8]}: {r['n']} rounds, staked {r['st'] / 100:,.2f}, won {r['po'] / 100:,.2f}")
 
     def _games(self, conn, add) -> list[dict]:
         out = []

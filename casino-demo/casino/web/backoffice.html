@@ -34,6 +34,7 @@ a.lnk{color:var(--accent);cursor:pointer;text-decoration:underline}
 </style></head><body>
 <div id="login" class="hidden"><div class="card"><h1 style="margin:0 0 4px;font-size:18px">Back office</h1><p class="muted" style="margin:0 0 16px">Staff sign-in</p>
 <label>Username</label><input id="lu" autocomplete="username"><label>Password</label><input id="lp" type="password" autocomplete="current-password">
+<label>Authenticator code (if enrolled)</label><input id="lo" inputmode="numeric" maxlength="6" autocomplete="one-time-code" style="width:100%">
 <button class="btn" id="lgo" style="width:100%">Sign in</button><div id="lmsg" class="msg"></div></div></div>
 
 <div id="app" class="hidden">
@@ -74,7 +75,7 @@ async function boot() {
   drawTabs(); show(TAB);
 }
 $('lgo').onclick = async () => {
-  try { const r = await api('/api/staff/login', { username: $('lu').value, password: $('lp').value }); sessionStorage.setItem('staff_token', r.token); $('lp').value = ''; boot(); }
+  try { const r = await api('/api/staff/login', { username: $('lu').value, password: $('lp').value, otp: $('lo').value || null }); sessionStorage.setItem('staff_token', r.token); $('lp').value = ''; $('lo').value = ''; boot(); }
   catch (e) { msg('lmsg', e.message, false); }
 };
 $('lp').onkeydown = e => { if (e.key === 'Enter') $('lgo').click(); };

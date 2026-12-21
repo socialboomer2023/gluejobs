@@ -41,7 +41,7 @@ STATUS_FOR = {
     "underage": 403, "code_expired": 409, "region_blocked": 403, "invalid_state": 422, "already_claimed": 409, "not_available": 409, "amoe_limit": 429,
     "playthrough_not_met": 409, "insufficient_redeemable": 422, "below_minimum": 422, "daily_limit": 429, "weekly_limit": 429,
     "aml_case_open": 409, "segregation_of_duties": 403, "not_stuck": 409, "not_open": 409, "psp_ambiguous": 409, "psp_mismatch": 409,
-    "payment_unconfirmed": 502, "payout_unconfirmed": 502,
+    "payment_unconfirmed": 502, "payout_unconfirmed": 502, "mfa_required": 401, "mfa_not_enrolled": 403, "too_recent": 409,
 }
 WEB = Path(__file__).resolve().parent / "web"
 
@@ -94,7 +94,7 @@ class ReviewIn(BaseModel):
 
 
 class StuckIn(BaseModel):
-    kind: str = Field(pattern="^(payment|redemption)$")
+    kind: str = Field(pattern="^(payment|redemption|purchase)$")
     id: str = Field(min_length=8, max_length=64)
 
 
@@ -150,6 +150,7 @@ class ActIn(BaseModel):
 class LoginIn(BaseModel):
     username: str = Field(max_length=40)
     password: str = Field(max_length=200)
+    otp: str | None = Field(default=None, max_length=6, pattern=r"^[0-9]{0,6}$", description="staff only: authenticator code")
 
 
 class AmountIn(BaseModel):
@@ -188,7 +189,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     cfg: Config = P.config
     if legacy_api and cfg.env == "prod":
         raise SystemExit("legacy_api is for the simulator only and cannot be enabled in prod")
-    problems = cfg.startup_problems(P.staff.count())
+    problems = cfg.startup_problems(P.staff.count(), P.staff.count_without_mfa())
     if problems:
         raise SystemExit(f"Refusing to start in CASINO_ENV=prod (data folder: {P.data_dir.resolve()}):\n  - " + "\n  - ".join(problems))
 
@@ -547,7 +548,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         P.staff_limiter.check("staffuser:" + user, 50)
         P.staff_limiter.check("staffip:" + ip)
         try:
-            return P.staff.login(body.username, body.password)
+            return P.staff.login(body.username, body.password, body.otp)
         except ComplianceError:
             P.staff_limiter.fail(key)
             P.staff_limiter.fail("staffuser:" + user)

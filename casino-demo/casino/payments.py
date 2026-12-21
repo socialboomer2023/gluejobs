@@ -146,6 +146,9 @@ class PaymentService:
         conn.executescript(SCHEMA)
         if "hold_reason" not in {r[1] for r in conn.execute("PRAGMA table_info(payments)").fetchall()}:   # databases from before FM-041
             conn.execute("ALTER TABLE payments ADD COLUMN hold_reason TEXT")
+        for col in ("decided_by", "decided_at"):                       # who approved/rejected a held withdrawal (audit FM2-013)
+            if col not in {r[1] for r in conn.execute("PRAGMA table_info(payments)").fetchall()}:
+                conn.execute(f"ALTER TABLE payments ADD COLUMN {col} TEXT")
 
     # ---- deposits ------------------------------------------------------------
     def deposit(self, player_id: str, amount: int, token: str, country: str, idempotency_key: str) -> dict:
@@ -249,7 +252,7 @@ class PaymentService:
             self._payout(payment_id)
         return self._get(payment_id)
 
-    def review_withdrawal(self, payment_id: str, approve: bool, aml_override: bool = False) -> dict:
+    def review_withdrawal(self, payment_id: str, approve: bool, aml_override: bool = False, staff: str | None = None) -> dict:
         """Approving or rejecting a withdrawal never closes AML cases (audit FM-007). Paying out while a case is open needs
         an explicit `aml_override`, which the API grants only to admins; the case stays open and keeps blocking."""
         w = self._get(payment_id)
@@ -263,10 +266,12 @@ class PaymentService:
         if approve:
             # Compare-and-set (audit FM2-002): only ONE caller can move held -> approved, even across processes.
             self._transition(payment_id, ("held",), "approved")
+            self._record_decision(payment_id, staff)
             self._payout(payment_id)
         else:
             with self.wallet.atomic():                      # the claim and the refund commit together, or neither does
                 self._transition(payment_id, ("held",), "rejected")
+                self._record_decision(payment_id, staff)
                 self.wallet.post(
                     idempotency_key=f"wdr-rev:{payment_id}", txn_type="withdrawal_reversal", currency=w["currency"],
                     ref_id=payment_id, player_id=w["player_id"], jurisdiction=w["jurisdiction"],
@@ -378,6 +383,11 @@ class PaymentService:
     def _publish(self, payment: dict) -> None:
         self.wallet.emit("payment." + payment["direction"], {k: payment[k] for k in (
             "payment_id", "player_id", "jurisdiction", "direction", "amount", "currency", "status", "psp_reference")})
+
+    def _record_decision(self, payment_id: str, staff: str | None) -> None:
+        if staff:
+            self.conn.execute("UPDATE payments SET decided_by=?, decided_at=? WHERE payment_id=?",
+                              (staff, self.clock.now().isoformat(), payment_id))
 
     def _transition(self, payment_id: str, from_statuses: tuple, to: str) -> None:
         """Atomic compare-and-set of a payment's status. Raises not_held if another caller (or process) already moved it."""

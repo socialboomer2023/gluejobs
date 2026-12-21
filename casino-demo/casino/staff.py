@@ -11,10 +11,12 @@ Roles (each includes everything above it):
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import secrets
+import struct
 import threading
 import uuid
 from datetime import timedelta
@@ -66,15 +68,60 @@ CREATE TABLE IF NOT EXISTS approvals (
 """
 
 
+def totp(secret_b32: str, step: int) -> str:
+    """RFC 6238 / RFC 4226 time-based one-time password (HMAC-SHA1, 6 digits, 30 s steps), as used by authenticator apps."""
+    h = hmac.new(base64.b32decode(secret_b32), struct.pack(">Q", step), hashlib.sha1).digest()
+    o = h[-1] & 0x0F
+    return f"{(int.from_bytes(h[o:o + 4], 'big') & 0x7FFFFFFF) % 10**6:06d}"
+
+
 def _hash(password: str, salt: str) -> str:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), ITERATIONS).hex()
 
 
+AUDIT_TRIGGERS = """
+-- The staff audit log and the approval records are append-only at the database level (audit FM2-013). Someone with DDL rights can
+-- drop these triggers, which is what the keyed hash chain and the signed head are there to catch.
+CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS approvals_no_delete BEFORE DELETE ON approvals BEGIN SELECT RAISE(ABORT, 'approvals are permanent'); END;
+CREATE TRIGGER IF NOT EXISTS approvals_decide_once BEFORE UPDATE ON approvals
+WHEN OLD.status != 'pending' OR NEW.payload != OLD.payload OR NEW.summary != OLD.summary OR NEW.requested_by != OLD.requested_by
+     OR NEW.kind != OLD.kind OR NEW.requested_at != OLD.requested_at
+BEGIN SELECT RAISE(ABORT, 'a decided approval, or its request, cannot be changed'); END;
+"""
+
+
 class StaffService:
-    def __init__(self, conn, clock):
-        self.conn, self.clock = conn, clock
+    def __init__(self, conn, clock, key: bytes | None = None):
+        self.conn, self.clock, self._key = conn, clock, key
         self._audit_lock = threading.Lock()
         conn.executescript(SCHEMA)
+        self.require_mfa = False        # set by Platform from Config.require_staff_mfa
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(staff_users)").fetchall()}
+        if "totp_secret" not in cols:
+            conn.execute("ALTER TABLE staff_users ADD COLUMN totp_secret TEXT")
+        if "totp_last" not in cols:
+            conn.execute("ALTER TABLE staff_users ADD COLUMN totp_last INTEGER NOT NULL DEFAULT 0")
+        conn.executescript("""CREATE TABLE IF NOT EXISTS audit_head (id INTEGER PRIMARY KEY CHECK (id=1), last_id INTEGER NOT NULL,
+                              hash TEXT NOT NULL, legacy_cutoff INTEGER NOT NULL, mac TEXT NOT NULL);""")
+        if "hv" not in {r[1] for r in conn.execute("PRAGMA table_info(audit_log)").fetchall()}:
+            conn.execute("ALTER TABLE audit_log ADD COLUMN hv INTEGER NOT NULL DEFAULT 0")
+        conn.executescript(AUDIT_TRIGGERS)
+        if key and not conn.execute("SELECT 1 FROM audit_head").fetchone():
+            # rows written before keyed hashing are legacy; every later row must be keyed
+            last = conn.execute("SELECT id, hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+            lid, h = (last["id"], last["hash"]) if last else (0, "GENESIS")
+            conn.execute("INSERT INTO audit_head VALUES (1, ?, ?, ?, ?)", (lid, h, lid, self._head_mac(lid, h, lid)))
+
+    def _head_mac(self, last_id: int, h: str, cutoff: int) -> str:
+        return hmac.new(self._key, f"audithead|{last_id}|{h}|{cutoff}".encode(), hashlib.sha256).hexdigest()
+
+    def _row_hash(self, hv: int, prev: str, ts: str, staff: str, action: str, body: str) -> str:
+        msg = f"{prev}|{ts}|{staff}|{action}|{body}"
+        if hv == 0:
+            return hashlib.sha256(msg.encode()).hexdigest()
+        return hmac.new(self._key, ("audit-v1|" + msg).encode(), hashlib.sha256).hexdigest()
 
     # ---- accounts & sessions -----------------------------------------------------------
     def create_user(self, username: str, password: str, role: str) -> None:
@@ -86,7 +133,7 @@ class StaffService:
         if self.conn.execute("SELECT 1 FROM staff_users WHERE username=?", (username,)).fetchone():
             raise ComplianceError("username_taken")
         salt = secrets.token_hex(16)
-        self.conn.execute("INSERT INTO staff_users VALUES (?,?,?,?,1,?)",
+        self.conn.execute("INSERT INTO staff_users (username, salt, pw_hash, role, active, created_at) VALUES (?,?,?,?,1,?)",
                           (username, salt, _hash(password, salt), role, self.clock.now().isoformat()))
         self.audit("system", "staff_created", {"username": username, "role": role})
 
@@ -98,7 +145,41 @@ class StaffService:
     def count(self) -> int:
         return int(self.conn.execute("SELECT COUNT(*) FROM staff_users WHERE active=1").fetchone()[0])
 
-    def login(self, username: str, password: str) -> dict:
+    # ---- two-factor sign-in for staff (audit FM2-020) ---------------------------------------
+    def _mask(self, username: str, n: int) -> bytes:
+        return hmac.new(self._key or b"", f"totp|{username}".encode(), hashlib.sha256).digest()[:n]
+
+    def enroll_mfa(self, username: str) -> dict:
+        """Create (or replace) a staff member's authenticator secret. Shown ONCE: give it to them out of band."""
+        username = username.strip().lower()
+        if not self.conn.execute("SELECT 1 FROM staff_users WHERE username=?", (username,)).fetchone():
+            raise ComplianceError("not_found", "no such staff account")
+        raw = secrets.token_bytes(20)
+        stored = bytes(a ^ b for a, b in zip(raw, self._mask(username, 20))).hex()
+        self.conn.execute("UPDATE staff_users SET totp_secret=?, totp_last=0 WHERE username=?", (stored, username))
+        self.conn.execute("DELETE FROM staff_sessions WHERE username=?", (username,))
+        b32 = base64.b32encode(raw).decode()
+        return {"secret": b32, "uri": f"otpauth://totp/WINDFALL:{username}?secret={b32}&issuer=WINDFALL&digits=6&period=30"}
+
+    def _secret(self, row) -> str:
+        raw = bytes(a ^ b for a, b in zip(bytes.fromhex(row["totp_secret"]), self._mask(row["username"], 20)))
+        return base64.b32encode(raw).decode()
+
+    def _check_otp(self, row, otp: str | None) -> bool:
+        if not otp or not otp.isdigit() or len(otp) != 6:
+            return False
+        now = int(self.clock.now().timestamp() // 30)
+        secret = self._secret(row)
+        for step in (now - 1, now, now + 1):                      # one step of clock drift either way
+            if step > row["totp_last"] and hmac.compare_digest(totp(secret, step), otp):
+                self.conn.execute("UPDATE staff_users SET totp_last=? WHERE username=?", (step, row["username"]))   # a code works once
+                return True
+        return False
+
+    def count_without_mfa(self) -> int:
+        return int(self.conn.execute("SELECT COUNT(*) FROM staff_users WHERE active=1 AND totp_secret IS NULL").fetchone()[0])
+
+    def login(self, username: str, password: str, otp: str | None = None) -> dict:
         username = username.strip().lower()
         row = self.conn.execute("SELECT * FROM staff_users WHERE username=?", (username,)).fetchone()
         # always do the hash work, so timing does not reveal whether the account exists
@@ -106,6 +187,14 @@ class StaffService:
         ok = hmac.compare_digest(row["pw_hash"] if row else "x" * 64, _hash(password, salt))
         if not row or not ok or not row["active"]:
             raise ComplianceError("bad_credentials", "wrong username or password")
+        if row["totp_secret"]:
+            if not otp:
+                raise ComplianceError("mfa_required", "enter the 6-digit code from your authenticator app")
+            if not self._check_otp(row, otp):
+                raise ComplianceError("bad_credentials", "wrong username, password or code")
+        elif self.require_mfa:
+            raise ComplianceError("mfa_not_enrolled", "two-factor sign-in is required: ask an admin to run "
+                                  "`python tools/create_staff.py --enroll-mfa --username YOU` on the server")
         token = "stf_" + secrets.token_urlsafe(32)
         expires = self.clock.now() + timedelta(hours=SESSION_HOURS)
         self.conn.execute("INSERT INTO staff_sessions VALUES (?,?,?)", (hash_token(token), username, expires.isoformat()))
@@ -137,17 +226,34 @@ class StaffService:
             prev = last["hash"] if last else "GENESIS"
             ts = self.clock.now().isoformat()
             body = json.dumps(detail, sort_keys=True, default=str)
-            digest = hashlib.sha256(f"{prev}|{ts}|{staff}|{action}|{body}".encode()).hexdigest()
-            self.conn.execute("INSERT INTO audit_log (ts, staff, action, detail, prev_hash, hash) VALUES (?,?,?,?,?,?)",
-                              (ts, staff, action, body, prev, digest))
+            hv = 1 if self._key else 0
+            digest = self._row_hash(hv, prev, ts, staff, action, body)
+            cur = self.conn.execute("INSERT INTO audit_log (ts, staff, action, detail, prev_hash, hash, hv) VALUES (?,?,?,?,?,?,?)",
+                                    (ts, staff, action, body, prev, digest, hv))
+            if hv:
+                head = self.conn.execute("SELECT legacy_cutoff FROM audit_head WHERE id=1").fetchone()
+                cutoff = head["legacy_cutoff"] if head else 0
+                self.conn.execute("INSERT OR REPLACE INTO audit_head VALUES (1, ?, ?, ?, ?)",
+                                  (cur.lastrowid, digest, cutoff, self._head_mac(cur.lastrowid, digest, cutoff)))
 
     def verify_audit(self) -> bool:
-        prev = "GENESIS"
+        """Chain intact, no row downgraded to the unkeyed format, and the signed head matches the last row (so a deleted tail or an
+        emptied log is noticed)."""
+        prev, last_id, last_hv = "GENESIS", 0, 0
+        head = self.conn.execute("SELECT * FROM audit_head WHERE id=1").fetchone() if self._key else None
+        if self._key and head and not hmac.compare_digest(head["mac"], self._head_mac(head["last_id"], head["hash"], head["legacy_cutoff"])):
+            return False
         for r in self.conn.execute("SELECT * FROM audit_log ORDER BY id").fetchall():
-            expect = hashlib.sha256(f"{prev}|{r['ts']}|{r['staff']}|{r['action']}|{r['detail']}".encode()).hexdigest()
+            if r["hv"] == 1 and not self._key:
+                return False
+            if self._key and (r["hv"] < last_hv or (head and r["hv"] == 0 and r["id"] > head["legacy_cutoff"])):
+                return False
+            expect = self._row_hash(r["hv"], prev, r["ts"], r["staff"], r["action"], r["detail"])
             if r["prev_hash"] != prev or r["hash"] != expect:
                 return False
-            prev = r["hash"]
+            prev, last_id, last_hv = r["hash"], r["id"], r["hv"]
+        if head and (head["last_id"] != last_id or (last_id and head["hash"] != prev)):
+            return False
         return True
 
     def audit_rows(self, limit: int = 200) -> list[dict]:

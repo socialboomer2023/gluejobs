@@ -1325,3 +1325,243 @@ def test_fm2_012_api_requires_admin_when_a_case_exists(tmp_path):
     fin, adm = staff_headers(c, "finance", "fin12"), staff_headers(c, "admin", "adm12")
     assert c.post(f"/api/backoffice/redemptions/{rid}/review", json={"approve": True}, headers=fin).status_code == 403
     assert c.post(f"/api/backoffice/redemptions/{rid}/review", json={"approve": True}, headers=adm).status_code == 200
+
+
+# ---- FM2-009: stuck coin purchases
+def _stuck_purchase(P, after_psp):
+    from casino.compliance import ComplianceError
+    pid = _sw(P, "Buyer")
+    real = P.psp.charge
+    def charge(token, amount, cur, ref):
+        if after_psp:
+            real(token, amount, cur, ref)
+        raise ConnectionError("PSP timeout")
+    P.psp.charge = charge
+    with pytest.raises(ComplianceError, match="payment_unconfirmed"):
+        P.sweeps.purchase(pid, "p499", "tok_visa", "US", "b1")
+    P.psp.charge = real
+    row = P.conn.execute("SELECT * FROM sweeps_purchases").fetchone()
+    assert row["status"] == "pending"
+    return pid, row["purchase_id"]
+
+
+def test_fm2_009_charged_but_unconfirmed_purchase_gets_its_coins(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, purchase_id = _stuck_purchase(P, after_psp=True)
+    before = P.coins.balances(pid)["gc"]
+    assert P.bo_stuck_payments(older_than_minutes=0)["purchases"][0]["purchase_id"] == purchase_id
+    assert P.bo_resolve_stuck("adm", "purchase", purchase_id)["status"] == "completed"
+    assert P.coins.balances(pid)["gc"] > before
+    assert P.conn.execute("SELECT COUNT(*) FROM psp_ledger WHERE direction='deposit'").fetchone()[0] == 1
+    assert P.wallet.trial_balance() == 0
+
+
+def test_fm2_009_uncharged_purchase_fails_after_grace_period_and_cannot_be_charged_late(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid, purchase_id = _stuck_purchase(P, after_psp=False)
+    with pytest.raises(ComplianceError, match="too_recent"):
+        P.bo_resolve_stuck("adm", "purchase", purchase_id)
+    P.clock.advance(minutes=20)
+    assert P.bo_resolve_stuck("adm", "purchase", purchase_id)["status"] == "failed"
+    with pytest.raises(ComplianceError, match="psp_cancelled"):
+        P.psp.charge("tok_visa", 499, "USD", purchase_id)
+    with pytest.raises(ComplianceError, match="not_stuck"):
+        P.bo_resolve_stuck("adm", "purchase", purchase_id)
+
+
+def test_fm2_009_monitor_counts_stuck_purchases_and_redemptions(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    _stuck_purchase(P, after_psp=False)
+    P.conn.execute("UPDATE sweeps_purchases SET created_at='2020-01-01T00:00:00+00:00'")
+    keys = {a["key"] for a in P.monitor.run_once()["alerts"]}
+    assert "stuck_payments" in keys
+
+
+# ---- FM2-013: staff audit log and approvals
+def _audit_platform(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=True))
+    for n in ("adm-a", "adm-b"):
+        P.staff.create_user(n, "a-long-staff-password", "admin")
+    P.bo_set_sweeps_setting("adm-a", "wheel", P.sweeps.settings()["wheel"])
+    assert P.staff.verify_audit()
+    return P
+
+
+def test_fm2_013_audit_log_and_approvals_are_append_only(tmp_path):
+    P = _audit_platform(tmp_path)
+    for sql in ("UPDATE audit_log SET staff='x'", "DELETE FROM audit_log", "DELETE FROM approvals"):
+        with pytest.raises(sqlite3.IntegrityError):
+            P.conn.execute(sql)
+    aid = P.staff.list_approvals("pending")[0]["approval_id"]
+    for sql in (f"UPDATE approvals SET summary='nothing to see' WHERE approval_id='{aid}'",
+                f"UPDATE approvals SET requested_by='adm-b' WHERE approval_id='{aid}'",
+                f"UPDATE approvals SET payload='{{}}' WHERE approval_id='{aid}'"):
+        with pytest.raises(sqlite3.IntegrityError):
+            P.conn.execute(sql)
+    P.bo_decide("adm-b", aid, False, "no")                                            # the one legitimate change still works
+    with pytest.raises(sqlite3.IntegrityError):
+        P.conn.execute("UPDATE approvals SET status='approved' WHERE approval_id=?", (aid,))    # a decision is final
+
+
+def test_fm2_013_deleted_tail_downgrade_and_forged_row_are_detected(tmp_path):
+    import hashlib
+    P = _audit_platform(tmp_path)
+    _drop_all_triggers(P)
+    P.conn.execute("DELETE FROM audit_log WHERE id=(SELECT MAX(id) FROM audit_log)")
+    assert not P.staff.verify_audit()                                                 # tail deletion (used to read 'intact')
+    P2 = _audit_platform(tmp_path / "second")
+    _drop_all_triggers(P2)
+    prev = "GENESIS"
+    for r in P2.conn.execute("SELECT * FROM audit_log ORDER BY id").fetchall():       # rewrite the whole log as unkeyed sha256
+        h = hashlib.sha256(f"{prev}|{r['ts']}|{r['staff']}|{r['action']}|{r['detail']}".encode()).hexdigest()
+        P2.conn.execute("UPDATE audit_log SET prev_hash=?, hash=?, hv=0 WHERE id=?", (prev, h, r["id"]))
+        prev = h
+    assert not P2.staff.verify_audit()
+
+
+def test_fm2_013_withdrawal_records_who_decided(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    P.payments.deposit(pid, 10_000, "tok_visa", "AA", "k1")
+    w = P.payments.request_withdrawal(pid, 9_000, "AA", "w1")
+    P.bo_review_withdrawal("fin-z", w["payment_id"], True, aml_override=True)
+    row = P.conn.execute("SELECT decided_by, decided_at FROM payments WHERE payment_id=?", (w["payment_id"],)).fetchone()
+    assert row["decided_by"] == "fin-z" and row["decided_at"]
+
+
+def test_fm2_013_legacy_audit_rows_are_adopted(tmp_path):
+    from casino.staff import StaffService
+    from casino.infra import connect, Clock
+    conn = connect(tmp_path / "a.db")
+    old = StaffService(conn, Clock(), key=None)
+    old.audit("x", "login", {})
+    new = StaffService(conn, Clock(), key=b"k" * 32)
+    assert new.verify_audit()
+    new.audit("y", "login", {})
+    assert new.verify_audit() and [r[0] for r in conn.execute("SELECT hv FROM audit_log ORDER BY id")] == [0, 1]
+
+
+# ---- FM2-019: per-player anomaly monitoring
+def test_fm2_019_monitor_lists_players_winning_far_more_than_they_stake(tmp_path):
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    lucky, normal, gc = _sw(P, "L"), _sw(P, "N"), _sw(P, "G")
+    with P.wallet.atomic():
+        for i in range(30):
+            P.games._record_round(f"l{i}", lucky, "roulette", 1_000, 5_000 if i % 2 == 0 else 0, {}, {}, P.clock.now().isoformat(), "h", i, "c", None, "SC")
+            P.games._record_round(f"n{i}", normal, "roulette", 1_000, 970, {}, {}, P.clock.now().isoformat(), "h", i, "c", None, "SC")
+            P.games._record_round(f"g{i}", gc, "roulette", 1_000, 5_000, {}, {}, P.clock.now().isoformat(), "h", i, "c", None, "GC")
+    alerts = {a["key"]: a for a in P.monitor.run_once()["alerts"]}
+    assert f"player_anomaly:{lucky}:SC" in alerts and alerts[f"player_anomaly:{lucky}:SC"]["severity"] == "warning"
+    assert f"player_anomaly:{gc}:GC" in alerts and alerts[f"player_anomaly:{gc}:GC"]["severity"] == "info"
+    assert not any(k.startswith(f"player_anomaly:{normal}") for k in alerts)
+
+
+# ---- FM2-020: staff two-factor sign-in
+def test_fm2_020_totp_matches_rfc_6238_vectors():
+    from casino.staff import totp
+    secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"            # ASCII '12345678901234567890'
+    assert totp(secret, 59 // 30) == "287082"             # RFC 6238 appendix B, T=59 (SHA-1, last 6 of 94287082)
+    assert totp(secret, 1111111109 // 30) == "081804"     # T=1111111109 (07081804)
+    assert totp(secret, 1234567890 // 30) == "005924"     # T=1234567890 (89005924)
+
+
+def _mfa_platform(tmp_path, required=True):
+    import base64
+    from casino.staff import totp
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False, require_staff_mfa=required))
+    P.staff.create_user("mfa-admin", "a-long-staff-password", "admin")
+    code_for = lambda secret: (lambda: totp(secret, int(P.clock.now().timestamp() // 30)))
+    return P, code_for
+
+
+def test_fm2_020_enrolled_staff_need_a_valid_code_and_codes_work_once(tmp_path):
+    from casino.compliance import ComplianceError
+    P, code_for = _mfa_platform(tmp_path)
+    m = P.staff.enroll_mfa("mfa-admin")
+    assert m["uri"].startswith("otpauth://totp/WINDFALL:mfa-admin?secret=")
+    stored = P.conn.execute("SELECT totp_secret FROM staff_users WHERE username='mfa-admin'").fetchone()[0]
+    assert m["secret"] not in stored                                           # the secret is not stored in the clear
+    code = code_for(m["secret"])
+    with pytest.raises(ComplianceError, match="mfa_required"):
+        P.staff.login("mfa-admin", "a-long-staff-password")
+    with pytest.raises(ComplianceError, match="bad_credentials"):
+        P.staff.login("mfa-admin", "a-long-staff-password", "000000")
+    with pytest.raises(ComplianceError, match="bad_credentials"):
+        P.staff.login("mfa-admin", "wrong-password-here", code())
+    assert P.staff.login("mfa-admin", "a-long-staff-password", code())["token"]
+    with pytest.raises(ComplianceError, match="bad_credentials"):              # the same code cannot be replayed
+        P.staff.login("mfa-admin", "a-long-staff-password", code())
+    P.clock.advance(seconds=30)
+    assert P.staff.login("mfa-admin", "a-long-staff-password", code())["token"]
+
+
+def test_fm2_020_unenrolled_staff_are_refused_when_mfa_is_required(tmp_path):
+    from casino.compliance import ComplianceError
+    P, _ = _mfa_platform(tmp_path, required=True)
+    with pytest.raises(ComplianceError, match="mfa_not_enrolled"):
+        P.staff.login("mfa-admin", "a-long-staff-password")
+    P2, _ = _mfa_platform(tmp_path / "off", required=False)
+    assert P2.staff.login("mfa-admin", "a-long-staff-password")["token"]
+
+
+def test_fm2_020_prod_start_refuses_staff_without_mfa(monkeypatch):
+    monkeypatch.setenv("CASINO_ENV", "prod")
+    monkeypatch.delenv("CASINO_REQUIRE_STAFF_MFA", raising=False)
+    cfg = Config.from_env()
+    assert cfg.require_staff_mfa is True
+    problems = cfg.startup_problems(staff_count=2, staff_without_mfa=1)
+    assert any("two-factor" in p for p in problems)
+    assert not any("two-factor" in p for p in cfg.startup_problems(staff_count=2, staff_without_mfa=0))
+    monkeypatch.setenv("CASINO_ENV", "dev")
+    assert Config.from_env().require_staff_mfa is False
+
+
+def test_fm2_020_api_login_flow_with_otp(tmp_path):
+    from fastapi.testclient import TestClient
+    from casino.api import create_app
+    P, code_for = _mfa_platform(tmp_path)
+    m = P.staff.enroll_mfa("mfa-admin")
+    c = TestClient(create_app(P))
+    r = c.post("/api/staff/login", json={"username": "mfa-admin", "password": "a-long-staff-password"})
+    assert r.status_code == 401 and r.json()["error"] == "mfa_required"
+    r = c.post("/api/staff/login", json={"username": "mfa-admin", "password": "a-long-staff-password", "otp": code_for(m["secret"])()})
+    assert r.status_code == 200 and r.json()["token"].startswith("stf_")
+    assert c.post("/api/staff/login", json={"username": "mfa-admin", "password": "a-long-staff-password", "otp": "12ab56"}).status_code == 422
+
+
+def test_fm2_020_enrol_tool_prints_a_secret_once(tmp_path):
+    import subprocess, sys
+    P, _ = _mfa_platform(tmp_path)
+    out = subprocess.run([sys.executable, "tools/create_staff.py", "--data-dir", str(tmp_path), "--username", "mfa-admin", "--enroll-mfa"],
+                         capture_output=True, text=True)
+    assert out.returncode == 0 and "otpauth://totp/WINDFALL:mfa-admin" in out.stdout
+    assert any(r["action"] == "staff_mfa_enrolled" for r in P.staff.audit_rows())
+
+
+# ---- FM2-018 independent verifier, FM2-006 backup tool
+def test_fm2_018_standalone_verifier_reproduces_real_rounds(tmp_path):
+    import re, subprocess, sys
+    P = Platform(tmp_path, config=Config(two_person=False))
+    pid = _sw(P, "V")
+    flip = P.games.play_game(pid, "coin-flip", 100, {"pick": "heads"}, "US", client_seed="mine", coin="GC")
+    dice = P.games.play_game(pid, "dice-over-under", 100, {"target": 50}, "US", client_seed="mine", coin="GC")
+    seed = P.games.rotate_seed()["revealed_seed"]
+    run = lambda *x: subprocess.run([sys.executable, "tools/verify_round.py", "--seed", seed, "--player-id", pid, "--client-seed", "mine", *x],
+                                    capture_output=True, text=True, check=True).stdout
+    assert f"roll: {dice['outcome']['roll']}" in run("--nonce", str(dice["nonce"]), "--purpose", "roll")
+    first = float(re.search(r"floats: \[([0-9.e-]+)", run("--nonce", str(flip["nonce"]), "--purpose", "floats")).group(1))
+    assert (first < 0.5) == (flip["outcome"]["side"] == "heads")
+    assert run("--nonce", "0", "--purpose", "stream", "--count", "3").count(",") == 2
+
+
+def test_fm2_006_backup_tool_makes_a_verified_copy_without_the_key(tmp_path):
+    import sqlite3 as _s, subprocess, sys
+    P = Platform(tmp_path / "data", server_seed="s", config=Config(two_person=False))
+    P.register("Ann", "1990-01-01", "AA", "JUR-A")
+    out = subprocess.run([sys.executable, "tools/backup_db.py", "--data-dir", str(tmp_path / "data"), "--out", str(tmp_path / "bk")],
+                         capture_output=True, text=True)
+    assert out.returncode == 0 and "integrity ok" in out.stdout and "separately" in out.stderr
+    files = list((tmp_path / "bk").glob("casino-*.db"))
+    assert len(files) == 1 and not list((tmp_path / "bk").glob("*.key"))
+    assert _s.connect(files[0]).execute("SELECT COUNT(*) FROM players").fetchone()[0] == 1

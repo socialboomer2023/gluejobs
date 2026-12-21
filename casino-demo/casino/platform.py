@@ -38,6 +38,7 @@ class Config:
     allow_no_geo: bool = False
     signups_per_hour: int = 20                # per address
     sweeps_only: bool = False                 # sweepstakes (GC/SC) accounts only; the old cash deposit/withdraw model is off
+    require_staff_mfa: bool = False           # staff must sign in with an authenticator code (from_env: on in prod; audit FM2-020)
     single_writer: bool = False               # refuse to start if another process already runs on this data folder (set by from_env)
 
     @classmethod
@@ -51,6 +52,7 @@ class Config:
             raise SystemExit(f"CASINO_ENV must be 'dev' or 'prod', not {e('CASINO_ENV')!r}")
         return cls(env=env, two_person=flag("CASINO_TWO_PERSON", "1"),
                    single_writer=not flag("CASINO_ALLOW_MULTI_WRITER", "0"),
+                   require_staff_mfa=flag("CASINO_REQUIRE_STAFF_MFA", "1" if env == "prod" else "0"),
                    credit_approval_threshold=int(e("CASINO_CREDIT_APPROVAL_THRESHOLD", "100000")),
                    geo_header=e("CASINO_GEO_HEADER") or None, trust_proxy=flag("CASINO_TRUST_PROXY", "0"),
                    trusted_proxy_hops=int(e("CASINO_TRUSTED_PROXY_HOPS", "1")),
@@ -60,7 +62,7 @@ class Config:
                    signups_per_hour=int(e("CASINO_SIGNUPS_PER_HOUR", "20")),
                    sweeps_only=flag("CASINO_SWEEPS_ONLY", "1" if env == "prod" else "0"))
 
-    def startup_problems(self, staff_count: int) -> list[str]:
+    def startup_problems(self, staff_count: int, staff_without_mfa: int = 0) -> list[str]:
         """Things that must be true before real players are let in. Empty list = good to go."""
         if self.env != "prod":
             return []
@@ -75,6 +77,9 @@ class Config:
             bad.append("No trusted location source: set CASINO_GEO_HEADER to the header your proxy/CDN fills with the "
                        "visitor's country (e.g. CF-IPCountry), or set CASINO_ALLOW_NO_GEO=1 to confirm that location "
                        "is NOT checked (every player counts as being at home).")
+        if self.require_staff_mfa and staff_without_mfa:
+            bad.append(f"{staff_without_mfa} active staff account(s) have no two-factor sign-in. Enrol each: "
+                       "python tools/create_staff.py --enroll-mfa --username NAME (or set CASINO_REQUIRE_STAFF_MFA=0 to accept the risk).")
         if staff_count == 0:
             bad.append("No staff account exists. Create one: python tools/create_staff.py --username NAME --role admin")
         return bad
@@ -104,7 +109,8 @@ class Platform:
         self.sweeps = SweepsService(self.conn, self.bus, self.clock, self.wallet, self.players, self.psp, self.coins,
                                     self.jurisdictions)
         self.auth = AuthService(self.conn, self.clock)
-        self.staff = StaffService(self.conn, self.clock)
+        self.staff = StaffService(self.conn, self.clock, key=self.wallet._key)
+        self.staff.require_mfa = self.config.require_staff_mfa
         self.conn.execute("CREATE TABLE IF NOT EXISTS staff_credits (id INTEGER PRIMARY KEY AUTOINCREMENT, staff TEXT NOT NULL, "
                           "approved_by TEXT, player_id TEXT NOT NULL, norm_amount INTEGER NOT NULL, created_at TEXT NOT NULL)")
         if "kind" not in {r[1] for r in self.conn.execute("PRAGMA table_info(staff_credits)").fetchall()}:
@@ -288,18 +294,24 @@ class Platform:
 
     # ---- stuck payments (audit FM-009) ---------------------------------------------------
     def bo_stuck_payments(self, older_than_minutes: int = 10) -> dict:
-        return {"payments": self.payments.stuck(older_than_minutes), "redemptions": self.sweeps.stuck_redemptions(older_than_minutes)}
+        return {"payments": self.payments.stuck(older_than_minutes), "redemptions": self.sweeps.stuck_redemptions(older_than_minutes),
+                "purchases": self.sweeps.stuck_purchases(older_than_minutes)}
 
     def _resolve_stuck(self, staff: str, kind: str, ref_id: str) -> dict:
-        r = self.payments.resolve_stuck(ref_id) if kind == "payment" else self.sweeps.resolve_stuck(ref_id, staff)
+        if kind == "payment":
+            r = self.payments.resolve_stuck(ref_id)
+        elif kind == "purchase":
+            r = self.sweeps.resolve_stuck_purchase(ref_id)
+        else:
+            r = self.sweeps.resolve_stuck(ref_id, staff)
         self.staff.audit(staff, "stuck_payment_resolved", {"kind": kind, "id": ref_id, "status": r["status"],
                                                            "psp_reference": r.get("psp_reference")})
         return r
 
     def bo_resolve_stuck(self, staff: str, kind: str, ref_id: str) -> dict:
         from .compliance import ComplianceError
-        if kind not in ("payment", "redemption"):
-            raise ComplianceError("invalid_params", "kind must be 'payment' or 'redemption'")
+        if kind not in ("payment", "redemption", "purchase"):
+            raise ComplianceError("invalid_params", "kind must be 'payment', 'redemption' or 'purchase'")
         if self.config.two_person:       # maker-checker: the outcome is decided by the PSP's answer, but a second admin releases it
             return self.staff.request_approval("stuck_payment", {"kind": kind, "id": ref_id},
                                                f"resolve stuck {kind} {ref_id[:8]} from the PSP's record", staff)
@@ -355,7 +367,7 @@ class Platform:
         if approve:
             self._assert_not_funder(staff, w["player_id"])
         cases = [c["case_id"] for c in self.players.open_cases(w["player_id"])]
-        r = self.payments.review_withdrawal(payment_id, approve, aml_override=aml_override)
+        r = self.payments.review_withdrawal(payment_id, approve, aml_override=aml_override, staff=staff)
         self.staff.audit(staff, "withdrawal_approved" if approve else "withdrawal_rejected",
                          {"payment_id": payment_id, "player_id": r["player_id"], "amount": r["amount"],
                           "aml_cases_open_at_decision": cases, "aml_override": bool(approve and cases and aml_override)})

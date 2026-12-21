@@ -217,3 +217,15 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 - **FM2-011 AMOE segregation (platform.py):** approving a free-entry request is logged (`staff_credits.kind='amoe'`), so the same person cannot then approve that player's redemption. AMOE does not consume the staff-credit cap.
 - **FM2-012 redemption AML re-check (sweeps.py, api.py):** approving a `pending_review` redemption now re-checks AML cases opened after the request; with an open case it needs an admin (`aml_override`), as for cash withdrawals. The case stays open.
 - Status: pytest 338 passed, `tools/e2e_audit.py` 288/288.
+
+---
+# Round 2 audit: medium findings, batch B
+
+- **FM2-009 stuck purchases (sweeps.py, platform.py, api.py, monitor.py):** an unconfirmed coin purchase is now reported as `payment_unconfirmed` (it used to surface as a raw error) and stays `pending`; new `stuck_purchases()` / `resolve_stuck_purchase()` (PSP charged -> coins issued through the same path and idempotency keys as a normal purchase; no charge -> after 15 min and a PSP-side cancel, marked `failed`). The back-office stuck queue and `/api/backoffice/stuck-payments/resolve` accept `kind=purchase`; the monitor's "stuck payments" alert counts stuck purchases and redemptions.
+- **FM2-013 staff audit log and approvals (staff.py, payments.py):** audit rows are now HMAC-keyed (legacy rows adopted via a signed cutoff), the log and the approvals table are append-only by trigger (a decided approval and its request fields cannot change), and a signed head detects a deleted tail or emptied log. `payments.decided_by/decided_at` record who approved or rejected a held withdrawal.
+- **FM2-019 per-player monitoring (monitor.py):** the monitor lists players (per coin) with 20+ rounds who won at least 2x their stakes with 50.00+ net profit (warning for SC/cash, info for GC).
+- **FM2-020 staff MFA (staff.py, platform.py, api.py, back office, tools/create_staff.py):** RFC 6238 authenticator codes (verified against the RFC vectors), one-time use per 30 s step, secret stored masked with a key-derived mask. `CASINO_REQUIRE_STAFF_MFA` (default on in prod): unenrolled staff cannot sign in and prod refuses to start while any active staff account lacks it. Enrol with `tools/create_staff.py --enroll-mfa --username NAME`; the sign-in form has a code field. Not done: recovery codes, per-device trust, MFA for the player side.
+- **FM2-018 verifier (tools/verify_round.py):** standard-library-only re-implementation of the published formula so players and auditors can check any round after the seed is revealed.
+- **FM2-006 key lifecycle (tools/backup_db.py):** consistent online backup with an integrity check; the ledger key is deliberately not copied and must be backed up separately. (Silent key regeneration was fixed in the round-2 critical/high batch.)
+- Not done: FM2-014 identity de-duplication (needs real KYC: document uniqueness, device signals), FM2-015 package economics (business decision), FM2-003/004 gates; the low/informational round-2 items.
+- Status: pytest 354 passed, `tools/e2e_audit.py` 288/288.

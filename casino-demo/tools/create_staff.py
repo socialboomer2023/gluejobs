@@ -26,6 +26,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--username", default=None)
     ap.add_argument("--role", choices=ROLES, default="admin")
+    ap.add_argument("--enroll-mfa", action="store_true", help="create (or replace) the authenticator secret for --username and print it once")
     ap.add_argument("--reactivate", action="store_true", help="with --reset: also re-enable a disabled account")
     ap.add_argument("--data-dir", default=os.environ.get("CASINO_DATA_DIR", "demo-data"))
     ap.add_argument("--reset", action="store_true", help="set a new password for an existing account")
@@ -46,6 +47,14 @@ def main() -> None:
     if not a.username:
         raise SystemExit("No username given.")
     P = Platform(Path(a.data_dir), clock=RealClock())
+    if a.enroll_mfa:
+        try:
+            m = P.staff.enroll_mfa(a.username)
+        except ComplianceError as e:
+            raise SystemExit(str(e))
+        P.staff.audit(f"os:{getpass.getuser()}", "staff_mfa_enrolled", {"username": a.username.lower()})
+        print(f"Authenticator secret for {a.username} (shown once, give it to them privately):\n  {m['secret']}\n  {m['uri']}")
+        raise SystemExit(0)
     if a.disable:
         P.staff.set_active(a.username, False)
         P.staff.audit("system", "staff_disabled", {"username": a.username})

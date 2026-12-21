@@ -381,6 +381,7 @@ def test_audit_log_is_tamper_evident_and_records_actions(client, platform):
     rows = platform.staff.audit_rows()
     assert any(r["action"] == "credit" and r["detail"]["reason"] == "audit me" for r in rows)
     assert platform.staff.verify_audit()
+    platform.conn.execute("DROP TRIGGER audit_no_update")        # an attacker with DDL rights; the keyed chain must still catch it
     platform.conn.execute("UPDATE audit_log SET staff='someone-else' WHERE action='credit'")
     assert not platform.staff.verify_audit()
     assert client.get("/api/backoffice/health", headers=f).json()["audit_chain_ok"] is False

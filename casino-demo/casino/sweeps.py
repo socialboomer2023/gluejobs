@@ -304,26 +304,70 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             from .payments import record_attempt
             record_attempt(self.conn, self.clock, player_id, "purchase", pk["price"], "USD", "declined", getattr(e, "code", str(e))[:100], pid_)
             raise
+        except Exception as e:
+            # outcome unknown: the card may or may not have been charged. Leave the row 'pending' for resolve_stuck_purchase().
+            from .payments import record_attempt
+            record_attempt(self.conn, self.clock, player_id, "purchase", pk["price"], "USD", "unconfirmed", type(e).__name__, pid_)
+            raise ComplianceError("payment_unconfirmed", "we could not confirm this payment; it is queued for review") from e
+        row = dict(self.conn.execute("SELECT * FROM sweeps_purchases WHERE purchase_id=?", (pid_,)).fetchone())
+        self._complete_purchase(row, p, ref)
+        return dict(self.conn.execute("SELECT * FROM sweeps_purchases WHERE purchase_id=?", (pid_,)).fetchone())
+
+    def _complete_purchase(self, row: dict, p: dict, ref: str) -> None:
+        """Book a charged purchase: ledger sale, coins, status, events. Shared by the normal path and the stuck-purchase resolver,
+        with the same idempotency keys, so it can never be applied twice."""
+        pid_, player_id = row["purchase_id"], row["player_id"]
         with self.wallet.atomic():
+            cur = self.conn.execute("UPDATE sweeps_purchases SET status='completed', psp_reference=? WHERE purchase_id=? AND status='pending'",
+                                    (ref, pid_))
+            if cur.rowcount != 1:
+                raise ComplianceError("not_stuck", "this purchase is no longer pending")
             self.coins.open_accounts(player_id)
             self.wallet.post(idempotency_key=f"buy:{pid_}", txn_type="purchase", currency="USD", ref_id=pid_,
                              player_id=player_id, jurisdiction=p["jurisdiction"],
-                             legs=[("house:psp_clearing:USD", -pk["price"]), ("house:sales:USD", pk["price"])])
-            self.coins.issue(player_id, "GC", pk["gc"], key=f"buy-gc:{pid_}", txn_type="purchase_gc", ref_id=pid_,
+                             legs=[("house:psp_clearing:USD", -row["price"]), ("house:sales:USD", row["price"])])
+            self.coins.issue(player_id, "GC", row["gc"], key=f"buy-gc:{pid_}", txn_type="purchase_gc", ref_id=pid_,
                              jurisdiction=p["jurisdiction"])
-            if pk["sc"]:
-                self.coins.issue(player_id, "SC", pk["sc"], key=f"buy-sc:{pid_}", txn_type="purchase_sc_bonus", ref_id=pid_,
+            if row["sc"]:
+                self.coins.issue(player_id, "SC", row["sc"], key=f"buy-sc:{pid_}", txn_type="purchase_sc_bonus", ref_id=pid_,
                                  jurisdiction=p["jurisdiction"])
-            self.conn.execute("UPDATE sweeps_purchases SET status='completed', psp_reference=? WHERE purchase_id=?", (ref, pid_))
             self.wallet.emit("payment.deposit", {"payment_id": pid_, "player_id": player_id, "jurisdiction": p["jurisdiction"],
-                                                 "direction": "deposit", "amount": pk["price"], "currency": "USD",
+                                                 "direction": "deposit", "amount": row["price"], "currency": "USD",
                                                  "status": "completed", "psp_reference": ref})      # feeds PSP reconciliation, AML and regulatory reports
-            self.wallet.emit("sweeps.purchase", {"purchase_id": pid_, "player_id": player_id, "package_id": pk["id"],
-                                                 "price": pk["price"], "gc": pk["gc"], "sc": pk["sc"]})
-        if pk["price"] >= self.jur[p["jurisdiction"]]["aml_large_deposit_threshold"]:
-            self.players.open_case(player_id, "large_purchase", f"amount={pk['price']}")
+            self.wallet.emit("sweeps.purchase", {"purchase_id": pid_, "player_id": player_id, "package_id": row["package_id"],
+                                                 "price": row["price"], "gc": row["gc"], "sc": row["sc"]})
+        if row["price"] >= self.jur[p["jurisdiction"]]["aml_large_deposit_threshold"]:
+            self.players.open_case(player_id, "large_purchase", f"amount={row['price']}")
         self.check_referral(player_id)
-        return dict(self.conn.execute("SELECT * FROM sweeps_purchases WHERE purchase_id=?", (pid_,)).fetchone())
+
+    def stuck_purchases(self, older_than_minutes: int = 10) -> list[dict]:
+        cutoff = (self.clock.now() - timedelta(minutes=older_than_minutes)).isoformat()
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM sweeps_purchases WHERE status='pending' AND created_at <= ? ORDER BY created_at", (cutoff,)).fetchall()]
+
+    def resolve_stuck_purchase(self, purchase_id: str) -> dict:
+        """PSP charged -> give the coins; PSP has no charge (after the grace period and a PSP-side cancel) -> mark failed (FM2-009)."""
+        row = self.conn.execute("SELECT * FROM sweeps_purchases WHERE purchase_id=?", (purchase_id,)).fetchone()
+        if not row:
+            raise ComplianceError("not_found", "no such purchase")
+        row = dict(row)
+        if row["status"] != "pending":
+            raise ComplianceError("not_stuck", f"purchase is {row['status']}")
+        records = self.psp.lookup(purchase_id, "deposit")
+        if len(records) > 1:
+            raise ComplianceError("psp_ambiguous", "the PSP shows more than one charge for this purchase; handle it manually")
+        if records and (records[0]["amount"] != row["price"] or records[0]["currency"] != "USD"):
+            raise ComplianceError("psp_mismatch", "the PSP amount or currency differs from our record; handle it manually")
+        p = self.players.get(row["player_id"])
+        if records:
+            self._complete_purchase(row, p, records[0]["psp_reference"])
+        else:
+            from .payments import PaymentService
+            if self.clock.now() - datetime.fromisoformat(row["created_at"]) < timedelta(minutes=PaymentService.RESOLVE_MIN_AGE_MINUTES):
+                raise ComplianceError("too_recent", "wait before concluding that the PSP did not charge this purchase")
+            self.psp.cancel(purchase_id, "deposit")
+            self.conn.execute("UPDATE sweeps_purchases SET status='failed' WHERE purchase_id=? AND status='pending'", (purchase_id,))
+        return dict(self.conn.execute("SELECT * FROM sweeps_purchases WHERE purchase_id=?", (purchase_id,)).fetchone())
 
     # ---- rewards --------------------------------------------------------------------------------------------------
     def _claim(self, player_id: str, kind: str, period: str, gc: int, sc: int, detail: str = "", locked: bool = False) -> dict:
