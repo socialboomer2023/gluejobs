@@ -253,3 +253,15 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 - `run_trial.bat` / `run.bat` check whether the port is free (default 8000, override with `set CASINO_PORT=8001`) and print the owning process id instead of a bind error.
 - Reef Blaster "Out of ammo" banner: for sweepstakes accounts it now names the coin, offers "Open the Store" instead of the cash-model "Add 1,000.00", and offers "Play with Gold Coins" when the Gold Coin balance still covers a shot.
 - **Regression fixed (found by manual UI testing):** the minimum stake (1.00, FM-025) made Reef Blaster spam HTTP 422 because the UI still offered bets of 0.10-0.50 (and defaulted to 0.50 on Sweeps Coins). The bet steps now start at 1.00, the stake field minimum is 1, the default after switching to SC is 1.00, the shooter's `stakeC()` never sends less than 1.00, and the error text names the real range.
+
+---
+# Lag investigation (Reef Blaster "stops, then starts again")
+
+Measured, not guessed (Linux build box; scripts in the session scratchpad):
+- **Server cost per shot is tiny:** about 1.2 ms of service time (one database commit per round), 3.5 ms median / 6.5 ms p99 round trip over real HTTP, `/api/history` 2.4 ms. Not the cause on this box.
+- **Background monitor does not freeze gameplay:** a full ledger verification took 148 ms for 18k postings and 666 ms for 89k postings, but the longest stall seen by other threads was 21 ms. The monitor's regular checks cost about 21 ms.
+- **Headless-browser run (AUTO fire, 100 s):** no frame over 100 ms, one 53 ms long task. Shots per 10 s varied between 12 and 37 because the game itself caps bullets in flight at 10 and slows firing when 12 results are queued.
+- **CONFIRMED CAUSE:** my own per-player speed limit (FM-058, 240 rounds/minute). The UI fires once per 190 ms while the button is held or AUTO is on (up to 316 shots/min; a 60 fps display fires faster than the 30 fps headless browser did, which reached 222/min). Replaying the UI cadence against the real server: shot 241 at 45.7 s was refused with 429 ("too many attempts, try again in 1 minute"), 76 of 395 shots were refused in 75 s, and the UI switched AUTO off and stopped firing until the player clicked again.
+- **Another non-bug pause:** when the balance is low, the game reserves each bullet's stake and waits ("Waiting for your shots to land...") until results come back.
+
+Fixes: the default limit is now 600/minute (`CASINO_PLAYS_PER_MINUTE`); when the server does say "too many requests" the shooter pauses for 3 s and keeps AUTO on instead of switching it off; the per-round blocked-state check no longer deep-copies every setting on each shot (about a quarter of the per-round CPU). New `tools/lag_probe.py` measures disk commit time and shot round trips on the player's own machine. Not testable here: Windows disk/antivirus commit cost, GPU rendering on a real display, and sound playback.

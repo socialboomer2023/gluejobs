@@ -1716,3 +1716,37 @@ def test_ui_stake_controls_respect_the_server_minimum_stake():
     assert 'id="stake" type="number" min="1"' in html
     assert "COIN === 'SC' ? 1 : 10" in html                       # default stake after switching to Sweeps Coins
     assert "The minimum stake is 1.00." in html
+
+
+# ---- lag investigation (Reef Blaster stopping and restarting)
+def test_shooter_rate_limit_leaves_room_for_the_fastest_the_ui_can_fire(tmp_path):
+    """The UI fires at most once per 190 ms while held (~316/min). A per-player limit below that stopped AUTO after ~45 s of play."""
+    assert Config().plays_per_minute >= 600 and Config().plays_per_minute > 60_000 / 190
+    import re
+    html = open("casino/web/index.html", encoding="utf8").read()
+    assert "too_many_requests" in html and "pauseUntil" in html            # a refusal pauses firing instead of switching AUTO off
+
+
+def test_blocked_state_gate_is_cached_but_changes_apply_at_once(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    pid = _sw(P, "G")
+    P.games.play_game(pid, "coin-flip", 100, {"pick": "heads"}, "US", coin="GC")
+    P.sweeps.set_setting("blocked_states", sorted(set(P.sweeps.settings()["blocked_states"]) | {"TX"}))
+    with pytest.raises(ComplianceError, match="region_blocked"):                      # no stale cache after a settings change
+        P.games.play_game(pid, "coin-flip", 100, {"pick": "heads"}, "US", coin="GC")
+
+
+def test_lag_probe_tool_runs_against_a_live_server(tmp_path):
+    import sys
+    sys.path.insert(0, "tools")
+    import lag_probe
+    server, t, port = _serve(tmp_path)
+    try:
+        d = lag_probe.disk_probe(tmp_path / "probe")
+        s = lag_probe.shot_probe(f"http://127.0.0.1:{port}", 25, 0.0)
+        assert s["codes"].get(201, 0) + s["codes"].get(402, 0) == 25 and d["fsync_ms_p50"] >= 0
+        assert lag_probe.verdict(d, s)
+        assert any("SLOW DISK" in x for x in lag_probe.verdict({**d, "fsync_ms_p50": 80}, s))
+    finally:
+        server.should_exit = True; t.join(timeout=5)

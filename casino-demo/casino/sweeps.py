@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         if key not in DEFAULTS:
             raise ComplianceError("invalid_params", f"unknown setting {key}")
         value = self._validate(key, value)
+        self._bs_cache = None
         self.conn.execute("INSERT INTO sweeps_settings (key, value) VALUES (?,?) "
                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
         return {key: value}
@@ -191,9 +192,21 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
     def is_sweeps(self, player: dict) -> bool:
         return self.jur[player["jurisdiction"]].get("model") == "sweepstakes"
 
+    def _blocked_states(self) -> list:
+        """Blocked-state list for the per-round gate. Reading it used to deep-copy and JSON-decode EVERY setting on each round
+        (about a quarter of the time per shot); a 2-second cache is plenty because changes need a second admin anyway."""
+        import time as _t
+        now = _t.monotonic()
+        cached = getattr(self, "_bs_cache", None)
+        if cached and now - cached[0] < 2.0:
+            return cached[1]
+        value = self.settings()["blocked_states"]
+        self._bs_cache = (now, value)
+        return value
+
     def _gate(self, player: dict) -> None:
         row = self.conn.execute("SELECT us_state FROM sweeps_players WHERE player_id=?", (player["player_id"],)).fetchone()
-        if row and row["us_state"] in self.settings()["blocked_states"]:
+        if row and row["us_state"] in self._blocked_states():
             raise ComplianceError("region_blocked", f"play is not available in {row['us_state']}")
 
     def check_state(self, state: str | None) -> str:

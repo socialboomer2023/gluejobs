@@ -1300,6 +1300,7 @@ const FRIENDLY = {
   insufficient_funds: 'Not enough balance on this coin. Switch coin, claim a reward or visit the Store.',
   region_blocked: 'Sorry, this casino is not available in your state.',
   invalid_state: 'Please choose the US state you live in.',
+  too_many_requests: 'You are playing very fast. Please slow down for a moment.',
   stake_out_of_range: "Stake is outside the allowed range: the minimum is 1.00 and the maximum depends on the licence.",
 };
 let COIN = localStorage.getItem('coin') === 'SC' ? 'SC' : 'GC';
@@ -1321,7 +1322,8 @@ async function api_(path, opts = {}) {
   if (!r.ok) {
     if (r.status === 401 && token() && !['/api/login', '/api/signup'].includes(path)) logout();
     const code = data.error || '';
-    throw new Error(FRIENDLY[code] || (typeof data.detail === 'string' ? data.detail.replace(/^[a-z_]+: /, '') : JSON.stringify(data.detail || data)));
+    const e = new Error(FRIENDLY[code] || (typeof data.detail === 'string' ? data.detail.replace(/^[a-z_]+: /, '') : JSON.stringify(data.detail || data)));
+    e.code = code; e.status = r.status; throw e;
   }
   return data;
 }
@@ -2847,7 +2849,7 @@ GAMEDEF['reef-blaster'] = {
     this.lockKind = k; if (f) this.setLock(f); else { this.lock = null; $('reefMsg').textContent = `Waiting for a ${k.replace('-', ' ')}…`; this.ui(); } },
   fireOnce() { SFX.init(); this.fire(true); },
   fire(manual) {
-    const now = performance.now(); if (now - this.last < (manual ? 120 : 190) || this.bullets.length >= 10 || this.inflight >= 12) return;   // inflight = hits whose result is still queued: if the server falls behind, slow the firing instead of piling up a hidden backlog
+    const now = performance.now(); if (now < (this.pauseUntil || 0) || now - this.last < (manual ? 120 : 190) || this.bullets.length >= 10 || this.inflight >= 12) return;   // inflight = hits whose result is still queued: if the server falls behind, slow the firing instead of piling up a hidden backlog
     const stake = this.stakeC(); if (!(stake > 0)) { show('playMsg', 'Enter a bet per shot above 0.', false); this.auto = false; this.ui(); return; }
     if (!ME) return;
     if (shownBalance - this.reserved < stake) {
@@ -2880,7 +2882,12 @@ GAMEDEF['reef-blaster'] = {
         this.fx.push({ x, y, txt: `+${money(r.payout)}`, col: '#ffd166', t: 0, big: o.multiplier >= 20 });
         const cv = $('reefCv'); if (cv && GAME === this.gid) { const rc = cv.getBoundingClientRect(), k = rc.width / 1200; FX.sparks(rc.left + x * k, rc.top + y * k, 40 + o.multiplier, ['#ffd166', '#67e8f9', '#fff']); if (o.multiplier >= 20) { SFX.win(o.multiplier); FX.coins(20 + o.multiplier / 2); } $('reefMsg').textContent = `${this.verb} the ${o.target.replace('-', ' ')}! ${o.multiplier}× · +${money(r.payout)}`; }
       } else { SFX.splash(false); f.v *= 1.5; this.fx.push({ x, y, txt: 'MISS', col: '#cbd5e1', t: 0, small: true }); }
-    } catch (err) { this.reserved -= stake; this.showBal(); this.auto = this.firing = false; this.ui(); show('playMsg', err.message, false); }
+    } catch (err) {
+      this.reserved -= stake; this.showBal();
+      if (err.code === 'too_many_requests') {   // the server asked us to slow down: pause briefly and carry on, do not switch AUTO off
+        this.pauseUntil = performance.now() + 3000; if ($('reefMsg')) $('reefMsg').textContent = 'Firing a little too fast: continuing in a moment…'; this.ui();
+      } else { this.auto = this.firing = false; this.ui(); show('playMsg', err.message, false); }
+    }
     finally { if (--this.inflight === 0) loadHistory(); }
   },
   loop() {
