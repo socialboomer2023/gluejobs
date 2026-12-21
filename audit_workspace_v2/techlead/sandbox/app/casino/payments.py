@@ -1,0 +1,367 @@
+"""Payments: deposits, withdrawals and a mock payment service provider (PSP).
+
+The platform only ever receives a PSP token (`tok_...`); the server never sees a card number. SAQ-A scope additionally
+requires that card data is entered in PSP-hosted fields (iframe/redirect). The demo checkout page is a stand-in form that renders
+card fields itself and only sends the token for a fixed set of test cards; replace it with the PSP's hosted fields before real
+payments (audit FM-049). The mock PSP declines `tok_decline` and keeps its own record of every movement so the ETL can reconcile
+the PSP's daily settlement file against the ledger.
+"""
+from __future__ import annotations
+
+import csv
+import sqlite3
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from .compliance import ComplianceError, PlayerService
+from .infra import Clock, EventBus
+from .wallet import Wallet
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS payments (
+    payment_id    TEXT PRIMARY KEY,
+    player_id     TEXT NOT NULL,
+    jurisdiction  TEXT NOT NULL,
+    direction     TEXT NOT NULL,
+    amount        INTEGER NOT NULL,
+    currency      TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    psp_reference TEXT,
+    created_at    TEXT NOT NULL,
+    idempotency_key TEXT UNIQUE
+);
+CREATE TABLE IF NOT EXISTS payment_attempts (
+    attempt_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+    player_id   TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    amount      INTEGER NOT NULL,
+    currency    TEXT NOT NULL,
+    outcome     TEXT NOT NULL,
+    reason      TEXT,
+    ref_id      TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS psp_ledger (
+    psp_reference TEXT PRIMARY KEY,
+    merchant_ref  TEXT NOT NULL,
+    direction     TEXT NOT NULL,
+    amount        INTEGER NOT NULL,
+    currency      TEXT NOT NULL,
+    settled_at    TEXT NOT NULL
+);
+"""
+
+
+def record_attempt(conn, clock, player_id: str, kind: str, amount: int, currency: str, outcome: str, reason: str | None,
+                   ref_id: str | None = None) -> None:
+    """Permanent record of a payment attempt that did not complete (declined / unconfirmed). Failed attempts used to be deleted,
+    which erased fraud-relevant history such as card testing (audit FM-019). No card data is ever stored."""
+    conn.execute("INSERT INTO payment_attempts (player_id, kind, amount, currency, outcome, reason, ref_id, created_at) "
+                 "VALUES (?,?,?,?,?,?,?,?)", (player_id, kind, amount, currency, outcome, reason, ref_id, clock.now().isoformat()))
+
+
+class MockPSP:
+    def __init__(self, conn: sqlite3.Connection, clock: Clock):
+        self.conn, self.clock = conn, clock
+        self._drop_from_settlement: set[str] = set()
+
+    def charge(self, token: str, amount: int, currency: str, merchant_ref: str) -> str:
+        if token == "tok_decline":
+            raise ComplianceError("psp_declined", "the card was declined")
+        if token == "tok_insufficient":
+            raise ComplianceError("psp_declined", "insufficient funds on this card")
+        return self._record(merchant_ref, "deposit", amount, currency)
+
+    def payout(self, amount: int, currency: str, merchant_ref: str) -> str:
+        return self._record(merchant_ref, "withdrawal", amount, currency)
+
+    def _record(self, merchant_ref: str, direction: str, amount: int, currency: str) -> str:
+        ref = "psp_" + uuid.uuid4().hex[:12]
+        self.conn.execute(
+            "INSERT INTO psp_ledger VALUES (?,?,?,?,?,?)",
+            (ref, merchant_ref, direction, amount, currency, self.clock.now().isoformat()),
+        )
+        return ref
+
+    def lookup(self, merchant_ref: str, direction: str) -> list[dict]:
+        """What the PSP actually did for this merchant reference. A real adapter calls the provider's status API; the answer
+        decides how a stuck payment is resolved (audit FM-009), so it must never be guessed."""
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM psp_ledger WHERE merchant_ref=? AND direction=?", (merchant_ref, direction)).fetchall()]
+
+    def inject_missing_from_settlement(self, merchant_ref: str) -> None:
+        """Demo hook: make the PSP 'forget' a transaction so reconciliation has a break to find."""
+        self._drop_from_settlement.add(merchant_ref)
+
+    def export_settlement_files(self, lake_root: Path) -> list[Path]:
+        """One CSV per settlement date, the shape PSPs typically deliver by SFTP or S3."""
+        rows = self.conn.execute("SELECT * FROM psp_ledger ORDER BY settled_at").fetchall()
+        by_date: dict[str, list] = {}
+        for r in rows:
+            if r["merchant_ref"] in self._drop_from_settlement:
+                continue
+            by_date.setdefault(r["settled_at"][:10], []).append(r)
+        out = []
+        for d, rs in by_date.items():
+            path = Path(lake_root) / "landing" / "psp_settlement" / f"settlement_date={d}" / "settlement.csv"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("w", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["psp_reference", "merchant_ref", "direction", "amount_minor", "currency", "settled_at"])
+                for r in rs:
+                    w.writerow([r["psp_reference"], r["merchant_ref"], r["direction"], r["amount"], r["currency"], r["settled_at"]])
+            out.append(path)
+        return out
+
+
+class PaymentService:
+    def __init__(self, conn, bus: EventBus, clock: Clock, wallet: Wallet, players: PlayerService,
+                 psp: MockPSP, jurisdictions: dict):
+        self.conn, self.bus, self.clock, self.wallet, self.players, self.psp, self.jur = (
+            conn, bus, clock, wallet, players, psp, jurisdictions)
+        conn.executescript(SCHEMA)
+        if "hold_reason" not in {r[1] for r in conn.execute("PRAGMA table_info(payments)").fetchall()}:   # databases from before FM-041
+            conn.execute("ALTER TABLE payments ADD COLUMN hold_reason TEXT")
+
+    # ---- deposits ------------------------------------------------------------
+    def deposit(self, player_id: str, amount: int, token: str, country: str, idempotency_key: str) -> dict:
+        prior = self._by_key(player_id, idempotency_key)
+        if prior:
+            return prior
+        if amount <= 0:
+            raise ComplianceError("invalid_amount")
+        p = self.players.get(player_id)
+        self.players.assert_can_play(p, country)
+        cfg = self.jur[p["jurisdiction"]]
+
+        deposited_today = self._deposited_on(player_id, self.clock.now().date().isoformat())
+        if deposited_today + amount > p["daily_deposit_limit"]:
+            self._record_blocked(p, amount, "deposit", "deposit_limit", idempotency_key)
+            raise ComplianceError("deposit_limit_exceeded")
+
+        # 1) record the intent, 2) call the PSP, 3) ledger + status in one atomic step.
+        # A crash after (2) leaves a 'pending' row that reconciliation against the PSP file will find;
+        # it can never leave money in the ledger that the PSP did not take.
+        payment_id = str(uuid.uuid4())
+        self._insert(payment_id, p, "deposit", amount, "pending", None, idempotency_key, publish=False)
+        try:
+            psp_ref = self.psp.charge(token, amount, p["currency"], payment_id)
+        except ComplianceError as e:
+            self.conn.execute("DELETE FROM payments WHERE payment_id=?", (payment_id,))
+            record_attempt(self.conn, self.clock, player_id, "deposit", amount, p["currency"], "declined", getattr(e, "code", str(e))[:100], payment_id)
+            raise
+        except Exception as e:
+            # The PSP may or may not have charged the card: leave the row 'pending' for resolve_stuck(), never guess.
+            record_attempt(self.conn, self.clock, player_id, "deposit", amount, p["currency"], "unconfirmed", type(e).__name__, payment_id)
+            raise ComplianceError("payment_unconfirmed", "we could not confirm this payment; it is queued for review") from e
+        self._complete_deposit(payment_id, p, player_id, amount, psp_ref)
+        return self._get(payment_id)
+
+    def _complete_deposit(self, payment_id, p, player_id, amount, psp_ref):
+        cfg = self.jur[p["jurisdiction"]]
+        with self.wallet.atomic():
+            self.wallet.post(
+                idempotency_key=f"dep:{payment_id}", txn_type="deposit", currency=p["currency"],
+                ref_id=payment_id, player_id=player_id, jurisdiction=p["jurisdiction"],
+                legs=[(f"house:psp_clearing:{p['currency']}", -amount), (f"player:{player_id}:cash", amount)],
+            )
+            self.conn.execute("UPDATE payments SET status='completed', psp_reference=? WHERE payment_id=?",
+                              (psp_ref, payment_id))
+            self._publish(self._get(payment_id))
+
+        # Real-time AML rule: large single deposit opens a source-of-funds case.
+        if amount >= cfg["aml_large_deposit_threshold"]:
+            self.players.open_case(player_id, "large_deposit", f"amount={amount}")
+
+    # ---- withdrawals ----------------------------------------------------------
+    def request_withdrawal(self, player_id: str, amount: int, country: str, idempotency_key: str) -> dict:
+        prior = self._by_key(player_id, idempotency_key)
+        if prior:
+            return prior
+        if amount <= 0:
+            raise ComplianceError("invalid_amount")
+        p = self.players.get(player_id)
+        if p["kyc_status"] != "verified":
+            raise ComplianceError("kyc_not_verified")
+        self.players.check_geo(p, country)
+        cfg = self.jur[p["jurisdiction"]]
+        payment_id = str(uuid.uuid4())
+
+        hold_reason = None
+        if p.get("suspended_reason"):
+            hold_reason = "account_suspended"
+        elif self.players.open_cases(player_id):
+            hold_reason = "open_aml_case"
+        else:
+            # Wagering requirement: everything that put money in the account (deposits AND staff credits)
+            # must be turned over `ratio` times before it can be cashed out.
+            funded = self._sum(player_id, "deposit", "completed") + self._credited(player_id)
+            wagered = self._wagered(player_id)
+            if funded and wagered < cfg["aml_min_wager_ratio_before_withdrawal"] * funded:
+                hold_reason = "low_wagering_before_withdrawal"
+
+        with self.wallet.atomic():
+            # Move funds out of the playable balance first, so they cannot be wagered while in review.
+            self.wallet.post(
+                idempotency_key=f"wdr-req:{payment_id}", txn_type="withdrawal_request", currency=p["currency"],
+                ref_id=payment_id, player_id=player_id, jurisdiction=p["jurisdiction"],
+                legs=[(f"player:{player_id}:cash", -amount), (f"player:{player_id}:pending_withdrawal", amount)],
+                no_overdraft=(f"player:{player_id}:cash",),
+            )
+            self._insert(payment_id, p, "withdrawal", amount, "held" if hold_reason else "approved", None,
+                         idempotency_key)
+            if hold_reason:                      # persist WHY it is held so a reviewer can see it (audit FM-041)
+                self.conn.execute("UPDATE payments SET hold_reason=? WHERE payment_id=?", (hold_reason, payment_id))
+        if hold_reason == "low_wagering_before_withdrawal":
+            self.players.open_case(player_id, hold_reason, f"funded={funded} wagered={wagered}")
+        if not hold_reason:
+            self._payout(payment_id)
+        return self._get(payment_id)
+
+    def review_withdrawal(self, payment_id: str, approve: bool, aml_override: bool = False) -> dict:
+        """Approving or rejecting a withdrawal never closes AML cases (audit FM-007). Paying out while a case is open needs
+        an explicit `aml_override`, which the API grants only to admins; the case stays open and keeps blocking."""
+        w = self._get(payment_id)
+        if w["status"] != "held":
+            raise ComplianceError("not_held")
+        if approve and self.players.get(w["player_id"]).get("suspended_reason"):
+            # re-check at decision time: a player suspended after the withdrawal was held must not be paid (audit FM-040)
+            raise ComplianceError("account_suspended", "the player is suspended; reinstate them before approving, or reject")
+        if approve and self.players.open_cases(w["player_id"]) and not aml_override:
+            raise ComplianceError("aml_case_open", "an open AML case holds this withdrawal; an admin must release it")
+        if approve:
+            self._set_status(payment_id, "approved")
+            self._payout(payment_id)
+        else:
+            # A rejection returns the funds, so the automatic low-wagering hold for THIS request has served its purpose (the
+            # wagering ratio is re-checked on every new request). Every other AML case stays open and keeps blocking.
+            for case in self.players.open_cases(w["player_id"]):
+                if case["rule"] == "low_wagering_before_withdrawal":
+                    self.players.close_case(case["case_id"], "closed_withdrawal_rejected")
+            with self.wallet.atomic():
+                self.wallet.post(
+                    idempotency_key=f"wdr-rev:{payment_id}", txn_type="withdrawal_reversal", currency=w["currency"],
+                    ref_id=payment_id, player_id=w["player_id"], jurisdiction=w["jurisdiction"],
+                    legs=[(f"player:{w['player_id']}:pending_withdrawal", -w["amount"]), (f"player:{w['player_id']}:cash", w["amount"])],
+                )
+                self._set_status(payment_id, "rejected")
+                self._publish(self._get(payment_id))
+        return self._get(payment_id)
+
+    def _payout(self, payment_id: str) -> None:
+        w = self._get(payment_id)
+        # 'paying' is committed BEFORE the PSP is called: if we crash after the PSP pays, the row shows it
+        # was in flight and reconciliation resolves it; it is never silently re-paid (status check below).
+        if w["status"] not in ("approved",):
+            raise ComplianceError("not_held", f"withdrawal is {w['status']}")
+        self._set_status(payment_id, "paying")
+        try:
+            psp_ref = self.psp.payout(w["amount"], w["currency"], payment_id)
+        except Exception as e:
+            # Outcome unknown: stay 'paying' (funds remain ring-fenced) and let resolve_stuck() ask the PSP. Never re-pay blindly.
+            raise ComplianceError("payout_unconfirmed", "the payout could not be confirmed; it is queued for review") from e
+        self._finish_payout(w, payment_id, psp_ref)
+
+    def _finish_payout(self, w, payment_id, psp_ref):
+        with self.wallet.atomic():
+            self.wallet.post(
+                idempotency_key=f"wdr-pay:{payment_id}", txn_type="withdrawal_paid", currency=w["currency"],
+                ref_id=payment_id, player_id=w["player_id"], jurisdiction=w["jurisdiction"],
+                legs=[(f"player:{w['player_id']}:pending_withdrawal", -w["amount"]), (f"house:psp_clearing:{w['currency']}", w["amount"])],
+            )
+            self.conn.execute("UPDATE payments SET status='paid', psp_reference=? WHERE payment_id=?", (psp_ref, payment_id))
+            self._publish(self._get(payment_id))
+
+    # ---- stuck payments (audit FM-009) ---------------------------------------------------
+    def stuck(self, older_than_minutes: int = 10) -> list[dict]:
+        cutoff = (self.clock.now() - timedelta(minutes=older_than_minutes)).isoformat()
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM payments WHERE status IN ('pending','paying') AND created_at <= ? ORDER BY created_at", (cutoff,)).fetchall()]
+
+    def resolve_stuck(self, payment_id: str) -> dict:
+        """Ask the PSP what really happened, then book the matching entries with the SAME idempotency keys the normal path
+        uses (so nothing can be posted twice):
+          deposit    pending: PSP charged -> credit the player; PSP has no charge -> mark failed (no ledger entry)
+          withdrawal paying : PSP paid    -> book the payout;   PSP has no payout -> return funds to the player (compensating entry)
+        Ambiguous answers (more than one PSP record) are refused for manual handling."""
+        w = self._get(payment_id)
+        if w["status"] not in ("pending", "paying"):
+            raise ComplianceError("not_stuck", f"payment is {w['status']}")
+        direction = "deposit" if w["direction"] == "deposit" else "withdrawal"
+        records = self.psp.lookup(payment_id, direction)
+        if len(records) > 1:
+            raise ComplianceError("psp_ambiguous", "the PSP shows more than one record for this payment; handle it manually")
+        if records and (records[0]["amount"] != w["amount"] or records[0]["currency"] != w["currency"]):
+            raise ComplianceError("psp_mismatch", "the PSP amount or currency differs from our record; handle it manually")
+        p = self.players.get(w["player_id"])
+        if w["direction"] == "deposit":
+            if records:
+                self._complete_deposit(payment_id, p, w["player_id"], w["amount"], records[0]["psp_reference"])
+            else:
+                self._set_status(payment_id, "failed")
+        else:
+            if records:
+                self._finish_payout(w, payment_id, records[0]["psp_reference"])
+            else:
+                with self.wallet.atomic():
+                    self.wallet.post(
+                        idempotency_key=f"wdr-rev:{payment_id}", txn_type="withdrawal_reversal", currency=w["currency"],
+                        ref_id=payment_id, player_id=w["player_id"], jurisdiction=w["jurisdiction"],
+                        legs=[(f"player:{w['player_id']}:pending_withdrawal", -w["amount"]), (f"player:{w['player_id']}:cash", w["amount"])])
+                    self._set_status(payment_id, "failed")
+                    self._publish(self._get(payment_id))
+        return self._get(payment_id)
+
+    # ---- helpers ----------------------------------------------------------------
+    def _insert(self, payment_id, p, direction, amount, status, psp_ref, key, publish=True):
+        # Idempotency keys are scoped to the player, so one player can never read or replay another's payment.
+        self.conn.execute(
+            "INSERT INTO payments (payment_id, player_id, jurisdiction, direction, amount, currency, status, psp_reference, "
+            "created_at, idempotency_key) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (payment_id, p["player_id"], p["jurisdiction"], direction, amount, p["currency"], status, psp_ref,
+             self.clock.now().isoformat(), f"{p['player_id']}:{key}"),
+        )
+        if publish:
+            self._publish(self._get(payment_id))
+
+    def _record_blocked(self, p, amount, direction, reason, key):
+        self.wallet.emit("payment.blocked", {
+            "player_id": p["player_id"], "jurisdiction": p["jurisdiction"], "direction": direction,
+            "amount": amount, "reason": reason,
+        })
+
+    def _publish(self, payment: dict) -> None:
+        self.wallet.emit("payment." + payment["direction"], {k: payment[k] for k in (
+            "payment_id", "player_id", "jurisdiction", "direction", "amount", "currency", "status", "psp_reference")})
+
+    def _set_status(self, payment_id, status):
+        self.conn.execute("UPDATE payments SET status=? WHERE payment_id=?", (status, payment_id))
+
+    def _get(self, payment_id: str) -> dict:
+        return dict(self.conn.execute("SELECT * FROM payments WHERE payment_id=?", (payment_id,)).fetchone())
+
+    def _by_key(self, player_id: str, key: str) -> dict | None:
+        r = self.conn.execute("SELECT * FROM payments WHERE idempotency_key=?", (f"{player_id}:{key}",)).fetchone()
+        return dict(r) if r else None
+
+    def _credited(self, player_id: str) -> int:
+        """Money staff added to the account (not a deposit). It carries the same wagering requirement."""
+        return int(self.wallet.conn.execute(
+            "SELECT COALESCE(SUM(p.amount),0) FROM postings p JOIN transactions t USING (txn_id) "
+            "WHERE t.txn_type='admin_adjustment' AND p.account_id=?", (f"player:{player_id}:cash",)).fetchone()[0])
+
+    def _deposited_on(self, player_id: str, day: str) -> int:
+        return int(self.conn.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM payments WHERE player_id=? AND direction='deposit' "
+            "AND status='completed' AND substr(created_at,1,10)=?", (player_id, day)).fetchone()[0])
+
+    def _sum(self, player_id: str, direction: str, status: str) -> int:
+        return int(self.conn.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM payments WHERE player_id=? AND direction=? AND status=?",
+            (player_id, direction, status)).fetchone()[0])
+
+    def _wagered(self, player_id: str) -> int:
+        return -int(self.wallet.conn.execute(
+            "SELECT COALESCE(SUM(p.amount),0) FROM postings p JOIN transactions t USING (txn_id) "
+            "WHERE t.txn_type='bet' AND p.account_id=?", (f"player:{player_id}:cash",)).fetchone()[0])
