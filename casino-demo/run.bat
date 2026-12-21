@@ -12,10 +12,17 @@ echo Installing requirements (first run takes a few minutes)...
 python -m pip install -q -r requirements.txt || goto :fail
 set CASINO_ENV=dev
 set CASINO_DATA_DIR=demo-data
-start "" http://127.0.0.1:8000/
+if "%CASINO_PORT%"=="" set "CASINO_PORT=8000"
+netstat -ano | findstr /R /C:":%CASINO_PORT% .*LISTENING" >nul
+if not errorlevel 1 goto :port_busy
+start "" http://127.0.0.1:%CASINO_PORT%/
 echo.
-echo WINDFALL Casino demo is running at http://127.0.0.1:8000/   (press Ctrl+C to stop)
-python -m uvicorn casino.api:app --port 8000
+echo WINDFALL Casino demo is running at http://127.0.0.1:%CASINO_PORT%/   (press Ctrl+C to stop)
+python -m uvicorn casino.api:app --port %CASINO_PORT%
+goto :eof
+:port_busy
+echo Port %CASINO_PORT% is already used by another program. Close it, or run:  set CASINO_PORT=8001 ^& run.bat
+pause
 goto :eof
 :nopython
 echo Python was not found. Install it from https://www.python.org/downloads/ and tick "Add python.exe to PATH".

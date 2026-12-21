@@ -35,9 +35,20 @@ set "CASINO_ALLOW_MOCK_PSP=1"
 set "CASINO_ALLOW_MOCK_KYC=1"
 set "CASINO_ALLOW_NO_GEO=1"
 REM set CASINO_ALERT_WEBHOOK=https://hooks.slack.com/services/XXX/YYY/ZZZ
+if "%CASINO_PORT%"=="" set "CASINO_PORT=8000"
+netstat -ano | findstr /R /C:":%CASINO_PORT% .*LISTENING" >nul
+if not errorlevel 1 goto :port_busy
 echo Accounts are read from: %CASINO_DATA_DIR%
-echo Players: http://127.0.0.1:8000/      Staff: http://127.0.0.1:8000/backoffice      (Ctrl+C to stop)
-"%PY%" -m uvicorn casino.api:app --host 127.0.0.1 --port 8000
+echo Players: http://127.0.0.1:%CASINO_PORT%/      Staff: http://127.0.0.1:%CASINO_PORT%/backoffice      (Ctrl+C to stop)
+"%PY%" -m uvicorn casino.api:app --host 127.0.0.1 --port %CASINO_PORT%
+goto :end
+:port_busy
+echo.
+echo Port %CASINO_PORT% is already used by another program (the number in the last column below is its process id):
+netstat -ano | findstr /R /C:":%CASINO_PORT% .*LISTENING"
+echo.
+echo Close that program (or an earlier copy of this casino), or use another port: close this window, open a new
+echo Command Prompt in this folder and run:   set CASINO_PORT=8001 ^& run_trial.bat
 goto :end
 :staff_fail
 echo Still no admin account. Please send me everything shown above.
