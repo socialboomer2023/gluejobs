@@ -20,14 +20,15 @@ import hashlib
 import hmac
 from itertools import count
 
+from . import rng as rng_mod
 from .compliance import ComplianceError
 from .money import scale, units
 
 # ----------------------------------------------------------------------------------- RNG
-def stream(server_seed: str, client_seed: str, nonce: int):
-    """Endless provably fair floats in [0, 1): HMAC(server_seed, client:nonce:block), 8 floats per block."""
+def stream(server_seed: str, client_seed: str, nonce: int, purpose: str = "stream"):
+    """Endless provably fair floats in [0, 1): HMAC over the injective message of casino/rng.py, 8 floats per block."""
     for block in count():
-        d = hmac.new(server_seed.encode(), f"{client_seed}:{nonce}:{block}".encode(), hashlib.sha256).hexdigest()
+        d = rng_mod.digest(server_seed, purpose, client_seed, nonce, block)
         for i in range(0, 64, 8):
             yield int(d[i:i + 8], 16) / 2**32
 
@@ -372,7 +373,7 @@ class BingoBoost(BingoReels):
         payout, o = super().play(stake, params, seeds, ctx)
         o["boost"] = None
         if len(o["lines"]) >= 2 and not o["blackout"]:
-            rng = stream(seeds[0], f"{seeds[1]}:boost", seeds[2])
+            rng = stream(seeds[0], seeds[1], seeds[2], purpose="boost")
             i = int(next(rng) * len(self.WHEEL))
             x = self.WHEEL[i]
             o["boost"] = {"wheel": self.WHEEL, "index": i, "x": x}

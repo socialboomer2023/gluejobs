@@ -176,3 +176,33 @@ Pristine audited source remains untouched in `audit_workspace/src_original/casin
 - **FM-058** per-player throttles: 240 rounds/actions per minute and 20 money operations per minute (`CASINO_PLAYS_PER_MINUTE`, `CASINO_MONEY_OPS_PER_MINUTE`). `tools/stress_test.py` needs these raised.
 - **FM-054 / FM-056 / FM-057** informational (design choice, strengths, front-end review): nothing to change.
 - Status: pytest 314 passed, `tools/e2e_audit.py` 288/288 (it now runs with the throttles lifted).
+
+---
+# Round 2 audit: critical and high findings (FM2-001, FM2-002) + closed-trial companions
+
+## FM2-001 CRITICAL: ambiguous RNG message format (casino/rng.py, games.py, slots.py, api.py)
+- New `casino/rng.py` is the ONE place randomness is derived. Message: `v2|<purpose>|<len>:<entropy>|<nonce>[|<block>]` with purpose in {floats, roll, stream, boost} and the entropy length-prefixed, so no player-chosen value can shift field boundaries; the mapping is injective (property-tested). `floats()`, `roll()`, `stream()` and the slot `:boost` wheel (formerly an aliasable `entropy + ":boost"`) all use it. The entropy itself is `<len(pid)>:<pid>|<client_seed>`.
+- Secondary defence: client seeds are limited to `[A-Za-z0-9_-]{0,64}` (API 422, service `invalid_params`).
+- The published `/api/fairness` method string describes the new format; reference implementation in `casino/rng.py`.
+- Seeds created before this change are marked grammar 1 and are retired automatically at the next start-up (revealed, so old rounds stay verifiable under the OLD format; a new seed is created). If a multi-step round is open the rotation is postponed with a warning; rotate once no round is open. Rounds made before the change can no longer be replayed with the new published formula.
+- Forensics still advisable: review accounts/redemptions made before this fix for large first-round wins on high-multiplier bets.
+- Not done: an independent RNG review/certification; multi-block previews were never executed by the auditors.
+
+## FM2-002 HIGH: payout/approval races (payments.py, sweeps.py, platform.py)
+- Compare-and-set transitions: withdrawal `held -> approved|rejected`, `approved -> paying`, `paying -> paid|failed`, deposit `pending -> completed|failed`, redemption `pending_review|held -> approved|rejected`, `approved -> paying`, `paying -> paid|failed`. A second caller (another thread, process or instance) gets `not_held` / `not_pending` before any PSP call or refund. Reject claims the row and posts the refund in ONE database transaction.
+- The PSP interface is idempotent per merchant reference (a duplicate payout/charge returns the first PSP reference; a different amount for the same reference is refused). A real adapter must send the payment id as the provider's idempotency key.
+- Daily deposit limit, store-purchase limit and redemption limits are checked and recorded in ONE transaction (in-flight deposits/purchases count), so two processes cannot both spend the same allowance.
+- Single-writer lock: `Config.from_env()` (the production path) refuses to start a second process on the same data folder (`CASINO_ALLOW_MULTI_WRITER=1` overrides). Verified live: second uvicorn exits with an explanatory message; the first keeps serving.
+- Evidence: the thread-race test (`test_fm2_002_threads_racing_approve_and_reject`) fails on the pre-fix snapshot and passes now. The single-process sequential checks pass on both.
+- Still true: SQLite remains a single-writer database; a real multi-writer deployment needs a database with row locking, plus PSP-side idempotency and automatic (scheduled) reconciliation.
+
+## Companions from the Tech Lead's "ready only after critical fixes" list
+- `CASINO_ENV` must be exactly `dev` or `prod` (a typo such as `production` used to disable every production safeguard).
+- A missing `ledger.key` is no longer replaced silently when the database already holds keyed data (the platform refuses to start); a brand-new data folder or a legacy unkeyed one still creates a key.
+
+## Not done (readiness gates or medium findings; need decisions or integrations)
+- FM2-003 chargebacks/refunds/webhooks and FM2-004 real identity/age/geolocation: integrations with a PSP and KYC vendor.
+- FM2-007 (keyed-chain `hv=0` downgrade), FM2-005/008/009/010 etc. and all other medium/low round-2 findings.
+
+## Tests
+- `tests/test_audit_fixes.py`: 99 tests. Status: pytest 329 passed (incl. Spark e2e and the exact-RTP suite), `tools/e2e_audit.py` 288/288.

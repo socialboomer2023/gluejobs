@@ -284,15 +284,19 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         if not pk:
             raise ComplianceError("invalid_params", "unknown package")
         day = self.clock.now().date().isoformat()
-        today = int(self.conn.execute(
-            "SELECT COALESCE(SUM(price),0) FROM sweeps_purchases WHERE player_id=? AND status='completed' AND substr(created_at,1,10)=?",
-            (player_id, day)).fetchone()[0])
-        if today + pk["price"] > p["daily_deposit_limit"]:
-            raise ComplianceError("deposit_limit_exceeded")
         pid_ = str(uuid.uuid4())
-        self.conn.execute("INSERT INTO sweeps_purchases VALUES (?,?,?,?,?,?,?,?,?,?)",
-                          (pid_, player_id, pk["id"], pk["price"], pk["gc"], pk["sc"], "pending", None,
-                           self.clock.now().isoformat(), k))
+        with self.wallet.atomic():          # limit check (completed + in-flight purchases) and the pending row: one transaction
+            prior = self.conn.execute("SELECT * FROM sweeps_purchases WHERE idempotency_key=?", (k,)).fetchone()
+            if prior:
+                return dict(prior)
+            today = int(self.conn.execute(
+                "SELECT COALESCE(SUM(price),0) FROM sweeps_purchases WHERE player_id=? AND status IN ('completed','pending') "
+                "AND substr(created_at,1,10)=?", (player_id, day)).fetchone()[0])
+            if today + pk["price"] > p["daily_deposit_limit"]:
+                raise ComplianceError("deposit_limit_exceeded")
+            self.conn.execute("INSERT INTO sweeps_purchases VALUES (?,?,?,?,?,?,?,?,?,?)",
+                              (pid_, player_id, pk["id"], pk["price"], pk["gc"], pk["sc"], "pending", None,
+                               self.clock.now().isoformat(), k))
         try:
             ref = self.psp.charge(token, pk["price"], "USD", pid_)
         except ComplianceError as e:
@@ -500,10 +504,19 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
 
     # ---- redemptions ----------------------------------------------------------------------------------------------------------------
     def redeem(self, player_id: str, amount: int, country: str, key: str) -> dict:
+        # Every check (play-through, balance, daily/weekly limits) and the write run inside ONE database transaction, so two
+        # requests or processes cannot both pass the limit check before either is recorded (audit FM2-002).
+        with self.wallet.atomic():
+            rid, pay_now = self._redeem_request(player_id, amount, country, key)
+        if pay_now:
+            self._pay(rid, "auto")
+        return self.get_redemption(rid)
+
+    def _redeem_request(self, player_id: str, amount: int, country: str, key: str) -> tuple[str, bool]:
         k = f"{player_id}:{key}"
         prior = self.conn.execute("SELECT * FROM sweeps_redemptions WHERE idempotency_key=?", (k,)).fetchone()
         if prior:
-            return dict(prior)
+            return prior["redemption_id"], False
         if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
             raise ComplianceError("invalid_amount")
         p = self.players.get(player_id)
@@ -539,9 +552,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             self.conn.execute("INSERT INTO sweeps_redemptions (redemption_id, player_id, amount, status, hold_reason, created_at, idempotency_key) "
                               "VALUES (?,?,?,?,?,?,?)", (rid, player_id, amount, status, hold, self.clock.now().isoformat(), k))
             self.wallet.emit("sweeps.redemption", {"redemption_id": rid, "player_id": player_id, "amount": amount, "status": status})
-        if status == "approved":
-            self._pay(rid, "auto")
-        return self.get_redemption(rid)
+        return rid, status == "approved"
 
     def get_redemption(self, rid: str) -> dict:
         r = self.conn.execute("SELECT * FROM sweeps_redemptions WHERE redemption_id=?", (rid,)).fetchone()
@@ -559,18 +570,26 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         if approve:
             # Releasing a held redemption does NOT close the player's AML cases (audit FM-007); they stay open and keep
             # holding later redemptions until an admin resolves each one explicitly.
-            self.conn.execute("UPDATE sweeps_redemptions SET status='approved', decided_at=?, decided_by=? WHERE redemption_id=?",
-                              (self.clock.now().isoformat(), staff, rid))
+            # Compare-and-set (audit FM2-002): exactly one caller can claim a pending/held redemption, even across processes.
+            self._claim_redemption(rid, ("pending_review", "held"), "approved", staff)
             self._pay(rid, staff)
         else:
             with self.wallet.atomic():
+                self._claim_redemption(rid, ("pending_review", "held"), "rejected", staff)
                 self.wallet.post(idempotency_key=f"redeem-rev:{rid}", txn_type="redemption_reversal", currency="SC", ref_id=rid,
                                  player_id=r["player_id"], jurisdiction=p["jurisdiction"],
                                  legs=[(acct(r["player_id"], "SC", "pending"), -r["amount"]), (acct(r["player_id"], "SC"), r["amount"])])
-                self.conn.execute("UPDATE sweeps_redemptions SET status='rejected', decided_at=?, decided_by=? WHERE redemption_id=?",
-                                  (self.clock.now().isoformat(), staff, rid))
                 self.wallet.emit("sweeps.redemption", {"redemption_id": rid, "player_id": r["player_id"], "amount": r["amount"], "status": "rejected"})
         return self.get_redemption(rid)
+
+    def _claim_redemption(self, rid: str, from_statuses: tuple, to: str, who: str | None = None) -> None:
+        """Atomic compare-and-set of a redemption's status; raises not_pending if someone else already moved it."""
+        q = ",".join("?" * len(from_statuses))
+        cur = self.conn.execute(
+            f"UPDATE sweeps_redemptions SET status=?, decided_at=COALESCE(decided_at,?), decided_by=COALESCE(decided_by,?) "
+            f"WHERE redemption_id=? AND status IN ({q})", (to, self.clock.now().isoformat(), who, rid, *from_statuses))
+        if cur.rowcount != 1:
+            raise ComplianceError("not_pending", f"redemption is {self.get_redemption(rid)['status']}")
 
     def _pay(self, rid: str, who: str) -> None:
         r = self.get_redemption(rid)
@@ -580,7 +599,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         fee_pct = self.settings()["redemption"]["fee_pct"]
         usd = r["amount"] - r["amount"] * fee_pct // 100        # 1 SC = $1, so SC units equal cents
         # 'paying' is committed before the PSP is called, exactly like cash withdrawals: a crash never re-pays.
-        self.conn.execute("UPDATE sweeps_redemptions SET status='paying' WHERE redemption_id=?", (rid,))
+        self._claim_redemption(rid, ("approved",), "paying")          # compare-and-set: a second caller loses before any PSP call
         try:
             ref = self.psp.payout(usd, "USD", rid)
         except Exception as e:
@@ -596,8 +615,8 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             self.wallet.post(idempotency_key=f"redeem-usd:{rid}", txn_type="prize_payout", currency="USD", ref_id=rid,
                              player_id=r["player_id"], jurisdiction=p["jurisdiction"],
                              legs=[("house:psp_clearing:USD", usd), ("house:prize_payouts:USD", -usd)])
-            self.conn.execute("UPDATE sweeps_redemptions SET status='paid', psp_reference=?, decided_at=COALESCE(decided_at,?), "
-                              "decided_by=COALESCE(decided_by,?) WHERE redemption_id=?", (ref, self.clock.now().isoformat(), who, rid))
+            self._claim_redemption(rid, ("paying",), "paid", who)
+            self.conn.execute("UPDATE sweeps_redemptions SET psp_reference=? WHERE redemption_id=?", (ref, rid))
             self.wallet.emit("payment.withdrawal", {"payment_id": rid, "player_id": r["player_id"], "jurisdiction": p["jurisdiction"],
                                                     "direction": "withdrawal", "amount": usd, "currency": "USD",
                                                     "status": "paid", "psp_reference": ref})
@@ -629,8 +648,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
                 self.wallet.post(idempotency_key=f"redeem-rev:{rid}", txn_type="redemption_reversal", currency="SC", ref_id=rid,
                                  player_id=r["player_id"], jurisdiction=p["jurisdiction"],
                                  legs=[(acct(r["player_id"], "SC", "pending"), -r["amount"]), (acct(r["player_id"], "SC"), r["amount"])])
-                self.conn.execute("UPDATE sweeps_redemptions SET status='failed', decided_at=COALESCE(decided_at,?), decided_by=COALESCE(decided_by,?) "
-                                  "WHERE redemption_id=?", (self.clock.now().isoformat(), who, rid))
+                self._claim_redemption(rid, ("paying",), "failed", who)
                 self.wallet.emit("sweeps.redemption", {"redemption_id": rid, "player_id": r["player_id"], "amount": r["amount"], "status": "failed"})
         return self.get_redemption(rid)
 

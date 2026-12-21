@@ -161,7 +161,7 @@ class PlayIn(BaseModel):
     game_id: str = Field(max_length=60)
     stake: Minor
     params: dict = {}
-    client_seed: str = Field(default="demo", max_length=64)
+    client_seed: str = Field(default="demo", max_length=64, pattern=r"^[A-Za-z0-9_-]*$")
     coin: str | None = Field(default=None, max_length=4, description="GC or SC")
 
 

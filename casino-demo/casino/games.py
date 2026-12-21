@@ -33,6 +33,7 @@ import uuid
 from datetime import timedelta
 
 from .coins import COINS, CoinBook
+from . import rng as rng_mod
 from .compliance import ComplianceError, PlayerService
 from .infra import Clock, EventBus
 from .slots import SLOT_GAMES, ClassicBlitz, jackpot_seed, stream, validate_slot_params
@@ -109,14 +110,12 @@ SLOT_PAIR = 1   # first two reels match, third differs: stake back
 
 # ---- randomness -------------------------------------------------------------
 def floats(server_seed: str, client_seed: str, nonce: int) -> list[float]:
-    digest = hmac.new(server_seed.encode(), f"{client_seed}:{nonce}".encode(), hashlib.sha256).hexdigest()
-    return [int(digest[i:i + 8], 16) / 2**32 for i in range(0, 64, 8)]
+    return rng_mod.floats_from(rng_mod.digest(server_seed, "floats", client_seed, nonce))
 
 
 def roll(server_seed: str, client_seed: str, nonce: int) -> float:
     """Dice roll 0.00..99.99 (kept for the original dice API and tests)."""
-    digest = hmac.new(server_seed.encode(), f"{client_seed}:{nonce}".encode(), hashlib.sha256).hexdigest()
-    return (int(digest[:8], 16) % 10000) / 100
+    return (int(rng_mod.digest(server_seed, "roll", client_seed, nonce)[:8], 16) % 10000) / 100
 
 
 # ---- game maths: each returns (payout, outcome) ---------------------------------
@@ -246,6 +245,7 @@ class GameService:
         self.coins = CoinBook(wallet)
         self._fixed_seed = server_seed          # tests pass a seed; production keeps it in the database
         self._load_seed()
+        self._upgrade_seed_grammar()
         self._rtp: dict[str, int] = {r["game_id"]: r["rtp_bp"] for r in
                                      wallet.conn.execute("SELECT game_id, rtp_bp FROM game_settings").fetchall()}
 
@@ -256,6 +256,9 @@ class GameService:
                           ("coin", "TEXT DEFAULT 'cash'")):
             if name not in cols:
                 self.wallet.conn.execute(f"ALTER TABLE game_rounds ADD COLUMN {name} {ddl}")
+        scols = {r[1] for r in self.wallet.conn.execute("PRAGMA table_info(server_seeds)").fetchall()}
+        if "grammar" not in scols:      # seeds created before the injective RNG message format (casino/rng.py) are grammar 1
+            self.wallet.conn.execute("ALTER TABLE server_seeds ADD COLUMN grammar INTEGER NOT NULL DEFAULT 1")
         ocols = {r[1] for r in self.wallet.conn.execute("PRAGMA table_info(open_rounds)").fetchall()}
         if "coin" not in ocols:
             self.wallet.conn.execute("ALTER TABLE open_rounds ADD COLUMN coin TEXT DEFAULT 'cash'")
@@ -274,11 +277,24 @@ class GameService:
                 else:
                     stored = seed = secrets.token_hex(32)
                 self.wallet.conn.execute(
-                    "INSERT INTO server_seeds (seed, seed_hash, created_at) VALUES (?,?,?)",
+                    "INSERT INTO server_seeds (seed, seed_hash, created_at, grammar) VALUES (?,?,?,2)",
                     (stored, hashlib.sha256(seed.encode()).hexdigest(), self.clock.now().isoformat()))
                 row = self.wallet.conn.execute("SELECT * FROM server_seeds ORDER BY seed_id DESC LIMIT 1").fetchone()
             self.seed_id, self.server_seed = row["seed_id"], self._derive_seed(row["seed"])
         self.server_seed_hash = hashlib.sha256(self.server_seed.encode()).hexdigest()
+
+    def _upgrade_seed_grammar(self) -> None:
+        """A seed that was active under the old, ambiguous RNG message format (audit FM2-001) is retired: reveal it (so every
+        round made under it stays verifiable with the OLD format) and start a fresh one. If a multi-step round is still open the
+        rotation is postponed and retried at the next start-up or by an admin."""
+        if self._fixed_seed:
+            return
+        row = self.wallet.conn.execute("SELECT grammar FROM server_seeds WHERE seed_id=?", (self.seed_id,)).fetchone()
+        if row and row["grammar"] < 2:
+            try:
+                self.rotate_seed()
+            except ComplianceError:
+                print("WARNING: the active server seed predates the fixed RNG format but a round is open; rotate it once no round is open.", flush=True)
 
     def _derive_seed(self, stored: str) -> str:
         """Seeds created before this change are stored in the clear and used as-is; new ones are 'enc1:<salt>' (audit FM-023)."""
@@ -327,12 +343,12 @@ class GameService:
             "FROM server_seeds ORDER BY seed_id DESC LIMIT 50").fetchall()
         seeds = [{**dict(r), "seed": self._derive_seed(r["seed"]) if r["seed"] else None} for r in rows]
         return {"active_seed_hash": self.server_seed_hash, "seeds": seeds,
-                "method": "HMAC_SHA256(server_seed, '<player_id>|<client_seed>':nonce); nonce counts the player's rounds on this seed"}
+                "method": "HMAC_SHA256(server_seed, 'v2|<purpose>|<len>:<entropy>|<nonce>[|<block>]'); entropy = '<len(player_id)>:<player_id>|<client_seed>'; purpose is floats, roll, stream or boost; nonce counts the player's rounds on this seed (reference implementation: casino/rng.py)"}
 
     @staticmethod
     def _entropy_seed(player_id: str, client_seed: str) -> str:
         """Per-player RNG input: 'player_id|client_seed'. Published in fairness() so rounds stay verifiable."""
-        return f"{player_id}|{client_seed}"
+        return f"{len(player_id)}:{player_id}|{client_seed}"
 
     def _next_nonce(self, player_id: str) -> int:
         row = self.wallet.conn.execute("SELECT nonce FROM player_nonce WHERE player_id=? AND seed_id=?",
@@ -408,7 +424,9 @@ class GameService:
             raise ComplianceError("unknown_game")
         if not isinstance(params, dict):
             raise ComplianceError("invalid_params")
-        client_seed = str(client_seed)[:64]
+        client_seed = str(client_seed)
+        if not rng_mod.CLIENT_SEED_RE.fullmatch(client_seed):
+            raise ComplianceError("invalid_params", "client seed: up to 64 letters, digits, '_' or '-'")
         with self.wallet.atomic():          # bet + win + round record + event: all or nothing
             p = self.players.get(player_id)
             self.players.assert_can_play(p, country)

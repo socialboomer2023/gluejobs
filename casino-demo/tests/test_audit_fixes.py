@@ -95,12 +95,14 @@ def test_fm001_round_is_still_verifiable_from_published_formula(real):
     a = _sw(P, "A")
     r = P.games.play_game(a, "dice-over-under", 100, {"target": 50}, "US", client_seed="mine", coin="GC")
     revealed = P.games.rotate_seed()["revealed_seed"]
-    entropy = f"{a}|mine"
-    digest = hmac.new(revealed.encode(), f"{entropy}:{r['nonce']}".encode(), hashlib.sha256).hexdigest()
+    entropy = P.games._entropy_seed(a, "mine")
     from casino.games import roll
+    from casino import rng
     assert roll(revealed, entropy, r["nonce"]) == r["outcome"]["roll"]
-    assert digest  # formula documented in fairness(): HMAC(server_seed, 'player_id|client_seed':nonce)
-    assert "player_id" in P.games.fairness()["method"]
+    # independent re-implementation of the PUBLISHED formula
+    msg = f"v2|roll|{len(entropy)}:{entropy}|{r['nonce']}".encode()
+    assert (int(hmac.new(revealed.encode(), msg, hashlib.sha256).hexdigest()[:8], 16) % 10000) / 100 == r["outcome"]["roll"]
+    assert "v2|<purpose>" in P.games.fairness()["method"]
 
 
 def test_fm002_fruit_fiesta_100_exact_rtp_is_below_100_percent():
@@ -458,7 +460,7 @@ def test_fm009_ambiguous_psp_records_are_refused(tmp_path):
     from casino.compliance import ComplianceError
     P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
     _, payment_id, _ = _stuck_withdrawal(P, after_psp=True)
-    P.psp.payout(1, "USD", payment_id)                       # a second PSP record for the same merchant reference
+    P.psp._record(payment_id, "withdrawal", 1, "USD")        # a faulty PSP creates a second record for the same merchant reference
     with pytest.raises(ComplianceError, match="psp_(ambiguous|mismatch)"):
         P.bo_resolve_stuck("adm-a", "payment", payment_id)
 
@@ -889,7 +891,7 @@ def test_fm023_revealed_seed_matches_the_published_hash_and_replays_rounds(tmp_p
     r = P.games.play_game(pid, "dice-over-under", 100, {"target": 50}, "US", client_seed="mine", coin="GC")
     rev = P.games.rotate_seed()
     assert hashlib.sha256(rev["revealed_seed"].encode()).hexdigest() == r["server_seed_hash"]
-    assert roll(rev["revealed_seed"], f"{pid}|mine", r["nonce"]) == r["outcome"]["roll"]
+    assert roll(rev["revealed_seed"], P.games._entropy_seed(pid, "mine"), r["nonce"]) == r["outcome"]["roll"]
     listed = {s["seed_id"]: s for s in P.games.fairness()["seeds"]}
     assert listed[rev["revealed_seed_id"]]["seed"] == rev["revealed_seed"]
     assert [s for s in listed.values() if s["revealed_at"] is None][0]["seed"] is None        # active seed stays hidden
@@ -991,3 +993,180 @@ def test_fm050_staff_reset_rules(tmp_path):
     assert out.returncode != 0 and "No staff account" in (out.stdout + out.stderr)
     out = run("--username", "opsadmin", "--reset")
     assert out.returncode != 0 and "disabled" in (out.stdout + out.stderr)
+
+
+# ================================================================ ROUND 2: FM2-001 (RNG grammar) and FM2-002 (payout races)
+def test_fm2_001_rng_messages_are_injective_across_purposes_nonces_blocks_and_hostile_seeds():
+    """Property test: no two distinct (purpose, entropy, nonce, block) tuples may share a message - including seeds with ':' '|' digits."""
+    import itertools
+    from casino import rng
+    seen = {}
+    seeds = ["k", "k:1", "k:1:0", "k|floats|1", "1", "", "0:", "3:abc", "k:boost", "k:boost:1", "9|k", "v2|stream|1:k|0"]
+    for purpose, e, n, b in itertools.product(rng.PURPOSES, seeds, range(0, 4), (None, 0, 1, 2)):
+        if b is not None and purpose not in ("stream", "boost"):
+            continue
+        m = rng.message(purpose, e, n, b)
+        assert m not in seen, f"collision: {(purpose, e, n, b)} vs {seen[m]}"
+        seen[m] = (purpose, e, n, b)
+    assert len(seen) > 400
+
+
+def test_fm2_001_the_published_exploit_no_longer_predicts_later_rounds():
+    """TS2-017: a rocket-crash round with seed 'k:1' used to reveal the digest of a roulette round with seed 'k'."""
+    from casino import rng
+    from casino.games import floats
+    from casino.slots import stream
+    pid_entropy = lambda cs: f"36:{'p' * 36}|{cs}"
+    f = floats("srv", pid_entropy("k:1"), 0)                               # what the attacker sees at nonce 0
+    s = next(stream("srv", pid_entropy("k"), 1))                           # block 0 of the later stream round
+    assert s not in f
+    assert rng.digest("srv", "floats", pid_entropy("k:1"), 0) != rng.digest("srv", "stream", pid_entropy("k"), 1, 0)
+    # the ':boost' derivation is a distinct purpose, not an aliasable suffix
+    assert rng.digest("srv", "boost", pid_entropy("k"), 3, 0) != rng.digest("srv", "stream", pid_entropy("k:boost"), 3, 0)
+
+
+def test_fm2_001_end_to_end_preview_attack_fails_against_the_service(tmp_path):
+    P = Platform(tmp_path, config=Config(two_person=False))                  # real random seed
+    # client seeds containing ':' are refused outright (secondary defence) ...
+    from casino.compliance import ComplianceError
+    pid = _sw(P, "Z")
+    for bad in ("k:1", "k|1", "k 1", "é", "k" * 65):
+        with pytest.raises(ComplianceError, match="invalid_params"):
+            P.games.play_game(pid, "coin-flip", 100, {"pick": "heads"}, "US", client_seed=bad, coin="GC")
+    # ... and the API refuses them with a 422
+    c, P2 = _client(tmp_path / "api")
+    h = {"Authorization": "Bearer " + _signup(c, "rngtest1").json()["token"]}
+    assert c.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"pick": "heads"}, "client_seed": "k:1"}, headers=h).status_code == 422
+
+
+def test_fm2_001_old_seed_is_retired_at_startup(tmp_path):
+    P = Platform(tmp_path, config=Config(two_person=False))
+    P.conn.execute("UPDATE server_seeds SET grammar=1")                       # simulate a database written before the fix
+    old_id = P.games.seed_id
+    P2 = Platform(tmp_path, config=Config(two_person=False))
+    assert P2.games.seed_id != old_id
+    rows = {r["seed_id"]: r for r in P2.conn.execute("SELECT * FROM server_seeds").fetchall()}
+    assert rows[old_id]["revealed_at"] is not None and rows[P2.games.seed_id]["grammar"] == 2
+
+
+def _two_platforms(tmp_path):
+    a = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    b = Platform(tmp_path, server_seed="s", config=Config(two_person=False))          # a second "process" on the same database
+    return a, b
+
+
+def _held_cash_withdrawal(P):
+    pid = P.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    P.payments.deposit(pid, 10_000, "tok_visa", "AA", "k1")
+    w = P.payments.request_withdrawal(pid, 9_000, "AA", "w1")
+    assert w["status"] == "held"
+    return pid, w["payment_id"]
+
+
+@pytest.mark.parametrize("first,second", [(True, False), (True, True), (False, True), (False, False)])
+def test_fm2_002_second_decision_on_the_same_withdrawal_loses(tmp_path, first, second):
+    """Two Platform objects on one database stand in for two processes: the second decision must fail, with no second payout/refund."""
+    from casino.compliance import ComplianceError
+    A, B = _two_platforms(tmp_path)
+    pid, payment_id = _held_cash_withdrawal(A)
+    A.payments.review_withdrawal(payment_id, first, aml_override=True)
+    with pytest.raises(ComplianceError, match="not_held"):
+        B.payments.review_withdrawal(payment_id, second, aml_override=True)
+    n_psp = A.conn.execute("SELECT COUNT(*) FROM psp_ledger WHERE direction='withdrawal'").fetchone()[0]
+    assert n_psp == (1 if first else 0)
+    assert A.wallet.balance(f"player:{pid}:pending_withdrawal") == 0 and A.wallet.trial_balance() == 0
+
+
+def test_fm2_002_threads_racing_approve_and_reject(tmp_path):
+    import threading
+    from casino.compliance import ComplianceError
+    for trial in range(15):
+        d = tmp_path / f"t{trial}"
+        A = Platform(d, server_seed="s", config=Config(two_person=False))
+        pid, payment_id = _held_cash_withdrawal(A)
+        results = []
+        def go(approve):
+            B = Platform(d, server_seed="s", config=Config(two_person=False))      # own connection, like a separate process
+            try:
+                B.payments.review_withdrawal(payment_id, approve, aml_override=True); results.append("ok")
+            except ComplianceError as e:
+                results.append(e.code)
+            except Exception as e:           # SQLite 'database is locked' is acceptable; a double effect is not
+                results.append(type(e).__name__)
+        ts = [threading.Thread(target=go, args=(a,)) for a in (True, False)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        assert results.count("ok") <= 1, results
+        paid = A.conn.execute("SELECT COUNT(*) FROM psp_ledger WHERE direction='withdrawal'").fetchone()[0]
+        status = A.conn.execute("SELECT status FROM payments WHERE payment_id=?", (payment_id,)).fetchone()[0]
+        assert not (paid and status == "rejected"), (paid, status)
+        assert A.wallet.balance(f"player:{pid}:pending_withdrawal") >= 0 and A.wallet.trial_balance() == 0
+
+
+def test_fm2_002_second_redemption_approval_loses_and_pays_once(tmp_path):
+    from casino.compliance import ComplianceError
+    A, B = _two_platforms(tmp_path)
+    pid = _sw(A, "R")
+    with A.wallet.atomic():
+        A.coins.issue(pid, "SC", 10_00, key="g", txn_type="reward", counts_toward_playthrough=False)
+    rid = A.sweeps.redeem(pid, 5_00, "US", "r1")["redemption_id"]
+    A.sweeps.review_redemption("adm1", rid, True)
+    with pytest.raises(ComplianceError, match="not_pending"):
+        B.sweeps.review_redemption("adm2", rid, True)
+    with pytest.raises(ComplianceError, match="not_pending"):
+        B.sweeps.review_redemption("adm2", rid, False)
+    assert A.conn.execute("SELECT COUNT(*) FROM psp_ledger WHERE direction='withdrawal'").fetchone()[0] == 1
+    assert A.conn.execute("SELECT COUNT(*) FROM transactions WHERE txn_type='redemption_paid'").fetchone()[0] == 1
+
+
+def test_fm2_002_psp_payout_is_idempotent_per_payment_reference(tmp_path):
+    from casino.compliance import ComplianceError
+    P = Platform(tmp_path, server_seed="s", config=Config(two_person=False))
+    r1 = P.psp.payout(5_000, "USD", "pay-1")
+    assert P.psp.payout(5_000, "USD", "pay-1") == r1                           # asking twice moves money once
+    assert P.conn.execute("SELECT COUNT(*) FROM psp_ledger WHERE merchant_ref='pay-1'").fetchone()[0] == 1
+    with pytest.raises(ComplianceError, match="psp_mismatch"):
+        P.psp.payout(9_999, "USD", "pay-1")
+
+
+def test_fm2_002_daily_deposit_limit_holds_across_two_processes(tmp_path):
+    from casino.compliance import ComplianceError
+    A, B = _two_platforms(tmp_path)
+    pid = A.register("Ann", "1990-01-01", "AA", "JUR-A")["player_id"]
+    limit = A.players.get(pid)["daily_deposit_limit"]
+    # B's PSP call is in flight (pending row exists) when A tries to use the same allowance
+    real = B.psp.charge
+    def slow_charge(*a, **k):
+        with pytest.raises(ComplianceError, match="deposit_limit_exceeded"):
+            A.payments.deposit(pid, limit, "tok_visa", "AA", "second")
+        return real(*a, **k)
+    B.psp.charge = slow_charge
+    B.payments.deposit(pid, limit, "tok_visa", "AA", "first")
+    assert A.wallet.player_balance(pid) == limit
+
+
+def test_fm2_002_single_writer_lock_refuses_a_second_process(tmp_path):
+    cfg = lambda: Config(two_person=False, single_writer=True)
+    first = Platform(tmp_path, server_seed="s", config=cfg())
+    with pytest.raises(SystemExit, match="Another process"):
+        Platform(tmp_path, server_seed="s", config=cfg())
+    assert first.wallet.verify_chain() == []
+
+
+def test_fm2_env_allow_list(monkeypatch):
+    monkeypatch.setenv("CASINO_ENV", "production")
+    with pytest.raises(SystemExit, match="must be 'dev' or 'prod'"):
+        Config.from_env()
+    for ok in ("dev", "prod", " PROD "):
+        monkeypatch.setenv("CASINO_ENV", ok)
+        assert Config.from_env().env == ok.strip().lower()
+    assert Config.from_env().single_writer is True
+
+
+def test_fm2_006_missing_ledger_key_is_not_silently_replaced(tmp_path, monkeypatch):
+    monkeypatch.delenv("CASINO_LEDGER_KEY", raising=False)
+    P = Platform(tmp_path, config=Config(two_person=False))
+    P.register("Ann", "1990-01-01", "AA", "JUR-A")
+    P.payments.deposit(P.conn.execute("SELECT player_id FROM players").fetchone()[0], 1_000, "tok_visa", "AA", "k")
+    (tmp_path / "ledger.key").unlink()
+    with pytest.raises(SystemExit, match="missing"):
+        Platform(tmp_path, config=Config(two_person=False))

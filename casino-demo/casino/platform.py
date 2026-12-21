@@ -38,6 +38,7 @@ class Config:
     allow_no_geo: bool = False
     signups_per_hour: int = 20                # per address
     sweeps_only: bool = False                 # sweepstakes (GC/SC) accounts only; the old cash deposit/withdraw model is off
+    single_writer: bool = False               # refuse to start if another process already runs on this data folder (set by from_env)
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -45,7 +46,11 @@ class Config:
         flag = lambda k, d: e(k, d).strip().lower() in ("1", "true", "yes", "on")
         # Fail closed: with CASINO_ENV unset the app behaves as production (start-up checks on, docs hidden). Local demos must
         # say CASINO_ENV=dev explicitly (run.bat and `make api` do). Audit FM-034.
-        return cls(env=e("CASINO_ENV", "prod").lower(), two_person=flag("CASINO_TWO_PERSON", "1"),
+        env = e("CASINO_ENV", "prod").strip().lower()
+        if env not in ("dev", "prod"):          # an unknown value used to switch every production safeguard off (audit TS2-009)
+            raise SystemExit(f"CASINO_ENV must be 'dev' or 'prod', not {e('CASINO_ENV')!r}")
+        return cls(env=env, two_person=flag("CASINO_TWO_PERSON", "1"),
+                   single_writer=not flag("CASINO_ALLOW_MULTI_WRITER", "0"),
                    credit_approval_threshold=int(e("CASINO_CREDIT_APPROVAL_THRESHOLD", "100000")),
                    geo_header=e("CASINO_GEO_HEADER") or None, trust_proxy=flag("CASINO_TRUST_PROXY", "0"),
                    trusted_proxy_hops=int(e("CASINO_TRUSTED_PROXY_HOPS", "1")),
@@ -53,7 +58,7 @@ class Config:
                    money_ops_per_minute=int(e("CASINO_MONEY_OPS_PER_MINUTE", "20")),
                    allow_mock_psp=flag("CASINO_ALLOW_MOCK_PSP", "0"), allow_mock_kyc=flag("CASINO_ALLOW_MOCK_KYC", "0"), allow_no_geo=flag("CASINO_ALLOW_NO_GEO", "0"),
                    signups_per_hour=int(e("CASINO_SIGNUPS_PER_HOUR", "20")),
-                   sweeps_only=flag("CASINO_SWEEPS_ONLY", "1" if e("CASINO_ENV", "prod").lower() == "prod" else "0"))
+                   sweeps_only=flag("CASINO_SWEEPS_ONLY", "1" if env == "prod" else "0"))
 
     def startup_problems(self, staff_count: int) -> list[str]:
         """Things that must be true before real players are let in. Empty list = good to go."""
@@ -85,6 +90,7 @@ class Platform:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.clock = clock or Clock()
         self.jurisdictions = load_jurisdictions(jurisdictions_path or ROOT / "config" / "jurisdictions.json")
+        self._writer_lock = self._acquire_writer_lock() if self.config.single_writer else None
         self.conn = connect(self.data_dir / "casino.db")
         self.bus = EventBus(self.lake, self.clock, duplicate_every=duplicate_every)
         self.wallet = Wallet(self.conn, self.bus, self.clock, ledger_key=self._ledger_key())
@@ -112,6 +118,19 @@ class Platform:
         self.money_limiter = RateLimiter(self.config.money_ops_per_minute, 60, "too_many_requests")
         self.log_limiter = RateLimiter(20, 60, "too_many_requests")
 
+    def _acquire_writer_lock(self):
+        """SQLite plus the in-process request lock only serialise ONE process. A second process on the same data folder would
+        defeat every check-then-write sequence, so refuse to start (audit FM2-002). Held for the life of the process."""
+        import fcntl
+        fh = open(self.data_dir / "writer.lock", "a+")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            raise SystemExit(f"Another process is already running on {self.data_dir}. Run exactly one API process per data "
+                             "folder until a multi-writer database replaces SQLite (set CASINO_ALLOW_MULTI_WRITER=1 to override).")
+        return fh
+
     def _ledger_key(self) -> bytes:
         """Secret keying the ledger hash chain. CASINO_LEDGER_KEY wins; otherwise a random key is created once in
         <data_dir>/ledger.key (mode 0600). Keep it OUTSIDE the database backups' reach; losing it makes new-format
@@ -122,6 +141,16 @@ class Platform:
             return env.encode()
         path = self.data_dir / "ledger.key"
         if not path.exists():
+            # A missing key must never be silently replaced when the database already holds keyed data: new keys would make
+            # every existing chain fail verification and change the server seed (audit FM2-006).
+            try:
+                keyed = self.conn.execute("SELECT 1 FROM postings WHERE hv=1 LIMIT 1").fetchone() or \
+                    self.conn.execute("SELECT 1 FROM server_seeds WHERE seed LIKE 'enc1:%' LIMIT 1").fetchone()
+            except Exception:
+                keyed = None                      # tables do not exist yet: a brand-new data folder
+            if keyed:
+                raise SystemExit(f"{path} is missing but this database holds data signed with it. Restore the key file (or set "
+                                 "CASINO_LEDGER_KEY); refusing to create a new key.")
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as fh:
                 fh.write(_s.token_hex(32))

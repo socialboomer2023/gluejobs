@@ -275,13 +275,14 @@ Roles: `viewer` (read) < `support` (suspend players) < `finance` (review withdra
 
 | Variable | Meaning |
 |---|---|
-| `CASINO_ENV` | **Defaults to `prod`** (fail closed): start-up safety checks on, API docs hidden, HSTS header. Set `CASINO_ENV=dev` for a local demo (`run.bat` and `make api` do) |
+| `CASINO_ENV` | Must be exactly `dev` or `prod` (anything else refuses to start). **Defaults to `prod`** (fail closed): start-up safety checks on, API docs hidden, HSTS header. Set `CASINO_ENV=dev` for a local demo (`run.bat` and `make api` do) |
 | `CASINO_ALLOW_MOCK_PSP=1`, `CASINO_ALLOW_MOCK_KYC=1` | You confirm those two are stand-ins (a no-money trial) |
 | `CASINO_ALLOW_NO_GEO=1` | You confirm location is NOT checked (no proxy/CDN available). Fine for friends, not for a licence |
 | `CASINO_GEO_HEADER=CF-IPCountry` | Header your proxy/CDN sets to the visitor's country. It MUST overwrite any copy sent by the client |
 | `CASINO_TRUST_PROXY=1` | Use `X-Forwarded-For` for rate limits (only behind your own proxy) |
 | `CASINO_TRUSTED_PROXY_HOPS=1` | Number of proxies in front of the app; the client address is that many entries from the right of `X-Forwarded-For` |
 | `CASINO_PLAYS_PER_MINUTE=240`, `CASINO_MONEY_OPS_PER_MINUTE=20` | Per-player throttles on rounds and on deposits/withdrawals/purchases/redemptions (raise only for load tests such as `tools/stress_test.py`) |
+| `CASINO_ALLOW_MULTI_WRITER=1` | Overrides the single-writer lock (by default a second process on the same data folder refuses to start). Only for a multi-writer database; with SQLite it re-opens double-payout races |
 | `CASINO_LEDGER_KEY` | Secret that keys the ledger hash chain. If unset, a random key is created in `<data dir>/ledger.key`. Back it up separately from the database |
 | `CASINO_TWO_PERSON=1` (default) | Second-admin approval for RTP changes and large credits |
 | `CASINO_ALERT_WEBHOOK` | Slack-style webhook for alerts |
