@@ -1703,3 +1703,16 @@ def test_shooter_out_of_ammo_banner_is_coin_aware_for_sweepstakes_accounts():
     html = open("casino/web/index.html", encoding="utf8").read()
     assert 'id="shSwitchCoin"' in html and "Open the Store" in html                  # sweepstakes: store / switch to Gold Coins
     assert "ME.sweeps" in html[html.index("noFunds(stake)"):html.index("noFunds(stake)") + 900]
+
+
+def test_ui_stake_controls_respect_the_server_minimum_stake():
+    """Regression: the server minimum stake (1.00, FM-025) made the shooter spam HTTP 422 because the UI still offered 0.10-0.50."""
+    import re
+    from casino.games import MIN_STAKE_DEFAULT
+    html = open("casino/web/index.html", encoding="utf8").read()
+    steps = [float(x) for x in re.search(r"const BET_STEPS = \[([^\]]+)\]", html).group(1).split(",")]
+    assert min(steps) * 100 >= MIN_STAKE_DEFAULT
+    assert f"const MIN_STAKE = {MIN_STAKE_DEFAULT};" in html
+    assert 'id="stake" type="number" min="1"' in html
+    assert "COIN === 'SC' ? 1 : 10" in html                       # default stake after switching to Sweeps Coins
+    assert "The minimum stake is 1.00." in html

@@ -923,7 +923,7 @@ body.lite .tile:not(:hover) .ta .ticon,body.lite .tile:not(:hover) .ta::before{a
           <div class="glass controls">
             <div>
               <label>Stake (<span class="cur"></span>)</label>
-              <div class="stakebox"><button class="iconbtn" id="half">½</button><input id="stake" type="number" min="0.01" step="0.01" value="10"><button class="iconbtn" id="dbl">2×</button></div>
+              <div class="stakebox"><button class="iconbtn" id="half">½</button><input id="stake" type="number" min="1" step="0.01" value="10"><button class="iconbtn" id="dbl">2×</button></div>
               <div class="chips"><button class="chipbtn c1" data-v="1">1</button><button class="chipbtn c5" data-v="5">5</button><button class="chipbtn c10" data-v="10">10</button><button class="chipbtn c25" data-v="25">25</button><button class="chipbtn c100" data-v="100">100</button></div>
             </div>
             <div class="gamectl" id="gameControls"></div>
@@ -1300,7 +1300,7 @@ const FRIENDLY = {
   insufficient_funds: 'Not enough balance on this coin. Switch coin, claim a reward or visit the Store.',
   region_blocked: 'Sorry, this casino is not available in your state.',
   invalid_state: 'Please choose the US state you live in.',
-  stake_out_of_range: "Stake is above this licence's maximum stake.",
+  stake_out_of_range: "Stake is outside the allowed range: the minimum is 1.00 and the maximum depends on the licence.",
 };
 let COIN = localStorage.getItem('coin') === 'SC' ? 'SC' : 'GC';
 let PLAY_BUSY = 0, PLAY_LAST = 0;
@@ -2781,7 +2781,8 @@ Object.assign(RTPS, { 'baccarat': '98.9%', 'multihand-blackjack': '~99%', 'pairs
 
 /* ---------- Reef Blaster: fish-shooting arcade (one shot = one provably fair round) ---------- */
 const FISH_LOOK = { clownfish: ['🐠', 34], pufferfish: ['🐡', 38], turtle: ['🐢', 46], shark: ['🦈', 62], whale: ['🐋', 80], 'sea-dragon': ['🐉', 88, 'hue-rotate(160deg) saturate(1.6)'], kraken: ['🐙', 104] };
-const BET_STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100];
+const MIN_STAKE = 100;   // minor units: the server refuses anything below 1.00 (rounding of small payouts distorts the return)
+const BET_STEPS = [1, 2, 5, 10, 20, 50, 100];
 GAMEDEF['reef-blaster'] = {
   info: 'Move the mouse (or drag a finger) to aim the cannon, then click or hold to fire. Every bullet costs your bet per shot the moment you fire it, and you cannot fire if your balance does not cover the bet. Bullets bounce off the walls and always end up hitting a target; each hit is one provably fair round. Use − and + to change the cannon power (your bet per shot). AUTO keeps firing for you, and LOCK locks onto one target so your bullets curve onto it (you can also lock a kind from the row below). Bigger prizes are harder to catch: the chance is the return-to-player percentage (shown on the game card) divided by the prize, so every target pays back that same percentage on average.',
   label: 'Fire', shooter: true, look: FISH_LOOK, music: 'reef', verb: 'Caught', bgCls: 'reef', hint: 'Aim with the mouse or a finger · click or hold to fire',
@@ -2831,7 +2832,7 @@ GAMEDEF['reef-blaster'] = {
       : `Your balance (${left}) can't cover a ${money(stake)} shot. Add play money or lower the bet to keep firing.`;
     el.classList.add('show'); SFX.error();
   },
-  stakeC() { return Math.round(Number($('stake').value) * 100); },
+  stakeC() { const c = Math.round(Number($('stake').value) * 100); if (c > 0 && c < MIN_STAKE) { $('stake').value = (MIN_STAKE / 100).toFixed(2); return MIN_STAKE; } return c; },
   lvl() { const v = this.stakeC() / 100; let i = 0; while (i < BET_STEPS.length - 1 && BET_STEPS[i + 1] <= v + 1e-9) i++; return i; },
   step(d) { const i = Math.max(0, Math.min(BET_STEPS.length - 1, this.lvl() + d)); $('stake').value = BET_STEPS[i].toFixed(2); SFX.tick(); this.ui(); },
   ui() {
@@ -3154,6 +3155,7 @@ async function playOnce() {
   if (busy || ROUND_OPEN) return false; SFX.init(); hide('playMsg'); let ok = true;
   const g = GAMEDEF[GAME], stake = g.stake ? g.stake() : Math.round(Number($('stake').value) * 100);
   if (!(stake > 0)) { show('playMsg', g.stake ? 'Place a chip on the table first.' : 'Enter a stake above 0.', false); return false; }
+  if (stake < MIN_STAKE) { show('playMsg', 'The minimum stake is 1.00.', false); return false; }
   busy = true; $('playBtn').disabled = true;
   try {
     const r = await api('/api/play', { method: 'POST', body: { game_id: GAME, stake, params: g.params() } });
@@ -3305,7 +3307,7 @@ document.querySelectorAll('#coinSeg button').forEach(bt => bt.onclick = async ()
   if (busy || bt.dataset.coin === COIN) return;
   SFX.chip(); COIN = bt.dataset.coin; localStorage.setItem('coin', COIN);
   await refreshMe(false);
-  const st = $('stake'); if (st) { st.value = COIN === 'SC' ? 0.5 : 10; stakeChanged(); }
+  const st = $('stake'); if (st) { st.value = COIN === 'SC' ? 1 : 10; stakeChanged(); }
   try { const g = GAMEDEF[GAME]; if (CUR_VIEW === 'play' && g && g.onShow) g.onShow(); } catch (e) {}
   toast(COIN === 'SC' ? '⭐ Playing with Sweeps Coins (redeemable for prizes)' : '🪙 Playing with Gold Coins (for fun, no cash value)');
 });
