@@ -1,0 +1,12 @@
+seed rngstat-B
+roulette number            n=2,000,000 chi2=29.5 df=36 p=0.769
+dice (100 bins)            n=2,000,000 chi2=112.3 df=99 p=0.170
+wheel segment              n=2,000,000 chi2=20.7 df=19 p=0.355
+first card                 n=2,000,000 chi2=48.2 df=51 p=0.587
+consecutive roulette pair  n=1,999,984 chi2=1356.6 df=1368 p=0.581
+seed rngstat-C
+roulette number            n=2,000,000 chi2=32.3 df=36 p=0.646
+dice (100 bins)            n=2,000,000 chi2=84.5 df=99 p=0.851
+wheel segment              n=2,000,000 chi2=20.8 df=19 p=0.346
+first card                 n=2,000,000 chi2=32.5 df=51 p=0.980
+consecutive roulette pair  n=1,999,984 chi2=1377.6 df=1368 p=0.423

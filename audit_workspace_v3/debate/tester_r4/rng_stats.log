@@ -1,0 +1,5 @@
+roulette number            n=960,000 chi2=35.4 df=36 p=0.495
+dice (100 bins)            n=960,000 chi2=130.3 df=99 p=0.019
+wheel segment              n=960,000 chi2=14.0 df=19 p=0.784
+first card                 n=960,000 chi2=81.7 df=51 p=0.004
+consecutive roulette pair  n=959,984 chi2=1414.7 df=1368 p=0.185

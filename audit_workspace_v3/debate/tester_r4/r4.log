@@ -1,0 +1,47 @@
+
+=== EV3-054 free-entry queue, through the API; attempts to reach the 201st code another way
+listed 200 | code visible: False
+total shown to staff on the Prizes tab: 201
+player profile API carries the code: True
+approve by id from the profile: 200
+staff page renders the profile's amoe list: False
+30 days later, expired codes still in the list: (200, 'list')
+
+=== EV3-055 redemption queue flood through the API, default throttle
+throttle windows needed (minutes): 9 | later honest request visible: False | EARLIER honest request visible: True | open count shown: 202
+still hidden after suspending the flooder: True
+approve by id anyway: 200 | cancel-by-player route: False
+pending approval still listed after 100 newer decided ones: False
+
+=== EV3-056 payout destination
+['sessions.token', 'staff_sessions.token_hash']
+(amount: 'int', currency: 'str', merchant_ref: 'str') -> 'str'
+request models accept one: []
+
+=== EV3-057 partial setting
+{'daily_base_usd': 300000, 'fee_pct': 0, 'min_sc': 500} (a 1,000 limit went back to 3,000)
+
+=== EV3-058 start-up
+two_person off: []
+prod starts with one VIEWER and no admin at all: yes
+
+=== EV3-059
+reply rtp_bp 9600 | history 9600 | shooter chance x prize 0.96
+
+=== TS3-046 existing cash account in a sweeps-only production start
+no location check    [(201, None), (201, None), (201, None)]
+header, visitor US   [(403, 'geo_blocked'), (403, 'geo_blocked'), (403, 'geo_blocked')]
+header missing       [(403, 'geo_blocked'), (403, 'geo_blocked'), (403, 'geo_blocked')]
+
+=== TS3-044 which accounts limit the window?
+bet, one later bet by another player -> ['house:game_revenue:USD']
+staff credit erased after 100 bets by others: right after 2
+   after one bet by the player and one ordinary credit -> []
+withdrawal request erased after 100 bets by others, then one bet by the player -> ['player:34d19094-b191-4632-a00d-95f05ff31f0f:pending_withdrawal'] | playable balance back: True | request row still held
+   after that withdrawal is paid: pending -8000 alerts ['A player balance is negative']
+
+=== TS3-045 an ordinary lock error, real second connection, no crash
+HTTP 500 | status paid decided_by stfinance | audit rows 0 | retry 409
+
+=== Chain with EV3-001/002 fixed by price (100 SC for $99.99, fresh accounts): does the cash-out path close?
+10 accounts: card spend $49,995.00, paid out the same day $48,600.00 (97.2%), AML cases 0
