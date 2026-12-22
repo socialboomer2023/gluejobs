@@ -1,0 +1,30 @@
+[FM-001 equal results of 300 (chance 8)] 12
+[FM2-001 floats vs stream overlap] False seed with ':' ERR invalid_params
+[FM-005/FM2-008] ['pending_approval', 'summary'] dict_keys(['key', 'value', 'current'])
+[FM-008] True
+[FM-025] ERR stake_out_of_range
+[FM-045] EXC LedgerError: account player:052f5467-2223-46c0-b90e-4c30e5dd263b:cash is in USD, not EUR
+[FM-018] EXC IdempotencyConflict: idempotency key 'bet:q' was already used for a different request
+[FM-019 attempts kept] declined
+[FM-023 stored seed] enc1:
+[FM-022 cap ok; jackpot in ledger: no]
+[FM2-006 missing key:] EXIT /tmp/claude-0/s/476878722965/scratchpad/tl/tmpwlri36h9/ledger.key is missing but this data
+[FM2-017] EXIT CASINO_ENV must be 'dev' or 'prod', not 'production'
+[FM-034/FM2-020 prod: mfa] True sweeps_only True
+[unset ->] prod
+[FM2-021] 422 orphans 0
+BROWSER ERROR: [1] | None
+[FM2-032] 200 404
+[FM-048] 422 422 FM-055 422 FM-052 413
+[FM-003 username] 422 CSP default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self
+[FM-043] 200 reset route: []
+[FM2-022 play replay] True other stake 409 other coin+pick GC
+[FM2-009] ERR payment_unconfirmed
+[  resolved:] completed
+[FM2-012] ERR aml_case_open
+[FM-040] ERR account_suspended
+[FM2-031 names] ['rejected', 'rejected', 'rejected', 'verified']
+[FM2-025 GET /api/me side effect: none in code; streak claim+update separate txns: yes (sweeps.py claim)]
+[FM2-007 false alarms] 0 of 358
+[FM-004 half-open: other request] 200 0.08 s
+[FM2-002 writer lock:] Another process is already running on /tmp/claude-0/s/476878

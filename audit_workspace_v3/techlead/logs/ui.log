@@ -1,0 +1,6 @@
+first pay click: we could not confirm this payment; it is queued for review
+second pay click: ✅ Payment approvedVisa ending 4242 · $99.99 (test, nothing charged)Added 1,500,000.00 GC and 105.00 SC free to
+server SC redeemable after "success": 0
+play request has idempotency_key: false game_id,stake,params,coin
+staff double-click credits: 201,201
+back office mentions stuck payments: false

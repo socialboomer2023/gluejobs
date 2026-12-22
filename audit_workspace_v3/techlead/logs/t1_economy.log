@@ -1,0 +1,20 @@
+
+=== exact: all-37-numbers roulette bet returns 36/37 on EVERY spin (zero variance)
+99.99 USD -> 105.0 SC  guaranteed value 102.1622 profit 2.1722 break-even return 0.9523
+49.99 USD -> 51.0 SC  guaranteed value 49.6216 profit -0.3684 break-even return 0.9802
+19.99 USD -> 20.0 SC  guaranteed value 19.4595 profit -0.5305 break-even return 0.9995
+
+=== executed: one account, one simulated day, default settings, sign-up bonus left locked and unspent where possible
+spent 4999.5 51st: ERR deposit_limit_exceeded
+distinct return per spin: {0.97297} rounds 11
+balances {'gc': 7515000000, 'sc': 511010, 'sc_redeemable': 510867, 'sc_locked': 143, 'sc_pending': 0} tier Silver
+daily limit 7000.0
+redeem pending_review 5108.67 -> riskless gain 109.17 AML [] alerts []
+
+=== EV3-002 banked play-through: wager first, buy later, redeem with no play
+surplus wagering 2115.0
+bought 20 packages for 1999.8 no play since: True
+redeem all: pending_review 2100.0 gain 100.2
+
+=== ledger after
+0 []

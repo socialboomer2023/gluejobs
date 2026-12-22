@@ -1,0 +1,53 @@
+
+=== A. folder name with '#': monitor's read-only URI
+run_once: EXC OperationalError: no such table: postings
+summary page 500 health page 500
+percent-20 folder: EXC OperationalError: unable to open database file
+
+=== B. dice: winning bet that loses money
+target 2 win pays 4850 on 100; RTP 0.97
+target 50 win pays 194 on 100; RTP 0.97
+target 96 win pays 101 on 100; RTP 0.9696
+target 97 win pays 100 on 100; RTP 0.97
+target 98 win pays 98 on 100; RTP 0.9604
+
+=== C. tax base: per-game floor at zero
+game A GGR +100,000, game B GGR -80,000, 20% rate: per-game tax 20000 vs tax on net 4000
+
+=== D. jackpot pool vs ledger
+pool promised SC 5250.0 ledger accounts mentioning jackpot: 0 liability reported 99452.0
+
+=== E. redemptions waiting: is staff alerted?
+pending_review
+alerts after 30 days waiting: []
+
+=== F. raise deposit limit: any ceiling?
+daily limit now USD 10000000000.0
+
+=== G. staff password reset / disable: audited name, enrol MFA; disabled staff's pending requests
+request by a DISABLED admin still approvable: approved
+
+=== H. KYC-rejected (sanctions) account
+rejected holds 2.0 SC 150000.0 GC
+
+=== I. retroactive playthrough change
+met: True
+after operator changes 1x to 3x, old coins need 204.0 more
+
+=== J. rtp change mid-notice / two writers on the config: skip
+
+=== K. multi-process: tool with stale in-memory rtp
+A 7500 B 9600
+
+=== L. RNG message vs independent verifier + ranges
+independent number 26 server 26
+verify_round tool: 26
+messages 480 collisions 0
+roulette chi2 52.5 df 36 (95%: 51.0); serial chi2 1341.1 df ~1332 (95%: ~1418)
+
+=== M. EV3-012: published paytable vs actual at 75%
+paytable identical after cut to 75%: True
+scratch shows 0.5 x stake 100.00, pays 39.06
+
+=== N. double-click credit (server side): two keys = two credits
+[201, 201] locked+free SC 4.0

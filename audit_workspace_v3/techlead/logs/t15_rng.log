@@ -1,0 +1,12 @@
+
+=== whole-account accounting: banked play-through vs ordinary play-through (same purchases)
+ordinary spent 1999.8 wagered 2220.0 redeemable 2040.0 net gain 40.2
+banked spent 1999.8 wagered 2220.0 redeemable 2040.0 net gain 40.2
+
+=== rng
+tl-a roulette chi2 35.6 df 36 p 0.49
+tl-b roulette chi2 41.0 df 36 p 0.262
+tl-c roulette chi2 26.5 df 36 p 0.877
+tl-d roulette chi2 32.1 df 36 p 0.653
+dice chi2 112.2 df 99 p 0.172
+first deck card chi2 59.4 df 51 p 0.196

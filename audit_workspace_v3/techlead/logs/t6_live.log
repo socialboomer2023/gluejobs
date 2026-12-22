@@ -1,0 +1,24 @@
+
+=== baseline
+n=31 median 9 ms max 15 ms
+one client /api/config 24.6 ms each 44558 bytes
+one client /api/fairness 3.2 ms each 542 bytes
+one client / 9.4 ms each 362622 bytes
+one client /healthz 3.2 ms each 11 bytes
+one correct login 397 ms
+
+=== EV3-010 repeated CORRECT logins x20 clients
+n=2 median 7040 ms max 7891 ms
+requests 47 {200: 47}
+
+=== unauthenticated GET /api/config x20 clients
+n=13 median 409 ms max 610 ms
+requests 410 {200: 410}
+
+=== unauthenticated GET /api/fairness x20 clients
+n=44 median 37 ms max 71 ms
+requests 5462 {200: 5462}
+
+=== change-password with the right password x20 clients
+n=30 median 47 ms max 1977 ms
+requests 2789 {422: 5, 429: 2784}

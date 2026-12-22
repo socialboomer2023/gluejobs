@@ -1,0 +1,11 @@
+
+=== A. disk full, space freed, service continues: are the event files still valid?
+WARNING: event relay failed ([Errno 28] No space left on device); 3 event(s) stay queued in the outbox
+failure: EXC OperationalError: database or disk is full after 3296 plays
+after freeing space: settled
+corrupt line in game.round len 756
+lines 8270 corrupt 1 outbox left 0
+
+=== B. slow alert webhook: does the staff health page freeze players?
+normal play ms 10
+play while a viewer opens the health page s 0.04 201

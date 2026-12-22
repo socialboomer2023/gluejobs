@@ -1,0 +1,10 @@
+
+=== B. slow alert webhook: does the staff health page freeze players?
+normal play ms 13
+ALERT webhook failed: timed out
+ALERT webhook failed: timed out
+ALERT webhook failed: timed out
+ALERT webhook failed: timed out
+ALERT webhook failed: timed out
+play while a viewer opens the health page s 9.76 201
+health call [(200, 10.05, ['hash_chain'])]

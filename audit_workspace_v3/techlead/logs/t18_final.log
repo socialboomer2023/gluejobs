@@ -1,0 +1,7 @@
+
+=== does a new seed after a restore stop the replay?
+same results after rotation: 0 of 20 (chance: about 0.5)
+
+=== backup tool in a folder with '#'
+exit 0 Backup written: /tmp/claude-0/s/476878722965/scratchpad/tl/tmptqbdd_1l/casino-20261222T064253Z.db  (integrity ok)
+tables in the 'successful' backup: 0
