@@ -50,3 +50,6 @@ R2 mediums batch A done (FM2-005,007,008,010,011,012). Next batch B: 009,013,018
 R2 mediums batch B done (FM2-006,009,013,018,019,020). pytest 354, e2e 288. Remaining mediums not done: FM2-014 (KYC), FM2-015 (business). Lows untouched.
 R2 lows done (FM2-021,022,023,025,026p,028p,029,031,032,033). Not done: 024,027,030, info. pytest 362, e2e 288. Next: ask user about re-audit (round 3)?
 Lag investigation done: cause = FM-058 throttle 240/min (now 600) + UI behaviour; tools/lag_probe.py added. pytest 368, e2e 288. User waiting to start 3rd audit cycle on instruction.
+
+=== ROUND 3 AUDIT (user said go) === workspace audit_workspace_v3/ (src = HEAD snapshot minus AUDIT_FIXES.md, read-only; BRIEF.md = shared rules). Same phases as round 2. IDs: EV3-, TS3-, FM3-.
+- R3 Phase 1 LAUNCHED on commit 8fdfe9b: Evaluator a391eea6b45d81107, Tester a128df240b3bf1545. Next: Tester validates EV3 (TESTER_VALIDATION_REPORT.md) -> debate ROUND1_EVALUATOR, ROUND2_TESTER, ROUND3_EVALUATOR_FINAL, ROUND4_TESTER_FINAL -> fresh clerk -> fresh Tech Lead (may read rounds 1-2 to verify remediation).
