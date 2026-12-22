@@ -1,0 +1,14 @@
+/home/user/gluejobs/audit_workspace/tester/venv/lib/python3.13/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+  from starlette.testclient import TestClient as TestClient  # noqa
+default prices, 10 accounts of ONE identity: accounts 10 card spend 49,995.00 paid out 51,086.70 (102.18%) gain 1,091.70 AML 0 holds 0 alerts [] ledger 0 []
+  if every purchase is then disputed: net cash -51,086.70 | routes for dispute/refund/debit: []
+  removing coins:  422
+with self-referral: accounts 6 card spend 29,997.00 paid out 30,652.02 (102.18%) gain 655.02 AML 0 holds 0 alerts [] ledger 0 []
+  if every purchase is then disputed: net cash -30,652.02 | routes for dispute/refund/debit: []
+  removing coins:  422
+repriced to 100 SC (EV3-001/002 closed): accounts 10 card spend 49,995.00 paid out 48,654.30 (97.32%) gain -1,340.70 AML 0 holds 0 alerts [] ledger 0 []
+  if every purchase is then disputed: net cash -48,654.30 | routes for dispute/refund/debit: []
+  removing coins:  422
+repriced to 90 SC: accounts 10 card spend 49,995.00 paid out 43,789.00 (87.59%) gain -6,206.00 AML 0 holds 0 alerts [] ledger 0 []
+  if every purchase is then disputed: net cash -43,789.00 | routes for dispute/refund/debit: []
+  removing coins:  422

@@ -1,0 +1,2 @@
+F28 unknown PSP row: EXC RuntimeError: data quality failure after recon_psp_settlement: [{'table': 'recon.psp_money_breaks', 'rul
+regulator report written: False

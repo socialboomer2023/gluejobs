@@ -1,0 +1,36 @@
+
+=== A. audit log: delete the last row, no key, no restart, no old head; then ONE ordinary staff login
+right after the deletion: False
+after the next staff login: True | rows: [(4, 'login', 'amira'), (2, 'staff_created', 'system'), (1, 'credit', 'backoffice')]
+after a restart: True
+
+=== B. ledger: delete the newest transaction, no key, no restart, no old heads; then one ordinary bet
+balance before / after a losing 50.00 bet: 9900 4900
+right after: ['house:game_revenue:USD', 'player:3d53d18f-ee0a-481e-ada2-81405d65f60a:cash']
+after one more bet: [] trial 0 [] balance 9800
+after a restart: []
+a bet row with no ledger entry remains in game_rounds: 1 - nothing compares them
+
+=== C. cash accounts in a sweeps-only production start (run.bat then run_trial.bat use the same demo-data)
+startup problems: []
+new cash sign-up: 422
+existing cash account in prod: deposit 201 | play 201 | withdraw 201 held low_wagering_before_withdrawal | AML cases: ['low_wagering_before_withdrawal']
+
+=== D. can a sweepstakes purchase ever open a case? package priced at the threshold via settings
+['large_purchase']
+open_case( occurrences incl. definition: 4
+INSERT INTO aml_cases: 1
+
+=== E. key with trailing whitespace
+'k3y\n' starts; same seed: False | broken after the right key returns: 2
+'k3y ' starts; same seed: False | broken after the right key returns: 2
+'k3y\r' starts; same seed: False | broken after the right key returns: 2
+
+=== F. open round: blocks rotation, also inside a restored backup; expiry only after 24 h
+rotates after 25 h: True
+
+=== G. lost AML case after a crash: does the withdrawal hold still work?
+withdraw after wagering 1x: paid (with the case it would be held)
+
+=== H. two settings changes approved in the wrong order: the older one silently wins
+approver was shown: change sweepstakes setting 'playthrough_x': 1 -> 5 | real value before: 2 | after: 5

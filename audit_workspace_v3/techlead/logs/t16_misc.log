@@ -1,0 +1,4 @@
+purchases in one day after the player raised the limit: 120 = 11998.8 USD; AML cases 0
+charge -> payout timestamps: [('2026-01-01T09:00:00+00:00', 'deposit'), ('2026-01-01T09:00:00+00:00', 'withdrawal')]
+fields a reviewer's queue shows: ['redemption_id', 'player_id', 'amount', 'status', 'hold_reason', 'psp_reference', 'created_at', 'decided_at', 'decided_by', 'idempotency_key', 'username']
+purchase age / card / source used anywhere in redeem code: False

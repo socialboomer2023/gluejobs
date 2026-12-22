@@ -1,0 +1,10 @@
+rows 106 missing []
+EV3 59 [14, 28, 15, 2]
+TS3 (Evaluator's column) 47 [9, 24, 13, 1] | Tester's column [9, 25, 12, 1]
+TS3 marked dup 28 | distinct 78 [14, 37, 24, 3]
+severity differs: [('EV3-054', 'MEDIUM', 'none'), ('EV3-055', 'MEDIUM', 'none'), ('EV3-056', 'MEDIUM', 'none'), ('EV3-057', 'LOW', 'none'), ('EV3-058', 'LOW', 'none'), ('EV3-059', 'INFORMATIONAL', 'none'), ('TS3-046', 'LOW', 'MEDIUM')]
+dup links not mirrored: []
+dup pairs with different severity: [('EV3-015', 'HIGH', 'TS3-011', 'MEDIUM'), ('EV3-031', 'MEDIUM', 'TS3-007', 'HIGH')]
+one EV3 to many TS3 / one TS3 to many EV3: {'EV3-015': ['TS3-008', 'TS3-011'], 'EV3-030': ['TS3-026', 'TS3-029'], 'TS3-007': ['EV3-013', 'EV3-031']}
+'part' duplicates: [('EV3-013', [('TS3-007', True)]), ('EV3-031', [('TS3-007', True)]), ('TS3-011', [('EV3-015', True)]), ('TS3-029', [('EV3-030', True)])]
+rel links to unknown ids: []

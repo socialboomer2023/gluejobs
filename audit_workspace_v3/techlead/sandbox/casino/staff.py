@@ -1,0 +1,287 @@
+"""Back-office staff: separate accounts, roles, sessions, a tamper-evident audit log and two-person approvals.
+
+Staff accounts live in their own tables and their tokens are only accepted by staff routes, so a player
+token can never open the back office and a staff token is not a player session.
+
+Roles (each includes everything above it):
+  viewer   read dashboards, health, players, ledger
+  support  + suspend / reinstate a player
+  finance  + review held withdrawals, credit a player (up to the approval threshold)
+  admin    + change RTP, rotate the fairness seed, run the pipeline, approve other people's requests, read the audit log
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+import struct
+import threading
+import uuid
+from datetime import timedelta
+
+from .compliance import ComplianceError
+from .security import hash_token
+
+ROLES = ("viewer", "support", "finance", "admin")
+RANK = {r: i for i, r in enumerate(ROLES)}
+SESSION_HOURS = 8
+ITERATIONS = 600_000
+MIN_PASSWORD = 12
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS staff_users (
+    username   TEXT PRIMARY KEY,
+    salt       TEXT NOT NULL,
+    pw_hash    TEXT NOT NULL,
+    role       TEXT NOT NULL,
+    active     INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS staff_sessions (
+    token_hash TEXT PRIMARY KEY,
+    username   TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit_log (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        TEXT NOT NULL,
+    staff     TEXT NOT NULL,
+    action    TEXT NOT NULL,
+    detail    TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    hash      TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS approvals (
+    approval_id  TEXT PRIMARY KEY,
+    kind         TEXT NOT NULL,
+    payload      TEXT NOT NULL,
+    summary      TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    status       TEXT NOT NULL,          -- pending | approved | rejected
+    decided_by   TEXT,
+    decided_at   TEXT,
+    note         TEXT
+);
+"""
+
+
+def totp(secret_b32: str, step: int) -> str:
+    """RFC 6238 / RFC 4226 time-based one-time password (HMAC-SHA1, 6 digits, 30 s steps), as used by authenticator apps."""
+    h = hmac.new(base64.b32decode(secret_b32), struct.pack(">Q", step), hashlib.sha1).digest()
+    o = h[-1] & 0x0F
+    return f"{(int.from_bytes(h[o:o + 4], 'big') & 0x7FFFFFFF) % 10**6:06d}"
+
+
+def _hash(password: str, salt: str) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), ITERATIONS).hex()
+
+
+AUDIT_TRIGGERS = """
+-- The staff audit log and the approval records are append-only at the database level (audit FM2-013). Someone with DDL rights can
+-- drop these triggers, which is what the keyed hash chain and the signed head are there to catch.
+CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS approvals_no_delete BEFORE DELETE ON approvals BEGIN SELECT RAISE(ABORT, 'approvals are permanent'); END;
+CREATE TRIGGER IF NOT EXISTS approvals_decide_once BEFORE UPDATE ON approvals
+WHEN OLD.status != 'pending' OR NEW.payload != OLD.payload OR NEW.summary != OLD.summary OR NEW.requested_by != OLD.requested_by
+     OR NEW.kind != OLD.kind OR NEW.requested_at != OLD.requested_at
+BEGIN SELECT RAISE(ABORT, 'a decided approval, or its request, cannot be changed'); END;
+"""
+
+
+class StaffService:
+    def __init__(self, conn, clock, key: bytes | None = None):
+        self.conn, self.clock, self._key = conn, clock, key
+        self._audit_lock = threading.Lock()
+        conn.executescript(SCHEMA)
+        self.require_mfa = False        # set by Platform from Config.require_staff_mfa
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(staff_users)").fetchall()}
+        if "totp_secret" not in cols:
+            conn.execute("ALTER TABLE staff_users ADD COLUMN totp_secret TEXT")
+        if "totp_last" not in cols:
+            conn.execute("ALTER TABLE staff_users ADD COLUMN totp_last INTEGER NOT NULL DEFAULT 0")
+        conn.executescript("""CREATE TABLE IF NOT EXISTS audit_head (id INTEGER PRIMARY KEY CHECK (id=1), last_id INTEGER NOT NULL,
+                              hash TEXT NOT NULL, legacy_cutoff INTEGER NOT NULL, mac TEXT NOT NULL);""")
+        if "hv" not in {r[1] for r in conn.execute("PRAGMA table_info(audit_log)").fetchall()}:
+            conn.execute("ALTER TABLE audit_log ADD COLUMN hv INTEGER NOT NULL DEFAULT 0")
+        conn.executescript(AUDIT_TRIGGERS)
+        if key and not conn.execute("SELECT 1 FROM audit_head").fetchone():
+            # rows written before keyed hashing are legacy; every later row must be keyed
+            last = conn.execute("SELECT id, hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+            lid, h = (last["id"], last["hash"]) if last else (0, "GENESIS")
+            conn.execute("INSERT INTO audit_head VALUES (1, ?, ?, ?, ?)", (lid, h, lid, self._head_mac(lid, h, lid)))
+
+    def _head_mac(self, last_id: int, h: str, cutoff: int) -> str:
+        return hmac.new(self._key, f"audithead|{last_id}|{h}|{cutoff}".encode(), hashlib.sha256).hexdigest()
+
+    def _row_hash(self, hv: int, prev: str, ts: str, staff: str, action: str, body: str) -> str:
+        msg = f"{prev}|{ts}|{staff}|{action}|{body}"
+        if hv == 0:
+            return hashlib.sha256(msg.encode()).hexdigest()
+        return hmac.new(self._key, ("audit-v1|" + msg).encode(), hashlib.sha256).hexdigest()
+
+    # ---- accounts & sessions -----------------------------------------------------------
+    def create_user(self, username: str, password: str, role: str) -> None:
+        username = username.strip().lower()
+        if role not in ROLES:
+            raise ComplianceError("invalid_params", f"role must be one of {', '.join(ROLES)}")
+        if len(username) < 3 or len(password) < MIN_PASSWORD:
+            raise ComplianceError("weak_credentials", f"username 3+ characters, password {MIN_PASSWORD}+")
+        if self.conn.execute("SELECT 1 FROM staff_users WHERE username=?", (username,)).fetchone():
+            raise ComplianceError("username_taken")
+        salt = secrets.token_hex(16)
+        self.conn.execute("INSERT INTO staff_users (username, salt, pw_hash, role, active, created_at) VALUES (?,?,?,?,1,?)",
+                          (username, salt, _hash(password, salt), role, self.clock.now().isoformat()))
+        self.audit("system", "staff_created", {"username": username, "role": role})
+
+    def set_active(self, username: str, active: bool) -> None:
+        self.conn.execute("UPDATE staff_users SET active=? WHERE username=?", (1 if active else 0, username.lower()))
+        if not active:
+            self.conn.execute("DELETE FROM staff_sessions WHERE username=?", (username.lower(),))
+
+    def count(self) -> int:
+        return int(self.conn.execute("SELECT COUNT(*) FROM staff_users WHERE active=1").fetchone()[0])
+
+    # ---- two-factor sign-in for staff (audit FM2-020) ---------------------------------------
+    def _mask(self, username: str, n: int) -> bytes:
+        return hmac.new(self._key or b"", f"totp|{username}".encode(), hashlib.sha256).digest()[:n]
+
+    def enroll_mfa(self, username: str) -> dict:
+        """Create (or replace) a staff member's authenticator secret. Shown ONCE: give it to them out of band."""
+        username = username.strip().lower()
+        if not self.conn.execute("SELECT 1 FROM staff_users WHERE username=?", (username,)).fetchone():
+            raise ComplianceError("not_found", "no such staff account")
+        raw = secrets.token_bytes(20)
+        stored = bytes(a ^ b for a, b in zip(raw, self._mask(username, 20))).hex()
+        self.conn.execute("UPDATE staff_users SET totp_secret=?, totp_last=0 WHERE username=?", (stored, username))
+        self.conn.execute("DELETE FROM staff_sessions WHERE username=?", (username,))
+        b32 = base64.b32encode(raw).decode()
+        return {"secret": b32, "uri": f"otpauth://totp/WINDFALL:{username}?secret={b32}&issuer=WINDFALL&digits=6&period=30"}
+
+    def _secret(self, row) -> str:
+        raw = bytes(a ^ b for a, b in zip(bytes.fromhex(row["totp_secret"]), self._mask(row["username"], 20)))
+        return base64.b32encode(raw).decode()
+
+    def _check_otp(self, row, otp: str | None) -> bool:
+        if not otp or not otp.isdigit() or len(otp) != 6:
+            return False
+        now = int(self.clock.now().timestamp() // 30)
+        secret = self._secret(row)
+        for step in (now - 1, now, now + 1):                      # one step of clock drift either way
+            if step > row["totp_last"] and hmac.compare_digest(totp(secret, step), otp):
+                self.conn.execute("UPDATE staff_users SET totp_last=? WHERE username=?", (step, row["username"]))   # a code works once
+                return True
+        return False
+
+    def count_without_mfa(self) -> int:
+        return int(self.conn.execute("SELECT COUNT(*) FROM staff_users WHERE active=1 AND totp_secret IS NULL").fetchone()[0])
+
+    def login(self, username: str, password: str, otp: str | None = None) -> dict:
+        username = username.strip().lower()
+        row = self.conn.execute("SELECT * FROM staff_users WHERE username=?", (username,)).fetchone()
+        # always do the hash work, so timing does not reveal whether the account exists
+        salt = row["salt"] if row else "00" * 16
+        ok = hmac.compare_digest(row["pw_hash"] if row else "x" * 64, _hash(password, salt))
+        if not row or not ok or not row["active"]:
+            raise ComplianceError("bad_credentials", "wrong username or password")
+        if row["totp_secret"]:
+            if not otp:
+                raise ComplianceError("mfa_required", "enter the 6-digit code from your authenticator app")
+            if not self._check_otp(row, otp):
+                raise ComplianceError("bad_credentials", "wrong username, password or code")
+        elif self.require_mfa:
+            raise ComplianceError("mfa_not_enrolled", "two-factor sign-in is required: ask an admin to run "
+                                  "`python tools/create_staff.py --enroll-mfa --username YOU` on the server")
+        token = "stf_" + secrets.token_urlsafe(32)
+        expires = self.clock.now() + timedelta(hours=SESSION_HOURS)
+        self.conn.execute("INSERT INTO staff_sessions VALUES (?,?,?)", (hash_token(token), username, expires.isoformat()))
+        self.audit(username, "login", {})
+        return {"token": token, "username": username, "role": row["role"], "expires_at": expires.isoformat()}
+
+    def session(self, token: str | None) -> dict:
+        from datetime import datetime
+        if not token or not token.startswith("stf_"):
+            raise ComplianceError("staff_not_logged_in", "staff login required")
+        row = self.conn.execute(
+            "SELECT s.username, s.expires_at, u.role, u.active FROM staff_sessions s JOIN staff_users u USING (username) "
+            "WHERE s.token_hash=?", (hash_token(token),)).fetchone()
+        if not row or not row["active"] or datetime.fromisoformat(row["expires_at"]) < self.clock.now():
+            raise ComplianceError("staff_not_logged_in", "session expired, please log in again")
+        return {"username": row["username"], "role": row["role"]}
+
+    def logout(self, token: str) -> None:
+        self.conn.execute("DELETE FROM staff_sessions WHERE token_hash=?", (hash_token(token),))
+
+    @staticmethod
+    def allowed(role: str, needed: str) -> bool:
+        return RANK.get(role, -1) >= RANK[needed]
+
+    # ---- audit log (hash chained: editing or deleting a row breaks the chain) ---------
+    def audit(self, staff: str, action: str, detail: dict) -> None:
+        with self._audit_lock:
+            last = self.conn.execute("SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+            prev = last["hash"] if last else "GENESIS"
+            ts = self.clock.now().isoformat()
+            body = json.dumps(detail, sort_keys=True, default=str)
+            hv = 1 if self._key else 0
+            digest = self._row_hash(hv, prev, ts, staff, action, body)
+            cur = self.conn.execute("INSERT INTO audit_log (ts, staff, action, detail, prev_hash, hash, hv) VALUES (?,?,?,?,?,?,?)",
+                                    (ts, staff, action, body, prev, digest, hv))
+            if hv:
+                head = self.conn.execute("SELECT legacy_cutoff FROM audit_head WHERE id=1").fetchone()
+                cutoff = head["legacy_cutoff"] if head else 0
+                self.conn.execute("INSERT OR REPLACE INTO audit_head VALUES (1, ?, ?, ?, ?)",
+                                  (cur.lastrowid, digest, cutoff, self._head_mac(cur.lastrowid, digest, cutoff)))
+
+    def verify_audit(self) -> bool:
+        """Chain intact, no row downgraded to the unkeyed format, and the signed head matches the last row (so a deleted tail or an
+        emptied log is noticed)."""
+        prev, last_id, last_hv = "GENESIS", 0, 0
+        head = self.conn.execute("SELECT * FROM audit_head WHERE id=1").fetchone() if self._key else None
+        if self._key and head and not hmac.compare_digest(head["mac"], self._head_mac(head["last_id"], head["hash"], head["legacy_cutoff"])):
+            return False
+        for r in self.conn.execute("SELECT * FROM audit_log ORDER BY id").fetchall():
+            if r["hv"] == 1 and not self._key:
+                return False
+            if self._key and (r["hv"] < last_hv or (head and r["hv"] == 0 and r["id"] > head["legacy_cutoff"])):
+                return False
+            expect = self._row_hash(r["hv"], prev, r["ts"], r["staff"], r["action"], r["detail"])
+            if r["prev_hash"] != prev or r["hash"] != expect:
+                return False
+            prev, last_id, last_hv = r["hash"], r["id"], r["hv"]
+        if head and (head["last_id"] != last_id or (last_id and head["hash"] != prev)):
+            return False
+        return True
+
+    def audit_rows(self, limit: int = 200) -> list[dict]:
+        return [{**dict(r), "detail": json.loads(r["detail"])} for r in self.conn.execute(
+            "SELECT id, ts, staff, action, detail FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+
+    # ---- two-person approvals -------------------------------------------------------------
+    def request_approval(self, kind: str, payload: dict, summary: str, by: str) -> dict:
+        aid = str(uuid.uuid4())
+        self.conn.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?,'pending',NULL,NULL,NULL)",
+                          (aid, kind, json.dumps(payload), summary, by, self.clock.now().isoformat()))
+        self.audit(by, "approval_requested", {"approval_id": aid, "kind": kind, "summary": summary})
+        return {"pending_approval": aid, "summary": summary}
+
+    def get_approval(self, aid: str) -> dict:
+        r = self.conn.execute("SELECT * FROM approvals WHERE approval_id=?", (aid,)).fetchone()
+        if not r:
+            raise ComplianceError("not_found", "no such approval")
+        return {**dict(r), "payload": json.loads(r["payload"])}
+
+    def list_approvals(self, status: str | None = None, limit: int = 100) -> list[dict]:
+        sql, args = "SELECT * FROM approvals", []
+        if status:
+            sql += " WHERE status=?"; args.append(status)
+        sql += " ORDER BY requested_at DESC LIMIT ?"; args.append(limit)
+        return [{**dict(r), "payload": json.loads(r["payload"])} for r in self.conn.execute(sql, args).fetchall()]
+
+    def close_approval(self, aid: str, status: str, by: str, note: str) -> None:
+        self.conn.execute("UPDATE approvals SET status=?, decided_by=?, decided_at=?, note=? WHERE approval_id=?",
+                          (status, by, self.clock.now().isoformat(), note[:300], aid))
+        self.audit(by, f"approval_{status}", {"approval_id": aid, "note": note[:300]})

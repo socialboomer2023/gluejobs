@@ -1,0 +1,29 @@
+
+=== EV3-003 forge a deposit x1000 without the key
+before any new start: ['ledger_meta']
+create_staff --list exit: 1
+after tool start: [] trial 0 balance 100005.0 critical alerts []
+withdrawal of forged money: ('held', 'low_wagering_before_withdrawal')
+events (independent copy) still show original deposit: True
+
+=== EV3-004 erase an audit row without the key
+verify at once: True
+after restart + new row: True rows with credit: 0
+
+=== TS3-044 delete newest rows, then normal traffic
+right after: ['house:sc_issuance:SC', 'player:3090254d-7191-43a1-82a3-c8e14d7bb073:sc'] False
+after ONE ordinary credit to the same player: [] audit True trial 0
+audit id gap visible: [1, 2, 4]
+
+=== REPLACE bypass with triggers in place
+UPDATE: EXC IntegrityError: ledger is append-only
+after REPLACE: ('JUR-B', '2019-01-01T00:00:00+00:00') verify []
+decided approval now: ('{"amount":999}', 'eve', 'mallory') verify_audit True
+posting amount REPLACEd; verify catches: ['house:psp_clearing:USD']
+
+=== with the key file (default location = same folder as the database)
+['casino.db', 'casino.db-shm', 'casino.db-wal', 'ledger.key'] key 0600: 600
+
+=== EV3-021/TS3-021 wrong key at start
+start: accepted
+verify ['ledger_meta', 'house:psp_clearing:USD'] seed hash matches the published one: False prod problems []

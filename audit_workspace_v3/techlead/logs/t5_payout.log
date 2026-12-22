@@ -1,0 +1,8 @@
+
+=== EV3-017 real process death (os._exit) between 'approved' and 'paying'
+sc exit 9 status approved stuck list 0 resolve ERR not_stuck approve/reject ERR not_pending alerts []
+cash exit 9 status approved stuck list 0 resolve ERR not_stuck approve/reject ('ERR not_held', 'ERR not_held') alerts ['1 open AML case(s)']
+
+=== EV3-006 grace from request date; refund + payout
+approve: ERR payout_unconfirmed
+resolved 0 s after the PSP call: failed coins returned 60.0 PSP also paid 60.0

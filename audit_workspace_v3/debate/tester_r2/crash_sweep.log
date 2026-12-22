@@ -1,0 +1,98 @@
+
+## cash deposit above the AML threshold: 4 commit boundaries; complete state {'status': 'completed', 'balance': 300000, 'aml': 1, 'listed_stuck': 0}
+   stop after 1: [COMMIT] -> {'status': 'pending', 'balance': 0, 'aml': 0, 'listed_stuck': 1}
+   stop after 2: [INSERT INTO psp_ledger VALUES (?,?,?,?,?,?)] -> {'status': 'pending', 'balance': 0, 'aml': 0, 'listed_stuck': 1}
+   stop after 3: [COMMIT] -> {'status': 'completed', 'balance': 300000, 'aml': 0, 'listed_stuck': 0}
+
+## cash withdrawal, paid automatically: 4 commit boundaries; complete state {'status': 'paid', 'psp_paid': 1, 'pending': 0, 'listed_stuck': 0}
+   stop after 1: [COMMIT] -> {'status': 'approved', 'psp_paid': 0, 'pending': 5000, 'listed_stuck': 0}
+   stop after 2: [UPDATE payments SET status=? WHERE payment_id=? AND status IN (?)] -> {'status': 'paying', 'psp_paid': 0, 'pending': 5000, 'listed_stuck': 1}
+   stop after 3: [INSERT INTO psp_ledger VALUES (?,?,?,?,?,?)] -> {'status': 'paying', 'psp_paid': 1, 'pending': 5000, 'listed_stuck': 1}
+
+## staff rejects a held withdrawal: 4 commit boundaries; complete state {'status': 'rejected', 'cases': 0, 'audit': ['withdrawal_rejected']}
+   stop after 1: [COMMIT] -> {'status': 'rejected', 'cases': 1, 'audit': []}
+   stop after 2: [UPDATE aml_cases SET status=?, closed_at=? WHERE case_id=?] -> {'status': 'rejected', 'cases': 0, 'audit': []}
+   stop after 3: [INSERT INTO audit_log (ts, staff, action, detail, prev_hash, hash, hv)] -> {'status': 'rejected', 'cases': 0, 'audit': ['withdrawal_rejected']}
+
+## staff approves a redemption: 6 commit boundaries; complete state {'status': 'paid', 'psp_paid': 1, 'sc_pending': 0, 'audit': ['redemption_approved'], 'listed_stuck': 0}
+   stop after 1: [UPDATE sweeps_redemptions SET status=?, decided_at=COALESCE(decided_at] -> {'status': 'approved', 'psp_paid': 0, 'sc_pending': 5000, 'audit': [], 'listed_stuck': 0}
+   stop after 2: [UPDATE sweeps_redemptions SET status=?, decided_at=COALESCE(decided_at] -> {'status': 'paying', 'psp_paid': 0, 'sc_pending': 5000, 'audit': [], 'listed_stuck': 1}
+   stop after 3: [INSERT INTO psp_ledger VALUES (?,?,?,?,?,?)] -> {'status': 'paying', 'psp_paid': 1, 'sc_pending': 5000, 'audit': [], 'listed_stuck': 1}
+   stop after 4: [COMMIT] -> {'status': 'paid', 'psp_paid': 1, 'sc_pending': 0, 'audit': [], 'listed_stuck': 0}
+   stop after 5: [INSERT INTO audit_log (ts, staff, action, detail, prev_hash, hash, hv)] -> {'status': 'paid', 'psp_paid': 1, 'sc_pending': 0, 'audit': ['redemption_approved'], 'listed_stuck': 0}
+
+## coin purchase: 3 commit boundaries; complete state {'status': 'completed', 'sc': 10500, 'listed_stuck': 0}
+   stop after 1: [COMMIT] -> {'status': 'pending', 'sc': 0, 'listed_stuck': 1}
+   stop after 2: [INSERT INTO psp_ledger VALUES (?,?,?,?,?,?)] -> {'status': 'pending', 'sc': 0, 'listed_stuck': 1}
+
+## staff approves a free-entry card: 4 commit boundaries; complete state {'sc': 500, 'segregation_row': 1, 'audit': ['amoe_approved']}
+   stop after 1: [COMMIT] -> {'sc': 500, 'segregation_row': 0, 'audit': []}
+   stop after 2: [INSERT INTO staff_credits (staff, approved_by, player_id, norm_amount,] -> {'sc': 500, 'segregation_row': 1, 'audit': []}
+   stop after 3: [INSERT INTO audit_log (ts, staff, action, detail, prev_hash, hash, hv)] -> {'sc': 500, 'segregation_row': 1, 'audit': ['amoe_approved']}
+
+## daily streak claim (day 3): 2 commit boundaries; complete state {'claims': 3, 'streak_len': 3}
+   stop after 1: [COMMIT] -> {'claims': 3, 'streak_len': 2}
+
+## suspend a player: 3 commit boundaries; complete state {'suspended': 'fraud', 'audit': ['suspend']}
+   stop after 1: [UPDATE players SET suspended_reason=? WHERE player_id=?] -> {'suspended': 'fraud', 'audit': []}
+   stop after 2: [INSERT INTO audit_log (ts, staff, action, detail, prev_hash, hash, hv)] -> {'suspended': 'fraud', 'audit': ['suspend']}
+
+## clear an AML case: 3 commit boundaries; complete state {'open': 0, 'audit': ['aml_case_resolved']}
+   stop after 1: [UPDATE aml_cases SET status=?, closed_at=? WHERE case_id=?] -> {'open': 0, 'audit': []}
+   stop after 2: [INSERT INTO audit_log (ts, staff, action, detail, prev_hash, hash, hv)] -> {'open': 0, 'audit': ['aml_case_resolved']}
+
+## second admin approves a credit: 4 commit boundaries; complete state {'balance': 500000, 'approval': 'approved', 'audit': ['approval_requested', 'credit', 'approval_approved']}
+   stop after 1: [COMMIT] -> {'balance': 500000, 'approval': 'pending', 'audit': ['approval_requested', 'credit']}
+   stop after 2: [UPDATE approvals SET status=?, decided_by=?, decided_at=?, note=? WHER] -> {'balance': 500000, 'approval': 'approved', 'audit': ['approval_requested', 'credit']}
+   stop after 3: [INSERT INTO audit_log (ts, staff, action, detail, prev_hash, hash, hv)] -> {'balance': 500000, 'approval': 'approved', 'audit': ['approval_requested', 'credit', 'approval_approved']}
+
+## set return of all slots: 48 commit boundaries; complete state {'games_changed': 48}
+   stop after 1: [COMMIT] -> {'games_changed': 1}
+   stop after 2: [COMMIT] -> {'games_changed': 2}
+   stop after 3: [COMMIT] -> {'games_changed': 3}
+   stop after 4: [COMMIT] -> {'games_changed': 4}
+   stop after 5: [COMMIT] -> {'games_changed': 5}
+   stop after 6: [COMMIT] -> {'games_changed': 6}
+   stop after 7: [COMMIT] -> {'games_changed': 7}
+   stop after 8: [COMMIT] -> {'games_changed': 8}
+   stop after 9: [COMMIT] -> {'games_changed': 9}
+   stop after 10: [COMMIT] -> {'games_changed': 10}
+   stop after 11: [COMMIT] -> {'games_changed': 11}
+   stop after 12: [COMMIT] -> {'games_changed': 12}
+   stop after 13: [COMMIT] -> {'games_changed': 13}
+   stop after 14: [COMMIT] -> {'games_changed': 14}
+   stop after 15: [COMMIT] -> {'games_changed': 15}
+   stop after 16: [COMMIT] -> {'games_changed': 16}
+   stop after 17: [COMMIT] -> {'games_changed': 17}
+   stop after 18: [COMMIT] -> {'games_changed': 18}
+   stop after 19: [COMMIT] -> {'games_changed': 19}
+   stop after 20: [COMMIT] -> {'games_changed': 20}
+   stop after 21: [COMMIT] -> {'games_changed': 21}
+   stop after 22: [COMMIT] -> {'games_changed': 22}
+   stop after 23: [COMMIT] -> {'games_changed': 23}
+   stop after 24: [COMMIT] -> {'games_changed': 24}
+   stop after 25: [COMMIT] -> {'games_changed': 25}
+   stop after 26: [COMMIT] -> {'games_changed': 26}
+   stop after 27: [COMMIT] -> {'games_changed': 27}
+   stop after 28: [COMMIT] -> {'games_changed': 28}
+   stop after 29: [COMMIT] -> {'games_changed': 29}
+   stop after 30: [COMMIT] -> {'games_changed': 30}
+   stop after 31: [COMMIT] -> {'games_changed': 31}
+   stop after 32: [COMMIT] -> {'games_changed': 32}
+   stop after 33: [COMMIT] -> {'games_changed': 33}
+   stop after 34: [COMMIT] -> {'games_changed': 34}
+   stop after 35: [COMMIT] -> {'games_changed': 35}
+   stop after 36: [COMMIT] -> {'games_changed': 36}
+   stop after 37: [COMMIT] -> {'games_changed': 37}
+   stop after 38: [COMMIT] -> {'games_changed': 38}
+   stop after 39: [COMMIT] -> {'games_changed': 39}
+   stop after 40: [COMMIT] -> {'games_changed': 40}
+   stop after 41: [COMMIT] -> {'games_changed': 41}
+   stop after 42: [COMMIT] -> {'games_changed': 42}
+   stop after 43: [COMMIT] -> {'games_changed': 43}
+   stop after 44: [COMMIT] -> {'games_changed': 44}
+   stop after 45: [COMMIT] -> {'games_changed': 45}
+   stop after 46: [COMMIT] -> {'games_changed': 46}
+   stop after 47: [COMMIT] -> {'games_changed': 47}
+
+## one roulette round: 1 commit boundaries; complete state {'rounds': 1}

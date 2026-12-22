@@ -1,0 +1,28 @@
+
+=== SoD: free-entry minting by one finance user, 60 accounts/day
+minted SC 300.0 approvals needed 0 (credit cap is 1,000.00 unapproved); alerts []
+same person pays: {'error': 'segregation_of_duties', 'detail': 'segregation_of_duties: you credited this player (or approved a credit); another person must release the payout'} second person: paid
+
+=== credit caps
+['txn_id', 'pending_approval']
+self-approve: same_person
+
+=== one human, two staff logins
+nothing ties staff accounts to people: create_staff.py on the server creates any admin with no approval (read)
+
+=== self-exclusion then re-register
+2027-01-01 play: self_excluded redeem: self_excluded
+same name+dob signs up again: 201 buy 201
+
+=== TL: support reinstates a player that an admin suspended
+support reinstates with no reason: None | audit row: {'id': 78, 'ts': '2026-01-01T09:00:00+00:00', 'staff': 'sup', 'action': 'reinstate', 'detail': {'player_id': '1957ba75-56d4-46a4-8a5c-e5cbed9e394a', 'reason': ''}}
+
+=== TL: viewer name masking vs search
+masked: Z*** Q***
+viewer recovered full name by search: 'zelda quirkmeister' in 265 queries
+viewer sees: {'name': 'Z*** Q***', 'dob': '1971-**-**', 'suspended_reason': 'fraud ring - SAR filed', 'kyc_reason': None, 'username': 'zz_target'}
+
+=== TL: AMOE codes readable by viewer:
+['AMOE-E6C0C626']
+
+=== EV3-055/054 queues

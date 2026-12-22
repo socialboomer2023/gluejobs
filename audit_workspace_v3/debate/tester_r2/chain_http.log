@@ -1,0 +1,15 @@
+21st sign-up from the same address within the hour: 429
+51st package: 403 deposit_limit_exceeded
+redeem status: Counter({(201, 'pending_review'): 20})
+review queue: 20 rows, columns ['amount', 'created_at', 'decided_at', 'decided_by', 'hold_reason', 'idempotency_key', 'player_id', 'psp_reference', 'redemption_id', 'status', 'username']
+amounts $ [4852.0, 5250.0]
+player page: name John Smith 1985-03-03 | deposits 0 | ledger rows 0 | rounds 53 staked 5250.0 paid 5150.0 | SC played 5250.0 | cases []
+player search 'john smith': 20 rows with the same name
+Prizes tab: sales $ 99990.0 purchases 1000 waiting 20 $ 101934.0
+monitor alerts before approval: []
+approvals by ONE finance user: Counter({'paid': 20})
+alerts after: []
+PSP in $99,990.00  PSP out $101,934.00  difference $1,944.00  AML cases 0
+roulette rounds 1060 | simulated time until requests: 0:02:00 | throttle waits {'/api/store/purchase': 6}
+ledger: 0 []
+PSP-side facts nobody records: card/token per purchase stored? False | sign-up address stored? False

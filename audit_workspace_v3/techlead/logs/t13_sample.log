@@ -1,0 +1,40 @@
+[F09] police request 123
+[F09b] sanctions_match
+[F13 any allowed state accepted:] 201 NY typed: region_blocked
+[F14] [] SET THE MAILING ADDRESS 
+[F15 biggest package] 9999 threshold 200000 open_case callers in code: F51 3
+[F18 same key, other amount/op returns] 1000 deposit
+[F19 paid USD] 900 of 1000
+[F20 open cases left] 0 w2 approve by finance: paid
+[F21 after 'reported' blocking cases] 0
+[F22 excluded player doubles:] 200
+[F71 rotation needs non-fixed seed]
+[F23 cash-out value] 1.61 x -> paid 0
+[F71 rotate with one open round:] ERR round_in_progress
+[F71 after 25h:] dict
+[F43 offered] ['hit', 'stand', 'double'] -> ERR stake_out_of_range
+[F25 right password after 5 wrong:] 429
+[F27 new player claims weekly SC] 1000000.0 vip=[1]: EXC AttributeError: 'int' object has no attribute 'get'
+[F31 from KP signup/wheel/amoe/play:] 201 201 201 403
+[F32] ERR code_expired
+[F34 300,000.00 withdrawal w/o review:] paid
+[F35 cap] 10000000 {'capped': True, 'uncapped_payout': 20000000} in /api/config: False
+[F41] 500
+[F42] 201 verified
+[F40 two-sided checks] 9 of 73
+[F39 audit ok?] False alerts []
+[F50 credited while suspended:] approved
+[F78 newer value 2 overwritten by older request:] 5
+[F54 waiting] 201 listed 200
+[F55 honest request listed:] False
+[F57] {'address': 'SET THE MAILING ADDRESS IN BACK OFFICE > SWEEPSTAKES SETTINGS', 'sc': 500}
+[F58] []
+[F59] 9600
+[F56 payout signature] ('amount', 'currency', 'merchant_ref')
+[F65 whole-file rollback verifies:] True
+[F76 status] paid audit rows 0
+[F77 deposit in sweeps_only:] 201
+[F73 constraints: negative redemption row accepted:] 1
+[F62 redeemable SC per fresh account, single number] 1.57 theory 1.89
+[F33 audit ok after two writers:] False
+[F68 after upgrade:] 2 accounts flagged
