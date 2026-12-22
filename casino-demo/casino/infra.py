@@ -70,12 +70,50 @@ class EventBus:
         line = json.dumps(event, sort_keys=True) + "\n"
         with self._lock:
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a") as fh:
-                fh.write(line)
-                self._count += 1
-                if self.duplicate_every and self._count % self.duplicate_every == 0:
-                    fh.write(line)  # redelivery of the same event_id
+            self._count += 1
+            if self.duplicate_every and self._count % self.duplicate_every == 0:
+                line += line  # redelivery of the same event_id
+            self._append(path, line.encode())
         return event
+
+
+    @staticmethod
+    def _append(path: Path, data: bytes) -> None:
+        """Append whole lines only. A write cut short (full disk, crash) used to leave half a line that merged with the next event
+        and made the pipeline fail for good (audit FM3-053). The half-written event is still in the outbox and is sent again, so
+        cutting the file back to its last complete line loses nothing."""
+        with open(path, "ab+", buffering=0) as fh:
+            end = fh.seek(0, 2)
+            if end:
+                fh.seek(end - 1)
+                if fh.read(1) != b"\n":
+                    pos, keep = end, 0
+                    while pos > 0:
+                        start = max(0, pos - 65536)
+                        fh.seek(start)
+                        cut = fh.read(pos - start).rfind(b"\n")
+                        if cut >= 0:
+                            keep = start + cut + 1
+                            break
+                        pos = start
+                    fh.truncate(keep)
+                    end = keep
+            try:
+                done = 0
+                while done < len(data):
+                    done += fh.write(data[done:]) or 0
+            except OSError:
+                try:
+                    fh.truncate(end)
+                except OSError:
+                    pass                      # repaired by the check above on the next append
+                raise
+
+
+def readonly_uri(db_path: Path) -> str:
+    """SQLite address that opens a file read-only. The path must be escaped: with a '#', '%' or '?' in a folder name SQLite opened a
+    different, empty file and reported no error (audit FM3-058)."""
+    return Path(db_path).resolve().as_uri() + "?mode=ro"
 
 
 def connect(db_path: Path) -> sqlite3.Connection:

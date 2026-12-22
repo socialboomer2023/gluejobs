@@ -47,6 +47,14 @@ class RateLimiter:
                 for k in [k for k, v in self._hits.items() if not v or now - v[-1] > self.window][:10_000]:
                     self._hits.pop(k, None)
 
+    def undo(self, key: str) -> None:
+        """Take back the latest event. Attempts are counted before the slow password check and refunded when it succeeds, so
+        parallel guesses cannot all pass the check before the first failure is recorded (audit FM3-006)."""
+        with self._lock:
+            q = self._hits.get(key)
+            if q:
+                q.pop()
+
     def reset(self, key: str) -> None:
         with self._lock:
             self._hits.pop(key, None)

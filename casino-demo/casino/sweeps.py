@@ -50,8 +50,8 @@ DEFAULTS = {
         {"id": "p499", "price": 499, "gc": 60_000_00, "sc": 5_00},
         {"id": "p999", "price": 999, "gc": 125_000_00, "sc": 10_00},
         {"id": "p1999", "price": 1999, "gc": 260_000_00, "sc": 20_00},
-        {"id": "p4999", "price": 4999, "gc": 700_000_00, "sc": 51_00},
-        {"id": "p9999", "price": 9999, "gc": 1_500_000_00, "sc": 105_00},
+        {"id": "p4999", "price": 4999, "gc": 700_000_00, "sc": 50_00},
+        {"id": "p9999", "price": 9999, "gc": 1_500_000_00, "sc": 100_00},
     ],
     "playthrough_x": 1,
     "redemption": {"min_sc": 0, "daily_base_usd": 3000_00, "tier_step_usd": 2000_00, "weekly_multiplier": 5,
@@ -75,6 +75,15 @@ DEFAULTS = {
 # Hard ceilings on any single free grant (audit FM-005): an approved-but-mistyped or malicious setting cannot mint more
 # than this per claim. Minor units. Purchased packages are priced separately and are not covered.
 MAX_SC_GRANT = 100_00
+# Above the best return of any game and bet here (blackjack with perfect play, about 99.7%). A package whose SC are worth more than
+# its price after being staked once at this return hands money to anyone who buys it (audit FM3-001).
+BEST_RETURN_BP = 9980
+
+
+def package_loses_money(pk: dict) -> bool:
+    return pk["sc"] * BEST_RETURN_BP > pk["price"] * 10_000
+
+
 MAX_GC_GRANT = 1_000_000_00
 
 
@@ -103,6 +112,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
     sc INTEGER NOT NULL, created_at TEXT NOT NULL, decided_at TEXT, decided_by TEXT, note TEXT);
 """)
         players.gates.append(self._gate)
+        self.version = 0                # changes with every saved setting: lets /api/config know when its cached answer is old
 
     # ---- settings -------------------------------------------------------------------------------
     def settings(self) -> dict:
@@ -117,6 +127,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             raise ComplianceError("invalid_params", f"unknown setting {key}")
         value = self._validate(key, value)
         self._bs_cache = None
+        self.version += 1
         self.conn.execute("INSERT INTO sweeps_settings (key, value) VALUES (?,?) "
                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
         return {key: value}
@@ -139,6 +150,8 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
                 if not (isinstance(pk, dict) and isinstance(pk.get("id"), str) and nn(pk.get("price")) and pk["price"] > 0
                         and nn(pk.get("gc")) and nn(pk.get("sc")) and pk["gc"] > 0) or pk["id"] in seen:
                     bad("each package needs a unique id, price > 0, gc > 0 and sc >= 0 (integers, minor units)")
+                if package_loses_money(pk):
+                    bad(f"package {pk['id']}: {pk['sc'] / 100:.2f} SC can be turned into more than its price of ${pk['price'] / 100:.2f}")
                 seen.add(pk["id"])
         elif key == "vip":
             if not isinstance(v, list) or len(v) < 1 or v[0].get("sc_played") != 0:
@@ -284,7 +297,8 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
 
     # ---- store ---------------------------------------------------------------------------------------------
     def packages(self) -> list[dict]:
-        return self.settings()["packages"]
+        """Packages on sale. One saved by an earlier version that costs less than its SC are worth is held back."""
+        return [pk for pk in self.settings()["packages"] if not package_loses_money(pk)]
 
     def purchase(self, player_id: str, package_id: str, token: str, country: str, key: str) -> dict:
         k = f"{player_id}:{key}"

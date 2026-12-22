@@ -178,8 +178,8 @@ def main():
 
     # ------------------------------------------------------------------------------------------ D. play
     sec("D. play on both coins, every kind of game")
-    kinds = {"reef-blaster": {"target": "clownfish"}, "gilded-scratch": {}, "cherry-spark-5": {}, "sands-of-the-sphinx": {}, "dice-over-under": {"target": 50, "side": "over"},
-             "lucky-wheel": {}, "rocket-crash": {"auto_cashout": 1.5}}
+    kinds = {"reef-blaster": {"target": "clownfish"}, "gilded-scratch": {}, "cherry-spark-5": {}, "sands-of-the-sphinx": {}, "dice-over-under": {"target": 50},
+             "lucky-wheel": {}, "rocket-crash": {"cashout": 1.5}}
     from casino.games import GAMES
     rejected = {}
     for gid, params in kinds.items():

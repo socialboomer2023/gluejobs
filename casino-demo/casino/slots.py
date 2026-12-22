@@ -725,15 +725,19 @@ def validate_slot_params(params: dict) -> None:
         raise ComplianceError("invalid_params", "slot games take no options")
 
 
-def slot_specs() -> dict:
-    """What the browser needs to draw the paytables and win lines (the maths stays on the server)."""
+def slot_specs(factors: dict | None = None) -> dict:
+    """What the browser needs to draw the paytables and win lines (the maths stays on the server). `factors` holds the return
+    setting of adjustable games (setting / design): the published prizes are the ones really paid (audit FM3-008)."""
+    factors = factors or {}
     out = {}
     for gid, g in SLOT_GAMES.items():
         if isinstance(g, BingoReels):
             out[gid] = {"type": "bingo", "spins": g.SPINS, "pay": {str(k): v for k, v in g.PAY.items() if k},
                         "blackout": g.BLACKOUT, "wheel": getattr(g, "WHEEL", None)}
             continue
-        spec = {"type": "reels", "lines": g.lines, "paytable": g.paytable, "scatter_pay": g.scatter_pay,
+        f = factors.get(gid, 1.0)
+        scaled = lambda t: t if f == 1.0 else {n: v * f for n, v in t.items()}
+        spec = {"type": "reels", "lines": g.lines, "paytable": {k: scaled(t) for k, t in g.paytable.items()}, "scatter_pay": scaled(g.scatter_pay),
                 "free_spins": g.free_spins, "fs_multiplier": g.fs_multiplier}
         if isinstance(g, HoldSpinGame):
             spec.update({"type": "hold", "jackpots": g.JP, "trigger": g.TRIGGER, "respins": g.RESPINS})

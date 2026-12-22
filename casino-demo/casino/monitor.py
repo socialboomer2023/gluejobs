@@ -21,6 +21,8 @@ from collections import deque
 from email.message import EmailMessage
 from pathlib import Path
 
+from .infra import readonly_uri
+
 # Theoretical return of the fixed-maths games (None = not checked: depends on player choices or is simulated).
 EXPECTED_RTP = {"dice-over-under": 0.97, "coin-flip": 0.97, "lucky-wheel": 0.96, "fruit-slots": 0.9583,
                 "rocket-crash": 0.97, "roulette": 0.973}
@@ -133,7 +135,7 @@ class HealthMonitor:
         self._stop.set()
 
     def _conn(self) -> sqlite3.Connection:
-        c = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=10)
+        c = sqlite3.connect(readonly_uri(self.db_path), uri=True, timeout=10)
         c.row_factory = sqlite3.Row
         return c
 

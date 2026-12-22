@@ -19,7 +19,7 @@ def new_player(P, name="Alice", state="TX", ref=None, dob="1990-01-01"):
 
 
 def play(P, pid, coin, stake=100, game="coin-flip", params=None):
-    return P.games.play_game(pid, game, stake, params or {"side": "heads"}, "US", coin=coin)
+    return P.games.play_game(pid, game, stake, params or {"pick": "heads"}, "US", coin=coin)
 
 
 def sound(P):
@@ -59,12 +59,12 @@ def test_state_change_in_settings_locks_existing_players_out(platform):
 def test_cash_and_coin_models_do_not_mix(platform):
     pid = new_player(platform)
     with pytest.raises(ComplianceError):
-        platform.games.play_game(pid, "coin-flip", 100, {"side": "heads"}, "US", coin="cash")
+        platform.games.play_game(pid, "coin-flip", 100, {"pick": "heads"}, "US", coin="cash")
     with pytest.raises(ComplianceError):
-        platform.games.play_game(pid, "coin-flip", 100, {"side": "heads"}, "US", coin="BTC")
+        platform.games.play_game(pid, "coin-flip", 100, {"pick": "heads"}, "US", coin="BTC")
     old = platform.register("Old", "1990-01-01", "AA", "JUR-A")["player_id"]
     with pytest.raises(ComplianceError):
-        platform.games.play_game(old, "coin-flip", 100, {"side": "heads"}, "AA", coin="GC")
+        platform.games.play_game(old, "coin-flip", 100, {"pick": "heads"}, "AA", coin="GC")
 
 
 # ------------------------------------------------------------------ playing with coins
@@ -337,9 +337,9 @@ def test_http_signup_play_store_redeem(sweeps_client):
     me = c.get("/api/me", headers=h).json()
     assert me["sweeps"]["balances"]["gc"] == 150_000_00
     assert c.post("/api/deposit", json={"amount": 100, "idempotency_key": "k"}, headers=h).status_code == 409   # no cash in this model
-    p = c.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"side": "heads"}, "coin": "GC"}, headers=h)
+    p = c.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"pick": "heads"}, "coin": "GC"}, headers=h)
     assert p.status_code == 201 and p.json()["coin"] == "GC"
-    p = c.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"side": "heads"}, "coin": "SC"}, headers=h)
+    p = c.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"pick": "heads"}, "coin": "SC"}, headers=h)
     assert p.status_code == 201
     b = c.post("/api/store/purchase", json={"package_id": "p499", "idempotency_key": "x1"}, headers=h)
     # the SC round's result is now player-specific, so the redeemable balance is the package SC plus any profit (payout - 100 stake) from that round

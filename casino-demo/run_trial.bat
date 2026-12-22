@@ -7,13 +7,19 @@ if exist "%PY%" goto :have_env
 echo First run: creating the Python environment, this takes a few minutes...
 python -m venv .venv
 if errorlevel 1 goto :nopython
+:have_env
+REM Try the packages themselves: an interrupted first install is noticed here and finished.
+"%PY%" -c "import fastapi, uvicorn, pydantic, httpx, importlib.util as u, sys; sys.exit(u.find_spec('pyspark') is None)" >nul 2>nul
+if not errorlevel 1 goto :ready
+echo Installing requirements...
 "%PY%" -m pip install -q -r requirements.txt
 if errorlevel 1 goto :fail
-:have_env
+:ready
 set "CASINO_DATA_DIR=%CD%\demo-data"
 echo.
 echo Checking staff accounts...
 "%PY%" tools\create_staff.py --list
+if errorlevel 2 goto :refused
 if not errorlevel 1 goto :staff_ok
 echo.
 echo There is no active admin account yet. Let's create one now (you type the password; it is not shown).
@@ -26,11 +32,11 @@ if errorlevel 1 goto :staff_fail
 echo.
 echo Tip: run create_staff.bat once more to add a SECOND admin (needed to approve RTP changes and large credits).
 :staff_ok
+"%PY%" tools\create_staff.py --enroll-missing
+if errorlevel 1 goto :mfa_fail
 echo.
 set "CASINO_ENV=prod"
-REM Staff two-factor sign-in is ON by default in prod. For this closed trial it is switched off so the first login works.
-REM To require it: remove the next line, then run:  .venv\Scripts\python tools\create_staff.py --enroll-mfa --username NAME
-set "CASINO_REQUIRE_STAFF_MFA=0"
+REM Staff two-factor sign-in stays on (the default in prod). Accounts without it were set up above.
 set "CASINO_ALLOW_MOCK_PSP=1"
 set "CASINO_ALLOW_MOCK_KYC=1"
 set "CASINO_ALLOW_NO_GEO=1"
@@ -52,6 +58,15 @@ echo Command Prompt in this folder and run:   set CASINO_PORT=8001 ^& run_trial.
 goto :end
 :staff_fail
 echo Still no admin account. Please send me everything shown above.
+goto :end
+:refused
+echo.
+echo The casino was not started: see the reason above. Do not delete anything; send me the message.
+goto :end
+:mfa_fail
+echo.
+echo Two-factor sign-in is not set up for every staff account (see above), so the casino was not started.
+echo Have your phone with an authenticator app ready and run this file again.
 goto :end
 :nopython
 echo Python was not found. Install it from https://www.python.org/downloads/ and tick "Add python.exe to PATH".

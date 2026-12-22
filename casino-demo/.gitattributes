@@ -1,0 +1,3 @@
+# Windows batch files need Windows line endings, whatever machine they are checked out on (audit FM3-085)
+*.bat text eol=crlf
+*.sh  text eol=lf

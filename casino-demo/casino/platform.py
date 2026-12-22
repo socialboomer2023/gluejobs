@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .auth import AuthService
 from .coins import CoinBook
-from .compliance import PlayerService
+from .compliance import ComplianceError, PlayerService
 from .games import GameService
 from .infra import Clock, EventBus, connect, load_jurisdictions
 from .monitor import HealthMonitor, Metrics
@@ -17,7 +17,7 @@ from .security import RateLimiter
 from .sweeps import DEFAULTS as SWEEPS_DEFAULTS, SweepsService
 from .table_games import SHOOTERS
 from .staff import StaffService
-from .wallet import Wallet
+from .wallet import LedgerError, Wallet
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -80,6 +80,9 @@ class Config:
         if self.require_staff_mfa and staff_without_mfa:
             bad.append(f"{staff_without_mfa} active staff account(s) have no two-factor sign-in. Enrol each: "
                        "python tools/create_staff.py --enroll-mfa --username NAME (or set CASINO_REQUIRE_STAFF_MFA=0 to accept the risk).")
+        if self.geo_header and not self.trust_proxy:
+            bad.append("CASINO_GEO_HEADER says a proxy is in front of this server, but CASINO_TRUST_PROXY is off: every visitor would "
+                       "share the proxy's address, and five wrong passwords by one would lock out all. Set CASINO_TRUST_PROXY=1.")
         if staff_count == 0:
             bad.append("No staff account exists. Create one: python tools/create_staff.py --username NAME --role admin")
         return bad
@@ -96,9 +99,21 @@ class Platform:
         self.clock = clock or Clock()
         self.jurisdictions = load_jurisdictions(jurisdictions_path or ROOT / "config" / "jurisdictions.json")
         self._writer_lock = self._acquire_writer_lock() if self.config.single_writer else None
+        try:
+            self._build(duplicate_every, server_seed)
+        except (LedgerError, ComplianceError) as exc:       # signed records missing, or the wrong key: stop, never "repair" (FM3-002)
+            self.conn.close()
+            if self._writer_lock:
+                self._writer_lock.close()
+            raise SystemExit(f"Refusing to start on {self.data_dir}: {exc}")
+
+    def _build(self, duplicate_every: int, server_seed: str | None) -> None:
         self.conn = connect(self.data_dir / "casino.db")
+        adopt = os.environ.get("CASINO_ADOPT_LEGACY", "").strip() == "1"
+        if adopt:
+            print("WARNING: CASINO_ADOPT_LEGACY=1: unsigned history is accepted as genuine. Use this for one start only.", flush=True)
         self.bus = EventBus(self.lake, self.clock, duplicate_every=duplicate_every)
-        self.wallet = Wallet(self.conn, self.bus, self.clock, ledger_key=self._ledger_key())
+        self.wallet = Wallet(self.conn, self.bus, self.clock, ledger_key=self._ledger_key(), adopt_legacy=adopt)
         self.players = PlayerService(self.conn, self.bus, self.clock, self.jurisdictions, emit=self.wallet.emit)
         self.psp = MockPSP(self.conn, self.clock)
         self.payments = PaymentService(self.conn, self.bus, self.clock, self.wallet, self.players, self.psp,
@@ -109,7 +124,7 @@ class Platform:
         self.sweeps = SweepsService(self.conn, self.bus, self.clock, self.wallet, self.players, self.psp, self.coins,
                                     self.jurisdictions)
         self.auth = AuthService(self.conn, self.clock)
-        self.staff = StaffService(self.conn, self.clock, key=self.wallet._key)
+        self.staff = StaffService(self.conn, self.clock, key=self.wallet._key, adopt_legacy=adopt)
         self.staff.require_mfa = self.config.require_staff_mfa
         self.conn.execute("CREATE TABLE IF NOT EXISTS staff_credits (id INTEGER PRIMARY KEY AUTOINCREMENT, staff TEXT NOT NULL, "
                           "approved_by TEXT, player_id TEXT NOT NULL, norm_amount INTEGER NOT NULL, created_at TEXT NOT NULL)")
@@ -121,10 +136,25 @@ class Platform:
         self.login_user_limiter = RateLimiter(100, 15 * 60)       # distributed guessing against one username (FM-031)
         self.ip_limiter = RateLimiter(30, 15 * 60)
         self.staff_limiter = RateLimiter(5, 15 * 60)
+        self.attempt_limiter = RateLimiter(20, 15 * 60)            # ALL sign-in attempts, correct ones too: each costs CPU (FM3-006)
         self.signup_limiter = RateLimiter(self.config.signups_per_hour, 3600, "too_many_signups")
         self.play_limiter = RateLimiter(self.config.plays_per_minute, 60, "too_many_requests")       # per player (FM-058)
         self.money_limiter = RateLimiter(self.config.money_ops_per_minute, 60, "too_many_requests")
         self.log_limiter = RateLimiter(20, 60, "too_many_requests")
+
+    def start_session(self) -> None:
+        """Runs once when the server starts (not for the command-line tools): new seed, and the clean-up after a restore."""
+        restored = self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='backup_info'").fetchone()
+        with self.wallet.atomic():
+            made = self.conn.execute("SELECT created_at FROM backup_info").fetchone() if restored else None
+            n = self.games.start_session(new_seed=self.config.single_writer, restored=bool(restored))
+            if restored:
+                self.conn.execute("DELETE FROM sessions")          # signed-out or stolen sessions must not come back to life
+                self.conn.execute("DELETE FROM staff_sessions")
+                self.conn.execute("DROP TABLE backup_info")
+                self.staff.audit("system", "database_restored", {"backup_made": made[0] if made else None, "open_rounds_refunded": n})
+        if restored:
+            print(f"This database was restored from a backup: new server seed, everyone signed out, {n} open round(s) refunded.", flush=True)
 
     def _acquire_writer_lock(self):
         """SQLite plus the in-process request lock only serialise ONE process. A second process on the same data folder would
@@ -150,7 +180,7 @@ class Platform:
         <data_dir>/ledger.key (mode 0600). Keep it OUTSIDE the database backups' reach; losing it makes new-format
         chains unverifiable (audit FM-017)."""
         import secrets as _s
-        env = os.environ.get("CASINO_LEDGER_KEY")
+        env = os.environ.get("CASINO_LEDGER_KEY", "").strip()        # a stray space or newline would be another key (FM3-047)
         if env:
             return env.encode()
         path = self.data_dir / "ledger.key"
@@ -172,7 +202,6 @@ class Platform:
 
     def register(self, name: str, dob: str, country: str, jurisdiction: str, state: str | None = None,
                  ref: str | None = None) -> dict:
-        from .compliance import ComplianceError
         sweeps = self.jurisdictions.get(jurisdiction, {}).get("model") == "sweepstakes"
         if self.config.sweeps_only and not sweeps:
             raise ComplianceError("unknown_jurisdiction", "this casino is sweepstakes only")
@@ -202,7 +231,6 @@ class Platform:
         """Add money to a player by hand. Not a deposit: it skips the PSP and the deposit limit, and is booked
         as an `admin_adjustment` from a house account so it shows in the ledger and audit. It carries the same
         wagering requirement as a deposit before it can be withdrawn."""
-        from .compliance import ComplianceError
         import uuid
         if amount <= 0 or amount > self.MAX_ADMIN_CREDIT:
             raise ComplianceError("invalid_amount", "amount must be between 0.01 and 1,000,000.00")
@@ -244,7 +272,6 @@ class Platform:
                 "balance": self.wallet.player_balance(player_id)}
 
     def resolve_player(self, ref: str) -> str:
-        from .compliance import ComplianceError
         ref = ref.strip()
         row = self.conn.execute("SELECT player_id FROM users WHERE username=?", (ref.lower(),)).fetchone()
         pid = row["player_id"] if row else ref
@@ -271,7 +298,6 @@ class Platform:
 
     def _assert_not_funder(self, staff: str, player_id: str) -> None:
         """Whoever put staff money into a player's account (or approved it) must not also release that player's payout."""
-        from .compliance import ComplianceError
         if not self.config.two_person:
             return
         hit = self.conn.execute("SELECT 1 FROM staff_credits WHERE player_id=? AND (staff=? OR approved_by=?) LIMIT 1",
@@ -280,7 +306,6 @@ class Platform:
             raise ComplianceError("segregation_of_duties", "you credited this player (or approved a credit); another person must release the payout")
 
     def bo_credit(self, staff: str, player_ref: str, amount: int, reason: str, key: str | None, coin: str | None = None) -> dict:
-        from .compliance import ComplianceError
         pid = self.resolve_player(player_ref)
         if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0 or amount > self.MAX_ADMIN_CREDIT:
             raise ComplianceError("invalid_amount", "amount must be between 0.01 and 1,000,000.00")   # refuse before it reaches an approver
@@ -319,7 +344,6 @@ class Platform:
         return r
 
     def bo_resolve_stuck(self, staff: str, kind: str, ref_id: str) -> dict:
-        from .compliance import ComplianceError
         if kind not in ("payment", "redemption", "purchase"):
             raise ComplianceError("invalid_params", "kind must be 'payment', 'redemption' or 'purchase'")
         if self.config.two_person:       # maker-checker: the outcome is decided by the PSP's answer, but a second admin releases it
@@ -328,7 +352,6 @@ class Platform:
         return self._resolve_stuck(staff, kind, ref_id)
 
     def bo_set_rtp(self, staff: str, game_id: str, rtp_bp: int) -> dict:
-        from .compliance import ComplianceError
         from .games import ADJUSTABLE, BULK_SLOTS, RTP_MAX_BP, RTP_MIN_BP
         if game_id != BULK_SLOTS and game_id not in ADJUSTABLE:
             raise ComplianceError("invalid_params", "the return cannot be set for this game")
@@ -343,7 +366,6 @@ class Platform:
         return r
 
     def bo_decide(self, staff: str, approval_id: str, approve: bool, note: str) -> dict:
-        from .compliance import ComplianceError
         a = self.staff.get_approval(approval_id)
         if a["status"] != "pending":
             raise ComplianceError("not_pending", "this request was already decided")
@@ -384,7 +406,6 @@ class Platform:
         return r
 
     def bo_resolve_aml_case(self, staff: str, case_id: str, outcome: str, note: str) -> dict:
-        from .compliance import ComplianceError
         if len((note or "").strip()) < 3:
             raise ComplianceError("reason_required", "give a note explaining the decision")
         c = self.players.resolve_case(case_id, staff, outcome)
@@ -393,7 +414,6 @@ class Platform:
         return c
 
     def bo_suspend(self, staff: str, player_id: str, suspend: bool, reason: str) -> dict:
-        from .compliance import ComplianceError
         if suspend and len((reason or "").strip()) < 3:
             raise ComplianceError("reason_required", "give a reason")
         p = self.players.set_suspended(player_id, reason.strip()[:200] if suspend else None)

@@ -14,6 +14,7 @@ This is the whole picture in plain language: how to start it, how to create staf
 2. **Double-click `run_trial.bat`.**
    - First time only: it builds its own Python environment and installs what it needs. This takes a few minutes. Wait.
    - If no staff login exists yet, it asks you to create an admin (see section 2).
+   - Then it sets up **two-factor sign-in** for every staff login that does not have it (see section 2). Have your phone ready.
    - Then the server starts. **Leave that window open.** Closing it stops the casino.
 3. Open in your browser:
    - Players: **http://127.0.0.1:8000/**
@@ -47,6 +48,8 @@ This is the whole picture in plain language: how to start it, how to create staf
 | admin | Everything: settings, return (RTP) changes, approvals, audit log, releasing held redemptions. |
 
 **Needs a second admin to approve:** large coin credits, return (RTP) changes, and changes to blocked states, prize limits, coin packages, play-through, referral, sign-up bonus and VIP tiers. The requester sees "needs a second person's approval"; the other admin approves under **Withdrawals & approvals**.
+
+**Two-factor sign-in (staff only).** Staff sign in with their password **and** a 6-digit code from an authenticator app on their phone (Google Authenticator, Microsoft Authenticator, Authy). `run_trial.bat` and `create_staff.bat` guide you: in the app choose "Enter a setup key", type the key shown in the window, then type the code the app gives you. The key is shown once. **Lost or new phone:** run `.venv\Scripts\python tools\create_staff.py --data-dir demo-data --enroll-mfa --username NAME` and type the new key into the app.
 
 To reset a password or disable a login, open a command window in the folder and run `.venv\Scripts\python tools\create_staff.py --username NAME --reset` (asks for a new password) or `... --username NAME --disable`.
 
@@ -130,3 +133,15 @@ So the player is buying fun tokens, and the prize tokens come as a free extra. T
 | Coin expiry, Mancala | Not built |
 
 Before real money: real card/payout provider, real identity and location vendor, HTTPS, and legal sign-off.
+
+## Backups
+
+Before every session, in a command window in this folder:
+
+    .venv\Scripts\python tools\backup_db.py --data-dir demo-data --out backups
+
+Also keep one copy of `demo-data\ledger.key` somewhere else (a backup cannot be used without it). To go back to a backup, close the casino first, then:
+
+    .venv\Scripts\python tools\backup_db.py --data-dir demo-data --restore backups\casino-....db
+
+Everyone is signed out and open rounds are refunded. Please do not copy `casino.db` by hand.

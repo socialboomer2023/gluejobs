@@ -183,7 +183,8 @@ class IdempotencyConflict(LedgerError):
 
 
 class Wallet:
-    def __init__(self, conn: sqlite3.Connection, bus: EventBus, clock: Clock, ledger_key: bytes | None = None):
+    def __init__(self, conn: sqlite3.Connection, bus: EventBus, clock: Clock, ledger_key: bytes | None = None,
+                 adopt_legacy: bool = False):
         self.conn = conn
         self.bus = bus
         self.clock = clock
@@ -197,12 +198,37 @@ class Wallet:
         if "hv" not in {r[1] for r in conn.execute("PRAGMA table_info(postings)").fetchall()}:
             # ALTER is not blocked by the triggers; existing rows stay version 0 (legacy unkeyed hashes)
             conn.execute("ALTER TABLE postings ADD COLUMN hv INTEGER NOT NULL DEFAULT 0")
-        if self._key and not conn.execute("SELECT 1 FROM ledger_meta WHERE name='legacy_cutoff'").fetchone():
-            # Everything written before keyed hashing existed is 'legacy' (hv=0). From now on EVERY posting must be keyed, so a
-            # row rewritten as hv=0 with a recomputed plain SHA-256 can no longer pass (audit FM2-005).
-            cutoff = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM postings").fetchone()[0]
-            conn.execute("INSERT INTO ledger_meta VALUES ('legacy_cutoff', ?, ?)", (str(cutoff), meta_mac(self._key, "legacy_cutoff", str(cutoff))))
+        if "uid" not in {r[1] for r in conn.execute("PRAGMA table_info(outbox)").fetchall()}:
+            # row numbers start again after a restore, so an id made from them repeats and the pipeline drops the new event
+            conn.execute("ALTER TABLE outbox ADD COLUMN uid TEXT")
+        if self._key:
+            self._check_cutoff(adopt_legacy)
         self.flush_outbox()
+
+    def _check_cutoff(self, adopt_legacy: bool) -> None:
+        """The signed 'legacy_cutoff' says how many postings predate keyed hashing; every later one must be keyed (audit FM2-005).
+        It is written once, when a ledger is new. It is never re-created over existing postings: doing that silently let anyone
+        with write access to the database delete it, rewrite history without the key and have the next start sign the forgery
+        (audit FM3-002). A genuinely old database is adopted only when the operator says so (CASINO_ADOPT_LEGACY=1)."""
+        row = self.conn.execute("SELECT value, mac FROM ledger_meta WHERE name='legacy_cutoff'").fetchone()
+        if row:
+            if not hmac.compare_digest(row["mac"], meta_mac(self._key, "legacy_cutoff", row["value"])):
+                raise LedgerError("the ledger was signed with a different key, or its signed record was changed. Check ledger.key / "
+                                  "CASINO_LEDGER_KEY; nothing was written")
+            gone = self.conn.execute(
+                "SELECT account_id FROM accounts a WHERE NOT EXISTS (SELECT 1 FROM chain_heads h WHERE h.account_id=a.account_id) "
+                "AND EXISTS (SELECT 1 FROM postings p WHERE p.account_id=a.account_id AND p.hv=1) LIMIT 1").fetchone()
+            if gone:
+                raise LedgerError(f"the signed end record of ledger account {gone[0]} is missing: somebody changed the database. "
+                                  "Restore a backup and investigate")
+            return
+        last = self.conn.execute("SELECT COALESCE(MAX(rowid),0) FROM postings").fetchone()[0]
+        if last and not adopt_legacy:
+            raise LedgerError("the ledger's signed record is missing although postings exist. Either somebody removed it, or this "
+                              "database comes from a version without signatures. If you are sure it is an old database, start once "
+                              "with CASINO_ADOPT_LEGACY=1; otherwise restore a backup and investigate")
+        self.conn.execute("INSERT INTO ledger_meta VALUES ('legacy_cutoff', ?, ?)",
+                          (str(last), meta_mac(self._key, "legacy_cutoff", str(last))))
 
     def _digest(self, hv, prev, txn_id, account_id, amount, seq, meta):
         return chain_digest(self._key, hv, prev, txn_id, account_id, amount, seq, meta)
@@ -234,7 +260,7 @@ class Wallet:
     def emit(self, topic: str, payload: dict) -> None:
         """Queue an event in the outbox. Inside atomic() it commits with the business data."""
         with self._lock:
-            self.conn.execute("INSERT INTO outbox (topic, payload) VALUES (?,?)", (topic, json.dumps(payload)))
+            self.conn.execute("INSERT INTO outbox (topic, payload, uid) VALUES (?,?,?)", (topic, json.dumps(payload), uuid.uuid4().hex))
             if self._depth == 0:
                 self.flush_outbox()
 
@@ -242,10 +268,10 @@ class Wallet:
         with self._lock:
             if self._depth > 0:
                 return
-            rows = self.conn.execute("SELECT id, topic, payload FROM outbox WHERE published=0 ORDER BY id").fetchall()
+            rows = self.conn.execute("SELECT id, topic, payload, uid FROM outbox WHERE published=0 ORDER BY id").fetchall()
             for r in rows:
                 try:
-                    self.bus.publish(r["topic"], json.loads(r["payload"]), event_id=f"ob-{r['id']}")
+                    self.bus.publish(r["topic"], json.loads(r["payload"]), event_id=f"ob-{r['uid'] or r['id']}")
                 except Exception as exc:        # the business data is already committed; retry on the next flush
                     print(f"WARNING: event relay failed ({exc}); {len(rows)} event(s) stay queued in the outbox", flush=True)
                     return

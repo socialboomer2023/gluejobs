@@ -83,8 +83,8 @@ def test_fm001_same_client_seed_gives_different_streams_across_accounts(real):
     a, b = _sw(P, "A"), _sw(P, "B")
     ra, rb = [], []
     for _ in range(20):
-        ra.append(P.games.play_game(a, "coin-flip", 100, {"side": "heads"}, "US", client_seed="demo", coin="GC")["outcome"])
-        rb.append(P.games.play_game(b, "coin-flip", 100, {"side": "heads"}, "US", client_seed="demo", coin="GC")["outcome"])
+        ra.append(P.games.play_game(a, "coin-flip", 100, {"pick": "heads"}, "US", client_seed="demo", coin="GC")["outcome"])
+        rb.append(P.games.play_game(b, "coin-flip", 100, {"pick": "heads"}, "US", client_seed="demo", coin="GC")["outcome"])
     assert ra != rb, "two accounts with the same client_seed received an identical 20-round sequence"
     same = sum(x == y for x, y in zip(ra, rb))
     assert same < 20
@@ -1232,7 +1232,9 @@ def test_fm2_005_legacy_database_upgrade_still_verifies(tmp_path):
     w0 = Wallet(conn, EventBus(tmp_path / "lk", Clock()), Clock(), ledger_key=None)
     w0.ensure_account("a", "o", "k", "USD"); w0.ensure_account("b", "o", "k", "USD")
     w0.post(idempotency_key="x1", txn_type="t", currency="USD", legs=[("a", 5), ("b", -5)])
-    w1 = Wallet(conn, EventBus(tmp_path / "lk", Clock()), Clock(), ledger_key=b"k" * 32)
+    with pytest.raises(Exception, match="CASINO_ADOPT_LEGACY"):                                  # never silently (FM3-002)
+        Wallet(conn, EventBus(tmp_path / "lk", Clock()), Clock(), ledger_key=b"k" * 32)
+    w1 = Wallet(conn, EventBus(tmp_path / "lk", Clock()), Clock(), ledger_key=b"k" * 32, adopt_legacy=True)
     w1.post(idempotency_key="x2", txn_type="t", currency="USD", legs=[("a", 7), ("b", -7)])
     assert w1.verify_chain() == []
     assert [r[0] for r in conn.execute("SELECT hv FROM postings WHERE account_id='a' ORDER BY seq")] == [0, 1]
@@ -1433,12 +1435,15 @@ def test_fm2_013_withdrawal_records_who_decided(tmp_path):
 
 
 def test_fm2_013_legacy_audit_rows_are_adopted(tmp_path):
+    from casino.compliance import ComplianceError
     from casino.staff import StaffService
     from casino.infra import connect, Clock
     conn = connect(tmp_path / "a.db")
     old = StaffService(conn, Clock(), key=None)
     old.audit("x", "login", {})
-    new = StaffService(conn, Clock(), key=b"k" * 32)
+    with pytest.raises(ComplianceError):                          # never silently (FM3-015)
+        StaffService(conn, Clock(), key=b"k" * 32)
+    new = StaffService(conn, Clock(), key=b"k" * 32, adopt_legacy=True)
     assert new.verify_audit()
     new.audit("y", "login", {})
     assert new.verify_audit() and [r[0] for r in conn.execute("SELECT hv FROM audit_log ORDER BY id")] == [0, 1]

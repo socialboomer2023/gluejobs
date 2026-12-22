@@ -40,7 +40,7 @@ from .slots import SLOT_GAMES, ClassicBlitz, jackpot_seed, stream, validate_slot
 from .money import scale
 from .table_games import (MULTI_GAMES, PLANES, KOI, SHOOTERS, _shooter, play_baccarat, play_fish, play_peg_drop,
                           play_roulette)
-from .wallet import IdempotencyConflict, Wallet
+from .wallet import IdempotencyConflict, LedgerError, Wallet
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS game_rounds (
@@ -130,6 +130,54 @@ RTP_MIN_BP, RTP_MAX_BP, RTP_DEFAULT_BP = 7500, 9600, 9600
 
 RTP = DICE_RTP  # backwards-compatible name
 
+# Every option each game reads. Anything else is refused: options are stored with the round and copied into the event log, so an
+# unchecked field let one free account fill the disk (audit FM3-012). Games not listed take no options.
+GAME_OPTIONS = {
+    "dice-over-under": {"target"}, "coin-flip": {"pick"}, "rocket-crash": {"cashout"}, "roulette": {"bets"}, "peg-drop": {"risk"},
+    "baccarat": {"bet"}, "gem-mines": {"mines"}, "pharaoh-mines": {"mines"}, "multihand-blackjack": {"hands"},
+    "pairs-blackjack": {"hands", "side"}, **{gid: {"target"} for gid in SHOOTERS},
+}
+MAX_OPTION_CHARS = 32
+MAX_ROULETTE_BETS = 60
+
+
+def _plain(v) -> bool:
+    """A short scalar: options are never lists or objects (except the roulette bets and the action options below)."""
+    return isinstance(v, (int, float, str)) and not (isinstance(v, int) and abs(v) > 10**12) and len(str(v)) <= MAX_OPTION_CHARS
+
+
+def clean_options(game_id: str, params: dict) -> dict:
+    """Return exactly the options this game uses, or refuse the round."""
+    unknown = set(params) - GAME_OPTIONS.get(game_id, set())
+    if unknown:
+        raise ComplianceError("invalid_params", f"this game has no option {str(sorted(map(str, unknown))[0])[:40]!r}")
+    if game_id == "roulette":
+        bets = params.get("bets")
+        if not isinstance(bets, list) or not 0 < len(bets) <= MAX_ROULETTE_BETS:
+            raise ComplianceError("invalid_params", f"place 1 to {MAX_ROULETTE_BETS} bets")
+        out = []
+        for b in bets:
+            if not isinstance(b, dict) or set(b) - {"type", "amount", "value"} or not all(v is None or _plain(v) for v in b.values()):
+                raise ComplianceError("invalid_params", "a bet has a type, an amount and a value")
+            out.append(dict(b))
+        return {"bets": out}
+    if not all(_plain(v) for v in params.values()):
+        raise ComplianceError("invalid_params", "those game options are not valid")
+    return dict(params)
+
+
+def clean_action(action: str, params) -> dict:
+    """Options of a move inside an open round: a mines cell or five video-poker holds."""
+    params = params or {}
+    if not isinstance(params, dict) or set(params) - {"cell", "holds"} or len(str(action)) > MAX_OPTION_CHARS:
+        raise ComplianceError("invalid_params", "that action is not valid")
+    if "cell" in params and not _plain(params["cell"]):
+        raise ComplianceError("invalid_params", "that action is not valid")
+    holds = params.get("holds")
+    if holds is not None and not (isinstance(holds, list) and len(holds) <= 5 and all(isinstance(h, (bool, int)) for h in holds)):
+        raise ComplianceError("invalid_params", "that action is not valid")
+    return params
+
 
 def play_dice(stake, params, seeds):
     target = int(params.get("target", 50))
@@ -188,7 +236,8 @@ def play_scratch(stake, params, seeds, factor=1.0):
     for i in range(len(SCRATCH_SYMBOLS)):
         if cells.count(i) >= 3 and SCRATCH_PAYS[i] > best:
             best, win_sym = SCRATCH_PAYS[i], i
-    return scale(stake, round(best * factor, 6)), {"cells": [SCRATCH_SYMBOLS[c] for c in cells], "win_symbol": SCRATCH_SYMBOLS[win_sym] if win_sym is not None else None,
+    best = round(best * factor, 6)            # what is shown is what is paid (audit FM3-008)
+    return scale(stake, best), {"cells": [SCRATCH_SYMBOLS[c] for c in cells], "win_symbol": SCRATCH_SYMBOLS[win_sym] if win_sym is not None else None,
                                 "multiplier": best, "win": best > 0}
 
 
@@ -262,6 +311,9 @@ class GameService:
         ocols = {r[1] for r in self.wallet.conn.execute("PRAGMA table_info(open_rounds)").fetchall()}
         if "coin" not in ocols:
             self.wallet.conn.execute("ALTER TABLE open_rounds ADD COLUMN coin TEXT DEFAULT 'cash'")
+        if "seed_id" not in ocols:      # until now a seed could not change while a round was open, so it is the active one
+            self.wallet.conn.execute("ALTER TABLE open_rounds ADD COLUMN seed_id INTEGER")
+            self.wallet.conn.execute("UPDATE open_rounds SET seed_id=(SELECT MAX(seed_id) FROM server_seeds WHERE revealed_at IS NULL)")
 
     # ---- provably fair seed ---------------------------------------------------------------
     def _load_seed(self) -> None:
@@ -271,17 +323,48 @@ class GameService:
             row = self.wallet.conn.execute(
                 "SELECT * FROM server_seeds WHERE revealed_at IS NULL ORDER BY seed_id DESC LIMIT 1").fetchone()
             if not row:
-                if self._seed_key:      # store only a salt; the seed itself = HMAC(secret key, salt) and never touches the disk
-                    stored = "enc1:" + secrets.token_hex(16)
-                    seed = self._derive_seed(stored)
-                else:
-                    stored = seed = secrets.token_hex(32)
-                self.wallet.conn.execute(
-                    "INSERT INTO server_seeds (seed, seed_hash, created_at, grammar) VALUES (?,?,?,2)",
-                    (stored, hashlib.sha256(seed.encode()).hexdigest(), self.clock.now().isoformat()))
+                self._create_seed()
                 row = self.wallet.conn.execute("SELECT * FROM server_seeds ORDER BY seed_id DESC LIMIT 1").fetchone()
             self.seed_id, self.server_seed = row["seed_id"], self._derive_seed(row["seed"])
+            if not hmac.compare_digest(hashlib.sha256(self.server_seed.encode()).hexdigest(), row["seed_hash"]):
+                # a wrong ledger key derives another seed than the one whose hash players were shown (audit FM3-047)
+                raise LedgerError("the active server seed does not match its published hash: wrong ledger key, or a changed database")
         self.server_seed_hash = hashlib.sha256(self.server_seed.encode()).hexdigest()
+
+    def _create_seed(self) -> None:
+        if self._seed_key:      # store only a salt; the seed itself = HMAC(secret key, salt) and never touches the disk
+            stored = "enc1:" + secrets.token_hex(16)
+            seed = self._derive_seed(stored)
+        else:
+            stored = seed = secrets.token_hex(32)
+        self.wallet.conn.execute("INSERT INTO server_seeds (seed, seed_hash, created_at, grammar) VALUES (?,?,?,2)",
+                                 (stored, hashlib.sha256(seed.encode()).hexdigest(), self.clock.now().isoformat()))
+
+    def start_session(self, new_seed: bool, restored: bool) -> int:
+        """Called once when the server starts. A database copy taken earlier holds the old seed and old round numbers, so playing on
+        from it would repeat outcomes players have already seen (audit FM3-003). Nothing inside a copied folder can prove that it is
+        a copy, so EVERY start begins a new seed. Rounds still open keep their own: their cards or mines are already dealt, and
+        that seed stays secret until they end. After a restore those rounds were played on once already, so they are cancelled and
+        the stake returned. Returns the number cancelled."""
+        n = 0
+        with self.wallet.atomic():
+            if restored:
+                for row in self.wallet.conn.execute("SELECT * FROM open_rounds").fetchall():
+                    self._settle(self.players.get(row["player_id"]), row["game_id"], row["round_id"], row["stake"], row["stake"],
+                                 json.loads(row["params"]), {"cancelled": True, "note": "database restored; stake returned"},
+                                 row["client_seed"], row["nonce"], row["coin"] or "cash")
+                    n += 1
+            if (new_seed or restored) and not self._fixed_seed:
+                self._create_seed()
+                self._load_seed()
+                self._reveal_retired()
+        return n
+
+    def _reveal_retired(self) -> None:
+        """Publish replaced seeds once no open round depends on them."""
+        self.wallet.conn.execute(
+            "UPDATE server_seeds SET revealed_at=? WHERE revealed_at IS NULL AND seed_id<>? AND seed_id NOT IN "
+            "(SELECT seed_id FROM open_rounds WHERE seed_id IS NOT NULL)", (self.clock.now().isoformat(), self.seed_id))
 
     def _upgrade_seed_grammar(self) -> None:
         """A seed that was active under the old, ambiguous RNG message format (audit FM2-001) is retired: reveal it (so every
@@ -340,7 +423,7 @@ class GameService:
     def fairness(self) -> dict:
         rows = self.wallet.conn.execute(
             "SELECT seed_id, seed_hash, created_at, revealed_at, CASE WHEN revealed_at IS NULL THEN NULL ELSE seed END seed "
-            "FROM server_seeds ORDER BY seed_id DESC LIMIT 50").fetchall()
+            "FROM server_seeds ORDER BY seed_id DESC LIMIT 200").fetchall()
         seeds = [{**dict(r), "seed": self._derive_seed(r["seed"]) if r["seed"] else None} for r in rows]
         return {"active_seed_hash": self.server_seed_hash, "seeds": seeds,
                 "method": "HMAC_SHA256(server_seed, 'v2|<purpose>|<len>:<entropy>|<nonce>[|<block>]'); entropy = '<len(player_id)>:<player_id>|<client_seed>'; purpose is floats, roll, stream or boost; nonce counts the player's rounds on this seed (reference implementation: casino/rng.py)"}
@@ -424,6 +507,10 @@ class GameService:
             raise ComplianceError("unknown_game")
         if not isinstance(params, dict):
             raise ComplianceError("invalid_params")
+        if game_id in SLOT_GAMES:
+            validate_slot_params(params)
+        else:
+            params = clean_options(game_id, params)
         if round_id:                    # a retry with the same idempotency key returns the original round (audit FM2-022)
             prior = self._stored_round(round_id, player_id, game_id, stake)
             if prior:
@@ -569,12 +656,14 @@ class GameService:
         cur = p["currency"] if coin == "cash" else coin
         self._pay(p, coin, round_id, payout)
         now = self.clock.now().isoformat()
-        seed_hash = self._seed_hash_for(round_id, nonce)
+        seed_id, seed_hash = self._seed_of(round_id)
         self._record_round(round_id, p["player_id"], game_id, stake, payout, params, outcome, now, seed_hash, nonce,
                            client_seed, None, coin)
         if coin != "cash":
             self.coins.count_round(p["player_id"])
         self.wallet.conn.execute("DELETE FROM open_rounds WHERE round_id=?", (round_id,))
+        if seed_id != self.seed_id:
+            self._reveal_retired()
         rnd = {"round_id": round_id, "player_id": p["player_id"], "jurisdiction": p["jurisdiction"], "game_id": game_id,
                "currency": cur, "stake": stake, "payout": payout, "target": None, "roll": None,
                "outcome": json.dumps(outcome), "client_seed": client_seed, "nonce": nonce,
@@ -582,9 +671,11 @@ class GameService:
         self.wallet.emit("game.round", rnd)
         return {**rnd, "outcome": outcome, "balance": self.coins.balance(p["player_id"], coin)}
 
-    def _seed_hash_for(self, round_id, nonce):
-        # seed rotation is refused while a round is open, so an open round always settles under the active seed
-        return self.server_seed_hash
+    def _seed_of(self, round_id) -> tuple[int, str]:
+        """The seed a round was dealt with: its own if it was open across a restart, else the active one."""
+        row = self.wallet.conn.execute("SELECT s.seed_id, s.seed_hash FROM open_rounds o JOIN server_seeds s ON s.seed_id=o.seed_id "
+                                       "WHERE o.round_id=?", (round_id,)).fetchone()
+        return (row["seed_id"], row["seed_hash"]) if row else (self.seed_id, self.server_seed_hash)
 
     def _open_view(self, p, row, public, status="open", coin="cash"):
         return {"round_id": row["round_id"], "game_id": row["game_id"], "stake": row["stake"], "payout": 0,
@@ -606,13 +697,14 @@ class GameService:
             return self._settle(p, game_id, round_id, stake, payout, params, public, client_seed, nonce, coin)
         state["_public"] = public
         self.wallet.conn.execute(
-            "INSERT INTO open_rounds (round_id, player_id, game_id, stake, params, state, client_seed, nonce, created_at, coin) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO open_rounds (round_id, player_id, game_id, stake, params, state, client_seed, nonce, created_at, coin, seed_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (round_id, p["player_id"], game_id, stake, json.dumps(params), json.dumps(state),
-             client_seed, nonce, self.clock.now().isoformat(), coin))
+             client_seed, nonce, self.clock.now().isoformat(), coin, self.seed_id))
         return self._open_view(p, {"round_id": round_id, "game_id": game_id, "stake": stake}, public, coin=coin)
 
     def act(self, player_id: str, round_id: str, action: str, params: dict, country: str) -> dict:
+        params = clean_action(action, params)
         with self.wallet.atomic():
             p = self.players.get(player_id)
             self.players.assert_can_play(p, country, finishing_round=True)       # a started round can always be finished (FM2-033)

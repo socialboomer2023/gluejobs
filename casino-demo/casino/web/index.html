@@ -1263,6 +1263,10 @@ window.addEventListener('error', e => { const t = `${e.message} (line ${e.lineno
 window.addEventListener('unhandledrejection', e => reportError('unhandled: ' + (e.reason && (e.reason.stack || e.reason.message) || e.reason)));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const ease = { outCubic: t => 1 - Math.pow(1 - t, 3), outBack: t => { const c = 1.2; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); }, outQuart: t => 1 - Math.pow(1 - t, 4) };
+/* a prize multiplier for people: 2.5, 39.06, 0.273 */
+const times = x => String(Number(Number(x).toPrecision(4)));
+/* the published prizes follow the operator's return setting, so fetch them again whenever a paytable is about to be shown */
+async function refreshConfig() { try { CFG = await api('/api/config'); } catch { /* keep the last one */ } }
 let CFG = null, ME = null, GAME = 'dice-over-under', busy = false, shownBalance = 0;
 const token = () => localStorage.getItem('casino_token');
 const money = c => (c / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -1655,7 +1659,8 @@ const GAMEDEF = {
   },
   /* ---------- SCRATCH CARD ---------- */
   'gilded-scratch': {
-    info: 'Nine cells. Three or more of the same symbol win that symbol\'s prize; if two symbols match, the bigger prize pays. 💎 150× · 👑 50× · 🔔 20× · 🍀 10× · ⭐ 5× · 🍒 2.5× · 🍇 1.5× · 🍊 0.8× · 🍋 0.5× · 🌙 0.35×.',
+    get info() { const p = CFG.scratch_pays, E = { gem: '💎', crown: '👑', bell: '🔔', clover: '🍀', star: '⭐', cherry: '🍒', grape: '🍇', orange: '🍊', lemon: '🍋', moon: '🌙' };
+      return 'Nine cells. Three or more of the same symbol win that symbol\'s prize; if two symbols match, the bigger prize pays. ' + Object.keys(p).map(k => `${E[k]} ${times(p[k])}×`).join(' · ') + '.'; },
     controls: '',
     stage: id => `${stageHead(id)}<div class="sc-scene"><div class="sc-card"><div class="sc-title">GILDED SCRATCH</div><div class="sc-grid" id="scGrid">${Array.from({ length: 9 }, (_, i) => `<div class="sc-cell" id="sc${i}"><span class="sc-sym"></span><div class="sc-foil"></div></div>`).join('')}</div><div class="sc-hint" id="scHint">Match 3 to win</div></div></div>`,
     init() { },
@@ -1665,7 +1670,7 @@ const GAMEDEF = {
       document.querySelectorAll('.sc-cell').forEach((c, i) => { c.classList.remove('open', 'hit'); c.querySelector('.sc-sym').textContent = E[o.cells[i]]; });
       $('scHint').textContent = 'Scratching…';
       for (let i = 0; i < 9; i++) { await sleep(this.turbo ? 40 : 230); $('sc' + i).classList.add('open'); SFX.tick(); }
-      if (o.win_symbol) { o.cells.forEach((k, i) => { if (k === o.win_symbol) $('sc' + i).classList.add('hit'); }); SFX.win(Math.max(1, o.multiplier)); $('scHint').textContent = `${E[o.win_symbol]} ×3 · ${o.multiplier}×`; }
+      if (o.win_symbol) { o.cells.forEach((k, i) => { if (k === o.win_symbol) $('sc' + i).classList.add('hit'); }); SFX.win(Math.max(1, o.multiplier)); $('scHint').textContent = `${E[o.win_symbol]} ×3 · ${times(o.multiplier)}×`; }
       else $('scHint').textContent = 'No match this time';
     },
   },
@@ -2045,7 +2050,7 @@ Object.entries(FRDEF).forEach(([id, c]) => {
 });
 function clInfo(id) {
   const sp = CFG.slots[id]; if (!sp) return ''; const fs = sp.free_spins, top = sp.scatter_pay['9'];
-  return `${sp.lines.length} lines. ${VSDEF[id].classic.lead || 'Sevens, bars, bells and cherries pay left to right.'} ${CL_FEATURE[id] || ''} ${VSDEF[id].classic.lines ? 'STAR ⭐' : 'BLITZ ⚡'} symbols pay anywhere on the screen: 3 to 9 of them pay up to ${top}× your stake. 3, 4 or 5+ ${VSDEF[id].classic.lines ? 'star' : 'blitz'} symbols start ${fs['3']}, ${fs['4']} or ${fs['5']} free spins where every win is ×${sp.fs_multiplier}.`.replace('  ', ' ');
+  return `${sp.lines.length} lines. ${VSDEF[id].classic.lead || 'Sevens, bars, bells and cherries pay left to right.'} ${CL_FEATURE[id] || ''} ${VSDEF[id].classic.lines ? 'STAR ⭐' : 'BLITZ ⚡'} symbols pay anywhere on the screen: 3 to 9 of them pay up to ${times(top)}× your stake. 3, 4 or 5+ ${VSDEF[id].classic.lines ? 'star' : 'blitz'} symbols start ${fs['3']}, ${fs['4']} or ${fs['5']} free spins where every win is ×${sp.fs_multiplier}.`.replace('  ', ' ');
 }
 /* classic glyphs: sevens and bars drawn as vector art */
 function clGlyph(glyph, k, gid) {
@@ -2153,7 +2158,8 @@ function makeVideoSlot(gid) {
         let done = false; const end = () => { if (done) return; done = true; o.classList.remove('show'); o.onclick = null; res(); };
         o.onclick = end; setTimeout(end, this.turbo ? ms * .5 : ms); });
     },
-    paytable() {
+    async paytable() {
+      await refreshConfig();
       const sp = this.spec(), lb = Math.round((Number($('stake').value) || 0) * 100) / sp.lines.length, st = Math.round((Number($('stake').value) || 0) * 100);
       const rows = keys.map(k => { const p = sp.paytable[k] || {}; const pays = Object.entries(p).reverse().map(([n, m]) => `${n}× <b>${money(m * lb)}</b>`).join('<br>');
         const sc = k === 'S' ? (Object.keys(sp.scatter_pay).length ? Object.entries(sp.scatter_pay).reverse().map(([n, m]) => `${n}× <b>${money(m * st)}</b>`).join('<br>') : '3+ starts the<br><b>jackpot pick</b>') : '';
@@ -2786,7 +2792,7 @@ const FISH_LOOK = { clownfish: ['🐠', 34], pufferfish: ['🐡', 38], turtle: [
 const MIN_STAKE = 100;   // minor units: the server refuses anything below 1.00 (rounding of small payouts distorts the return)
 const BET_STEPS = [1, 2, 5, 10, 20, 50, 100];
 GAMEDEF['reef-blaster'] = {
-  info: 'Move the mouse (or drag a finger) to aim the cannon, then click or hold to fire. Every bullet costs your bet per shot the moment you fire it, and you cannot fire if your balance does not cover the bet. Bullets bounce off the walls and always end up hitting a target; each hit is one provably fair round. Use − and + to change the cannon power (your bet per shot). AUTO keeps firing for you, and LOCK locks onto one target so your bullets curve onto it (you can also lock a kind from the row below). Bigger prizes are harder to catch: the chance is the return-to-player percentage (shown on the game card) divided by the prize, so every target pays back that same percentage on average.',
+  info: 'Move the mouse (or drag a finger) to aim the cannon, then click or hold to fire. Every bullet costs your bet per shot the moment you fire it, and you cannot fire if your balance does not cover the bet. Bullets bounce off the walls and always end up hitting a target; each hit is one provably fair round. Use − and + to change the cannon power (your bet per shot). AUTO keeps firing for you, and LOCK locks onto one target so your bullets curve onto it (you can also lock a kind from the row below). Bigger prizes are harder to catch: the chance falls in step with the prize, so every target pays back the same share of what is staked on it, on average.',
   label: 'Fire', shooter: true, look: FISH_LOOK, music: 'reef', verb: 'Caught', bgCls: 'reef', hint: 'Aim with the mouse or a finger · click or hold to fire',
   tbl() { return CFG.fish; },
   drawBg(c, t) { c.globalAlpha = .12; c.fillStyle = '#fff'; for (let i = 0; i < 6; i++) { c.beginPath(); c.moveTo(150 + i * 190 + Math.sin(t + i) * 30, 0); c.lineTo(230 + i * 190, 0); c.lineTo(120 + i * 190 + Math.sin(t * .7 + i) * 60, 560); c.lineTo(60 + i * 190, 560); c.fill(); } c.globalAlpha = 1; },
@@ -3148,6 +3154,7 @@ function selectGame(id, sound = true) {
   $('gameTabs').innerHTML = CFG.games.map(x => `<button data-g="${x.id}" class="${x.id === id ? 'active' : ''}">${ICON[x.id]} ${x.name}</button>`).join('');
   document.querySelectorAll('#gameTabs button').forEach(b => b.onclick = () => selectGame(b.dataset.g));
   $('gameControls').innerHTML = g.controls; $('stage').innerHTML = g.stage(id); $('gameInfo').textContent = g.info;
+  refreshConfig().then(() => { if (GAME === id) $('gameInfo').textContent = g.info; });
   $('playBtn').textContent = g.stageClass ? 'Spin' : ({ 'gilded-scratch': 'Scratch', 'lucky-wheel': 'Spin', 'fruit-slots': 'Spin', 'rocket-crash': 'Launch', 'coin-flip': 'Flip' }[id] || 'Roll');
   $('playBtn').dataset.base = $('playBtn').textContent = g.label || $('playBtn').textContent;
   const nm = CFG.games.find(x => x.id === id); $('gbName').textContent = nm ? nm.name : id; $('gbIcon').textContent = ICON[id] || ''; $('gbRtp').textContent = '✔ Provably fair';

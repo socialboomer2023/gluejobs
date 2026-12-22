@@ -7,6 +7,7 @@ Docs: http://127.0.0.1:8000/docs
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 
@@ -15,13 +16,14 @@ import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from typing import Annotated
 from pydantic import BaseModel, Field
 
 from .compliance import ComplianceError
-from .games import GAMES
+from .games import ADJUSTABLE_SLOTS, GAMES, RTP_DEFAULT_BP, SCRATCH_PAYS, SCRATCH_SYMBOLS
 from .slots import SLOT_GAMES, slot_specs
 from .table_games import FISH, PAIR_PAYS, SHOOTERS, PEG_TABLES, VP_PAYS
 
@@ -201,6 +203,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        P.start_session()
         P.monitor.start()
         yield
         P.monitor.stop()
@@ -226,6 +229,20 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         return request.client.host if request.client else "unknown"
 
     MAX_BODY_BYTES = 1_000_000          # request bodies above this are refused (audit TS-028)
+    SMALL_BODY = {"/api/play": 16_000, "/api/act": 16_000}      # the largest real one is 60 roulette bets, about 4 kB (FM3-012)
+    # These routes take the lock themselves, only for their short database steps: the deliberately slow password hashing (and the
+    # cached public configuration) must not keep every other player waiting (audit FM3-006, FM3-056).
+    SELF_LOCKING = {"/api/login", "/api/signup", "/api/change-password", "/api/staff/login", "/api/config"}
+    hash_slots = asyncio.Semaphore(max(1, min(4, (os.cpu_count() or 2) - 1)))       # leave a core for the players
+
+    async def locked(fn, *args):
+        async with lock:
+            return await run_in_threadpool(fn, *args)
+
+    async def hashing(fn, *args):
+        async with hash_slots:
+            return await run_in_threadpool(fn, *args)
+
     BODY_READ_TIMEOUT_S = 10.0          # a client that trickles its body is dropped before it can take the lock (FM-004)
 
     @app.middleware("http")
@@ -234,8 +251,9 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         # body, so one half-open POST froze every other request (audit FM-004). /healthz needs neither body nor lock.
         if request.url.path == "/healthz":
             return await call_next(request)
+        max_body = SMALL_BODY.get(request.url.path, MAX_BODY_BYTES)
         declared = request.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+        if declared and declared.isdigit() and int(declared) > max_body:
             return JSONResponse({"error": "body_too_large"}, status_code=413)
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             try:
@@ -243,7 +261,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
                     buf = bytearray()
                     async for chunk in request.stream():
                         buf += chunk
-                        if len(buf) > MAX_BODY_BYTES:
+                        if len(buf) > max_body:
                             raise OverflowError
                     return bytes(buf)
                 request._body = await asyncio.wait_for(_read(), BODY_READ_TIMEOUT_S)   # cached: route handlers re-use it
@@ -254,18 +272,21 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
             except ClientDisconnect:
                 return JSONResponse({"error": "client_disconnected"}, status_code=400)
         t0 = time.perf_counter()
-        P.metrics.waiting += 1
-        try:
-            await lock.acquire()
-        finally:
-            P.metrics.waiting -= 1
+        own_lock = request.url.path in SELF_LOCKING
+        if not own_lock:
+            P.metrics.waiting += 1
+            try:
+                await lock.acquire()
+            finally:
+                P.metrics.waiting -= 1
         t1 = time.perf_counter()
         status = 500
         try:
             response = await call_next(request)
             status = response.status_code
         finally:
-            lock.release()
+            if not own_lock:
+                lock.release()
             P.metrics.record(request.url.path == "/api/play", (time.perf_counter() - t1) * 1000, (t1 - t0) * 1000, status)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
@@ -356,8 +377,24 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         print(f"BROWSER ERROR: {clean(body.get('message'), 500)} | {clean(body.get('agent'), 120)}", flush=True)
         return {"ok": True}
 
+    config_cache: dict = {"key": None, "body": b""}
+
+    def config_key():
+        return (P.games.server_seed_hash, tuple(sorted(P.games._rtp.items())), P.sweeps.version)
+
     @app.get("/api/config")
-    def config():
+    async def config():
+        if config_cache["key"] != config_key():
+            def build():
+                key = config_key()
+                return key, json.dumps(build_config()).encode()
+            key, body = await locked(build)
+            config_cache.update(key=key, body=body)
+        return Response(config_cache["body"], media_type="application/json")
+
+    def build_config() -> dict:
+        factor = lambda gid: P.games.rtp_bp(gid) / RTP_DEFAULT_BP
+        scratch = factor("gilded-scratch")
         notice = ("Closed trial · payments and identity checks are simulated · no real money moves" if cfg.allow_mock_psp or cfg.env != "prod"
                   else "")
         return {"games": [{"id": k, "name": v[0], "kind": "video-slot" if k in SLOT_GAMES else "table" if k in TABLE_IDS else "classic"}
@@ -371,7 +408,9 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
                                 "blocked_states": P.sweeps.settings()["blocked_states"],
                                 "amoe_sc": P.sweeps.settings()["amoe"]["sc"], "playthrough_x": P.sweeps.settings()["playthrough_x"],
                                 "signup_bonus": P.sweeps.settings()["signup_bonus"], "redeem_fee_pct": P.sweeps.settings()["redemption"]["fee_pct"]},
-                "slots": slot_specs(), "peg_tables": PEG_TABLES, "vp_pays": VP_PAYS, "pair_pays": PAIR_PAYS, "fish": FISH, "shooters": SHOOTERS,
+                "slots": slot_specs({gid: factor(gid) for gid in ADJUSTABLE_SLOTS}),
+                "scratch_pays": {s: round(v * scratch, 6) for s, v in zip(SCRATCH_SYMBOLS, SCRATCH_PAYS)},
+                "peg_tables": PEG_TABLES, "vp_pays": VP_PAYS, "pair_pays": PAIR_PAYS, "fish": FISH, "shooters": SHOOTERS,
                 "shooter_rtp": {},   # return settings are not shown to players
                 "server_seed_hash": P.games.server_seed_hash, "notice": notice}
 
@@ -380,14 +419,34 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         return P.games.fairness()
 
     # ---- players ---------------------------------------------------------------------------
+    def begin_attempt(user: str, ip: str, counters: list) -> None:
+        """Refuse when a window is full, otherwise count this attempt now, before the slow password check. `counters` are the
+        wrong-password windows; the caller refunds them when the password turns out right."""
+        for limiter, key, limit in counters:
+            limiter.check(key, limit)
+        everything = [(f"{user}|{ip}", None), ("ip|" + ip, 120)]            # correct logins cost the same work, so they count too
+        for key, limit in everything:
+            P.attempt_limiter.check(key, limit)
+        for limiter, key, _ in counters:
+            limiter.fail(key)
+        for key, _ in everything:
+            P.attempt_limiter.fail(key)
+
     @app.post("/api/signup", status_code=201)
-    def signup(body: SignupIn, request: Request):
+    async def signup(body: SignupIn, request: Request):
+        await locked(signup_checks, body, request)
+        hashed = await hashing(P.auth.hash_new, body.password)
+        return await locked(signup_create, body, hashed)
+
+    def signup_checks(body: SignupIn, request: Request) -> None:
         ip = client_ip(request)
         P.signup_limiter.check(ip)
         P.signup_limiter.fail(ip)
         if not P.auth.username_free(body.username):
             raise ComplianceError("username_taken", "that username is taken")
         validate_credentials(body.username, body.password)          # reject bad credentials BEFORE any player or bonus exists (FM2-021)
+
+    def signup_create(body: SignupIn, hashed: tuple[str, str]) -> dict:
         jname = next((k for k, v in P.jurisdictions.items() if v.get("model") == "sweepstakes"), body.jurisdiction) \
             if cfg.sweeps_only else body.jurisdiction
         jur = P.jurisdictions.get(jname)
@@ -396,39 +455,38 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         try:
             with P.wallet.atomic():          # player + bonus + login credentials: all of it, or none of it (FM2-021)
                 p = P.register(body.name, body.dob, jur["allowed_countries"][0], jname, body.state, body.ref)
-                P.auth.create_user(body.username, body.password, p["player_id"])
+                P.auth.create_user(body.username, body.password, p["player_id"], hashed)
         except ValueError:
             raise ComplianceError("invalid_params", "date of birth must be YYYY-MM-DD")
-        return {"token": P.auth.login(body.username, body.password), "player": p}
+        return {"token": P.auth.open_session(p["player_id"]), "player": p}
 
     @app.post("/api/login")
-    def login(body: LoginIn, request: Request):
+    async def login(body: LoginIn, request: Request):
         ip, user = client_ip(request), body.username.strip().lower()
         # Keyed by username AND address: an attacker cannot lock a victim out from their own address (audit FM-031).
         # A much looser per-username ceiling still slows a distributed guessing run.
         pair = f"{user}|{ip}"
-        P.login_limiter.check(pair)
-        P.login_user_limiter.check(user)
-        P.ip_limiter.check(ip)
-        try:
-            token = P.auth.login(body.username, body.password)
-        except ComplianceError:
-            P.login_limiter.fail(pair)
-            P.login_user_limiter.fail(user)
-            P.ip_limiter.fail(ip)
-            raise
+        begin_attempt(user, ip, [(P.login_limiter, pair, None), (P.login_user_limiter, user, None), (P.ip_limiter, ip, None)])
+        salt, iters = await locked(P.auth.login_params, body.username)
+        digest = await hashing(P.auth.hash_with, body.password, salt, iters)
+        token = await locked(P.auth.login, body.username, body.password, digest)
         P.login_limiter.reset(pair)
+        P.login_user_limiter.undo(user)
+        P.ip_limiter.undo(ip)
         return {"token": token}
 
     @app.post("/api/change-password")
-    def change_password(body: PasswordChangeIn, authorization: str | None = Header(None)):
-        pid = me(authorization)["player_id"]
-        P.login_limiter.check(f"pw|{pid}")
-        try:
-            n = P.auth.change_password(pid, body.old_password, body.new_password, keep_token=bearer(authorization))
-        except ComplianceError:
-            P.login_limiter.fail(f"pw|{pid}")
-            raise
+    async def change_password(body: PasswordChangeIn, authorization: str | None = Header(None)):
+        pid = (await locked(me, authorization))["player_id"]
+        key = f"pw|{pid}"
+        P.login_limiter.check(key)
+        P.login_limiter.fail(key)
+        salt, iters = await locked(P.auth.password_params, pid)
+        old_digest = await hashing(P.auth.hash_with, body.old_password, salt, iters)
+        hashed = await hashing(P.auth.hash_new, body.new_password)
+        n = await locked(lambda: P.auth.change_password(pid, body.old_password, body.new_password, keep_token=bearer(authorization),
+                                                        old_digest=old_digest, hashed=hashed))
+        P.login_limiter.undo(key)
         return {"ok": True, "other_sessions_revoked": n}
 
     @app.post("/api/logout-everywhere")
@@ -553,19 +611,28 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
 
     # ---- staff login --------------------------------------------------------------------------
     @app.post("/api/staff/login")
-    def staff_login(body: LoginIn, request: Request):
+    async def staff_login(body: LoginIn, request: Request):
         ip, user = client_ip(request), body.username.strip().lower()
         key = f"staff:{user}|{ip}"                    # username AND address, so a stranger cannot lock a staff member out (FM-031)
-        P.staff_limiter.check(key)
-        P.staff_limiter.check("staffuser:" + user, 50)
-        P.staff_limiter.check("staffip:" + ip)
+        # 20 per address, not 5: one person's typing mistakes must not lock out everybody in the same office (audit FM3-026)
+        counters = [(P.staff_limiter, key, None), (P.staff_limiter, "staffuser:" + user, 50), (P.staff_limiter, "staffip:" + ip, 20)]
+        begin_attempt("staff:" + user, ip, counters)
+
+        def password_was_right(clear: bool) -> None:
+            for limiter, k, _ in counters:
+                limiter.undo(k)
+            if clear:
+                P.staff_limiter.reset(key)
+        salt = await locked(P.staff.login_salt, body.username)
+        digest = await hashing(P.staff.hash_with, body.password, salt)
         try:
-            return P.staff.login(body.username, body.password, body.otp)
-        except ComplianceError:
-            P.staff_limiter.fail(key)
-            P.staff_limiter.fail("staffuser:" + user)
-            P.staff_limiter.fail("staffip:" + ip)
+            r = await locked(P.staff.login, body.username, body.password, body.otp, digest)
+        except ComplianceError as e:
+            if e.code in ("mfa_required", "mfa_not_enrolled"):       # the password was right; being asked for the code is no failure
+                password_was_right(clear=False)
             raise
+        password_was_right(clear=True)
+        return r
 
     @app.post("/api/staff/logout")
     def staff_logout(authorization: str | None = Header(None)):

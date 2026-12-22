@@ -93,7 +93,7 @@ BEGIN SELECT RAISE(ABORT, 'a decided approval, or its request, cannot be changed
 
 
 class StaffService:
-    def __init__(self, conn, clock, key: bytes | None = None):
+    def __init__(self, conn, clock, key: bytes | None = None, adopt_legacy: bool = False):
         self.conn, self.clock, self._key = conn, clock, key
         self._audit_lock = threading.Lock()
         conn.executescript(SCHEMA)
@@ -108,9 +108,16 @@ class StaffService:
         if "hv" not in {r[1] for r in conn.execute("PRAGMA table_info(audit_log)").fetchall()}:
             conn.execute("ALTER TABLE audit_log ADD COLUMN hv INTEGER NOT NULL DEFAULT 0")
         conn.executescript(AUDIT_TRIGGERS)
-        if key and not conn.execute("SELECT 1 FROM audit_head").fetchone():
+        head = conn.execute("SELECT * FROM audit_head").fetchone() if key else None
+        if head and not hmac.compare_digest(head["mac"], self._head_mac(head["last_id"], head["hash"], head["legacy_cutoff"])):
+            raise ComplianceError("audit_head_forged", "the staff audit log's signed record was changed, or the ledger key is wrong. "
+                                  "Restore a backup and investigate")
+        if key and not head:
             # rows written before keyed hashing are legacy; every later row must be keyed
             last = conn.execute("SELECT id, hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+            if last and not adopt_legacy:       # never re-sign a log whose signed head has gone (audit FM3-015)
+                raise ComplianceError("audit_head_missing", "the staff audit log's signed record is missing although entries exist. If this is "
+                                      "an old database, start once with CASINO_ADOPT_LEGACY=1; otherwise restore a backup and investigate")
             lid, h = (last["id"], last["hash"]) if last else (0, "GENESIS")
             conn.execute("INSERT INTO audit_head VALUES (1, ?, ?, ?, ?)", (lid, h, lid, self._head_mac(lid, h, lid)))
 
@@ -161,6 +168,18 @@ class StaffService:
         b32 = base64.b32encode(raw).decode()
         return {"secret": b32, "uri": f"otpauth://totp/WINDFALL:{username}?secret={b32}&issuer=WINDFALL&digits=6&period=30"}
 
+    def clear_mfa(self, username: str) -> None:
+        """Undo an enrolment nobody confirmed, so the account is not left asking for codes no phone can produce."""
+        self.conn.execute("UPDATE staff_users SET totp_secret=NULL, totp_last=0 WHERE username=?", (username.strip().lower(),))
+
+    def confirm_mfa(self, username: str, otp: str) -> bool:
+        row = self.conn.execute("SELECT * FROM staff_users WHERE username=?", (username.strip().lower(),)).fetchone()
+        return bool(row and row["totp_secret"] and self._check_otp(row, otp))
+
+    def without_mfa(self) -> list[str]:
+        return [r[0] for r in self.conn.execute(
+            "SELECT username FROM staff_users WHERE active=1 AND totp_secret IS NULL ORDER BY username").fetchall()]
+
     def _secret(self, row) -> str:
         raw = bytes(a ^ b for a, b in zip(bytes.fromhex(row["totp_secret"]), self._mask(row["username"], 20)))
         return base64.b32encode(raw).decode()
@@ -179,12 +198,22 @@ class StaffService:
     def count_without_mfa(self) -> int:
         return int(self.conn.execute("SELECT COUNT(*) FROM staff_users WHERE active=1 AND totp_secret IS NULL").fetchone()[0])
 
-    def login(self, username: str, password: str, otp: str | None = None) -> dict:
+    @staticmethod
+    def hash_with(password: str, salt: str) -> str:
+        return _hash(password, salt)
+
+    def login_salt(self, username: str) -> str:
+        """Salt to hash a sign-in attempt with (a fixed one for unknown names, so the work is the same)."""
+        row = self.conn.execute("SELECT salt FROM staff_users WHERE username=?", (username.strip().lower(),)).fetchone()
+        return row["salt"] if row else "00" * 16
+
+    def login(self, username: str, password: str, otp: str | None = None, digest: str | None = None) -> dict:
+        """`digest` is the password already hashed with login_salt(): the API does that slow step outside its request lock."""
         username = username.strip().lower()
         row = self.conn.execute("SELECT * FROM staff_users WHERE username=?", (username,)).fetchone()
         # always do the hash work, so timing does not reveal whether the account exists
         salt = row["salt"] if row else "00" * 16
-        ok = hmac.compare_digest(row["pw_hash"] if row else "x" * 64, _hash(password, salt))
+        ok = hmac.compare_digest(row["pw_hash"] if row else "x" * 64, digest or _hash(password, salt))
         if not row or not ok or not row["active"]:
             raise ComplianceError("bad_credentials", "wrong username or password")
         if row["totp_secret"]:
@@ -222,28 +251,60 @@ class StaffService:
     # ---- audit log (hash chained: editing or deleting a row breaks the chain) ---------
     def audit(self, staff: str, action: str, detail: dict) -> None:
         with self._audit_lock:
-            last = self.conn.execute("SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
-            prev = last["hash"] if last else "GENESIS"
-            ts = self.clock.now().isoformat()
-            body = json.dumps(detail, sort_keys=True, default=str)
-            hv = 1 if self._key else 0
-            digest = self._row_hash(hv, prev, ts, staff, action, body)
-            cur = self.conn.execute("INSERT INTO audit_log (ts, staff, action, detail, prev_hash, hash, hv) VALUES (?,?,?,?,?,?,?)",
-                                    (ts, staff, action, body, prev, digest, hv))
-            if hv:
-                head = self.conn.execute("SELECT legacy_cutoff FROM audit_head WHERE id=1").fetchone()
-                cutoff = head["legacy_cutoff"] if head else 0
-                self.conn.execute("INSERT OR REPLACE INTO audit_head VALUES (1, ?, ?, ?, ?)",
-                                  (cur.lastrowid, digest, cutoff, self._head_mac(cur.lastrowid, digest, cutoff)))
+            # the row and its signed head are one transaction (joined to the caller's if there is one), so a check running at the
+            # same moment never sees one without the other, and two processes cannot both extend the same row
+            own = not self.conn.in_transaction
+            if own:
+                self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._append_audit(staff, action, detail)
+                if own:
+                    self.conn.execute("COMMIT")
+            except BaseException:
+                if own and self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
 
-    def verify_audit(self) -> bool:
+    def _append_audit(self, staff: str, action: str, detail: dict) -> None:
+        last = self.conn.execute("SELECT id, hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+        prev = last["hash"] if last else "GENESIS"
+        ts = self.clock.now().isoformat()
+        body = json.dumps(detail, sort_keys=True, default=str)
+        hv = 1 if self._key else 0
+        digest = self._row_hash(hv, prev, ts, staff, action, body)
+        cur = self.conn.execute("INSERT INTO audit_log (ts, staff, action, detail, prev_hash, hash, hv) VALUES (?,?,?,?,?,?,?)",
+                                (ts, staff, action, body, prev, digest, hv))
+        if not hv:
+            return
+        head = self.conn.execute("SELECT * FROM audit_head WHERE id=1").fetchone()
+        # Sign the new end only if the old end was still the one we signed. After a deletion the head is left as it was, so the
+        # damage stays visible for good instead of being covered by the next ordinary entry (audit FM3-052).
+        if head and head["last_id"] == (last["id"] if last else 0) and (not last or head["hash"] == last["hash"]):
+            cutoff = head["legacy_cutoff"]
+            self.conn.execute("INSERT OR REPLACE INTO audit_head VALUES (1, ?, ?, ?, ?)",
+                              (cur.lastrowid, digest, cutoff, self._head_mac(cur.lastrowid, digest, cutoff)))
+
+    def verify_audit(self, conn=None) -> bool:
         """Chain intact, no row downgraded to the unkeyed format, and the signed head matches the last row (so a deleted tail or an
-        emptied log is noticed)."""
+        emptied log is noticed). A missing head is a failure, not a pass (audit FM3-015). Reads one consistent snapshot."""
+        conn = conn or self.conn
+        own = not conn.in_transaction
+        if own:
+            conn.execute("BEGIN")
+        try:
+            return self._verify_audit(conn)
+        finally:
+            if own:
+                conn.execute("COMMIT")
+
+    def _verify_audit(self, conn) -> bool:
         prev, last_id, last_hv = "GENESIS", 0, 0
-        head = self.conn.execute("SELECT * FROM audit_head WHERE id=1").fetchone() if self._key else None
-        if self._key and head and not hmac.compare_digest(head["mac"], self._head_mac(head["last_id"], head["hash"], head["legacy_cutoff"])):
+        head = conn.execute("SELECT * FROM audit_head WHERE id=1").fetchone() if self._key else None
+        if self._key and not head:
             return False
-        for r in self.conn.execute("SELECT * FROM audit_log ORDER BY id").fetchall():
+        if self._key and not hmac.compare_digest(head["mac"], self._head_mac(head["last_id"], head["hash"], head["legacy_cutoff"])):
+            return False
+        for r in conn.execute("SELECT * FROM audit_log ORDER BY id").fetchall():
             if r["hv"] == 1 and not self._key:
                 return False
             if self._key and (r["hv"] < last_hv or (head and r["hv"] == 0 and r["id"] > head["legacy_cutoff"])):
