@@ -1,0 +1,54 @@
+
+=== TS3-044 A: newest audit row deleted, then an ordinary audit write
+after delete: False
+after one write: True | ids left (AUTOINCREMENT gap): [2]
+
+=== TS3-044 B: losing bet removed: quiet house account vs another player having bet since
+other player bet since: False | broken after delete 2 | after the next bet [] trial 0
+   game_rounds vs ledger stakes: 15100 10100
+other player bet since: True | broken after delete 2 | after the next bet ['house:game_revenue:USD'] trial 0
+   game_rounds vs ledger stakes: 15200 10200
+
+=== TS3-045: audit write fails after the action (error, not a crash)
+HTTP 500 redemption paid decided_by fin1 | audit rows for it: 0
+free entry HTTP 500 ('approved', 'fin1') segregation rows 1
+
+=== TS3-046: launcher environments, same folder
+run.bat: env dev sweeps_only False
+run_trial.bat (no geo): sweeps_only True problems [] deposit/play/withdraw [(201, None), (201, None), (201, None)]
+prod with geo header, visitor US: sweeps_only True problems [] deposit/play/withdraw [(403, 'geo_blocked'), (403, 'geo_blocked'), (403, 'geo_blocked')]
+
+=== TS3-047 stale approval
+live 2 | old request still says: change sweepstakes setting 'playthrough_x': 1 -> 5
+after approving it 5 | audit old/new: {'approved_by': 'a2', 'key': 'playthrough_x', 'new': 5, 'old': 2}
+
+=== Q12 leftovers
+all-slots change interrupted: games changed 4 approval pending
+streak: claims 1 streak_len 0
+rejection: status rejected open cases 1
+credit: approval again changes balance: False
+
+=== EV3-051 condition: a 2,000.00 package
+['large_purchase']
+
+=== SWEEP 1: partial setting update resets the other fields to factory values
+approver sees: ,"code_valid_days":14,"per_day":1,"sc":700} -> {"per_day":2}
+result: {'sc': 500, 'per_day': 2, 'address': 'SET THE MAILING ADDRESS IN BACK OFFICE > SWEEPSTAKES SETTINGS'}
+
+=== SWEEP 2: free-entry queue shows only the oldest 200, no search
+waiting 201 shown 200 the arrived card's code visible: False
+
+=== SWEEP 3: redemption queue flood with 0.01 SC requests
+cost to the attacker 2.00 SC (returned if rejected); honest request visible: False
+
+=== SWEEP 4: approvals list hides old pending items
+old pending visible: False
+
+=== SWEEP 5: payout has no destination
+(self, amount: 'int', currency: 'str', merchant_ref: 'str') -> 'str' | columns: []
+
+=== SWEEP 6: prod start with weak control settings
+[]
+
+=== SWEEP 7: return setting exposed in play replies although 'players are not shown'
+9600
