@@ -1,0 +1,41 @@
+
+=== A. EV3-006: an adapter that raises on a refused cancel
+resolve: ERR psp_cancel_refused: already executing | status paying | pending 9000
+cancel honoured: failed | late payout: ERR psp_cancelled: this payment reference was cancelled and can no longer be executed
+
+=== B. TS3-022: INSERT OR REPLACE with triggers in place, separate connection
+chain [] audit True {'requested_by': 'adm-c', 'decided_by': 'adm-a'} | audit log still says: [('adm-b', 'approval_approved'), ('adm-a', 'approval_requested')]
+amount via REPLACE detected: ['player:339b0139-d77b-41af-9b23-9faf6fa32a08:cash']
+
+=== C. TS3-023: rollback with older signed heads
+chain [] audit True trial 0 balance 10000
+after a new audit row: True
+
+=== D. TS3-021: wrong key; and whitespace in the variable
+same key + newline accepted at start; seed hash unchanged: False | broken before writing: 3
+right key back: broken chains 2
+
+=== E. TS3-032: database from before the balance cache
+flagged: ['house:psp_clearing:USD', 'player:a3f56cc0-08ff-4175-8bc7-5627bf4dd6e6:cash']
+after one read: ['house:psp_clearing:USD']
+
+=== F. TS3-039 + EV3-005: open round in the backup blocks the seed rotation that the restore needs
+rotate right after a restore containing an open round: ERR round_in_progress: wait until no round is open, then rotate
+
+=== G. live-traffic model: can rotation ever succeed without stopping play?
+5 players at table games: share of instants with no open round 0.00433
+20 players at table games: share of instants with no open round 0.0
+50 players at table games: share of instants with no open round 0.0
+
+=== H. EV3-009/015: which paths can create an AML case in sweepstakes mode
+routes mentioning aml: ['/api/backoffice/aml-cases/{case_id}/resolve']
+
+=== I. TS3-010 / replay of an unconfirmed purchase through the API
+  from starlette.testclient import TestClient as TestClient  # noqa
+502 payment_unconfirmed -> 201 pending coins 0
+
+=== J. TS3-031: limit refusal event for coin purchases
+deposit_limit_exceeded payment.blocked topic exists: False
+
+=== K. what a redemption reviewer sees
+deposits 0 withdrawals 0 ledger rows 0 cases []

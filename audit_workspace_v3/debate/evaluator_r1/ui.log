@@ -1,0 +1,3 @@
+double-click Submit deposit 100.00 -> deposit:201 deposit:201 balance 20000
+double-click Request withdrawal 50.00 -> withdraw:201 withdraw:201 pending 10000
+double-click Credit 10.00 -> credit:201 credit:201

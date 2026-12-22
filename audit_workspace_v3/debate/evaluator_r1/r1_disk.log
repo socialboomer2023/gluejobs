@@ -1,0 +1,8 @@
+attacker rounds until failure: 23 status 500 free bytes 0
+victim plays: [201, 201, 201, 201, 201]
+victim purchase: 201
+victim redeem/login: 200 signup 201 healthz 200
+psp charged for the victim: 1 purchases [('completed',)]
+ledger intact: [] 0 integrity ok outbox waiting 25
+small plays that still worked after the volume was full: 5 then status 500 | 5 more: [500, 500, 500, 500, 500] | login 200 | outbox 38 | ledger [] 0
+alerts: ['disk']

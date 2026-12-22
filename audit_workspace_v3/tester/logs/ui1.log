@@ -1,0 +1,118 @@
+8-char password -> Could not create the account: username needs 3+ characters, password 10+
+logged in true
+. dice-over-under  
+. coin-flip  
+. lucky-wheel  
+. fruit-slots  
+. rocket-crash  
+. gilded-scratch  
+. dragon-throne  
+. olympus-gold  
+. abyss-treasure  
+. bingo-reels  
+. vault-breaker  
+. solar-scarab  
+. bingo-boost  
+. neon-sevens  
+. cherry-express  
+. bell-frenzy  
+. diamond-dash  
+. liberty-bars  
+. frost-flame  
+. clover-blitz  
+. starlight-reels  
+. gold-rush-7s  
+. cash-machine  
+. lucky-777  
+. sleigh-boost  
+. prairie-stampede  
+. jungle-titan  
+. canyon-charge  
+. outlaw-bounty  
+. volt-zone  
+. sky-forge  
+. bamboo-panda  
+. golden-dragon  
+. cosmic-stars  
+. blue-dragon  
+. money-rain  
+. cosmo-kitty  
+. mythic-scrolls  
+. beach-bash  
+. sea-king  
+. party-craze  
+. mob-kingpin  
+. stone-monkey  
+. dragon-palace  
+. cherry-spark-5  
+. sunny-orchard-20  
+. harvest-moon-30  
+. inferno-orchard-40  
+. fruit-fiesta-100  
+. sands-of-the-sphinx  
+. sunwing-ascent  
+. iron-horse-inferno  
+. penalty-kings  
+. genies-wish-wheel  
+. netherworld-throne  
+. whisker-syndicate  
+. midnight-platform  
+. coin-storm-frenzy  
+. strip-roller-sevens  
+. nebula-drift  
+. roulette  
+. peg-drop  
+. baccarat  
+. reef-blaster plays 68 
+. sky-ace plays 82 
+. koi-catch plays 92 
+. mob-hilo  
+. blackjack  
+. video-poker  
+. gem-mines  
+. pharaoh-mines  
+. multihand-blackjack  
+. pairs-blackjack  
+games exercised 73
+games with remarks:
+   ["reef-blaster","plays 68","",""]
+   ["sky-ace","plays 82","",""]
+   ["koi-catch","plays 92","",""]
+FATAL page.click: Timeout 30000ms exceeded.
+Call log:
+[2m  - waiting for locator('#coinSeg button[data-coin="SC"]')[22m
+[2m    - locator resolved to <button data-coin="SC">…</button>[22m
+[2m  - attempting click action[22m
+[2m    2 × waiting for element to be visible, enabled and stable[22m
+[2m      - element is not visible[22m
+[2m    - retrying click action[22m
+[2m    - waiting 20ms[22m
+[2m    2 × waiting for element to be visible, enabled and stable[22m
+[2m      - element is not visible[22m
+[2m    - retrying click action[22m
+[2m      - waiting 100ms[22m
+[2m    56 × waiting for element to be visible, enabled and stable[22m
+[2m       - element is not visible[22m
+[2m     - retrying click action[22m
+[2m       - waiting 500ms[22m
+
+    at /home/user/gluejobs/audit_workspace_v3/tester/sandbox/audit_tests/ui1.js:37:11 {
+  log: [
+    `  - waiting for locator('#coinSeg button[data-coin="SC"]')`,
+    '    - locator resolved to <button data-coin="SC">…</button>',
+    '  - attempting click action',
+    '    2 × waiting for element to be visible, enabled and stable',
+    '      - element is not visible',
+    '    - retrying click action',
+    '    - waiting 20ms',
+    '    2 × waiting for element to be visible, enabled and stable',
+    '      - element is not visible',
+    '    - retrying click action',
+    '      - waiting 100ms',
+    '    56 × waiting for element to be visible, enabled and stable',
+    '       - element is not visible',
+    '     - retrying click action',
+    '       - waiting 500ms'
+  ],
+  name: 'TimeoutError'
+}

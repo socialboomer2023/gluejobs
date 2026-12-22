@@ -1,0 +1,21 @@
+
+=== E1a forge player balance WITHOUT the ledger key: rewrite chains unkeyed, delete ledger_meta + heads, restart
+clean: [] trial 0
+verify before restart (verifier has key): ['ledger_meta']
+AFTER RESTART verify_chain: [] trial 0 balance 9999000
+monitor critical alerts: []
+after new activity: []
+
+=== E1b staff audit log rewrite without key: delete audit_head, no restart needed
+clean True
+credit row erased, chain rewritten; verify_audit = True ['staff_created']
+after further audit writes: False
+
+=== E1c fields outside the hash: created_at, jurisdiction
+verify: []
+
+=== E1d monitor alerts when the audit chain is broken?
+verify_audit False alerts []
+
+=== E1e audit log rewrite followed by an ordinary restart (head re-created and re-signed by the app)
+after restart + new rows: True ['login', 'staff_created']

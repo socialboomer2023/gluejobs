@@ -1,0 +1,2 @@
+rounds 10000 postings 30012: {'/api/backoffice/summary': '311 ms', '/api/backoffice/health?fresh=true': '81 ms', '/api/backoffice/ledger': '353 ms', '/api/backoffice/audit': '8 ms'} config 13 ms
+rounds 40000 postings 120010: {'/api/backoffice/summary': '1262 ms', '/api/backoffice/health?fresh=true': '188 ms', '/api/backoffice/ledger': '1220 ms', '/api/backoffice/audit': '3 ms'} config 12 ms

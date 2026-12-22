@@ -1,0 +1,4 @@
+hedged-roulette  2000 account-days: mean profit $103.85/day (+-5.29 95% CI) = $2.08 per package; theory $108.61/day ; 82% of days in profit
+baccarat-banker  2000 account-days: mean profit $170.14/day (+-29.64 95% CI) = $3.40 per package; theory $194.96/day ; 58% of days in profit
+blackjack        2000 account-days: mean profit $205.40/day (+-33.62 95% CI) = $4.11 per package; theory n/a ; 62% of days in profit
+break-even game return for p9999: 0.9522857142857143  p4999: 0.9801960784313726  p1999: 0.9994999999999999

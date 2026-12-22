@@ -1,0 +1,71 @@
+== exact ==
+dragon-throne          RTP  97.287%  lines  76.84%  scatter  2.94%  E[free spins] 0.110
+olympus-gold           RTP  96.963%  lines  87.80%  scatter  0.00%  E[free spins] 0.000
+neon-sevens            RTP  95.789%  lines  81.45%  scatter  3.90%  E[free spins] 0.061
+cherry-express         RTP  95.181%  lines  82.01%  scatter  1.34%  E[free spins] 0.071
+bell-frenzy            RTP  95.413%  lines  77.24%  scatter  3.39%  E[free spins] 0.061
+diamond-dash           RTP  97.475%  lines  84.18%  scatter  2.67%  E[free spins] 0.061
+liberty-bars           RTP  96.326%  lines  83.11%  scatter  3.29%  E[free spins] 0.057
+frost-flame            RTP  95.774%  lines  82.87%  scatter  3.67%  E[free spins] 0.053
+clover-blitz           RTP  96.609%  lines  46.46%  scatter  7.95%  E[free spins] 0.388
+starlight-reels        RTP  95.082%  lines  79.72%  scatter  4.30%  E[free spins] 0.066
+gold-rush-7s           RTP  97.437%  lines  81.12%  scatter  2.47%  E[free spins] 0.083
+cash-machine           RTP  96.029%  lines  83.31%  scatter  2.25%  E[free spins] 0.061
+lucky-777              RTP  95.905%  lines  80.03%  scatter  3.11%  E[free spins] 0.051
+sleigh-boost           RTP  96.016%  lines  78.98%  scatter  2.15%  E[free spins] 0.061
+prairie-stampede       RTP  96.865%  lines  27.36%  scatter  8.98%  E[free spins] 0.833
+jungle-titan           RTP  97.267%  lines  81.64%  scatter  4.31%  E[free spins] 0.066
+canyon-charge          RTP  96.908%  lines  70.05%  scatter  5.17%  E[free spins] 0.096
+outlaw-bounty          RTP  95.514%  lines  75.43%  scatter  4.54%  E[free spins] 0.097
+volt-zone              RTP  96.625%  lines  85.84%  scatter  1.81%  E[free spins] 0.051
+sky-forge              RTP  97.090%  lines  80.78%  scatter  2.89%  E[free spins] 0.080
+bamboo-panda           RTP  94.871%  lines  79.23%  scatter  2.15%  E[free spins] 0.083
+golden-dragon          RTP  97.277%  lines  70.99%  scatter  5.40%  E[free spins] 0.091
+cosmic-stars           RTP  96.123%  lines  52.23%  scatter  8.31%  E[free spins] 0.294
+blue-dragon            RTP  94.099%  lines  80.22%  scatter  3.13%  E[free spins] 0.064
+money-rain             RTP  95.751%  lines  69.77%  scatter  3.36%  E[free spins] 0.155
+cosmo-kitty            RTP  94.727%  lines  79.12%  scatter  2.15%  E[free spins] 0.083
+mythic-scrolls         RTP  96.286%  lines  80.72%  scatter  2.76%  E[free spins] 0.051
+beach-bash             RTP  96.506%  lines  36.08%  scatter  8.71%  E[free spins] 0.577
+sea-king               RTP  96.709%  lines  82.53%  scatter  3.14%  E[free spins] 0.064
+party-craze            RTP  96.113%  lines  72.98%  scatter  3.03%  E[free spins] 0.132
+mob-kingpin            RTP  96.868%  lines  79.70%  scatter  2.15%  E[free spins] 0.061
+stone-monkey           RTP  96.889%  lines  81.31%  scatter  4.31%  E[free spins] 0.066
+dragon-palace          RTP  96.831%  lines  70.00%  scatter  5.16%  E[free spins] 0.096
+cherry-spark-5         RTP  95.798%  lines  81.46%  scatter  3.90%  E[free spins] 0.061
+sunny-orchard-20       RTP  96.888%  lines  84.17%  scatter  2.16%  E[free spins] 0.061
+harvest-moon-30        RTP  95.628%  lines  80.96%  scatter  3.85%  E[free spins] 0.064
+inferno-orchard-40     RTP  95.530%  lines  80.22%  scatter  4.19%  E[free spins] 0.066
+fruit-fiesta-100       RTP  96.361%  lines  33.38%  scatter 10.78%  E[free spins] 0.591
+sands-of-the-sphinx    RTP  94.871%  lines  79.23%  scatter  2.15%  E[free spins] 0.083
+sunwing-ascent         RTP  97.267%  lines  81.64%  scatter  4.31%  E[free spins] 0.066
+iron-horse-inferno     RTP  95.514%  lines  75.43%  scatter  4.54%  E[free spins] 0.097
+penalty-kings          RTP  96.908%  lines  70.05%  scatter  5.17%  E[free spins] 0.096
+genies-wish-wheel      RTP  96.609%  lines  46.46%  scatter  7.95%  E[free spins] 0.388
+netherworld-throne     RTP  97.090%  lines  80.78%  scatter  2.89%  E[free spins] 0.080
+whisker-syndicate      RTP  94.727%  lines  79.12%  scatter  2.15%  E[free spins] 0.083
+midnight-platform      RTP  96.625%  lines  85.84%  scatter  1.81%  E[free spins] 0.051
+coin-storm-frenzy      RTP  95.751%  lines  69.77%  scatter  3.36%  E[free spins] 0.155
+strip-roller-sevens    RTP  96.029%  lines  83.31%  scatter  2.25%  E[free spins] 0.061
+nebula-drift           RTP  96.123%  lines  52.23%  scatter  8.31%  E[free spins] 0.294
+titan P(3+ orbs) 0.0019035212700997375
+dice {2: 0.97, 50: 0.97, 98: 0.9699991} wheel 0.96 fruit-slots 0.9583333333333334 peg {'low': 0.97046, 'medium': 0.97056, 'high': 0.97279}
+mines min/max RTP over (mines,k): (0.9625, 2, 3) 0.9700000000000001
+== simulated == 300000
+abyss-treasure         n=300000 return per initial stake  92.105% +- 3.595  (per unit wagered 92.105%)  max win 1948x
+bingo-reels            n=300000 return per initial stake  95.306% +- 1.861  (per unit wagered 95.306%)  max win 500x
+bingo-boost            n=300000 return per initial stake  93.278% +- 2.297  (per unit wagered 93.278%)  max win 820x
+vault-breaker          n=300000 return per initial stake  95.672% +- 2.649  (per unit wagered 95.672%)  max win 1063x
+solar-scarab           n=300000 return per initial stake  96.095% +- 2.005  (per unit wagered 96.095%)  max win 1039x
+gilded-scratch         n=300000 return per initial stake  95.316% +- 0.828  (per unit wagered 95.316%)  max win 150x
+baccarat-player        n=300000 return per initial stake  98.715% +- 0.340  (per unit wagered 98.715%)  max win 2x
+baccarat-banker        n=300000 return per initial stake  99.059% +- 0.332  (per unit wagered 99.059%)  max win 2x
+roulette               n=300000 return per initial stake  96.264% +- 2.078  (per unit wagered 96.264%)  max win 36x
+baccarat-tie           n=300000 return per initial stake  85.470% +- 0.944  (per unit wagered 85.470%)  max win 9x
+blackjack              n=300000 return per initial stake  99.955% +- 0.399  (per unit wagered 99.959%)  max win 4x
+multihand-blackjack    n=300000 return per initial stake  98.954% +- 0.303  (per unit wagered 99.048%)  max win 4x
+pairs-blackjack        n=300000 return per initial stake  98.935% +- 0.394  (per unit wagered 99.030%)  max win 4x
+pairs-blackjack+side   n=300000 return per initial stake  97.116% +- 0.732  (per unit wagered 97.249%)  max win 15x
+dragon-throne          n=300000 return per initial stake  97.466% +- 1.234  (per unit wagered 97.466%)  max win 290x
+neon-sevens            n=300000 return per initial stake  95.876% +- 0.880  (per unit wagered 95.876%)  max win 150x
+volt-zone              n=300000 return per initial stake  97.872% +- 1.453  (per unit wagered 97.872%)  max win 531x

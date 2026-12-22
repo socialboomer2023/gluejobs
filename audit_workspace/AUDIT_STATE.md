@@ -53,3 +53,11 @@ Lag investigation done: cause = FM-058 throttle 240/min (now 600) + UI behaviour
 
 === ROUND 3 AUDIT (user said go) === workspace audit_workspace_v3/ (src = HEAD snapshot minus AUDIT_FIXES.md, read-only; BRIEF.md = shared rules). Same phases as round 2. IDs: EV3-, TS3-, FM3-.
 - R3 Phase 1 LAUNCHED on commit 8fdfe9b: Evaluator a391eea6b45d81107, Tester a128df240b3bf1545. Next: Tester validates EV3 (TESTER_VALIDATION_REPORT.md) -> debate ROUND1_EVALUATOR, ROUND2_TESTER, ROUND3_EVALUATOR_FINAL, ROUND4_TESTER_FINAL -> fresh clerk -> fresh Tech Lead (may read rounds 1-2 to verify remediation).
+- R3 Tester phase A DONE (a128df240b3bf1545): 43 findings TS3 (0 crit, 9 high, 22 med, 11 low, 1 info); file frozen by sha256 (audit_workspace_v3/tester_findings.frozen.sha256).
+  INDEPENDENCE INCIDENT (self-reported): after writing its 43 findings, a process listing showed the Tester an Evaluator command line incl. an experiment script. It says no finding was added/removed/re-rated. Its later validation is NOT blind. MUST be disclosed in the debate record, to the Tech Lead and to the user.
+- Waiting for R3 Evaluator (a391eea6b45d81107); do NOT give it the Tester's files before its report exists.
+- R3 Evaluator DONE (a391eea6b45d81107): 50 findings EV3 (0 crit, 16 high, 21 med, 11 low, 2 info), report frozen by sha256. Source snapshot verified identical to commit 8fdfe9b (minus AUDIT_FIXES.md).
+- R3 Phase 4: Tester validation of EV3-001..050 SENT -> tester/TESTER_VALIDATION_REPORT.md.
+- R3 Phase 4 DONE: 48 CONFIRMED, 2 PARTIAL (EV3-028, 045), 0 rejected; validation NOT blind (disclosed). Severity disputes: EV3-006/TS3-015 (HIGH vs MED now), EV3-024/TS3-009 (MED vs HIGH), EV3-038/TS3-022 (LOW vs MED), EV3-050/TS3-037 (INFO vs LOW). Tester self-corrections: Q4 FAIL, Q16 PARTIAL; TS3-004->MED, 018->HIGH, 036->MED, part 038->MED.
+- R3 Phase 5: debate ROUND1_EVALUATOR SENT.
+- R3 debate ROUND1_EVALUATOR done: conceded 4 severity disputes; self-downgraded EV3-009, 014 -> MED, 016 = launch condition; new EV3-051 MED, 052 LOW, 053 LOW; challenges TS3-014->LOW, TS3-039->MED, Q12 PARTIAL vs FAIL; argues CRITICAL for chain EV3-001/002+008+011+015/051+030 (20 accounts, $99,990 in, $102,526 out; conditional on real PSP). ROUND2_TESTER SENT.

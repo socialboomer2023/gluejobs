@@ -1,0 +1,38 @@
+
+=== E9 RTP setting 75%: published paytable vs amounts really paid
+line win 2xH: paytable shows 1.90, credited 1.4844 (ratio 0.7812)
+line win 3xH: paytable shows 5.70, credited 4.4531 (ratio 0.7812)
+line win 2xH: paytable shows 1.90, credited 1.4844 (ratio 0.7812)
+/home/user/gluejobs/audit_workspace/tester/venv/lib/python3.13/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+  from starlette.testclient import TestClient as TestClient  # noqa
+config paytable unchanged: {'3': 57.0, '4': 227.0, '5': 1133.0} shooter_rtp {} any rtp disclosure key: ['shooter_rtp']
+reef chance at 75%: 0.375 (at 96% it is 0.48)
+scratch: outcome/UI multiplier 0.5 stake 100.00 paid 39.06
+
+=== E16a mines round with a cash-out value is forfeited after 24 h
+open, multiplier 17.16 cash-out value 1716.0
+after 25h and ANOTHER player's deal: paid 0 (0, '{"expired": true, "note": "round abandoned; stake forfeited"}')
+
+=== E16b suspended mid-round: cannot finish, then forfeited
+ERR account_suspended: your account is suspended; contact support
+
+=== E17b double offered but refused above half the maximum stake
+actions offered: ['hit', 'stand', 'double'] -> ERR stake_out_of_range
+
+=== E46 restore from backup re-opens the same random stream
+seen before restore: [5, 25, 22, 9, 9, 28, 36, 1, 29, 12, 34, 24]
+after restore      : [5, 25, 22, 9, 9, 28, 36, 1, 29, 12, 34, 24]
+SC balance 300 -> 42300 | chain ok True
+event ids written 76 distinct 44
+
+=== E20 Grand pool: off-ledger and cap handling
+jackpot account in ledger: []
+pool 300,000.00 won at full stake; player credited 100000.0 pool afterwards {'olympus-gold@SC': {'pool': 500000, 'won': 30000000}}
+grep max win in UI: False False
+
+=== pairs side bet exact RTP (6 decks)
+0.9389067524115756
+
+=== idempotent replay ignores params
+{'side': 'tails', 'pick': 'heads', 'win': False} {'side': 'tails', 'pick': 'heads', 'win': False} True
+asked for SC, got GC

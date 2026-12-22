@@ -1,0 +1,16 @@
+
+=== TS3-012 active players; TS3-031 RG mixing (one SC loser of 5.00, then 500 GC)
+pipeline ok
+registered players 1, regulator active_players: [4]
+RG: [(True, -47564)]
+
+=== TS3-014: case lost in a crash; does the batch job still see it?
+pipeline ok
+operational cases 0 | batch flag_large_deposit True aml_alert True
+
+=== NEW: payouts reported on the REQUEST date
+pipeline ok [('2026-01-01', 10000, 0)]
+paid 3 days later: pipeline ok [('2026-01-01', 10000, 5000)]
+
+=== EV3-028: later day with no rounds
+pipeline ok

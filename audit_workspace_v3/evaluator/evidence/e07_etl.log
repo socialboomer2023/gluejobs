@@ -1,0 +1,13 @@
+
+=== E19a sweepstakes: AML low-wagering flag, structuring, RG heavy-loss with GC/SC mixed
+pipeline ok
+good (wagered 60 SC on 20 SC bought) {'deposits_total': 1999, 'wagered': 0, 'wager_to_deposit_ratio': 0.0, 'flag_low_wagering': True, 'flag_structuring': False, 'flag_large_deposit': False, 'flag_rapid_deposits': False, 'aml_alert': True}
+50 x $99.99 in a day {'deposits_total': 499950, 'wagered': 0, 'wager_to_deposit_ratio': 0.0, 'flag_low_wagering': False, 'flag_structuring': False, 'flag_large_deposit': False, 'flag_rapid_deposits': True, 'aml_alert': True}
+GC only {'deposits_total': 199, 'wagered': 0, 'wager_to_deposit_ratio': 0.0, 'flag_low_wagering': False, 'flag_structuring': False, 'flag_large_deposit': False, 'flag_rapid_deposits': False, 'aml_alert': False}
+RG gc-only {'net_loss': -261000, 'deposited': 199, 'm_heavy_loss': False, 'm_stake_escalation': False, 'rg_alert': False}
+RG good {'net_loss': 400, 'deposited': 1999, 'm_heavy_loss': False, 'm_stake_escalation': False, 'rg_alert': False}
+RG heavy {'net_loss': 0, 'deposited': 499950, 'm_heavy_loss': False, 'm_stake_escalation': False, 'rg_alert': False}
+AML alerts written back to the operational case table: 0
+
+=== E19b one stuck-but-charged deposit fails the whole pipeline and the regulatory report
+PIPELINE FAILED: [UNABLE_TO_INFER_SCHEMA] Unable to infer schema for Parquet. It must be specified manually. SQLSTATE: 42KD9

@@ -1,0 +1,6 @@
+
+=== Chain EV3-001/002 + 008 + 011 + 015 + 030: N accounts of ONE identity, one day, then every card payment is disputed
+20 accounts, one name and birth date, same address, one simulated day: bought $99,990.00, paid out $102,526.00, arbitrage gain $2,536.00
+holds 0 | AML cases 0 | alerts [] | reviewer's queue columns ['amount', 'created_at', 'decided_at', 'decided_by', 'hold_reason', 'idempotency_key', 'player_id', 'psp_reference', 'redemption_id', 'status', 'username']
+player page: deposits 0 ledger rows 0
+if all purchases are then charged back, net operator cash = 99,990.00 - 99,990.00 - 102,526.00 = -$102,526.00 (before dispute fees); application records of it: 0 (no state exists)

@@ -1,0 +1,38 @@
+
+=== E2a crash between held->approved and approved->paying (withdrawal)
+status: approved pending acct: 9000
+stuck list: {'payments': [], 'redemptions': [], 'purchases': []}
+resolve: ERR not_stuck: payment is approved
+review approve: ERR not_held
+reject: ERR not_held
+client retry same key: approved
+monitor: ['aml']
+
+=== E2b same for redemption
+status approved | queue open: 0 | resolve: ERR not_stuck: redemption is approved | approve: ERR not_pending: redemption is approved | reject: ERR not_pending: redemption is approved | sc_pending 500
+
+=== E3a grace period measured from request creation, not from the PSP call
+approve: ERR payout_unconfirmed: the payout could not be confirmed; it is queued for review
+resolve 0 s later: failed
+
+=== E3b PSP executes between lookup() and cancel(): cancel's answer is ignored
+resolve -> failed | player cash back: 10000 | PSP paid out: [9000]
+
+=== E4 idempotency keys: mismatched re-use
+deposit 50.00 then 900.00 same key -> 5000 completed
+withdraw 40.00 with key K -> deposit 5000 completed
+purchase p499 then p9999 same key -> p499 499 completed
+
+=== E5 redemption fee is not snapshotted
+requested 100.00 at 0% fee; fee set to 50% before review; PSP paid: 5000
+paid at PSP, fee changed, resolver: ERR psp_mismatch: the PSP amount or currency differs from our record; handle it manually status paying
+
+=== E15 rejecting one withdrawal clears the AML case that holds another
+holds low_wagering_before_withdrawal open_aml_case open cases 1
+after rejecting w1: open cases 0 | finance approves w2 with no override: paid wagered 0
+
+=== E36 unlimited automatic payout
+balance 9050000 withdraw all -> paid
+
+=== E39 approval of a credit to a player suspended after the request
+approved 200000

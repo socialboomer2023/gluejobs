@@ -1,0 +1,32 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.18, pytest-9.2.0, pluggy-1.7.0 -- /home/user/gluejobs/audit_workspace/tester/venv/bin/python
+rootdir: /home/user/gluejobs/audit_workspace_v3/tester/sandbox
+plugins: anyio-4.16.0
+collecting ... collected 24 items
+
+audit_tests/test_v1_evaluator_claims.py::test_val_003_amount_forged_detected_until_any_platform_start PASSED [  4%]
+audit_tests/test_v1_evaluator_claims.py::test_val_003_simple_edit_is_still_detected PASSED [  8%]
+audit_tests/test_v1_evaluator_claims.py::test_val_004_audit_forgery_with_and_without_restart PASSED [ 12%]
+audit_tests/test_v1_evaluator_claims.py::test_val_039_broken_audit_chain_no_alert PASSED [ 16%]
+audit_tests/test_v1_evaluator_claims.py::test_val_006_late_execution PASSED [ 20%]
+audit_tests/test_v1_evaluator_claims.py::test_val_009_compliance_internals_visible PASSED [ 25%]
+audit_tests/test_v1_evaluator_claims.py::test_val_012_paytable_vs_paid PASSED [ 29%]
+audit_tests/test_v1_evaluator_claims.py::test_val_014_placeholder_address PASSED [ 33%]
+audit_tests/test_v1_evaluator_claims.py::test_val_018_key_reuse_returns_other_result PASSED [ 37%]
+audit_tests/test_v1_evaluator_claims.py::test_val_020_reject_one_releases_other PASSED [ 41%]
+audit_tests/test_v1_evaluator_claims.py::test_val_021_reported_releases_and_single_admin PASSED [ 45%]
+audit_tests/test_v1_evaluator_claims.py::test_val_025_staff_and_player_lockouts PASSED [ 50%]
+audit_tests/test_v1_evaluator_claims.py::test_val_027_task_without_title_breaks_rewards PASSED [ 54%]
+audit_tests/test_v1_evaluator_claims.py::test_val_032_code_expiry_by_review_date PASSED [ 58%]
+audit_tests/test_v1_evaluator_claims.py::test_val_034_big_withdrawal_no_hold PASSED [ 62%]
+audit_tests/test_v1_evaluator_claims.py::test_val_040_return_checks PASSED [ 66%]
+audit_tests/test_v1_evaluator_claims.py::test_val_041_042_signup_edges PASSED [ 70%]
+audit_tests/test_v1_evaluator_claims.py::test_val_044_retried_hit_draws_again PASSED [ 75%]
+audit_tests/test_v1_evaluator_claims.py::test_val_045_pairs_exact PASSED [ 79%]
+audit_tests/test_v1_evaluator_claims.py::test_val_047_stress_tool_password PASSED [ 83%]
+audit_tests/test_v1_evaluator_claims.py::test_val_036_missing_functions PASSED [ 87%]
+audit_tests/test_v1_evaluator_claims.py::test_val_050_old_approval_still_executes PASSED [ 91%]
+audit_tests/test_v1_evaluator_claims.py::test_val_010_successful_logins_unlimited PASSED [ 95%]
+audit_tests/test_v2_ev_caps.py::test_val_001_vip_tier_raises_the_redemption_cap_so_50_packages_fit_in_a_day PASSED [100%]
+
+============================= 24 passed in 39.28s ==============================

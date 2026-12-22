@@ -1,0 +1,5 @@
+real engine, exact-optimal policy, 6000000 hands: edge -0.381% +-0.090 per initial stake; average wagered 1.1071
+
+real	1m46.235s
+user	6m49.058s
+sys	0m3.895s

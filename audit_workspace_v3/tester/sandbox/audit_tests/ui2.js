@@ -1,0 +1,6 @@
+const { chromium } = require('playwright'); const B = process.argv[2];
+(async () => { const br = await chromium.launch(); const p = await br.newPage(); p.on('dialog', d => d.accept());
+  await p.goto(B); await p.waitForTimeout(700); await p.click('#hdrJoin'); await p.fill('#suUser', 'payer1'); await p.fill('#suPass', 'correct-horse-1'); await p.fill('#suName', 'Pay Er'); await p.fill('#suDob', '1990-01-01'); await p.selectOption('#suState', 'TX'); await p.check('#suAgree'); await p.click('#signupBtn'); await p.waitForTimeout(2000);
+  const gc0 = await p.evaluate(() => ME.gc); await p.evaluate(() => go('store')); await p.waitForTimeout(400); await p.click('[data-pk=p9999]'); await p.check('#ckOk'); await p.click('#ckPay'); await p.waitForTimeout(900); console.log('1st click (PSP timeout):', await p.textContent('#ckMsg'));
+  await p.click('#ckPay'); await p.waitForTimeout(1200); console.log('2nd click:', (await p.textContent('.ck-ov .glass')).slice(0, 200)); await p.screenshot({ path: process.argv[3] + '/false_payment_approved.png' });
+  await p.evaluate(() => refreshMe(false)); console.log('GC change', (await p.evaluate(() => ME.gc)) - gc0); await br.close(); })().catch(e => { console.error('FATAL', e); process.exit(1); });

@@ -1,0 +1,6 @@
+
+=== /api/act has no idempotency: a retried 'hit' draws twice
+2 3 4
+
+=== monitor: which games have a two-sided return check
+9 of 73

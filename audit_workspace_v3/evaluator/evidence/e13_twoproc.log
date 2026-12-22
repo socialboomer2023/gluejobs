@@ -1,0 +1,9 @@
+
+=== two OS processes betting on one account and one database (lock overridden): stakes near the whole balance
+{'ok': 4, 'InsufficientFunds:player:bb756f12-da4a-4d22-b8e8-09ad0b1ee': 146}
+{'ok': 78, 'InsufficientFunds:player:bb756f12-da4a-4d22-b8e8-09ad0b1ee': 72}
+balance 6000 recomputed 6000 trial 0 broken [] nonces unique 1
+lowest running balance 0
+
+=== same admin clears an AML case and then releases the payout, two-person mode on
+paid

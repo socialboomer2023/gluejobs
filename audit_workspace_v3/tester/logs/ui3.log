@@ -1,0 +1,11 @@
+8-char password -> Could not create the account: username needs 3+ characters, password 10+
+logged in true
+coin switch mid-round: true SC balance 2 | header shows 146,032.87 SC | game bar 147,475.09 SC
+double at 300.00 stake -> Stake is outside the allowed range: the minimum is 1.00 and the maximum depends on the licence.
+RG text: Self-exclusion blocks deposits and play for the whole period and cannot be undone. On this demo you would need a new account to keep playing.
+idle 12 s requests {"/api/jackpots":1,"/api/me":3}
+player page XSS dialogs 0 page errors 0 []
+ledger section for sweeps player: none
+double-click on staff Credit -> [ 201, 201 ]
+any stuck-payment UI: false
+back office XSS dialogs total 0 errors 0 []

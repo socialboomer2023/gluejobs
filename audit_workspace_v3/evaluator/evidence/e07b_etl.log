@@ -1,0 +1,16 @@
+
+=== E19e no game rounds yet: deposits only
+PIPELINE FAILED: [UNABLE_TO_INFER_SCHEMA] Unable to infer schema for Parquet. It must be specified manually. SQLSTATE: 42KD9
+
+=== E19b one stuck-but-charged deposit fails the whole pipeline and the regulatory report
+PIPELINE FAILED: data quality failure after recon_psp_settlement: [{'table': 'recon.psp_money_breaks', 'rule': 'no duplicate, unknown, or mismatched PSP movements', 'passed': False, 'detail': "serious_breaks={'missing_in_ledger': 1}", 'severity': 'critical'}]
+regulatory_daily exists: False breaks: [('missing_in_ledger', 5000)]
+
+=== E19c event ids re-used after a database restore: lake loses events
+PIPELINE FAILED: data quality failure after gold_ggr: [{'table': 'gold.ggr_daily', 'rule': 'GGR equals ledger game_revenue movement', 'passed': False, 'detail': 'ledger=-734 report=-134', 'severity': 'critical'}]
+rounds in DB 10 silver rounds 15 stakes in silver 2000 DB stakes 2000
+
+=== E19d redemption fee and refund/chargeback handling
+PIPELINE FAILED: data quality failure after recon_psp_settlement: [{'table': 'recon.psp_money_breaks', 'rule': 'no duplicate, unknown, or mismatched PSP movements', 'passed': False, 'detail': "serious_breaks={'direction_mismatch': 1}", 'severity': 'critical'}]
+[('direction_mismatch', 'chargeback', 9999)]
+player coins after chargeback: 164999900

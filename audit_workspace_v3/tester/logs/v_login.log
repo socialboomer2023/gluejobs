@@ -1,0 +1,5 @@
+one successful login: 292 ms (sequential, holds the lock)
+baseline median play 5.8 ms
+ 1 attacker connections: median play 290 ms, login answers {200: 18}
+ 5 attacker connections: median play 1446 ms, login answers {200: 78}
+20 attacker connections: median play 5734 ms, login answers {200: 302}

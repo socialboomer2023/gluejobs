@@ -1,0 +1,20 @@
+........................................................................ [ 19%]
+........................................................................ [ 39%]
+........................................................................ [ 58%]
+........................................................................ [ 78%]
+........................................................................ [ 97%]
+........                                                                 [100%]
+============================= slowest 8 durations ==============================
+94.39s setup    tests/test_end_to_end.py::test_ledger_is_balanced_and_untampered
+32.18s call     tests/test_recon.py::test_sweeps_liability_and_aml_wagering_use_the_right_units
+32.00s call     tests/test_recon.py::test_clean_ledger_has_no_breaks
+29.25s call     tests/test_recon.py::test_missing_at_psp_stays_a_warning
+26.00s call     tests/test_slot_rtp_exact.py::test_exact_rtp_is_between_90_and_99_percent[fruit-fiesta-100]
+24.20s call     tests/test_recon.py::test_duplicate_psp_payout_is_a_critical_break
+20.88s call     tests/test_recon.py::test_psp_record_we_do_not_know_is_critical
+8.95s call     tests/test_security_ops.py::test_long_run_return_matches_the_setting_for_every_target[7500]
+368 passed in 718.99s (0:11:58)
+
+real	12m1.846s
+user	5m38.937s
+sys	0m12.029s

@@ -1,0 +1,58 @@
+
+=== E6a play-through is lifetime SC wagered: surplus pre-pays later purchases
+wagered 60000 required 10500 rounds 30
+bought p9999 (99.99) and redeemed 105.00 SC at once, 0 SC of it played -> ('pending_review', 10500)
+
+=== E6b expected value of buy p9999 -> play 1x -> redeem
+p499 price 4.99 SC 5.0 {'roulette red+black 97.3%': -0.13, 'baccarat banker 98.94%': -0.04, 'baccarat player 98.76%': -0.05}
+p999 price 9.99 SC 10.0 {'roulette red+black 97.3%': -0.26, 'baccarat banker 98.94%': -0.1, 'baccarat player 98.76%': -0.11}
+p1999 price 19.99 SC 20.0 {'roulette red+black 97.3%': -0.53, 'baccarat banker 98.94%': -0.2, 'baccarat player 98.76%': -0.24}
+p4999 price 49.99 SC 51.0 {'roulette red+black 97.3%': -0.37, 'baccarat banker 98.94%': 0.47, 'baccarat player 98.76%': 0.38}
+p9999 price 99.99 SC 105.0 {'roulette red+black 97.3%': 2.17, 'baccarat banker 98.94%': 3.9, 'baccarat player 98.76%': 3.71}
+
+=== E6c simulated: one account, one day, hedged roulette, server API code path
+stop: ERR deposit_limit_exceeded
+50 purchases, spent $4999.50; redeemable after 1x: 5250.00 SC = $5250.00; profit $250.50
+PSP in 499950 PSP out 525000 days 1 AML cases 0 alerts []
+
+=== E21 real-time AML threshold can never be met by a coin purchase
+largest package 9999 threshold 200000
+
+=== E7 duplicate identity / self-exclusion evasion / redemption while excluded
+excluded player redeems own 50 SC: ERR self_excluded
+same name+dob registers again: verified bonus 200 plays: settled
+cash model, excluded player withdraws: held
+state newly blocked, redeem: ERR region_blocked: play is not available in TX
+
+=== E7b AMOE per-person cap by duplicate accounts
+['issued', 'issued', 'issued', 'issued', 'issued']
+
+=== E8 self-excluded player adds new stake by doubling
+double while excluded: settled stake 1000 extra wagered 500
+
+=== E13 settings validation gaps
+vip weekly_sc = 1,000,000 SC accepted: True
+claim weekly -> {'kind': 'weekly', 'gc': 0, 'sc': 100000000, 'detail': ''}
+tasks without title: True -> /rewards: EXC KeyError: 'title'
+vip=[1]: EXC AttributeError: 'int' object has no attribute 'get'
+playthrough 0: {'playthrough_x': 0}
+amoe off: {'amoe': {'sc': 500, 'per_day': 0, 'card': '4 x 6 inch card, handwritten, one request per #10 envelope', 'address': 'SET THE MAILING ADDRESS IN BACK OFFICE > SWEEPSTAKES SETTINGS', 'code_valid_days': 14}}
+packages sc 1e9: True
+
+=== E14 production start-up with placeholder AMOE address
+startup_problems: []
+player sees: SET THE MAILING ADDRESS IN BACK OFFICE > SWEEPSTAKES SETTINGS
+geo header set but trust_proxy off: []
+
+=== E57 AMOE code expiry is judged on review date
+card mailed on day 1, reviewed on day 15: ERR code_expired: this code expired after 14 days; reject it or ask the player to request a new one
+
+=== E27 self-referral with a second account
+referrer SC redeemable: 2500
+
+=== rejected KYC still gets bonus
+rejected {'gc': 15000000, 'sc': 200, 'sc_redeemable': 0, 'sc_locked': 200, 'sc_pending': 0}
+
+=== reported AML case releases funds
+open cases []
+withdraw: paid

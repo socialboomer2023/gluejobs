@@ -1,0 +1,68 @@
+/home/user/gluejobs/audit_workspace/tester/venv/lib/python3.13/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+  from starlette.testclient import TestClient as TestClient  # noqa
+
+=== E10 tipping-off: compliance internals returned to the player
+/api/redeem -> {'status': 'held', 'hold_reason': 'open_aml_case'}
+/api/redemptions -> open_aml_case
+/api/me suspended_reason -> suspected fraud ring, law enforcement request 123
+signup -> rejected sanctions_match
+
+=== E11a staff limiter: password-then-code flow counts failures; never reset; per address
+['mfa_required', 'mfa_required', 'mfa_required', 'mfa_required', 'mfa_required']
+then a correct password + code: {'error': 'too_many_attempts', 'detail': 'too_many_attempts: too many attempts, try again in 16 minute(s)'}
+
+=== E11b proxy misconfiguration: geo header on, trust_proxy off -> one attacker locks out all players/staff
+victim from another address, right password: {'error': 'too_many_attempts', 'detail': 'too_many_attempts: too many attempts, try again in 15 minute(s)'}
+
+=== E11c unlimited successful logins run PBKDF2 under the global lock
+40/40 accepted, 123 ms each; sessions rows 41
+
+=== E12 storage amplification via unvalidated params
+status 201 bytes stored by 10 plays 12467300 | history response 9004153 bytes | 31 ms each
+roulette (params + outcome + event) 5 plays: 15170738 status 201
+
+=== E32 staff see no GC/SC ledger for a sweepstakes player
+ledger rows shown 0 deposits shown 0 | real purchase 9999, real postings 4
+Money tab in sweeps mode: {'deposits': 0, 'withdrawals_paid': 0, 'player_liability': 0, 'staff_credits': 0}
+GGR stakes (GC 500.00 + SC 1.00) = 50100
+
+=== E50 duplicate-key purchase after a decline, resolver etc
+{'error': 'psp_declined', 'detail': 'psp_declined: the card was declined'}
+completed
+
+=== authorization matrix: player token on staff routes / no token / viewer on admin
+GET  /api/backoffice/summary                              none:401 player:401 viewer:200 support:200 finance:200 admin:200
+GET  /api/backoffice/health                               none:401 player:401 viewer:200 support:200 finance:200 admin:200
+GET  /api/backoffice/players                              none:401 player:401 viewer:200 support:200 finance:200 admin:200
+GET  /api/backoffice/players/6d9a1f57-137e-4247-9c25-30d3 none:401 player:401 viewer:200 support:200 finance:200 admin:200
+POST /api/backoffice/players/6d9a1f57-137e-4247-9c25-30d3 none:401 player:401 viewer:403 support:200 finance:200 admin:200
+POST /api/backoffice/credit                               none:401 player:401 viewer:403 support:403 finance:201 admin:201
+GET  /api/backoffice/sweeps/settings                      none:401 player:401 viewer:200 support:200 finance:200 admin:200
+POST /api/backoffice/sweeps/settings                      none:401 player:401 viewer:403 support:403 finance:403 admin:200
+GET  /api/backoffice/redemptions                          none:401 player:401 viewer:403 support:403 finance:200 admin:200
+GET  /api/backoffice/amoe                                 none:401 player:401 viewer:403 support:200 finance:200 admin:200
+GET  /api/backoffice/stuck-payments                       none:401 player:401 viewer:403 support:403 finance:200 admin:200
+GET  /api/backoffice/rtp                                  none:401 player:401 viewer:200 support:200 finance:200 admin:200
+POST /api/backoffice/rtp                                  none:401 player:401 viewer:403 support:403 finance:403 admin:200
+GET  /api/backoffice/approvals                            none:401 player:401 viewer:403 support:403 finance:200 admin:200
+GET  /api/backoffice/audit                                none:401 player:401 viewer:403 support:403 finance:403 admin:200
+POST /api/backoffice/rotate-seed                          none:401 player:401 viewer:403 support:403 finance:403 admin:200
+GET  /api/backoffice/ledger                               none:401 player:401 viewer:200 support:200 finance:200 admin:200
+
+=== viewer reads all player search incl. player_id, balances
+{'username': 'alice01', 'player_id': '6d9a1f57-137e-4247-9c25-30d3a9237a01', 'name': 'A*** B***', 'jurisdiction': 'US-SWEEPS', 'currency': 'USD', 'kyc_status': 'verified', 'suspended_reason': None, 'balance': 171047100, 'gc': 171047100, 'sc': 11100}
+
+=== IDOR: act/open rounds of another player
+{'error': 'round_not_open', 'detail': 'round_not_open: that round is already finished'}
+open view leaks mines? None
+
+=== fuzz play params for 500s
+5xx: []
+/api/act 409
+/api/rewards/claim 422
+/api/staff/login 401
+/api/login 401
+dob 0001-01-01: 201
+empty name: 201 verified
+lone surrogate login: 500
+lone surrogate password signup: 500

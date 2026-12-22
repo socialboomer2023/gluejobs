@@ -1,0 +1,18 @@
+
+=== E11d live: play latency, baseline vs one attacker account logging in repeatedly (20 connections)
+baseline    p50 3 ms p95 8 ms max 11 ms
+under flood p50 2257 ms p95 2362 ms max 2490 ms | logins accepted {200: 506} 8.8/s
+
+=== single-writer lock: second server on the same folder
+exit 1 Another process is already running on /tmp/claude-0/s/476878722965/scratchpad/exp/tmpj1eg98u0. Run exactly one API process per data folder u
+
+=== staff tool ignores the lock while the server runs
+exit 1 Data folder: /tmp/claude-0/s/476878722965/scratchpad/exp/tmp
+
+=== security headers
+{'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self"}
+413 has headers: 413 False
+
+=== E17 audit chain fork: tool process and server process audit at the same time
+clean True
+after 2x300 concurrent writes: verify_audit False rows 600 rows whose prev_hash is a duplicate 1
