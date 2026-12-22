@@ -94,7 +94,12 @@ CREATE TABLE IF NOT EXISTS outbox (
 def chain_digest(key, hv: int, prev: str, txn_id: str, account_id: str, amount: int, seq: int, meta: tuple) -> str:
     if hv == 0:
         return hashlib.sha256(f"{prev}|{txn_id}|{account_id}|{amount}|{seq}".encode()).hexdigest()
-    msg = "|".join(["v1", prev, txn_id, account_id, str(amount), str(seq), *[str(m) for m in meta]])
+    # version 1 signs type, currency, reference, player and key; version 2 also the date and the jurisdiction (audit FM3-039).
+    # Text is length-prefixed in version 2, so no two different rows can produce the same message.
+    if hv == 1:
+        msg = "|".join(["v1", prev, txn_id, account_id, str(amount), str(seq), *[str(m) for m in meta[:5]]])
+    else:
+        msg = "v2|" + "|".join(f"{len(str(x))}:{x}" for x in (prev, txn_id, account_id, amount, seq, *meta))
     return hmac.new(key, msg.encode(), hashlib.sha256).hexdigest()
 
 
@@ -139,10 +144,10 @@ def _verify_snapshot(conn, key: bytes | None) -> list[str]:
     for acct in sorted(set(accounts) | set(heads)):
         prev, last_seq, last_hash, ok, last_hv = "GENESIS", 0, None, True, 0
         rows = conn.execute(
-            "SELECT p.rowid AS rid, p.*, t.txn_type, t.currency, t.ref_id, t.player_id, t.idempotency_key FROM postings p "
+            "SELECT p.rowid AS rid, p.*, t.txn_type, t.currency, t.ref_id, t.player_id, t.idempotency_key, t.created_at, t.jurisdiction FROM postings p "
             "LEFT JOIN transactions t USING (txn_id) WHERE p.account_id=? ORDER BY p.seq", (acct,)).fetchall()
         for r in rows:
-            if r["hv"] == 1 and not key:
+            if r["hv"] >= 1 and not key:
                 ok = False
                 break                                                  # cannot verify keyed hashes without the key
             if key and r["hv"] < last_hv:
@@ -152,7 +157,7 @@ def _verify_snapshot(conn, key: bytes | None) -> list[str]:
                 ok = False                                             # written after keyed hashing started, yet unkeyed
                 break
             expect = chain_digest(key, r["hv"], prev, r["txn_id"], acct, r["amount"], r["seq"],
-                                  (r["txn_type"], r["currency"], r["ref_id"], r["player_id"], r["idempotency_key"]))
+                                  (r["txn_type"], r["currency"], r["ref_id"], r["player_id"], r["idempotency_key"], r["created_at"], r["jurisdiction"]))
             if r["prev_hash"] != prev or r["hash"] != expect or r["seq"] != last_seq + 1:
                 ok = False
                 break
@@ -161,7 +166,7 @@ def _verify_snapshot(conn, key: bytes | None) -> list[str]:
             h = heads[acct]
             ok = (hmac.compare_digest(h["mac"], head_mac(key, acct, h["seq"], h["hash"])) and h["seq"] == last_seq
                   and (h["hash"] == last_hash if last_seq > 0 else True))       # also catches an emptied account
-        elif ok and key and rows and rows[-1]["hv"] == 1:
+        elif ok and key and rows and rows[-1]["hv"] >= 1:
             ok = False                                                 # keyed postings but no signed head
         if ok and sums.get(acct, 0) != cached.get(acct, 0) and (acct in cached or acct in sums):
             ok = False                                                 # cached balance drifted from the postings
@@ -191,7 +196,7 @@ class Wallet:
         # Secret that keys the hash chain. It must NOT live in the database: whoever can edit the database can recompute an
         # unkeyed chain, but not a keyed one. Without a key the legacy unkeyed chain (version 0) is written (tests only).
         self._key = ledger_key
-        self._hv = 1 if ledger_key else 0
+        self._hv = 2 if ledger_key else 0
         self._lock = threading.RLock()
         self._depth = 0
         conn.executescript(SCHEMA)
@@ -217,7 +222,7 @@ class Wallet:
                                   "CASINO_LEDGER_KEY; nothing was written")
             gone = self.conn.execute(
                 "SELECT account_id FROM accounts a WHERE NOT EXISTS (SELECT 1 FROM chain_heads h WHERE h.account_id=a.account_id) "
-                "AND EXISTS (SELECT 1 FROM postings p WHERE p.account_id=a.account_id AND p.hv=1) LIMIT 1").fetchone()
+                "AND EXISTS (SELECT 1 FROM postings p WHERE p.account_id=a.account_id AND p.hv>=1) LIMIT 1").fetchone()
             if gone:
                 raise LedgerError(f"the signed end record of ledger account {gone[0]} is missing: somebody changed the database. "
                                   "Restore a backup and investigate")
@@ -361,18 +366,18 @@ class Wallet:
             for account_id, amount in legs:
                 self._ensure_balance_row(account_id)   # seeds from postings *before* this leg is added
                 last = self.conn.execute(
-                    "SELECT seq, hash FROM postings WHERE account_id=? ORDER BY seq DESC LIMIT 1",
+                    "SELECT seq, hash, hv FROM postings WHERE account_id=? ORDER BY seq DESC LIMIT 1",
                     (account_id,),
                 ).fetchone()
                 seq = (last["seq"] + 1) if last else 1
                 prev_hash = last["hash"] if last else "GENESIS"
                 digest = self._digest(self._hv, prev_hash, txn_id, account_id, amount, seq,
-                                      (txn_type, currency, ref_id, player_id, idempotency_key))
+                                      (txn_type, currency, ref_id, player_id, idempotency_key, now, jurisdiction))
                 self.conn.execute(
                     "INSERT INTO postings (posting_id, txn_id, account_id, amount, seq, prev_hash, hash, hv) VALUES (?,?,?,?,?,?,?,?)",
                     (str(uuid.uuid4()), txn_id, account_id, amount, seq, prev_hash, digest, self._hv),
                 )
-                if self._hv:
+                if self._hv and self._end_is_signed(account_id, last):
                     self.conn.execute("INSERT OR REPLACE INTO chain_heads VALUES (?,?,?,?)",
                                       (account_id, seq, digest, self._head_mac(account_id, seq, digest)))
                 self.conn.execute(
@@ -381,6 +386,14 @@ class Wallet:
             txn = self._load(txn_id)
             self.emit("wallet.transaction", txn)
         return txn
+
+    def _end_is_signed(self, account_id: str, last) -> bool:
+        """Sign a new end only if the previous end was still the one we signed. If newest rows were deleted, the old signature stays and
+        the damage remains visible for good, instead of being covered by the next ordinary entry (audit FM3-052)."""
+        head = self.conn.execute("SELECT seq, hash FROM chain_heads WHERE account_id=?", (account_id,)).fetchone()
+        if not head:
+            return last is None or last["hv"] == 0          # a new account, or one from before signatures
+        return bool(last) and head["seq"] == last["seq"] and head["hash"] == last["hash"]
 
     def _load(self, txn_id: str, replayed: bool = False) -> dict:
         t = self.conn.execute("SELECT * FROM transactions WHERE txn_id=?", (txn_id,)).fetchone()

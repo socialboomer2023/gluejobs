@@ -12,6 +12,9 @@ from pyspark.sql import functions as F
 from etl.common import DQ, get_spark, job_args, read_table, write_table
 
 
+MONEY_CHECK = "recon.psp_money_breaks"
+
+
 def run(spark: SparkSession, lake_root: str) -> None:
     ours = (read_table(spark, lake_root, "silver", "payments")
             .filter(F.col("status").isin("completed", "paid"))
@@ -41,7 +44,7 @@ def run(spark: SparkSession, lake_root: str) -> None:
     # critical (fails the run). A record not yet in the PSP file may only be settlement lag: warning.
     serious = sum(v for k, v in by_type.items() if k != "missing_at_psp")
     DQ.check("recon.psp_breaks", "no reconciliation breaks", n == 0, f"breaks={by_type}", severity="warning")
-    DQ.check("recon.psp_money_breaks", "no duplicate, unknown, or mismatched PSP movements", serious == 0,
+    DQ.check(MONEY_CHECK, "no duplicate, unknown, or mismatched PSP movements", serious == 0,
              f"serious_breaks={ {k: v for k, v in by_type.items() if k != 'missing_at_psp'} }", severity="critical")
     write_table(breaks, lake_root, "gold", "recon_psp_breaks")
     write_table(joined.withColumn("matched", F.col("psp_amount") == F.col("ledger_amount")),

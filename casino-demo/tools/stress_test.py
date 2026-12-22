@@ -42,7 +42,8 @@ def main():
 
     def player(i):
         c = httpx.Client(base_url=a.url, timeout=120)
-        r = c.post("/api/signup", json={"username": f"stress-{tag}-{i}", "password": "password1", "name": f"Stress {i}", "dob": "1990-01-01"})
+        r = c.post("/api/signup", json={"username": f"stress-{tag}-{i}", "password": "stress-password-1", "name": "Stress " + tag, "dob": f"{1960 + i // 28}-01-{i % 28 + 1:02}",
+                                        "accepted_terms": c.get("/api/config").json().get("terms_version")})
         r.raise_for_status()
         h = {"Authorization": "Bearer " + r.json()["token"], **extra}
         c.post("/api/deposit", json={"amount": 100_000, "idempotency_key": f"{tag}-{i}"}, headers=h)

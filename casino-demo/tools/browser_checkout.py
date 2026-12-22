@@ -9,7 +9,7 @@ async def main():
         pg.on("pageerror", lambda e: errs.append(str(e))); pg.on("request", lambda r: calls.append(r.post_data) if "store/purchase" in r.url else None)
         await pg.goto(url + "/"); await pg.wait_for_timeout(1200)
         u = "ck-" + "".join(random.choices(string.ascii_lowercase, k=6))
-        r = await pg.evaluate("(u)=>api('/api/signup',{method:'POST',body:{username:u,password:'correct-horse-1',name:'C K',dob:'1990-01-01',jurisdiction:'US-SWEEPS',state:'TX'}})", u)
+        r = await pg.evaluate("(u)=>api('/api/signup',{method:'POST',body:{username:u,password:'correct-horse-1',name:'C '+u,accepted_terms:CFG.terms_version,dob:'1990-01-01',jurisdiction:'US-SWEEPS',state:'TX'}})", u)
         await pg.evaluate("t=>localStorage.setItem('casino_token',t)", r["token"]); await pg.reload(); await pg.wait_for_selector("#appView:not(.hidden)"); await pg.wait_for_timeout(1200)
         await pg.evaluate("go('store')"); await pg.wait_for_selector("#pkGrid button")
         bal = lambda: pg.evaluate("api('/api/me').then(m=>m.sweeps.balances)")

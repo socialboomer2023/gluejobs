@@ -14,7 +14,9 @@ from etl.jobs import (bronze_ingest, gold_aml_features, gold_ggr, gold_player_ba
                       silver_wallet)
 
 
-def run_all(spark, lake_root: str, config_path: str, verbose: bool = True) -> list[dict]:
+def run_all(spark, lake_root: str, config_path: str, verbose: bool = True, strict: bool = True) -> list[dict]:
+    """A wrong total in our own books stops the run at once. Differences with the payment provider do not: the regulator's report is
+    still produced, marked `reconciled = false`, and `strict` raises at the end so that a scheduled run is seen to fail (audit FM3-029)."""
     DQ.reset()
     steps = [
         ("bronze_ingest", lambda: bronze_ingest.run(spark, lake_root)),
@@ -27,17 +29,20 @@ def run_all(spark, lake_root: str, config_path: str, verbose: bool = True) -> li
         ("gold_aml_features", lambda: gold_aml_features.run(spark, lake_root, config_path)),
         ("gold_rg_features", lambda: gold_rg_features.run(spark, lake_root)),
         ("recon_psp_settlement", lambda: recon_psp_settlement.run(spark, lake_root)),
-        ("gold_regulatory_report", lambda: gold_regulatory_report.run(spark, lake_root)),
+        ("gold_regulatory_report", lambda: gold_regulatory_report.run(spark, lake_root, config_path)),
     ]
     for name, step in steps:
         t = time.time()
         step()
         if verbose:
             print(f"  {name:<24} {time.time() - t:5.1f}s")
-        critical = DQ.failures("critical")
+        critical = [f for f in DQ.failures("critical") if f["table"] != recon_psp_settlement.MONEY_CHECK]
         if critical:  # a failed critical rule stops downstream jobs, as Glue DQ would
             raise RuntimeError(f"data quality failure after {name}: {critical}")
     write_table(spark.createDataFrame(DQ.results), lake_root, "gold", "dq_results")
+    late = DQ.failures("critical")
+    if late and strict:
+        raise RuntimeError(f"data quality failure after recon_psp_settlement: {late}")
     return DQ.results
 
 

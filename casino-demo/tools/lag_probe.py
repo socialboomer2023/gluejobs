@@ -54,8 +54,8 @@ def shot_probe(base: str, shots: int, interval: float) -> dict:
     cfg = c.get("/api/config").json()
     jurs = cfg.get("jurisdictions", {})
     jname = next((k for k, v in jurs.items() if v.get("model") == "sweepstakes"), next(iter(jurs)))
-    body = {"username": "lagprobe-" + uuid.uuid4().hex[:8], "password": "probe-" + uuid.uuid4().hex, "name": "Lag Probe", "dob": "1990-01-01",
-            "jurisdiction": jname, "state": "TX"}
+    body = {"username": "lagprobe-" + uuid.uuid4().hex[:8], "password": "probe-" + uuid.uuid4().hex, "name": "Lag Probe " + "".join(chr(97 + b % 26) for b in uuid.uuid4().bytes), "dob": "1990-01-01",
+            "jurisdiction": jname, "state": "TX", "accepted_terms": cfg.get("terms_version")}
     r = c.post("/api/signup", json=body)
     r.raise_for_status()
     h = {"Authorization": "Bearer " + r.json()["token"]}

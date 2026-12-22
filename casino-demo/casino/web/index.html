@@ -858,8 +858,9 @@ body.lite .tile:not(:hover) .ta .ticon,body.lite .tile:not(:hover) .ta::before{a
         <div class="row" style="margin-top:12px"><div style="flex:1"><label>Date of birth</label><input id="suDob" type="date" required value="1990-01-01"></div>
           <div style="flex:1.3" id="suJurBox"><label>Licence</label><select id="suJur"></select></div>
           <div style="flex:1.3" class="hidden" id="suStateBox"><label>State you live in</label><select id="suState"></select></div></div>
+        <div style="margin-top:12px"><label>Email (optional)</label><input id="suEmail" type="email" maxlength="254" autocomplete="email"></div>
         <div class="hidden" id="suRefBox" style="margin-top:12px"><label>Friend's referral code (optional)</label><input id="suRef" maxlength="12" autocomplete="off"></div>
-        <label class="hidden" id="suAgreeBox" style="display:none;margin-top:12px;font-size:13px;color:#cbd5e1"><input type="checkbox" id="suAgree" style="width:auto;margin-right:8px">I am 18 or older, I live in the state I selected, and I accept the Sweepstakes Rules. No purchase necessary.</label>
+        <label class="hidden" id="suAgreeBox" style="display:none;margin-top:12px;font-size:13px;color:#cbd5e1"><input type="checkbox" id="suAgree" style="width:auto;margin-right:8px">I am 18 or older, I live in the state I selected, and I accept the Rules (shown under "Rules"). No purchase necessary.</label>
         <p class="muted" id="suKycNote">Mock KYC: under the licence's minimum age, or the name "Ivan Sanctioned", is rejected.</p>
         <button type="submit" id="signupBtn" class="btn gold" style="width:100%;height:52px;font-size:17px">Create account &amp; enter</button>
       </form>
@@ -993,6 +994,7 @@ body.lite .tile:not(:hover) .ta .ticon,body.lite .tile:not(:hover) .ta::before{a
           <h3 style="margin-top:26px">Free entry by mail (no purchase necessary)</h3><div id="amoeBox"></div><div id="amoeMsg" class="msg"></div></div>
         <div>
           <div class="glass pad"><h3>Your account</h3><div class="kv" id="swAccount"></div></div>
+          <div class="glass pad" style="margin-top:18px"><h3>Payout account</h3><div id="payoutBox"></div><div id="payoutMsg" class="msg"></div></div>
           <div class="glass pad" style="margin-top:18px"><h3>Invite friends</h3><div id="refBox"></div></div>
         </div>
       </div>
@@ -1006,12 +1008,21 @@ body.lite .tile:not(:hover) .ta .ticon,body.lite .tile:not(:hover) .ta::before{a
           <p class="muted">Lowering takes effect now. Raising waits out the licence's cooling-off period (24h in JUR-A, 72h in JUR-B).</p>
           <div class="row"><div style="width:180px"><label>New limit (<span class="cur"></span>)</label><input id="limitAmount" type="number" value="500"></div>
             <button class="btn ghost" id="limitBtn" style="align-self:flex-end">Set limit</button></div>
-          <div id="limitMsg" class="msg"></div></div>
+          <div id="limitMsg" class="msg"></div>
+          <h3 style="margin-top:22px">Daily loss limit</h3>
+          <p class="muted">The most you can lose per day<span id="lossUnit"></span>. Lowering takes effect now; raising or removing it waits out the cooling-off period. Now: <b id="lossNow">no limit</b></p>
+          <div class="row"><div style="width:180px"><label>New limit (empty = none)</label><input id="lossAmount" type="number" min="0.01" step="0.01"></div>
+            <button class="btn ghost" id="lossBtn" style="align-self:flex-end">Set limit</button></div>
+          <div id="lossMsg" class="msg"></div></div>
         <div class="glass pad"><h3>Take a break</h3>
-          <p class="muted">Self-exclusion blocks deposits and play for the whole period and cannot be undone. On this demo you would need a new account to keep playing.</p>
+          <p class="muted">Self-exclusion blocks deposits and play for the whole period and cannot be undone. It covers every account you have here, and you cannot open a new one meanwhile. Prizes you have already won can still be requested.</p>
           <div class="row"><select id="exclDays" style="width:170px"><option value="1">24 hours</option><option value="7">7 days</option><option value="180">6 months</option></select>
             <button class="btn red" id="exclBtn">Self-exclude</button></div>
-          <div id="exclMsg" class="msg"></div></div>
+          <div id="exclMsg" class="msg"></div>
+          <h3 style="margin-top:22px">Your data and your account</h3>
+          <p class="muted">Download everything we hold about you, or close your account. Some records must be kept by law even after you ask for deletion.</p>
+          <div class="row"><button class="btn ghost" id="myDataBtn">Download my data</button><button class="btn red" id="closeAccBtn">Close my account</button></div>
+          <div id="closeMsg" class="msg"></div></div>
       </div>
     </div>
 
@@ -1300,6 +1311,14 @@ const FRIENDLY = {
   kyc_not_verified: 'Your account failed KYC, so payments and play are blocked.',
   geo_blocked: 'Blocked by geolocation: your location is outside this licence or could not be confirmed.',
   self_excluded: 'You are self-excluded. Play and deposits are blocked.',
+  loss_limit: 'You have reached the daily loss limit you set. You can play again tomorrow.',
+  store_closed: 'The store is closed at the moment.',
+  account_closed: 'You closed this account. Please contact support.',
+  terms_required: 'Please read and accept the current rules first.',
+  payout_method_required: 'Add a payout account in your own name first (under Prizes).',
+  payout_method_rejected: 'This account could not be confirmed as yours. It must be in your own name.',
+  payment_unconfirmed: 'We could not confirm this payment yet. Please do not pay again: we are checking it with the payment provider.',
+  account_not_available: 'We cannot open this account. If you already have one, please log in to it. Otherwise contact support.',
   deposit_limit_exceeded: 'Daily deposit limit reached. You can change your limit under Responsible gaming (increases wait out a cooling-off period).',
   insufficient_funds: 'Not enough balance on this coin. Switch coin, claim a reward or visit the Store.',
   region_blocked: 'Sorry, this casino is not available in your state.',
@@ -1312,8 +1331,36 @@ let PLAY_BUSY = 0, PLAY_LAST = 0;
 async function api(path, opts = {}) {
   const isPlay = path === '/api/play' || path.startsWith('/api/play/') || path === '/api/act' || path === '/api/open-round';
   if (isPlay) { PLAY_BUSY++; PLAY_LAST = Date.now(); }
-  try { return await api_(path, opts); } finally { if (isPlay) { PLAY_BUSY--; PLAY_LAST = Date.now(); } }
+  try { const r = await api_(path, opts); if (isPlay) playNote(r); return r; } finally { if (isPlay) { PLAY_BUSY--; PLAY_LAST = Date.now(); } }
 }
+/* Reality check: every hour of play the page says how long the player has been playing and what it cost (or won) so far. */
+const PLAYED = { since: null, last: 0, net: {} };
+function playNote(r) {
+  if (!r || r.status !== 'settled' || r.replayed) return;
+  const now = Date.now(), c = r.coin === 'cash' ? (ME ? ME.currency : '') : r.coin;
+  if (!PLAYED.since || now - PLAYED.last > 30 * 60000) { PLAYED.since = now; PLAYED.net = {}; }         // half an hour's break starts a new session
+  PLAYED.last = now; PLAYED.net[c] = (PLAYED.net[c] || 0) + r.payout - r.stake;
+  if (r.outcome && r.outcome.capped) setTimeout(() => toast(`Paid ${money(r.payout)}: the largest win per round`), 1500);
+}
+function realityCheck() {
+  const every = CFG && CFG.rules ? CFG.rules.reality_check_minutes * 60000 : 0;
+  if (!ME || !every || !PLAYED.since || busy || ROUND_OPEN || document.hidden || Date.now() - PLAYED.last > 5 * 60000) return;
+  if (Date.now() - (PLAYED.asked || PLAYED.since) < every || PLAYED.since > Date.now() - every) return;
+  PLAYED.asked = Date.now();
+  const nets = Object.entries(PLAYED.net).map(([c, v]) => `<b>${v < 0 ? '−' : '+'}${money(Math.abs(v))} ${c}</b>`).join(' · ');
+  dialog('Time for a break?', `<p>You have been playing for <b>${Math.round((Date.now() - PLAYED.since) / 60000)} minutes</b>.</p><p>Result so far: ${nets}</p>`,
+    [['Take a break', () => go('rg')], ['Keep playing', () => {}]]);
+}
+setInterval(realityCheck, 15000);
+function dialog(title, html, buttons) {
+  const old = $('dlg'); if (old) old.remove();
+  const ov = document.createElement('div'); ov.id = 'dlg'; ov.setAttribute('role', 'dialog'); ov.setAttribute('aria-modal', 'true');
+  ov.style.cssText = 'display:flex;align-items:center;justify-content:center;z-index:9100;position:fixed;inset:0;background:rgba(0,0,0,.75)';
+  ov.innerHTML = `<div class="glass pad" style="width:min(440px,94vw);max-height:90vh;overflow:auto"><h3 style="margin:0 0 8px">${title}</h3>${html}<div class="row" style="margin-top:14px"></div></div>`;
+  buttons.forEach(([label, fn], i) => { const b = document.createElement('button'); b.className = 'btn ' + (i ? 'ghost' : 'gold'); b.style.flex = 1; b.textContent = label; b.onclick = async () => { if (await fn() !== false) ov.remove(); }; ov.querySelector('.row:last-child').appendChild(b); });
+  document.body.appendChild(ov); return ov;
+}
+
 async function api_(path, opts = {}) {
   if (ME && ME.sweeps) {   // sweepstakes accounts play on the selected coin
     if (path === '/api/play' && opts.body) opts = { ...opts, body: { ...opts.body, coin: COIN } };
@@ -1324,7 +1371,7 @@ async function api_(path, opts = {}) {
   const r = await fetch(path, { ...opts, headers, body: opts.body ? JSON.stringify(opts.body) : undefined });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
-    if (r.status === 401 && token() && !['/api/login', '/api/signup'].includes(path)) logout();
+    if (r.status === 401 && token() && !['/api/login', '/api/signup', '/api/payout-method'].includes(path)) logout();
     const code = data.error || '';
     const e = new Error(FRIENDLY[code] || (typeof data.detail === 'string' ? data.detail.replace(/^[a-z_]+: /, '') : JSON.stringify(data.detail || data)));
     e.code = code; e.status = r.status; throw e;
@@ -1344,7 +1391,8 @@ function validateSignup() {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return 'Please pick your date of birth.';
   if (!CFG) return 'Still connecting to the server. Wait a second and try again.';
   if (SW() && !$('suState').value) return 'Choose the US state you live in.';
-  if (SW() && !$('suAgree').checked) return 'Please confirm you are 18+ and accept the Sweepstakes Rules.';
+  if ((SW() || CFG.terms_required) && !$('suAgree').checked) return 'Please confirm you are 18+ and accept the Sweepstakes Rules.';
+  if ($('suEmail').value.trim() && !/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test($('suEmail').value.trim())) return 'That email address does not look right.';
   return null;
 }
 $('signupForm').onsubmit = async e => {
@@ -1352,9 +1400,9 @@ $('signupForm').onsubmit = async e => {
   const problem = validateSignup(); if (problem) return show('authMsg', problem, false);
   busyBtn('signupBtn', true, 'Creating account…');
   try {
-    const r = await api('/api/signup', { method: 'POST', body: { username: $('suUser').value.trim(), password: $('suPass').value, name: $('suName').value.trim(), dob: $('suDob').value, jurisdiction: $('suJur').value, state: SW() ? $('suState').value : null, ref: ($('suRef').value || '').trim() || null } });
+    const r = await api('/api/signup', { method: 'POST', body: { username: $('suUser').value.trim(), password: $('suPass').value, name: $('suName').value.trim(), dob: $('suDob').value, jurisdiction: $('suJur').value, email: $('suEmail').value.trim() || null, accepted_terms: $('suAgree').checked ? CFG.terms_version : null, state: SW() ? $('suState').value : null, ref: ($('suRef').value || '').trim() || null } });
     localStorage.setItem('casino_token', r.token); await enter();
-    if (r.player.kyc_status !== 'verified') show('lobbyMsg', `Account created, but KYC was rejected (${r.player.kyc_reason}). Payments and play are blocked.`, false);
+    if (r.player.kyc_status !== 'verified') show('lobbyMsg', 'Account created, but we could not confirm your identity. Payments and play are blocked. Please contact support.', false);
     else { SFX.deposit(); FX.confetti(innerWidth / 2, 200, 80); toast(SW() ? 'Welcome! Your sign-up bonus is in your account.' : 'Welcome! KYC verified. Add play money to start.'); }
   } catch (err) { show('authMsg', 'Could not create the account: ' + err.message, false); reportError('signup: ' + err.message); }
   busyBtn('signupBtn', false);
@@ -1418,6 +1466,9 @@ async function enter() {
   ['userPill', 'balPill', 'logoutBtn', 'hdrDeposit'].forEach(i => $(i).classList.remove('hidden'));
   $('coinSeg').classList.toggle('hidden', !ME.sweeps);
   ['hdrLogin', 'hdrJoin'].forEach(i => $(i).classList.add('hidden'));
+  if (ME.suspended) show('lobbyMsg', 'Your account is suspended. Please contact support.', false);
+  if (ME.terms_due) dialog('Our rules have changed', '<p>Please read the <b>Rules</b> page. To keep playing, confirm that you accept them. Prizes you have already won are not affected.</p>',
+    [['I accept', async () => { try { await api('/api/accept-terms', { method: 'POST', body: { version: CFG.terms_version } }); } catch (e) { toast(e.message); return false; } }], ['Read the rules', () => go('rules')]]);
   renderCards(); selectGame(GAME, false); loadHistory();
   const target = location.hash; history.replaceState({ view: 'lobby' }, '', '#/lobby'); CUR_VIEW = 'lobby'; go('lobby', false);
   if (pending && GAMEDEF[pending]) openGame(pending);
@@ -1428,12 +1479,14 @@ async function refreshMe(animate = true) {
   if (ME.sweeps) applyCoins();
   $('userPill').innerHTML = `👤 ${escH(ME.name)} <span class="muted">· ${ME.sweeps ? ME.sweeps.state : ME.jurisdiction} · KYC ${ME.kyc_status === 'verified' ? '✅' : '❌'}</span>`;
   setBalance(ME.balance, animate);
+  $('lossUnit').textContent = ME.sweeps ? ' in Sweeps Coins' : '';
+  $('lossNow').textContent = (ME.daily_loss_limit ? money(ME.daily_loss_limit) : 'no limit') + (ME.pending_loss_limit_at ? ` (changes to ${ME.pending_loss_limit ? money(ME.pending_loss_limit) : 'no limit'} at ${new Date(ME.pending_loss_limit_at).toLocaleString()})` : '');
   const lim = ME.pending_limit ? `${money(ME.daily_deposit_limit)} (raising to ${money(ME.pending_limit)} at ${new Date(ME.pending_limit_at).toLocaleString()})` : money(ME.daily_deposit_limit);
   $('account').innerHTML = `<span class="muted">Player ID</span><span style="font-size:12px">${ME.player_id}</span><span class="muted">Licence</span><span>${ME.jurisdiction}</span>
-    <span class="muted">KYC</span><span>${ME.kyc_status}${ME.kyc_reason ? ' (' + ME.kyc_reason + ')' : ''}</span><span class="muted">Cash balance</span><span>${money(ME.balance)} ${ME.currency}</span>
+    <span class="muted">KYC</span><span>${ME.kyc_status}</span><span class="muted">Cash balance</span><span>${money(ME.balance)} ${ME.currency}</span>
     <span class="muted">Pending withdrawal</span><span>${money(ME.pending_withdrawal)} ${ME.currency}</span><span class="muted">Daily deposit limit</span><span>${lim}</span>
     <span class="muted">Self-excluded until</span><span>${ME.self_excluded_until ? new Date(ME.self_excluded_until).toLocaleString() : 'no'}</span>`;
-  $('wdList').innerHTML = ME.withdrawals.map(w => `<tr><td>${money(w.amount)}</td><td>${w.status}</td></tr>`).join('') || '<tr><td colspan=2 class="muted">none</td></tr>';
+  $('wdList').innerHTML = ME.withdrawals.map(w => `<tr><td>${money(w.amount)}</td><td>${escH(w.status.replace('_', ' '))}</td></tr>`).join('') || '<tr><td colspan=2 class="muted">none</td></tr>';
 }
 
 /* Keep the balance fresh when staff credit the account or a withdrawal changes, without waiting for a page refresh.
@@ -3262,7 +3315,7 @@ $('gbDep').onclick = () => { SFX.click(); deposit(1000, null); };
 $('gbHist').onclick = () => { SFX.click(); loadHistory(); document.querySelector('.side').classList.add('open'); $('drawerBg').classList.add('show'); };
 $('drawerBg').onclick = closeDrawer; $('drawerClose').onclick = closeDrawer;
 $('gbInfo').onclick = () => { SFX.click(); const g = GAMEDEF[GAME], name = CFG.games.find(x => x.id === GAME).name;
-  $('gInfoBody').innerHTML = `<h2 style="margin:0 0 8px">${ICON[GAME]} ${name}</h2><p>${g.info}</p><p class="muted">Every round is provably fair: server seed hash <code style="word-break:break-all">${CFG.server_seed_hash.slice(0, 24)}…</code></p>${$('vsPt') ? '<button class="btn gold" id="gInfoPt">Open paytable</button>' : ''}`;
+  $('gInfoBody').innerHTML = `<h2 style="margin:0 0 8px">${ICON[GAME]} ${name}</h2><p>${g.info}</p><p class="muted">Largest win per round: <b>${money(CFG.rules.max_win[ME ? ME.jurisdiction : Object.keys(CFG.jurisdictions)[0]])}</b>. A round you leave open is ended after ${CFG.rules.open_round_hours} hours at what it is worth then.</p><p class="muted">Every round is provably fair: server seed hash <code style="word-break:break-all">${CFG.server_seed_hash.slice(0, 24)}…</code></p>${$('vsPt') ? '<button class="btn gold" id="gInfoPt">Open paytable</button>' : ''}`;
   $('gInfo').classList.add('show'); if ($('gInfoPt')) $('gInfoPt').onclick = () => { $('gInfo').classList.remove('show'); $('vsPt').click(); }; };
 $('gInfo').onclick = e => { if (e.target === $('gInfo') || e.target.id === 'gInfoClose') $('gInfo').classList.remove('show'); };
 $('gbMute').onclick = () => { SFX.init(); const m = SFX.toggle(); $('gbMute').textContent = m ? '🔇' : '🔊'; $('muteBtn').textContent = m ? '🔇' : '🔊'; };
@@ -3353,7 +3406,9 @@ const msgOK = (el, t) => show(el, t, true), msgErr = (el, e) => show(el, e.messa
 
 /* ---- store ---- */
 async function loadStore() {
+  await refreshConfig();
   const pk = CFG.sweepstakes.packages;
+  if (!CFG.store_open) { $('pkGrid').innerHTML = '<p>The store is closed at the moment. You can still get free coins by mail and with daily rewards.</p>'; return; }
   $('pkGrid').innerHTML = pk.map(x => `<div class="pk"><h4>$${(x.price / 100).toFixed(2)}</h4><div class="gc">🪙 ${money(x.gc)} GC</div><div class="sc">${x.sc ? '+ ⭐ ' + money(x.sc) + ' SC free' : 'Gold Coins only'}</div><button class="btn gold" data-pk="${escH(x.id)}" style="margin-top:12px;width:100%">Buy</button></div>`).join('');
   $('pkGrid').querySelectorAll('button').forEach(b => b.onclick = () => openCheckout(pk.find(x => x.id === b.dataset.pk)));
 }
@@ -3391,6 +3446,10 @@ function openCheckout(pk) {
     $('ckPay').disabled = true; $('ckPay').textContent = 'Processing…';
     try {
       const r = await api('/api/store/purchase', { method: 'POST', body: { package_id: pk.id, idempotency_key: key, card_token: tk[0] } });
+      if (r.status !== 'completed') {          // the provider has not answered yet: neither paid nor failed
+        ov.querySelector('.glass').innerHTML = `<h3>⏳ Payment is being checked</h3><p>We have not heard back from the payment provider yet. <b>Please do not pay again.</b> Your coins arrive as soon as the payment is confirmed; if it did not go through, nothing is charged.</p><button class="btn gold" id="ckDone" style="width:100%">OK</button>`;
+        $('ckDone').onclick = close; return;
+      }
       await refreshMe(); SFX.deposit(); FX.coins(30);
       ov.querySelector('.glass').innerHTML = `<h3>✅ Payment approved</h3><p>${tk[1]} · $${(pk.price / 100).toFixed(2)} (test, nothing charged)</p><p>Added <b>${fmtC(r.gc, 'GC')}</b>${r.sc ? ' and <b>' + fmtC(r.sc, 'SC') + '</b> free' : ''} to your account.</p><p class="muted" style="font-size:12px">Order ${escH(String(r.purchase_id).slice(0, 8))}</p><button class="btn gold" id="ckDone" style="width:100%">Done</button>`;
       $('ckDone').onclick = () => { close(); msgOK('storeMsg', `Order ${String(r.purchase_id).slice(0, 8)} complete.`); };
@@ -3442,9 +3501,16 @@ async function loadPrizes() {
     <span class="muted">Daily limit</span><span>$${money(L.used_daily)} of $${money(L.daily)} used</span><span class="muted">Weekly limit</span><span>$${money(L.used_weekly)} of $${money(L.weekly)} used</span></div>
     <div class="bar"><i style="width:${pt.required ? Math.min(100, Math.round(100 * pt.played / pt.required)) : 100}%"></i></div>
     <p class="muted">Redemptions are reviewed by our team and paid to your verified account. Winnings from bonus SC are redeemable; the bonus SC themselves are not.</p>`;
+  if (CFG.rules.purchase_hold_days) $('prizeInfo').innerHTML += `<p class="muted">After a card payment, prizes are paid ${CFG.rules.purchase_hold_days} days later at the earliest.${CFG.rules.return_to_source ? ' What you paid by card goes back to that card first; the rest goes to your payout account.' : ''}</p>`;
   $('rdAmount').value = (b.sc_redeemable / 100).toFixed(2);
+  const pm = ME.payout_method;
+  $('payoutBox').innerHTML = `<p>${pm ? `Prizes are paid to <b>${escH(pm.label)}</b>${new Date(pm.usable_from) > new Date() ? ` (usable from ${new Date(pm.usable_from).toLocaleString()})` : ''}.` : 'You have not added a payout account yet.'}</p>
+    <p class="muted">The account must be in your own name. ${pm ? 'A changed account can be used after 24 hours. Requests already made keep the old one.' : ''} Trial build: choose a test account; nothing is paid.</p>
+    <label>Account</label><select id="poTok"><option value="tok_bank_test6789">Test account ending 6789</option><option value="tok_bank_test4321">Test account ending 4321</option><option value="tok_bank_other">Test account in somebody else's name (refused)</option></select>
+    <label style="margin-top:8px">Your password</label><input id="poPass" type="password" autocomplete="current-password"><button class="btn ghost" id="poBtn" style="margin-top:10px">${pm ? 'Change account' : 'Add account'}</button>`;
+  $('poBtn').onclick = async () => { try { await api('/api/payout-method', { method: 'POST', body: { token: $('poTok').value, password: $('poPass').value } }); await loadPrizes(); msgOK('payoutMsg', 'Payout account saved.'); } catch (e) { msgErr('payoutMsg', e.code === 'bad_credentials' ? { message: 'That password is not right.' } : e); } };
   const rd = await api('/api/redemptions');
-  $('rdList').innerHTML = rd.map(x => `<tr><td>${money(x.amount)} SC</td><td>${escH(x.status.replace('_', ' '))}</td><td>${new Date(x.created_at).toLocaleDateString()}</td></tr>`).join('') || '<tr><td colspan=3 class="muted">none yet</td></tr>';
+  $('rdList').innerHTML = rd.map(x => `<tr><td>${money(x.amount)} SC${x.dest_label ? `<br><span class="muted" style="font-size:12px">to: ${escH(x.dest_label)}</span>` : ''}</td><td>${escH(x.status.replace('_', ' '))}${x.hold_until && x.status === 'pending_review' && new Date(x.hold_until) > new Date() ? `<br><span class="muted" style="font-size:12px">not before ${new Date(x.hold_until).toLocaleDateString()}</span>` : ''}</td><td>${new Date(x.created_at).toLocaleDateString()}</td></tr>`).join('') || '<tr><td colspan=3 class="muted">none yet</td></tr>';
   const am = await api('/api/amoe');
   $('amoeBox').innerHTML = `<p class="muted">Send a handwritten request by mail and we credit <b>${money(CFG.sweepstakes.amoe_sc)} SC</b> when it arrives (one request per day). Get a code, write it on a card with your username, and mail it to the address below.</p>
     <button class="btn ghost" id="amoeBtn">Get my free-entry code</button>
@@ -3467,7 +3533,7 @@ $('rdBtn').onclick = () => {
   $('rdYes').onclick = async () => {
     $('rdYes').disabled = true;
     try { const r = await api('/api/redeem', { method: 'POST', body: { amount: amt, idempotency_key: uuid() } });
-      box.remove(); await loadPrizes(); SFX.chip(); msgOK('rdMsg', r.status === 'paid' ? 'Redemption paid.' : r.status === 'held' ? 'Your request is on hold for a compliance check. We will email you.' : 'Request received. Our team will review it shortly.');
+      box.remove(); await loadPrizes(); SFX.chip(); msgOK('rdMsg', r.status === 'paid' ? 'Redemption paid.' : `Request received${r.parts > 1 ? ` (${r.parts} payments: what you paid by card goes back to the card)` : ''}. Our team will review it.`);
     } catch (e) { box.remove(); msgErr('rdMsg', e); }
   };
 };
@@ -3479,11 +3545,27 @@ function renderRules() {
   $('rulesBox').innerHTML = `<h2>Sweepstakes Rules (summary)</h2><p><b>NO PURCHASE NECESSARY. VOID WHERE PROHIBITED.</b> 18+ only. This is a closed trial and these rules are a plain-language summary, not legal advice. The operator's counsel must replace them with the final Terms before any public launch.</p>
   <h3>Two kinds of coins</h3><ul><li><b>Gold Coins (GC)</b> are for entertainment only and have no cash value.</li><li><b>Sweeps Coins (SC)</b> can be redeemed for prizes. They can never be bought. They come free with Gold Coin packages, by mail-in request, from daily rewards, VIP rewards, tasks, referrals and promotions. 1 SC = $1.00.</li></ul>
   <h3>Getting Sweeps Coins without buying anything</h3><p>Request a free-entry code under Prizes, write it on a card with your username and mail it to the address shown there. One request per day. Mail-in Sweeps Coins are identical to any others.</p>
-  <h3>Redeeming prizes</h3><ul><li>Sweeps Coins must be played through ${c.playthrough_x}x before they can be redeemed. The sign-up bonus Sweeps Coins are for play only; winnings from them can be redeemed.</li><li>Identity verification is required. Limits apply per day and per week and rise with your VIP tier.</li><li>Requests are reviewed by staff and may be held for compliance checks.</li></ul>
+  <h3>Redeeming prizes</h3><ul><li>Sweeps Coins must be played through ${c.playthrough_x}x before they can be redeemed. The sign-up bonus Sweeps Coins are for play only; winnings from them can be redeemed.</li><li>Identity verification is required. Limits apply per day and per week and rise with your VIP tier.</li><li>Requests are reviewed by staff before they are paid.</li>${CFG.rules.purchase_hold_days ? `<li>After a card payment, prizes are paid ${CFG.rules.purchase_hold_days} days later at the earliest.</li>` : ''}${CFG.rules.return_to_source ? '<li>What you paid by card goes back to that card first; the rest goes to a payout account in your own name.</li>' : ''}</ul>
+  <h3>Rounds</h3><ul><li>The largest win per round is ${money(Object.entries(CFG.rules.max_win).find(([k]) => (CFG.jurisdictions[k] || {}).model === 'sweepstakes')?.[1] || 0)} in either coin.</li><li>A round you leave open is ended after ${CFG.rules.open_round_hours} hours at what it is worth then: Mines and Hi-Lo are cashed out, blackjack stands, video poker holds all cards. If you had made no move in Mines or Hi-Lo, your stake is returned.</li></ul>
   <h3>Where you can play</h3><p>Not available in: ${c.blocked_states.map(s => US_STATES[s] || s).join(', ')}.</p>
   <h3>Gold Coin packages (optional)</h3><ul>${pk.map(x => `<li>$${(x.price / 100).toFixed(2)}: ${money(x.gc)} GC${x.sc ? ' + ' + money(x.sc) + ' SC free' : ''}</li>`).join('')}</ul>
-  <h3>Fair play and responsible play</h3><p>Every round is provably fair. Use Safer gambling to set a daily purchase limit or take a break. If gaming stops being fun, call 1-800-GAMBLER.</p>`;
+  <h3>Fair play and responsible play</h3><p>Every round is provably fair. Use Safer gambling to set a daily purchase or loss limit or take a break. If gaming stops being fun, call 1-800-GAMBLER.</p>`;
 }
+
+/* ---- loss limit, own data, closing ---- */
+$('lossBtn').onclick = async () => {
+  const raw = $('lossAmount').value.trim(), v = raw === '' ? null : Math.round(Number(raw) * 100);
+  if (v !== null && !(v > 0)) return msgErr('lossMsg', { message: 'Enter an amount above 0, or leave it empty for no limit.' });
+  try { const r = await api('/api/loss-limit', { method: 'POST', body: { daily_loss_limit: v } }); await refreshMe(false);
+    msgOK('lossMsg', r.pending_loss_limit_at ? 'Saved. The higher limit starts after the cooling-off period.' : 'Saved.'); } catch (e) { msgErr('lossMsg', e); }
+};
+$('myDataBtn').onclick = async () => {
+  try { const d = await api('/api/my-data'), a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' }));
+    a.download = 'my-windfall-data.json'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); msgOK('closeMsg', 'Your file is ready.'); } catch (e) { msgErr('closeMsg', e); }
+};
+$('closeAccBtn').onclick = () => dialog('Close your account?', `<p>You will be signed out and cannot play or buy any more. Request your prizes first if you have any left.</p>
+  <label style="display:flex;gap:8px"><input type="checkbox" id="clErase" style="width:auto"> <span>Also delete my personal data as far as the law allows</span></label>`,
+  [['Keep my account', () => {}], ['Close it', async () => { try { await api('/api/close-account', { method: 'POST', body: { erase: $('clErase').checked } }); await logout(); toast('Your account is closed.'); } catch (e) { msgErr('closeMsg', e); } }]]);
 
 /* ---------------- boot ---------------- */
 (async () => {
@@ -3492,6 +3574,7 @@ function renderRules() {
   if (CFG.notice) { $('notice').textContent = CFG.notice; $('notice').style.display = ''; }
   for (const [gid, pct] of Object.entries(CFG.shooter_rtp || {})) RTPS[gid] = (+pct.toFixed(2)) + '%';   // set by the operator
   swSignupForm();
+  if (CFG.terms_required) $('suAgreeBox').style.display = 'block', $('suAgreeBox').classList.remove('hidden');
   $('suJur').innerHTML = Object.entries(CFG.jurisdictions).map(([k, v]) => `<option value="${k}">${k} · ${v.currency} · ${v.min_age}+</option>`).join('');
   if (token()) { try { await enter(); return; } catch (e) { localStorage.removeItem('casino_token'); } }  // old session from an earlier run: start clean
   enterGuest();

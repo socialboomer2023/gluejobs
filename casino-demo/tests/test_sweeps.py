@@ -275,7 +275,7 @@ def test_referral_pays_only_after_purchases_reach_1000_and_friend_plays(platform
     code = P.sweeps.overview(a)["referral"]["code"]
     b = new_player(P, "Friend", ref=code)
     assert P.coins.balances(a)["sc_redeemable"] == 0
-    P.players.set_deposit_limit(b, 10_000_00)
+    P.players.set_deposit_limit(b, 5_000_00)                                   # the operator's maximum
     for i in range(9):
         P.sweeps.purchase(b, "p9999", "tok_visa", "US", f"k{i}")             # $899.91
     play(P, b, "GC")

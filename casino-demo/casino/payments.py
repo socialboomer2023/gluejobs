@@ -78,8 +78,19 @@ class MockPSP:
             raise ComplianceError("psp_declined", "insufficient funds on this card")
         return self._idempotent(merchant_ref, "deposit", amount, currency)
 
-    def payout(self, amount: int, currency: str, merchant_ref: str) -> str:
+    def payout(self, amount: int, currency: str, merchant_ref: str, destination: dict | None = None) -> str:
+        """`destination` is {"kind": "bank"|"card", "token": provider reference}. A real adapter must refuse to pay without one."""
         return self._idempotent(merchant_ref, "withdrawal", amount, currency)
+
+    def refund(self, charge_ref: str, refund_ref: str, amount: int, currency: str) -> str:
+        """Give back all or part of an earlier charge; `refund_ref` is the idempotency key."""
+        return self._idempotent(refund_ref, "refund", amount, currency)
+
+    def verify_destination(self, token: str, holder: str) -> str:
+        """Check that a payout account exists and belongs to `holder`; returns a masked label. The mock knows one stranger's account."""
+        if not token.startswith("tok_bank_") or token == "tok_bank_other":
+            raise ComplianceError("payout_method_rejected", "this account could not be confirmed as yours; it must be in your own name")
+        return "Bank account ••" + token[-4:]
 
     def _idempotent(self, merchant_ref: str, direction: str, amount: int, currency: str) -> str:
         """The merchant reference is the PSP idempotency key (audit FM2-002): asking twice for the same payment returns the
@@ -102,10 +113,15 @@ class MockPSP:
         )
         return ref
 
-    def cancel(self, merchant_ref: str, direction: str) -> None:
+    def cancel(self, merchant_ref: str, direction: str) -> bool:
         """Tell the PSP that this payment reference must never be executed (a late or in-flight request is refused).
-        A real adapter calls the provider's cancel/void API; the resolver does this BEFORE it refunds a player (audit FM2-010)."""
+        A real adapter calls the provider's cancel/void API; the resolver does this BEFORE it refunds a player (audit FM2-010).
+        Returns True only if the provider CONFIRMS that it did not and will not move the money. Anything else (already executed, still in
+        flight, no clear answer) must return False: the resolver then does not refund (audit FM3-016)."""
+        if self.conn.execute("SELECT 1 FROM psp_ledger WHERE merchant_ref=? AND direction=?", (merchant_ref, direction)).fetchone():
+            return False
         self.conn.execute("INSERT OR IGNORE INTO psp_cancelled VALUES (?,?)", (merchant_ref, direction))
+        return True
 
     def lookup(self, merchant_ref: str, direction: str) -> list[dict]:
         """What the PSP actually did for this merchant reference. A real adapter calls the provider's status API; the answer
@@ -146,7 +162,8 @@ class PaymentService:
         conn.executescript(SCHEMA)
         if "hold_reason" not in {r[1] for r in conn.execute("PRAGMA table_info(payments)").fetchall()}:   # databases from before FM-041
             conn.execute("ALTER TABLE payments ADD COLUMN hold_reason TEXT")
-        for col in ("decided_by", "decided_at"):                       # who approved/rejected a held withdrawal (audit FM2-013)
+        self.payouts = None                                              # set by Platform: payout account and waiting period
+        for col in ("decided_by", "decided_at", "paying_at", "hold_until", "dest_kind", "dest_ref"):     # who approved/rejected a held withdrawal (audit FM2-013)
             if col not in {r[1] for r in conn.execute("PRAGMA table_info(payments)").fetchall()}:
                 conn.execute(f"ALTER TABLE payments ADD COLUMN {col} TEXT")
 
@@ -205,7 +222,7 @@ class PaymentService:
 
         # Real-time AML rule: large single deposit opens a source-of-funds case.
         if amount >= cfg["aml_large_deposit_threshold"]:
-            self.players.open_case(player_id, "large_deposit", f"amount={amount}")
+            self.players.open_case(player_id, "large_deposit", f"amount={amount}", ref_id=payment_id)
 
     # ---- withdrawals ----------------------------------------------------------
     def request_withdrawal(self, player_id: str, amount: int, country: str, idempotency_key: str) -> dict:
@@ -220,6 +237,8 @@ class PaymentService:
         self.players.check_geo(p, country)
         cfg = self.jur[p["jurisdiction"]]
         payment_id = str(uuid.uuid4())
+        dest = self.payouts.usable(player_id) if self.payouts and self.payouts.config.require_payout_method else None
+        hold_until = self.payouts.hold_until(player_id, "payments") if self.payouts else None
 
         hold_reason = None
         if p.get("suspended_reason"):
@@ -227,12 +246,11 @@ class PaymentService:
         elif self.players.open_cases(player_id):
             hold_reason = "open_aml_case"
         else:
-            # Wagering requirement: everything that put money in the account (deposits AND staff credits)
-            # must be turned over `ratio` times before it can be cashed out.
-            funded = self._sum(player_id, "deposit", "completed") + self._credited(player_id)
-            wagered = self._wagered(player_id)
-            if funded and wagered < cfg["aml_min_wager_ratio_before_withdrawal"] * funded:
+            funded, wagered, low = self._low_wagering(p)
+            if low:
                 hold_reason = "low_wagering_before_withdrawal"
+            elif hold_until:
+                hold_reason = "recent_card_payment"
 
         with self.wallet.atomic():
             # Move funds out of the playable balance first, so they cannot be wagered while in review.
@@ -246,11 +264,26 @@ class PaymentService:
                          idempotency_key)
             if hold_reason:                      # persist WHY it is held so a reviewer can see it (audit FM-041)
                 self.conn.execute("UPDATE payments SET hold_reason=? WHERE payment_id=?", (hold_reason, payment_id))
+            self.conn.execute("UPDATE payments SET hold_until=?, dest_kind=?, dest_ref=? WHERE payment_id=?",
+                              (hold_until, "bank" if dest else None, dest["method_id"] if dest else None, payment_id))
         if hold_reason == "low_wagering_before_withdrawal":
-            self.players.open_case(player_id, hold_reason, f"funded={funded} wagered={wagered}")
+            self.players.open_case(player_id, hold_reason, f"funded={funded} wagered={wagered}", ref_id=payment_id)
         if not hold_reason:
             self._payout(payment_id)
         return self._get(payment_id)
+
+    def _low_wagering(self, p: dict) -> tuple[int, int, bool]:
+        """Wagering requirement: everything that put money in the account (deposits AND staff credits) must be turned over
+        `ratio` times before it can be cashed out."""
+        funded = self._sum(p["player_id"], "deposit", "completed") + self._credited(p["player_id"])
+        wagered = self._wagered(p["player_id"])
+        return funded, wagered, bool(funded) and wagered < self.jur[p["jurisdiction"]]["aml_min_wager_ratio_before_withdrawal"] * funded
+
+    def needs_override(self, w: dict) -> bool:
+        """Paying this withdrawal is an admin's decision: a case is open, or the money has still not been played through,
+        whatever this request was first held for (FM3-022)."""
+        return bool(self.players.open_cases(w["player_id"])) or (
+            w["status"] == "held" and self._low_wagering(self.players.get(w["player_id"]))[2])
 
     def review_withdrawal(self, payment_id: str, approve: bool, aml_override: bool = False, staff: str | None = None) -> dict:
         """Approving or rejecting a withdrawal never closes AML cases (audit FM-007). Paying out while a case is open needs
@@ -261,7 +294,10 @@ class PaymentService:
         if approve and self.players.get(w["player_id"]).get("suspended_reason"):
             # re-check at decision time: a player suspended after the withdrawal was held must not be paid (audit FM-040)
             raise ComplianceError("account_suspended", "the player is suspended; reinstate them before approving, or reject")
-        if approve and self.players.open_cases(w["player_id"]) and not aml_override:
+        if approve and self.payouts:
+            self.payouts.assert_hold_over(w["hold_until"])
+            self.payouts.fill_destination("payments", "payment_id", w)
+        if approve and self.needs_override(w) and not aml_override:
             raise ComplianceError("aml_case_open", "an open AML case holds this withdrawal; an admin must release it")
         if approve:
             # Compare-and-set (audit FM2-002): only ONE caller can move held -> approved, even across processes.
@@ -278,10 +314,10 @@ class PaymentService:
                     legs=[(f"player:{w['player_id']}:pending_withdrawal", -w["amount"]), (f"player:{w['player_id']}:cash", w["amount"])],
                 )
                 self._publish(self._get(payment_id))
-            # A rejection returns the funds, so the automatic low-wagering hold for THIS request has served its purpose (the
-            # wagering ratio is re-checked on every new request). Every other AML case stays open and keeps blocking.
+            # A rejection returns the funds, so the automatic low-wagering case of THIS request has served its purpose (the wagering
+            # ratio is re-checked on every new request). Every other case, also of another withdrawal, keeps blocking (FM3-022).
             for case in self.players.open_cases(w["player_id"]):
-                if case["rule"] == "low_wagering_before_withdrawal":
+                if case["rule"] == "low_wagering_before_withdrawal" and case["ref_id"] == payment_id:
                     self.players.close_case(case["case_id"], "closed_withdrawal_rejected")
         return self._get(payment_id)
 
@@ -292,8 +328,10 @@ class PaymentService:
         if w["status"] not in ("approved",):
             raise ComplianceError("not_held", f"withdrawal is {w['status']}")
         self._transition(payment_id, ("approved",), "paying")      # compare-and-set: a second caller loses here, before any PSP call
+        self.conn.execute("UPDATE payments SET paying_at=? WHERE payment_id=?", (self.clock.now().isoformat(), payment_id))
+        dest = self.payouts.destination(w["dest_kind"], w["dest_ref"]) if self.payouts else None
         try:
-            psp_ref = self.psp.payout(w["amount"], w["currency"], payment_id)
+            psp_ref = self.psp.payout(w["amount"], w["currency"], payment_id, **({"destination": dest} if dest else {}))
         except Exception as e:
             # Outcome unknown: stay 'paying' (funds remain ring-fenced) and let resolve_stuck() ask the PSP. Never re-pay blindly.
             raise ComplianceError("payout_unconfirmed", "the payout could not be confirmed; it is queued for review") from e
@@ -318,10 +356,35 @@ class PaymentService:
             raise ComplianceError("too_recent", f"wait at least {self.RESOLVE_MIN_AGE_MINUTES} minutes after the request before "
                                   "concluding that the PSP did not execute it")
 
+    def settle_with_provider(self, ref: str, direction: str, amount: int, currency: str, sent_at: str) -> dict | None:
+        """What became of a payment whose answer never arrived: the provider's record, or None once the provider has CONFIRMED that it
+        did not and will not happen. Every unclear answer is an error, never a guess (audit FM3-016)."""
+        def ask() -> dict | None:
+            records = self.psp.lookup(ref, direction)
+            if len(records) > 1:
+                raise ComplianceError("psp_ambiguous", "the PSP shows more than one record for this payment; handle it manually")
+            if records and (records[0]["amount"] != amount or records[0]["currency"] != currency):
+                raise ComplianceError("psp_mismatch", "the PSP amount or currency differs from our record; handle it manually")
+            return records[0] if records else None
+        rec = ask()
+        if rec:
+            return rec
+        # "The PSP has no record" only means "not YET": wait from the moment the PSP was called (not from the player's request, which may
+        # have waited hours for a reviewer), cancel the reference at the PSP, and look once more.
+        self.assert_old_enough(sent_at)
+        cancelled = self.psp.cancel(ref, direction) is True
+        rec = ask()
+        if rec:
+            return rec
+        if not cancelled:
+            raise ComplianceError("psp_cancel_unconfirmed", "the PSP did not confirm that this payment is cancelled; nothing was changed. "
+                                  "Try again later or ask the PSP")
+        return None
+
     def stuck(self, older_than_minutes: int = 10) -> list[dict]:
         cutoff = (self.clock.now() - timedelta(minutes=older_than_minutes)).isoformat()
         return [dict(r) for r in self.conn.execute(
-            "SELECT * FROM payments WHERE status IN ('pending','paying') AND created_at <= ? ORDER BY created_at", (cutoff,)).fetchall()]
+            "SELECT * FROM payments WHERE status IN ('pending','paying','approved') AND COALESCE(paying_at, decided_at, created_at) <= ? ORDER BY created_at", (cutoff,)).fetchall()]
 
     def resolve_stuck(self, payment_id: str) -> dict:
         """Ask the PSP what really happened, then book the matching entries with the SAME idempotency keys the normal path
@@ -330,20 +393,20 @@ class PaymentService:
           withdrawal paying : PSP paid    -> book the payout;   PSP has no payout -> return funds to the player (compensating entry)
         Ambiguous answers (more than one PSP record) are refused for manual handling."""
         w = self._get(payment_id)
+        if w["status"] == "approved":              # stopped between approval and payment: the PSP was never called, so review it again (FM3-019)
+            self.assert_old_enough(w["decided_at"] or w["created_at"])
+            with self.wallet.atomic():
+                self._transition(payment_id, ("approved",), "held")
+                self.conn.execute("UPDATE payments SET decided_by=NULL, decided_at=NULL, hold_reason=COALESCE(hold_reason, 'interrupted') WHERE payment_id=?",
+                                  (payment_id,))
+                self._publish(self._get(payment_id))
+            return self._get(payment_id)
         if w["status"] not in ("pending", "paying"):
             raise ComplianceError("not_stuck", f"payment is {w['status']}")
         direction = "deposit" if w["direction"] == "deposit" else "withdrawal"
-        records = self.psp.lookup(payment_id, direction)
-        if len(records) > 1:
-            raise ComplianceError("psp_ambiguous", "the PSP shows more than one record for this payment; handle it manually")
-        if records and (records[0]["amount"] != w["amount"] or records[0]["currency"] != w["currency"]):
-            raise ComplianceError("psp_mismatch", "the PSP amount or currency differs from our record; handle it manually")
         p = self.players.get(w["player_id"])
-        if not records:
-            # "The PSP has no record" only means "not YET": a request may still be in flight. Wait out a grace period, then
-            # cancel the reference at the PSP so a late execution is refused, and only then return/void (audit FM2-010).
-            self.assert_old_enough(w["created_at"])
-            self.psp.cancel(payment_id, direction)
+        rec = self.settle_with_provider(payment_id, direction, w["amount"], w["currency"], w["paying_at"] or w["created_at"])
+        records = [rec] if rec else []
         if w["direction"] == "deposit":
             if records:
                 self._complete_deposit(payment_id, p, w["player_id"], w["amount"], records[0]["psp_reference"])

@@ -10,10 +10,10 @@ from pathlib import Path
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
-from etl.common import get_spark, job_args, read_table, write_table
+from etl.common import get_spark, job_args, load_jurisdictions, read_table, write_table
 
 
-def run(spark: SparkSession, lake_root: str) -> None:
+def run(spark: SparkSession, lake_root: str, config_path: str) -> None:
     keys = ["jurisdiction", "report_date"]
     players = read_table(spark, lake_root, "silver", "players")
     reg = players.groupBy("jurisdiction", F.col("registered_date").alias("report_date")).agg(
@@ -23,15 +23,25 @@ def run(spark: SparkSession, lake_root: str) -> None:
     # Gold Coins have no cash value, so only real-money and Sweeps Coin play counts towards stakes, payouts and GGR.
     ggr = read_table(spark, lake_root, "gold", "ggr_daily").filter(F.col("currency") != "GC").groupBy(
         "jurisdiction", F.col("event_date").alias("report_date")).agg(
-        F.sum("active_players").alias("active_players"), F.sum("rounds").alias("rounds"),
-        F.sum("stakes").alias("stakes"), F.sum("payouts").alias("payouts"), F.sum("ggr").alias("ggr"),
-        F.sum("gaming_tax").alias("gaming_tax"))
+        F.sum("rounds").alias("rounds"),
+        F.sum("stakes").alias("stakes"), F.sum("payouts").alias("payouts"), F.sum("ggr").alias("ggr"))
+    # Each player once per day, however many games they played; tax on the day's total, so a game that lost money counts (FM3-029, FM3-054).
+    # How losses are carried forward differs per licence: the tax adviser must confirm the rule.
+    active = read_table(spark, lake_root, "silver", "game_rounds").filter(F.col("currency") != "GC").groupBy(
+        "jurisdiction", F.col("event_date").alias("report_date")).agg(F.countDistinct("player_id").alias("active_players"))
+    ggr = (ggr.join(active, keys, "left").join(F.broadcast(load_jurisdictions(spark, config_path)), "jurisdiction", "left")
+           .withColumn("gaming_tax", F.floor(F.greatest(F.col("ggr"), F.lit(0)) * F.col("gaming_tax_rate")).cast("long"))
+           .drop("gaming_tax_rate", "jur_currency"))
     pay = read_table(spark, lake_root, "silver", "payments").groupBy(
         "jurisdiction", F.col("requested_date").alias("report_date")).agg(
         F.sum(F.when((F.col("direction") == "deposit") & (F.col("status") == "completed"), F.col("amount"))
               .otherwise(0)).alias("deposits"),
         F.sum(F.when((F.col("direction") == "withdrawal") & (F.col("status") == "paid"), F.col("amount"))
-              .otherwise(0)).alias("withdrawals_paid"))
+              .otherwise(0)).alias("withdrawals_paid"),
+        F.sum(F.when(F.col("direction") == "refund", F.col("amount")).otherwise(0)).alias("refunds"),
+        F.sum(F.when(F.col("direction") == "chargeback", F.col("amount")).when(F.col("direction") == "chargeback_won", -F.col("amount"))
+              .otherwise(0)).alias("chargebacks"),
+        F.sum(F.when(F.col("direction") == "payout_return", F.col("amount")).otherwise(0)).alias("payouts_returned"))
     excl = read_table(spark, lake_root, "silver", "rg_self_exclusions").groupBy(
         "jurisdiction", F.col("event_date").alias("report_date")).agg(F.count("*").alias("self_exclusions"))
     aml = read_table(spark, lake_root, "silver", "aml_cases").groupBy(
@@ -40,7 +50,8 @@ def run(spark: SparkSession, lake_root: str) -> None:
     report = reg
     for df in (ggr, pay, excl, aml):
         report = report.join(df, keys, "full_outer")
-    report = report.fillna(0).orderBy(*keys)
+    serious = read_table(spark, lake_root, "gold", "recon_psp_breaks").filter("break_type <> 'missing_at_psp'").count()
+    report = report.fillna(0).withColumn("reconciled", F.lit(serious == 0)).orderBy(*keys)
     write_table(report, lake_root, "gold", "regulatory_daily")
 
     out = Path(lake_root) / "gold" / "regulator_exports"
@@ -51,7 +62,8 @@ def run(spark: SparkSession, lake_root: str) -> None:
 
 
 def main() -> None:
-    run(get_spark("gold_regulatory_report"), job_args(["lake_root"])["lake_root"])
+    a = job_args(["lake_root", "config_path"])
+    run(get_spark("gold_regulatory_report"), a["lake_root"], a["config_path"])
 
 
 if __name__ == "__main__":

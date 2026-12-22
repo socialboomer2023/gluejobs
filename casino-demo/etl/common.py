@@ -17,6 +17,7 @@ from pathlib import Path
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
+from pyspark.sql.types import StructType
 
 TABLE_FORMAT = os.environ.get("CASINO_TABLE_FORMAT", "parquet")  # "iceberg" on Glue
 
@@ -64,7 +65,18 @@ def table_path(lake_root: str | Path, layer: str, table: str) -> str:
 def read_table(spark: SparkSession, lake_root, layer: str, table: str) -> DataFrame:
     if TABLE_FORMAT == "iceberg":
         return spark.table(f"glue_catalog.{layer}.{table}")
-    return spark.read.parquet(table_path(lake_root, layer, table))
+    path = Path(table_path(lake_root, layer, table))
+    if path.is_dir() and any(path.rglob("*.parquet")):
+        return spark.read.parquet(str(path))
+    # Spark writes no file at all for an empty partitioned table and then cannot read it back: use the columns noted at the write (FM3-045)
+    schema = _schema_file(lake_root, layer, table)
+    if schema.exists():
+        return spark.createDataFrame([], StructType.fromJson(json.loads(schema.read_text())))
+    return spark.read.parquet(str(path))
+
+
+def _schema_file(lake_root, layer: str, table: str) -> Path:
+    return Path(lake_root) / layer / "_schemas" / f"{table}.json"
 
 
 def write_table(df: DataFrame, lake_root, layer: str, table: str, partition_by: list[str] | None = None,
@@ -73,6 +85,9 @@ def write_table(df: DataFrame, lake_root, layer: str, table: str, partition_by: 
         writer = df.writeTo(f"glue_catalog.{layer}.{table}")
         writer.overwritePartitions() if partition_by else writer.createOrReplace()
         return
+    schema = _schema_file(lake_root, layer, table)
+    schema.parent.mkdir(parents=True, exist_ok=True)
+    schema.write_text(df.schema.json())
     w = df.write.mode(mode)
     if partition_by:
         w = w.partitionBy(*partition_by)

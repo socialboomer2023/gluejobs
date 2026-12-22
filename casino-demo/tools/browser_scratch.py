@@ -8,7 +8,7 @@ async def main():
         pg.on("pageerror", lambda e: errs.append(str(e)))
         await pg.goto(url + "/"); await pg.wait_for_timeout(1200)
         u = "sc-" + "".join(random.choices(string.ascii_lowercase, k=6))
-        r = await pg.evaluate("(u) => api('/api/signup',{method:'POST',body:{username:u,password:'correct-horse-1',name:'Scratch T',dob:'1990-01-01',jurisdiction:'US-SWEEPS',state:'TX'}})", u)
+        r = await pg.evaluate("(u) => api('/api/signup',{method:'POST',body:{username:u,password:'correct-horse-1',name:'Scratch '+u,accepted_terms:CFG.terms_version,dob:'1990-01-01',jurisdiction:'US-SWEEPS',state:'TX'}})", u)
         await pg.evaluate("t => localStorage.setItem('casino_token', t)", r["token"]); await pg.reload(); await pg.wait_for_selector("#appView:not(.hidden)"); await pg.wait_for_timeout(1200)
         for coin in ("GC", "SC"):
             await pg.evaluate(f"document.querySelector('#coinSeg [data-coin={coin}]').click()")

@@ -284,6 +284,27 @@ MAX_WIN_STAKES = 200          # default per-round win cap, as a multiple of the 
 MIN_STAKE_DEFAULT = 100       # minor units (1.00): smallest stake at which every game's integer payout rounding is negligible
 
 
+def finish_round(game_id: str, state: dict) -> tuple[int, dict] | None:
+    """End an abandoned round with the choice that keeps what the player already has. None: nothing was played yet."""
+    g, n = MULTI_GAMES[game_id], 0
+    state.pop("_public", None)
+    while True:
+        if game_id == "video-poker":
+            move, params = "draw", {"holds": [True] * 5}
+        elif game_id in ("gem-mines", "pharaoh-mines", "mob-hilo"):
+            if not (state["i"] if game_id == "mob-hilo" else state["revealed"]):
+                return None
+            move, params = "cashout", {}
+        else:
+            move, params = "stand", {}
+        state, public, done, payout, _ = g.act(state, move, params)
+        n += 1
+        if done:
+            return payout, public
+        if n > 20:
+            raise RuntimeError(f"{game_id}: the round does not end")
+
+
 class GameService:
     def __init__(self, bus: EventBus, clock: Clock, wallet: Wallet, players: PlayerService, jurisdictions: dict,
                  server_seed: str | None = None, seed_key: bytes | None = None):
@@ -390,17 +411,26 @@ class GameService:
     OPEN_ROUND_TTL_HOURS = 24
 
     def expire_open_rounds(self, ttl_hours: float | None = None) -> int:
-        """Settle abandoned multi-step rounds as forfeited (payout 0, stake kept) so they cannot block seed rotation or hold
-        funds forever (audit FM-026). The round is recorded like any other, with outcome {"expired": true}."""
+        """Finish abandoned multi-step rounds, so they cannot block seed rotation or hold funds forever (audit FM-026). The player gets
+        what the round is worth (audit FM3-025): mines and hi-lo are cashed out, video poker holds every card, blackjack stands. If
+        no move was made in mines or hi-lo, the stake is returned and does not count as play. Recorded with {"expired": true}."""
         ttl = self.OPEN_ROUND_TTL_HOURS if ttl_hours is None else ttl_hours
         cutoff = (self.clock.now() - timedelta(hours=ttl)).isoformat()
         n = 0
         with self.wallet.atomic():
             for row in self.wallet.conn.execute("SELECT * FROM open_rounds WHERE created_at <= ?", (cutoff,)).fetchall():
-                p = self.players.get(row["player_id"])
-                self._settle(p, row["game_id"], row["round_id"], row["stake"], 0, json.loads(row["params"]),
-                             {"expired": True, "note": "round abandoned; stake forfeited"}, row["client_seed"], row["nonce"],
-                             row["coin"] or "cash")
+                p, coin = self.players.get(row["player_id"]), row["coin"] or "cash"
+                end = finish_round(row["game_id"], json.loads(row["state"]))
+                if end:
+                    payout, outcome = end
+                    outcome = {**outcome, "expired": True, "note": "not finished in time; ended at its current value"}
+                else:
+                    payout, outcome = row["stake"], {"expired": True, "refunded": True, "note": "no move was made in time; stake returned"}
+                    if coin == "SC":
+                        self.wallet.conn.execute("UPDATE coin_state SET sc_wagered = MAX(0, sc_wagered - ?) WHERE player_id=?",
+                                                 (row["stake"], row["player_id"]))
+                self._settle(p, row["game_id"], row["round_id"], row["stake"], payout, json.loads(row["params"]), outcome,
+                             row["client_seed"], row["nonce"], coin)
                 n += 1
         return n
 
@@ -529,6 +559,7 @@ class GameService:
                 # below the minimum, integer rounding of payouts pushes the effective RTP far under the stated one (audit FM-025)
                 raise ComplianceError("stake_out_of_range", f"stake must be between {cfg.get('min_stake', MIN_STAKE_DEFAULT) / 100:.2f} and {cfg['max_stake'] / 100:.2f}")
 
+            self.players.assert_loss_limit(p, coin, stake)
             round_id = round_id or str(uuid.uuid4())
             nonce = self._next_nonce(player_id)
             # The RNG input is bound to the player: two accounts using the same client_seed (e.g. the default
@@ -562,7 +593,10 @@ class GameService:
             except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError):
                 raise ComplianceError("invalid_params", "those game options are not valid")
 
+            won = payout
             payout = self._cap_payout(cfg, payout, outcome)
+            if ctx and payout < won:
+                ctx.keep_unpaid(won - payout)
             cur = p["currency"] if coin == "cash" else coin
             self._take(p, coin, round_id, stake, "bet")
             self._bump_nonce(player_id, nonce)
@@ -722,6 +756,7 @@ class GameService:
             if extra:
                 if stake + extra > self.jur[p["jurisdiction"]]["max_stake"]:
                     raise ComplianceError("stake_out_of_range")
+                self.players.assert_loss_limit(p, coin, extra)
                 self._bet(p, round_id, extra, f"bet{action}{stake}", coin)
                 stake += extra
             if done:
@@ -775,11 +810,20 @@ class _JackpotCtx:
         self.changes.setdefault(game_id + self.sfx, {"won": None})["pool"] = pool
         return pool
 
+    def keep_unpaid(self, unpaid: int) -> None:
+        """The win was cut to the maximum per round: that part of the jackpot was not paid, so it stays in the pool (audit FM3-036)."""
+        for c in self.changes.values():
+            if c["won"]:
+                back = min(c["won"], unpaid)
+                c["won"] -= back
+                c["pool"] = max(c["seed"], c["before"] - c["won"])
+                unpaid -= back
+
     def jackpot_reset(self, game_id: str, seed: int, won: int) -> None:
         pool = self._pool(game_id, seed)
         # a part-stake Grand leaves the rest of the pool in place; a full Grand resets to the seed
         left = pool - won
-        self.changes[game_id + self.sfx] = {"pool": max(seed, left) if left > 0 else seed, "won": won}
+        self.changes[game_id + self.sfx] = {"pool": max(seed, left) if left > 0 else seed, "won": won, "seed": seed, "before": pool}
 
     def commit(self, now: str) -> None:
         for gid, c in self.changes.items():

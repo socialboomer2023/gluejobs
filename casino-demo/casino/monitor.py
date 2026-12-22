@@ -116,6 +116,9 @@ class HealthMonitor:
         self._stop = threading.Event()
         self._last_chain_check = 0.0
         self._chain = {"broken": [], "checked_at": None}
+        self.anchor = None                   # set by Platform: writes the outside record of the ledger's end (audit FM3-048)
+        self.anchor_problem = None           # set by Platform: compares the database with the newest outside record
+        self.store_problem = None            # set by Platform: why Gold Coin packages cannot be sold, if so
 
     # ---- lifecycle ------------------------------------------------------------------------------
     def start(self, interval_s: int = 60) -> None:
@@ -167,11 +170,13 @@ class HealthMonitor:
             self._players(conn, add)
             money = self._money(conn)
             held = conn.execute("SELECT COUNT(*) FROM payments WHERE direction='withdrawal' AND status='held'").fetchone()[0]
-            cases = conn.execute("SELECT COUNT(*) FROM aml_cases WHERE status IN ('open','escalated')").fetchone()[0]
+            cases = conn.execute("SELECT COUNT(*) FROM aml_cases WHERE (status IN ('open','escalated') OR status LIKE 'reported%')").fetchone()[0]
+            unmatched = conn.execute("SELECT COUNT(*) FROM psp_events WHERE result='unmatched'").fetchone()[0]
             cutoff = self._ago(600)
-            stuck = (conn.execute("SELECT COUNT(*) FROM payments WHERE status IN ('pending','paying') AND created_at < ?", (cutoff,)).fetchone()[0]
+            stuck = (conn.execute("SELECT COUNT(*) FROM payments WHERE status IN ('pending','paying','approved') AND created_at < ?", (cutoff,)).fetchone()[0]
+                     + conn.execute("SELECT COUNT(*) FROM sweeps_reversals WHERE status='pending' AND created_at < ?", (cutoff,)).fetchone()[0]
                      + conn.execute("SELECT COUNT(*) FROM sweeps_purchases WHERE status='pending' AND created_at < ?", (cutoff,)).fetchone()[0]
-                     + conn.execute("SELECT COUNT(*) FROM sweeps_redemptions WHERE status='paying' AND created_at < ?", (cutoff,)).fetchone()[0])   # FM2-009
+                     + conn.execute("SELECT COUNT(*) FROM sweeps_redemptions WHERE status IN ('paying','approved') AND COALESCE(paying_at, decided_at, created_at) < ?", (cutoff,)).fetchone()[0])   # FM2-009
             outbox = conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
         finally:
             conn.close()
@@ -193,6 +198,11 @@ class HealthMonitor:
         if stuck:
             add("stuck_payments", "warning", f"{stuck} payment(s) stuck in pending/paying for 10+ minutes",
                 "Compare with the PSP before retrying; do not pay twice")
+        if unmatched:
+            add("psp_messages", "warning", f"{unmatched} payment provider message(s) could not be matched", "Look them up with the provider")
+        closed = self.store_problem() if self.store_problem else None
+        if closed:
+            add("store_closed", "warning", "Gold Coin packages are not on sale", closed)
         if outbox > 500:
             add("outbox", "warning", "Event relay is behind", f"{outbox} events queued in the outbox")
         with self._lock:
@@ -227,6 +237,14 @@ class HealthMonitor:
         if time.time() - self._last_chain_check > 300:
             self._chain = {"broken": self._verify_chain(conn), "checked_at": time.strftime("%H:%M:%S UTC", time.gmtime())}
             self._last_chain_check = time.time()
+            self._copy = self.anchor_problem(conn) if self.anchor_problem else None
+            if self.anchor and not self._chain["broken"] and not self._copy:
+                try:
+                    self.anchor(conn)        # never record a state that does not verify
+                except OSError as exc:
+                    self._copy = f"the outside record cannot be written: {exc}"
+        if getattr(self, "_copy", None):
+            add("anchor", "critical", "The database does not match its outside record", self._copy)
         if trial != 0:
             add("trial_balance", "critical", "LEDGER DOES NOT BALANCE", f"postings sum to {trial}, must be 0")
         if drift:

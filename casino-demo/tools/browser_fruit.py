@@ -12,7 +12,7 @@ async def main():
         b = await p.chromium.launch(args=["--no-sandbox"]); ctx = await b.new_context(viewport={"width": 1400, "height": 900}); pg = await ctx.new_page(); errs = []
         pg.on("pageerror", lambda e: errs.append(str(e))); pg.on("console", lambda m: errs.append(m.text) if m.type == "error" and "status of 4" not in m.text else None)
         await pg.goto(a.url + "/"); await pg.wait_for_timeout(1500)
-        r = await pg.evaluate("(u) => api('/api/signup',{method:'POST',body:{username:u,password:'correct-horse-1',name:'Fruit Tester',dob:'1990-01-01',jurisdiction:'US-SWEEPS',state:'TX'}})", f"fr-{tag}")
+        r = await pg.evaluate("(u) => api('/api/signup',{method:'POST',body:{username:u,password:'correct-horse-1',name:'Fruit '+u,accepted_terms:CFG.terms_version,dob:'1990-01-01',jurisdiction:'US-SWEEPS',state:'TX'}})", f"fr-{tag}")
         await pg.evaluate("t => localStorage.setItem('casino_token', t)", r["token"]); await pg.reload(); await pg.wait_for_selector("#appView:not(.hidden)"); await pg.wait_for_timeout(1500)
         await pg.evaluate("api('/api/store/purchase',{method:'POST',body:{package_id:'p9999',idempotency_key:uuid()}})"); await pg.evaluate("refreshMe(false)")
         chk("5 fruit machines are in the lobby", await pg.evaluate("[...document.querySelectorAll('#gameCards *')].some(e=>e.textContent.includes('Cherry Spark 5'))"))

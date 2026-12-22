@@ -17,7 +17,8 @@ ALERT_SCORE = 3
 
 
 def run(spark: SparkSession, lake_root: str) -> None:
-    rounds = read_table(spark, lake_root, "silver", "game_rounds")
+    # Gold Coins have no value: counting them made every stake look like an escalation and every loss heavy (audit FM3-050)
+    rounds = read_table(spark, lake_root, "silver", "game_rounds").filter("currency <> 'GC'")
     pay = read_table(spark, lake_root, "silver", "payments").filter("direction = 'deposit'")
     blocks = read_table(spark, lake_root, "silver", "payment_blocks")
     limits = read_table(spark, lake_root, "silver", "rg_limit_changes")

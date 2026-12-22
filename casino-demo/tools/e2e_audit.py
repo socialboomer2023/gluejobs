@@ -172,8 +172,8 @@ def main():
     P.players.set_deposit_limit(pid1, 1500)
     chk("daily purchase limit blocks the next purchase", E.buy(h1, "p999").status_code == 403, "")
     chk("responsible-gaming: limit can be lowered at once", E.me(h1)["daily_deposit_limit"] == 1500)
-    r = c.post("/api/deposit-limit", json={"daily_deposit_limit": 900000}, headers=h1)
-    chk("raising the limit waits out a cooling-off period", E.me(h1)["daily_deposit_limit"] == 1500 and E.me(h1)["pending_limit"] == 900000, str(E.me(h1)))
+    r = c.post("/api/deposit-limit", json={"daily_deposit_limit": 400000}, headers=h1)
+    chk("raising the limit waits out a cooling-off period", E.me(h1)["daily_deposit_limit"] == 1500 and E.me(h1)["pending_limit"] == 400000, str(E.me(h1)))
     E.invariants("after store")
 
     # ------------------------------------------------------------------------------------------ D. play
@@ -332,7 +332,8 @@ def main():
     # AML case holds redemption
     cid = P.players.open_case(pv, "manual", "audit test")
     r = c.post("/api/redeem", json={"amount": max(1, min(bw, 1000)), "idempotency_key": "w3"}, headers=hv)
-    chk("open AML case holds the redemption", r.status_code == 201 and r.json()["status"] == "held", r.text[:150])
+    chk("open AML case holds the redemption", r.status_code == 201 and P.sweeps.get_redemption(r.json()["redemption_id"])["status"] == "held", r.text[:150])
+    chk("the player is not told that a compliance case is open", r.json()["status"] == "pending_review" and "hold_reason" not in r.json(), r.text[:150])
     hold_id = r.json()["redemption_id"]
     r = c.post(f"/api/backoffice/redemptions/{hold_id}/review", json={"approve": True}, headers=S["fiona"])
     chk("finance cannot release a redemption held by an AML case", r.status_code == 403 and len(P.players.open_cases(pv)) == 1, f"{r.status_code}")
@@ -408,8 +409,7 @@ def main():
     E.play(hf, "cherry-spark-5", 100, "GC")
     chk("no reward when the friend has bought less than $1,000", E.bal(hrf)["sc"] == b0["sc"])
     # lift purchase limit then buy $1,000 worth
-    P.players.set_deposit_limit(pf, 5_000_000)
-    P.conn.execute("UPDATE players SET daily_deposit_limit=5000000, pending_limit=NULL WHERE player_id=?", (pf,))
+    P.players.set_deposit_limit(pf, 500_000)
     for _ in range(11):
         E.buy(hf, "p9999")
     friend_spend = P.conn.execute("SELECT COALESCE(SUM(price),0) FROM sweeps_purchases WHERE player_id=? AND status='completed'", (pf,)).fetchone()[0]
@@ -454,7 +454,9 @@ def main():
     chk("existing Florida player is locked out of play", E.play(E.player("xone", state="TX")[0], "cherry-spark-5", 100, "GC").status_code == 201)
     fl = E.signup("florida", "FL")  # existing account created earlier
     flh = hdr(c.post("/api/login", json={"username": "florida", "password": "correct-horse-1"}).json()["token"])
-    chk("existing Florida player can no longer play, buy or redeem", E.play(flh, "cherry-spark-5", 100, "GC").status_code == 403 and E.buy(flh, "p199").status_code == 403 and c.post("/api/redeem", json={"amount": 100, "idempotency_key": "fl"}, headers=flh).status_code == 403)
+    chk("existing Florida player can no longer play or buy", E.play(flh, "cherry-spark-5", 100, "GC").status_code == 403 and E.buy(flh, "p199").status_code == 403)
+    fr = c.post("/api/redeem", json={"amount": 100, "idempotency_key": "fl"}, headers=flh)          # prizes already won stay collectable (FM3-004)
+    chk("a closed state alone does not refuse the prize; the normal play-through rule does", fr.status_code >= 400 and fr.json()["error"] in ("playthrough_not_met", "insufficient_redeemable"), fr.text[:150])
     chk("they can still log in and see their balance", c.get("/api/me", headers=flh).status_code == 200)
     r = c.post("/api/backoffice/sweeps/settings", json={"key": "blocked_states", "value": ["AZ", "OR", "ZZ"]}, headers=S["alice"])
     chk("an invalid state code is rejected", r.status_code in (400, 422))
@@ -487,7 +489,8 @@ def main():
     chk("self-exclusion accepted", r.status_code == 200, r.text[:100])
     chk("self-excluded player cannot play GC or SC", E.play(hs, "cherry-spark-5", 100, "GC").status_code == 403 and E.play(hs, "cherry-spark-5", 100, "SC").status_code == 403)
     chk("self-excluded player cannot buy coins", E.buy(hs, "p199").status_code == 403)
-    chk("self-excluded player cannot redeem", c.post("/api/redeem", json={"amount": 100, "idempotency_key": "ex"}, headers=hs).status_code == 403)
+    xr = c.post("/api/redeem", json={"amount": 100, "idempotency_key": "ex"}, headers=hs)           # prizes already won stay collectable (FM3-004)
+    chk("self-exclusion alone does not refuse a prize; the normal play-through rule does", xr.status_code >= 400 and xr.json()["error"] in ("playthrough_not_met", "insufficient_redeemable"), xr.text[:150])
     chk("self-exclusion cannot be shortened by a second call", c.post("/api/self-exclusion", json={"days": 1}, headers=hs).status_code in (200, 409))
     adv(days=2)
     hs = hdr(c.post("/api/login", json={"username": "excluder", "password": "correct-horse-1"}).json()["token"])

@@ -12,7 +12,8 @@ currency string, status string, psp_reference string"""
 
 def run(spark: SparkSession, lake_root: str) -> None:
     events = (payload(bronze_topic(spark, lake_root, "payment.deposit"), PAYMENT)
-              .unionByName(payload(bronze_topic(spark, lake_root, "payment.withdrawal"), PAYMENT)))
+              .unionByName(payload(bronze_topic(spark, lake_root, "payment.withdrawal"), PAYMENT))
+              .unionByName(payload(bronze_topic(spark, lake_root, "payment.refund"), PAYMENT)))      # refunds, disputes, returned payouts
     # A withdrawal emits one event per status change; keep the latest, and remember when it was requested.
     w = Window.partitionBy("payment_id").orderBy(F.col("event_ts").desc(), F.col("status_rank").desc())
     ranked = events.withColumn("status_rank", F.when(F.col("status").isin("paid", "rejected", "completed"), 2)

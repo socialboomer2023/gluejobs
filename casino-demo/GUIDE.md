@@ -47,7 +47,7 @@ This is the whole picture in plain language: how to start it, how to create staf
 | finance | Also credit coins, approve or reject prize redemptions, credit free-entry cards. |
 | admin | Everything: settings, return (RTP) changes, approvals, audit log, releasing held redemptions. |
 
-**Needs a second admin to approve:** large coin credits, return (RTP) changes, and changes to blocked states, prize limits, coin packages, play-through, referral, sign-up bonus and VIP tiers. The requester sees "needs a second person's approval"; the other admin approves under **Withdrawals & approvals**.
+**Needs a second admin to approve:** large coin credits, return (RTP) changes, large refunds and coins taken back, and changes to blocked states, prize limits, coin packages, play-through, referral, sign-up bonus and VIP tiers. The requester sees "needs a second person's approval"; the other admin approves under **Withdrawals & approvals**.
 
 **Two-factor sign-in (staff only).** Staff sign in with their password **and** a 6-digit code from an authenticator app on their phone (Google Authenticator, Microsoft Authenticator, Authy). `run_trial.bat` and `create_staff.bat` guide you: in the app choose "Enter a setup key", type the key shown in the window, then type the code the app gives you. The key is shown once. **Lost or new phone:** run `.venv\Scripts\python tools\create_staff.py --data-dir demo-data --enroll-mfa --username NAME` and type the new key into the app.
 
@@ -103,11 +103,15 @@ So the player is buying fun tokens, and the prize tokens come as a free extra. T
 2. **Plays** any game in either coin. A switch at the top changes between Gold Coins and Sweeps Coins.
 3. **Gets more coins** from the Store, daily rewards, or free mail-in entry.
 4. **Redeems prizes:** after playing their SC through **once (1x)**, they ask to redeem on the Prizes page, confirm, and wait for staff approval. Limits: **$3,000 a day and $15,000 a week**, plus **$2,000 more per day for each VIP tier** (weekly is 5x the daily).
+   The first time, they add a **payout account in their own name**. After a card payment, prizes are paid **14 days** later at the earliest, and what was paid by card goes back to that card first.
 5. VIP tier grows as they play SC, raising limits and rewards.
 
 ### What you (admin) do
 - **Review redemption requests** (Prizes tab): approve or reject. Reject returns the coins to the player. A request held by an anti-money-laundering case can only be released by an admin.
-- **Process free-entry cards** when the mailed card arrives.
+- **Process free-entry cards** when the mailed card arrives: find the code, enter the day the card arrived, approve.
+- **Refund a purchase or take coins back** on the player's card (Players tab). Large amounts need a second admin.
+- **Compliance cases:** open one when something looks wrong. *Escalate* and *Mark reported* keep payouts on hold; a **different** admin must release a reported case.
+- **Privacy & tax tab:** closed accounts, deletion requests, and prizes per person for your tax adviser.
 - **Credit coins** when needed, **suspend** a player, **approve** risky changes as the second person.
 - **Change settings** (Sweepstakes settings tab): blocked states, packages, limits, bonuses, VIP tiers, and the mailing address for free entries. **You must set that mailing address before real players use it.**
 - **Set the game return (RTP)** between 75% and 96% for slots and the scratch card (RTP tab). Players do not see return figures; they see "Provably fair".
@@ -126,10 +130,13 @@ So the player is buying fun tokens, and the prize tokens come as a free extra. T
 | Card payments | **Simulated** |
 | Identity (KYC) | **Simulated**: everyone passes |
 | Location | Player **picks** their state; no real location check |
+| One account per person | Compares name and birth date only; a false name gets past it until a real identity vendor is connected |
+| Refunds, card disputes, returned payouts | Built and tested against the **simulated** provider only |
+| Deleting personal data | The request is recorded; nothing is deleted automatically |
 | Prize payouts | **Simulated** |
 | Rules text, blocked-state list | **Draft: lawyer must confirm** |
 | Free-entry mailing address | **Placeholder: you must set it** |
-| Password reset, email/phone on accounts | Not built |
+| Password reset, checking the email address, sending emails | Not built (an email address can be entered) |
 | Coin expiry, Mancala | Not built |
 
 Before real money: real card/payout provider, real identity and location vendor, HTTPS, and legal sign-off.

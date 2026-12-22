@@ -75,4 +75,4 @@ def test_sweeps_liability_and_aml_wagering_use_the_right_units(spark, tmp_path):
     assert sc_rows["sc_redeemable_balance"] == b["sc_redeemable"] and sc_rows["sc_locked_balance"] == b["sc_locked"]
     assert sc_rows["customer_liability"] == b["sc_redeemable"] + b["sc_pending"]            # GC and locked SC are not liabilities
     aml = spark.read.parquet(str(P.lake / "gold" / "aml_features")).filter(f"player_id='{pid}'").first()
-    assert aml["wagered"] == 0                                                             # SC stakes no longer inflate the cash ratio
+    assert aml["wagered"] == 500          # a Sweeps Coin is worth a dollar and counts; Gold Coins would not (FM3-050)

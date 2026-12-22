@@ -279,3 +279,23 @@ Each has a regression test in `tests/test_trial_fixes.py`; the tests were first 
 - **FM3-008 / paytables:** the published slot and scratch prizes follow the return setting; the page fetches them again when a game or paytable is opened. The wrong sentence in the shooter help is gone.
 - **FM3-026 / staff sign-in:** being asked for the code no longer counts as a failure, success clears earlier mistakes, 20 failures per address instead of 5. `CASINO_GEO_HEADER` without `CASINO_TRUST_PROXY` is refused in prod. Two-factor is on in `run_trial.bat`, with step-by-step set-up (`create_staff.py --enroll-missing`).
 - **FM3-085 / Windows launchers:** Windows line endings (kept by `.gitattributes`), an interrupted install is noticed and finished, settings do not leak into the command window, `reset.bat` deletes nothing while the casino runs. NOT run on Windows: checked as text only.
+
+---
+# Fixes before production (round 3 audit, roadmap section 2)
+Everything here runs against the MOCK payment and identity vendors. It does not make the platform ready for real money, and it is not a statement of legal compliance.
+Tests: `tests/test_preproduction_fixes.py`, `test_preproduction_payments.py`, `test_preproduction_reports.py`, and `tools/browser_preproduction.js` for both web pages.
+
+- **FM3-005, FM3-046 / one person (identity.py, compliance.py):** a second sign-up with a matching name and the same birth date is refused with a neutral message; exclusion covers every account of the person. False names still get past it.
+- **FM3-043, FM3-013 / where prizes go (payouts.py):** payout account in the player's own name (password needed, a changed one waits 24 hours), card money returns to the card first, 14 days' wait after a card payment.
+- **FM3-007 / money that comes back (disputes.py):** refunds, disputes, returned payouts, signed provider messages applied once, staff debit. Coins already used become a debt held back from later prizes.
+- **FM3-016, 019, 021, 044 / payout states:** no refund unless the provider confirms that no money moved; the fee is fixed when the prize is requested; messages say what really happened.
+- **FM3-010, 040, 022, 023, 017 / compliance (aml.py):** coin rules for totals, speed, declined cards and little play; staff can open cases; a reported case stays on hold until another admin releases it; players no longer see that a review exists.
+- **FM3-004 / prizes of excluded players and closed states:** prizes already won can be collected. Setting `wind_down`; counsel must confirm. The play-through is not waived.
+- **FM3-018, 033, 041 / free entry:** the arrival date decides, search and paging for staff, the store stays closed with real payments until the mailing address is set.
+- **FM3-036, 025 / games:** the page shows the capped prize; an unfinished round ends at its present value instead of being lost. The cap and the rule are published.
+- **FM3-057, 037 / player protection:** operator maximum for the daily purchase limit, loss limit, hourly reality check, acceptance of the rules, own-data download, account closing, yearly prize list.
+- **FM3-039, 048, 052, 034 / tamper checks (anchors.py):** date and licence are signed too, approvals are signed, and an old copy of the database is refused at start.
+- **FM3-029, 045, 050, 053, 054 / reports:** a payment difference marks the report "not reconciled" instead of stopping it; players counted once; tax on the daily net; refunds and disputes included; new alerts become cases.
+- **FM3-032 / location:** checked at sign-up as well; state header supported. A location vendor is still missing.
+- **Older tests changed because the rule changed (none deleted):** expired rounds, ledger row version 2, sign-up location, hidden hold status, the $5,000 maximum, Sweeps Coins counted in the AML table, prizes of excluded players.
+- **Not done, needs others:** the real vendors (FM3-011, FM3-009), legal opinions per state, game and random-number certification. Not run here: Windows launchers and the Python browser tools (their sign-up was updated).

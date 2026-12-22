@@ -23,7 +23,7 @@ from typing import Annotated
 from pydantic import BaseModel, Field
 
 from .compliance import ComplianceError
-from .games import ADJUSTABLE_SLOTS, GAMES, RTP_DEFAULT_BP, SCRATCH_PAYS, SCRATCH_SYMBOLS
+from .games import ADJUSTABLE_SLOTS, GAMES, MAX_WIN_STAKES, RTP_DEFAULT_BP, SCRATCH_PAYS, SCRATCH_SYMBOLS
 from .slots import SLOT_GAMES, slot_specs
 from .table_games import FISH, PAIR_PAYS, SHOOTERS, PEG_TABLES, VP_PAYS
 
@@ -32,6 +32,7 @@ TABLE_IDS = {"blackjack", "roulette", "video-poker", "peg-drop", "gem-mines", "b
 from .auth import validate_credentials
 from .infra import RealClock
 from .platform import Config, Platform
+from .sweeps import US_STATES
 from .wallet import IdempotencyConflict, InsufficientFunds
 
 STATUS_FOR = {
@@ -45,8 +46,31 @@ STATUS_FOR = {
     "playthrough_not_met": 409, "insufficient_redeemable": 422, "below_minimum": 422, "daily_limit": 429, "weekly_limit": 429,
     "aml_case_open": 409, "segregation_of_duties": 403, "not_stuck": 409, "not_open": 409, "psp_ambiguous": 409, "psp_mismatch": 409,
     "payment_unconfirmed": 502, "payout_unconfirmed": 502, "mfa_required": 401, "mfa_not_enrolled": 403, "too_recent": 409,
+    "account_not_available": 403, "limit_too_high": 422, "store_closed": 409, "loss_limit": 403, "terms_required": 422, "account_closed": 403,
+    "payout_method_required": 409, "payout_method_waiting": 409, "payout_method_rejected": 422, "purchase_hold": 409, "psp_cancel_unconfirmed": 409,
+    "approval_changed": 409, "not_refundable": 409, "coins_already_used": 409, "bad_signature": 401, "event_conflict": 409,
 }
 WEB = Path(__file__).resolve().parent / "web"
+
+
+# What a player may see of their own records. Everything else stays inside: a note such as "police request" or "sanctions match" would
+# warn the person it is about, which can be an offence (audit FM3-017). New columns are therefore hidden until they are listed here.
+PLAYER_FIELDS = ("player_id", "name", "dob", "email", "jurisdiction", "currency", "kyc_status", "created_at", "daily_deposit_limit", "pending_limit",
+                 "pending_limit_at", "daily_loss_limit", "pending_loss_limit", "pending_loss_limit_at", "self_excluded_until")
+PAYMENT_FIELDS = ("payment_id", "purchase_id", "redemption_id", "request_id", "player_id", "direction", "package_id", "price", "gc", "sc", "amount",
+                  "currency", "status", "created_at", "usd_amount", "fee_pct", "hold_until", "dest_kind", "dest_label", "parts", "total", "refunded",
+                  "code", "received_on", "instructions")
+
+
+def player_view(p: dict) -> dict:
+    return {**{k: p[k] for k in PLAYER_FIELDS if k in p}, "suspended": bool(p.get("suspended_reason"))}
+
+
+def payment_view(r: dict) -> dict:
+    out = {k: r[k] for k in PAYMENT_FIELDS if k in r}
+    if out.get("status") == "held":                 # 'held' would tell the player that a compliance case is open
+        out["status"] = "pending_review"
+    return out
 
 
 def _mask_name(name: str | None) -> str:
@@ -97,12 +121,45 @@ class ReviewIn(BaseModel):
 
 
 class StuckIn(BaseModel):
-    kind: str = Field(pattern="^(payment|redemption|purchase)$")
+    kind: str = Field(pattern="^(payment|redemption|purchase|refund)$")
     id: str = Field(min_length=8, max_length=64)
 
 
 class CaseResolveIn(BaseModel):
-    outcome: str = Field(pattern="^(cleared|reported)$")
+    outcome: str = Field(pattern="^(cleared|reported|escalated|released)$")
+    note: str = Field(min_length=3, max_length=300)
+
+
+class CaseOpenIn(BaseModel):
+    note: str = Field(min_length=3, max_length=300)
+
+
+class LossLimitIn(BaseModel):
+    daily_loss_limit: Minor | None = Field(description="minor units per day; null asks for no limit")
+
+
+class PayoutMethodIn(BaseModel):
+    token: str = Field(pattern=r"^tok_bank_[A-Za-z0-9_]{3,40}$", description="PSP token. Account numbers never reach this server.")
+    password: str = Field(max_length=200)
+
+
+class CloseIn(BaseModel):
+    erase: bool = False
+
+
+class TermsIn(BaseModel):
+    version: str = Field(max_length=40)
+
+
+class RefundIn(BaseModel):
+    amount: Minor | None = Field(default=None, description="cents; empty = everything that is left")
+    reason: str = Field(min_length=3, max_length=200)
+    allow_used: bool = False
+    idempotency_key: str = Field(min_length=1, max_length=80)
+
+
+class PrivacyDecisionIn(BaseModel):
+    outcome: str = Field(pattern="^(done|cancelled)$")
     note: str = Field(min_length=3, max_length=300)
 
 
@@ -119,6 +176,8 @@ class SignupIn(BaseModel):
     jurisdiction: str = "JUR-A"
     state: str | None = Field(default=None, max_length=2, description="US state (sweepstakes accounts)")
     ref: str | None = Field(default=None, max_length=20, description="a friend's referral code")
+    email: str | None = Field(default=None, max_length=254, pattern=r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
+    accepted_terms: str | None = Field(default=None, max_length=40, description="the version of the terms the player accepted")
 
 
 class PurchaseIn(BaseModel):
@@ -186,6 +245,7 @@ class RtpIn(BaseModel):
 
 class DecisionIn(BaseModel):
     approve: bool
+    received_on: str | None = Field(default=None, max_length=10, description="free entry only: the day the card arrived, YYYY-MM-DD")
     note: str = Field(default="", max_length=300)
 
 
@@ -207,6 +267,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         P.monitor.start()
         yield
         P.monitor.stop()
+        P.anchor("stop")
 
     prod = cfg.env == "prod"
     app = FastAPI(title="Casino platform", version="1.0.0", lifespan=lifespan,
@@ -232,7 +293,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     SMALL_BODY = {"/api/play": 16_000, "/api/act": 16_000}      # the largest real one is 60 roulette bets, about 4 kB (FM3-012)
     # These routes take the lock themselves, only for their short database steps: the deliberately slow password hashing (and the
     # cached public configuration) must not keep every other player waiting (audit FM3-006, FM3-056).
-    SELF_LOCKING = {"/api/login", "/api/signup", "/api/change-password", "/api/staff/login", "/api/config"}
+    SELF_LOCKING = {"/api/login", "/api/signup", "/api/change-password", "/api/staff/login", "/api/config", "/api/payout-method"}
     hash_slots = asyncio.Semaphore(max(1, min(4, (os.cpu_count() or 2) - 1)))       # leave a core for the players
 
     async def locked(fn, *args):
@@ -339,6 +400,21 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
             return c.strip().upper()
         return P.jurisdictions[p["jurisdiction"]]["allowed_countries"][0]
 
+    def check_region(request: Request) -> None:
+        """The visitor's state must be known and open, whatever state the account was opened with (audit FM3-032). Not asked for when a
+        prize is collected."""
+        if cfg.geo_region_header:
+            region = (request.headers.get(cfg.geo_region_header) or "").strip().upper()
+            if region not in US_STATES:
+                raise ComplianceError("geo_blocked", "your location could not be determined")
+            if region in P.sweeps.settings()["blocked_states"]:
+                raise ComplianceError("region_blocked", "this is not available where you are")
+
+    def where_to_play(p: dict, request: Request) -> str:
+        if sweeps(p):
+            check_region(request)
+        return where(p, request)
+
     def sweeps(p: dict) -> bool:
         return P.sweeps.is_sweeps(p)
 
@@ -412,6 +488,11 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
                 "scratch_pays": {s: round(v * scratch, 6) for s, v in zip(SCRATCH_SYMBOLS, SCRATCH_PAYS)},
                 "peg_tables": PEG_TABLES, "vp_pays": VP_PAYS, "pair_pays": PAIR_PAYS, "fish": FISH, "shooters": SHOOTERS,
                 "shooter_rtp": {},   # return settings are not shown to players
+                "rules": {"max_win": {k: v.get("max_win", v["max_stake"] * MAX_WIN_STAKES) for k, v in P.jurisdictions.items()},
+                          "open_round_hours": P.games.OPEN_ROUND_TTL_HOURS, "reality_check_minutes": 60,
+                          "purchase_hold_days": cfg.purchase_hold_days, "payout_method": cfg.require_payout_method,
+                          "return_to_source": cfg.return_to_source},
+                "terms_version": cfg.terms_version, "terms_required": cfg.require_terms, "store_open": P.sweeps.store_problem() is None,
                 "server_seed_hash": P.games.server_seed_hash, "notice": notice}
 
     @app.get("/api/fairness")
@@ -436,7 +517,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     async def signup(body: SignupIn, request: Request):
         await locked(signup_checks, body, request)
         hashed = await hashing(P.auth.hash_new, body.password)
-        return await locked(signup_create, body, hashed)
+        return await locked(signup_create, body, hashed, request)
 
     def signup_checks(body: SignupIn, request: Request) -> None:
         ip = client_ip(request)
@@ -444,21 +525,31 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         P.signup_limiter.fail(ip)
         if not P.auth.username_free(body.username):
             raise ComplianceError("username_taken", "that username is taken")
+        P.privacy.check_terms(body.accepted_terms)
         validate_credentials(body.username, body.password)          # reject bad credentials BEFORE any player or bonus exists (FM2-021)
 
-    def signup_create(body: SignupIn, hashed: tuple[str, str]) -> dict:
+    def signup_create(body: SignupIn, hashed: tuple[str, str], request: Request) -> dict:
         jname = next((k for k, v in P.jurisdictions.items() if v.get("model") == "sweepstakes"), body.jurisdiction) \
             if cfg.sweeps_only else body.jurisdiction
         jur = P.jurisdictions.get(jname)
         if not jur:
             raise ComplianceError("unknown_jurisdiction")
+        country = where({"jurisdiction": jname}, request)
+        if jur.get("model") == "sweepstakes":
+            check_region(request)
+        if country not in jur["allowed_countries"]:
+            raise ComplianceError("geo_blocked", "this is not available where you are")
         try:
             with P.wallet.atomic():          # player + bonus + login credentials: all of it, or none of it (FM2-021)
-                p = P.register(body.name, body.dob, jur["allowed_countries"][0], jname, body.state, body.ref)
+                p = P.register(body.name, body.dob, country, jname, body.state, body.ref)
+                if body.email:
+                    P.conn.execute("UPDATE players SET email=? WHERE player_id=?", (body.email, p["player_id"]))
+                if body.accepted_terms:
+                    P.privacy.accept_terms(p["player_id"], body.accepted_terms)
                 P.auth.create_user(body.username, body.password, p["player_id"], hashed)
         except ValueError:
             raise ComplianceError("invalid_params", "date of birth must be YYYY-MM-DD")
-        return {"token": P.auth.open_session(p["player_id"]), "player": p}
+        return {"token": P.auth.open_session(p["player_id"]), "player": player_view(P.players.get(p["player_id"]))}
 
     @app.post("/api/login")
     async def login(body: LoginIn, request: Request):
@@ -501,17 +592,24 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
 
     @app.get("/api/me")
     def get_me(authorization: str | None = Header(None)):
-        p = me(authorization)
+        p = player_view(me(authorization))
+        p["terms_due"] = P.privacy.terms_due(p["player_id"])
+        p["payout_method"] = P.payouts.view(p["player_id"])
         p["balance"] = P.wallet.player_balance(p["player_id"])
         if sweeps(p):
             p["sweeps"] = P.sweeps.overview(p["player_id"])          # a read never pays a reward (FM2-025); see ui_play / purchase
             p["balance"] = p["sweeps"]["balances"]["gc"]
             p["currency"] = "GC"
         p["pending_withdrawal"] = P.wallet.balance(f"player:{p['player_id']}:pending_withdrawal")
-        p["withdrawals"] = [dict(r) for r in P.conn.execute(
+        p["withdrawals"] = [payment_view(dict(r)) for r in P.conn.execute(
             "SELECT payment_id, amount, status, created_at FROM payments WHERE player_id=? AND direction='withdrawal' "
             "ORDER BY created_at DESC LIMIT 5", (p["player_id"],)).fetchall()]
         return p
+
+    def money_result(r: dict, **extra):
+        """A repeated request whose first try is still unanswered by the provider is not a success (audit FM3-044)."""
+        out = {**payment_view(r), **extra}
+        return JSONResponse(out, status_code=202) if r["status"] == "pending" else out
 
     @app.post("/api/deposit", status_code=201)
     def ui_deposit(body: AmountIn, request: Request, authorization: str | None = Header(None)):
@@ -519,7 +617,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         throttle(P.money_limiter, p["player_id"])
         if sweeps(p):
             raise ComplianceError("not_available", "buy Gold Coins in the Store")
-        return P.payments.deposit(p["player_id"], body.amount, "tok_visa", where(p, request), body.idempotency_key)
+        return money_result(P.payments.deposit(p["player_id"], body.amount, "tok_visa", where(p, request), body.idempotency_key))
 
     @app.post("/api/withdraw", status_code=201)
     def ui_withdraw(body: AmountIn, request: Request, authorization: str | None = Header(None)):
@@ -527,13 +625,13 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         throttle(P.money_limiter, p["player_id"])
         if sweeps(p):
             raise ComplianceError("not_available", "redeem Sweeps Coins from your account page")
-        return P.payments.request_withdrawal(p["player_id"], body.amount, where(p, request), body.idempotency_key)
+        return payment_view(P.payments.request_withdrawal(p["player_id"], body.amount, where(p, request), body.idempotency_key))
 
     @app.post("/api/play", status_code=201)
     def ui_play(body: PlayIn, request: Request, authorization: str | None = Header(None)):
         p = me(authorization)
         throttle(P.play_limiter, p["player_id"])
-        r = P.games.play_game(p["player_id"], body.game_id, body.stake, body.params, where(p, request),
+        r = P.games.play_game(p["player_id"], body.game_id, body.stake, body.params, where_to_play(p, request),
                               body.client_seed, coin=body.coin, round_id=body.round_key(p["player_id"]))
         if sweeps(p):
             P.sweeps.check_referral(p["player_id"])                   # the referral reward is earned by the friend's first round
@@ -566,36 +664,37 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     def ui_purchase(body: PurchaseIn, request: Request, authorization: str | None = Header(None)):
         p = sweeps_player(authorization)
         throttle(P.money_limiter, p["player_id"])
-        r = P.sweeps.purchase(p["player_id"], body.package_id, body.card_token, where(p, request), body.idempotency_key)
-        return {**r, "balances": P.coins.balances(p["player_id"])}
+        r = P.sweeps.purchase(p["player_id"], body.package_id, body.card_token, where_to_play(p, request), body.idempotency_key)
+        return money_result(r, balances=P.coins.balances(p["player_id"]))
 
     @app.get("/api/rewards")
     def ui_rewards(authorization: str | None = Header(None)):
         return P.sweeps.rewards(sweeps_player(authorization)["player_id"])
 
     @app.post("/api/rewards/claim", status_code=201)
-    def ui_claim(body: ClaimIn, authorization: str | None = Header(None)):
+    def ui_claim(body: ClaimIn, request: Request, authorization: str | None = Header(None)):
         p = sweeps_player(authorization)
-        out = P.sweeps.claim(p["player_id"], body.kind)
+        out = P.sweeps.claim(p["player_id"], body.kind, where_to_play(p, request))
         return {**out, "balances": P.coins.balances(p["player_id"])}
 
     @app.get("/api/amoe")
     def ui_amoe_list(authorization: str | None = Header(None)):
-        return P.sweeps.amoe_list(sweeps_player(authorization)["player_id"])
+        return [payment_view(r) for r in P.sweeps.amoe_list(sweeps_player(authorization)["player_id"])]
 
     @app.post("/api/amoe", status_code=201)
-    def ui_amoe_new(authorization: str | None = Header(None)):
-        return P.sweeps.amoe_request(sweeps_player(authorization)["player_id"])
+    def ui_amoe_new(request: Request, authorization: str | None = Header(None)):
+        p = sweeps_player(authorization)
+        return payment_view(P.sweeps.amoe_request(p["player_id"], where_to_play(p, request)))
 
     @app.post("/api/redeem", status_code=201)
     def ui_redeem(body: AmountIn, request: Request, authorization: str | None = Header(None)):
         p = sweeps_player(authorization)
         throttle(P.money_limiter, p["player_id"])
-        return P.sweeps.redeem(p["player_id"], body.amount, where(p, request), body.idempotency_key)
+        return payment_view(P.sweeps.redeem(p["player_id"], body.amount, where(p, request), body.idempotency_key))
 
     @app.get("/api/redemptions")
     def ui_redemptions(authorization: str | None = Header(None)):
-        return P.sweeps.redemptions_for(sweeps_player(authorization)["player_id"])
+        return [payment_view(r) for r in P.sweeps.redemptions_for(sweeps_player(authorization)["player_id"])]
 
     @app.get("/api/history")
     def ui_history(authorization: str | None = Header(None)):
@@ -603,11 +702,60 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
 
     @app.post("/api/deposit-limit")
     def ui_limit(body: LimitIn, authorization: str | None = Header(None)):
-        return P.players.set_deposit_limit(me(authorization)["player_id"], body.daily_deposit_limit)
+        return player_view(P.players.set_deposit_limit(me(authorization)["player_id"], body.daily_deposit_limit))
+
+    @app.post("/api/loss-limit")
+    def ui_loss_limit(body: LossLimitIn, authorization: str | None = Header(None)):
+        return player_view(P.players.set_loss_limit(me(authorization)["player_id"], body.daily_loss_limit))
 
     @app.post("/api/self-exclusion")
     def ui_exclude(body: ExclusionIn, authorization: str | None = Header(None)):
-        return P.players.self_exclude(me(authorization)["player_id"], body.days)
+        return player_view(P.players.self_exclude(me(authorization)["player_id"], body.days))
+
+    # ---- payout account, terms, own data, closing (audit FM3-043, FM3-037) ----------------------------------
+    @app.get("/api/payout-method")
+    async def ui_payout_method(authorization: str | None = Header(None)):
+        return await locked(lambda: {"method": P.payouts.view(me(authorization)["player_id"])})
+
+    @app.post("/api/payout-method", status_code=201)
+    async def ui_payout_method_set(body: PayoutMethodIn, authorization: str | None = Header(None)):
+        """Asks for the password again: a stolen session must not be enough to send prizes to another account."""
+        pid = (await locked(me, authorization))["player_id"]
+        key = f"pw|{pid}"
+        P.login_limiter.check(key)
+        P.login_limiter.fail(key)
+        salt, iters = await locked(P.auth.password_params, pid)
+        digest = await hashing(P.auth.hash_with, body.password, salt, iters)
+        await locked(P.auth.confirm_password, pid, digest)
+        P.login_limiter.undo(key)
+        return {"method": await locked(P.payouts.add, pid, body.token)}
+
+    @app.post("/api/accept-terms")
+    def ui_accept_terms(body: TermsIn, authorization: str | None = Header(None)):
+        pid = me(authorization)["player_id"]
+        if body.version != cfg.terms_version:
+            raise ComplianceError("terms_required", "please read and accept the current terms")
+        P.privacy.accept_terms(pid, body.version)
+        return {"ok": True}
+
+    @app.get("/api/my-data")
+    def ui_my_data(authorization: str | None = Header(None)):
+        pid = me(authorization)["player_id"]
+        throttle(P.money_limiter, pid)
+        return P.privacy.export(pid)
+
+    @app.post("/api/close-account")
+    def ui_close(body: CloseIn, authorization: str | None = Header(None)):
+        pid = me(authorization)["player_id"]
+        r = P.privacy.close(pid, body.erase)
+        P.auth.logout_everywhere(pid)
+        return r
+
+    # ---- messages from the payment provider (audit FM3-007) ------------------------------------------------
+    @app.post("/api/psp/webhook", include_in_schema=False)
+    async def psp_webhook(request: Request):
+        body = await request.body()
+        return await run_in_threadpool(P.disputes.receive, body, request.headers.get("x-webhook-signature"))
 
     # ---- staff login --------------------------------------------------------------------------
     @app.post("/api/staff/login")
@@ -656,7 +804,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
                        "SUM(stake) - SUM(payout) ggr FROM game_rounds GROUP BY 1 ORDER BY 1"),
             "aml_cases": q("SELECT rule, status, COUNT(*) n FROM aml_cases GROUP BY 1, 2"),
             "withdrawals_held": q("SELECT p.payment_id, p.player_id, p.amount, p.created_at, p.hold_reason, pl.suspended_reason, "
-                                  "(SELECT COUNT(*) FROM aml_cases c WHERE c.player_id=p.player_id AND c.status IN ('open','escalated')) AS open_aml_cases "
+                                  "(SELECT COUNT(*) FROM aml_cases c WHERE c.player_id=p.player_id AND (c.status IN ('open','escalated') OR c.status LIKE 'reported%')) AS open_aml_cases "
                                   "FROM payments p JOIN players pl ON pl.player_id=p.player_id "
                                   "WHERE p.direction='withdrawal' AND p.status='held' ORDER BY p.created_at"),
             "sweeps": P.sweeps.summary(),
@@ -711,6 +859,39 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         s = staff_for(authorization, "finance")
         return P.bo_credit(s["username"], body.player, body.amount, body.reason, body.idempotency_key, body.coin)
 
+    @app.post("/api/backoffice/debit", status_code=201)
+    def bo_debit(body: CreditIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "finance")
+        return P.bo_debit(s["username"], body.player, body.amount, body.reason, body.idempotency_key, body.coin)
+
+    @app.post("/api/backoffice/purchases/{purchase_id}/refund", status_code=201)
+    def bo_refund(purchase_id: str, body: RefundIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "finance")
+        return P.bo_refund(s["username"], purchase_id, body.amount, body.reason, body.allow_used, f"{s['username']}|{body.idempotency_key}")
+
+    @app.post("/api/backoffice/players/{player_id}/aml-case", status_code=201)
+    def bo_open_case(player_id: str, body: CaseOpenIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "support")
+        return P.bo_open_case(s["username"], player_id, body.note)
+
+    @app.get("/api/backoffice/privacy-requests")
+    def bo_privacy(authorization: str | None = Header(None)):
+        staff_for(authorization, "admin")
+        return P.privacy.requests()
+
+    @app.post("/api/backoffice/privacy-requests/{request_id}")
+    def bo_privacy_decide(request_id: str, body: PrivacyDecisionIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "admin")
+        r = P.privacy.decide(s["username"], request_id, body.outcome, body.note)
+        P.staff.audit(s["username"], "privacy_request_" + body.outcome, {"request_id": request_id, "player_id": r["player_id"], "note": body.note})
+        return r
+
+    @app.get("/api/backoffice/tax-report")
+    def bo_tax(year: int, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "finance")
+        P.staff.audit(s["username"], "tax_report_viewed", {"year": year})
+        return P.privacy.tax_report(year)
+
     @app.get("/api/backoffice/sweeps/settings")
     def bo_sweeps_settings(authorization: str | None = Header(None)):
         staff_for(authorization, "viewer")
@@ -737,21 +918,21 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         return P.bo_review_redemption(s["username"], rid, body.approve, aml_override=override)
 
     @app.get("/api/backoffice/amoe")
-    def bo_amoe(status: str = "issued", authorization: str | None = Header(None)):
+    def bo_amoe(status: str = "issued", q: str = "", offset: int = 0, authorization: str | None = Header(None)):
         staff_for(authorization, "support")
-        return P.sweeps.amoe_queue(status)
+        return P.sweeps.amoe_queue(status, q[:60], offset)
 
     @app.post("/api/backoffice/amoe/{request_id}/review")
     def bo_amoe_review(request_id: str, body: DecisionIn, authorization: str | None = Header(None)):
         s = staff_for(authorization, "finance")
-        return P.bo_review_amoe(s["username"], request_id, body.approve, body.note)
+        return P.bo_review_amoe(s["username"], request_id, body.approve, body.note, body.received_on)
 
     @app.post("/api/backoffice/withdrawals/{payment_id}/review")
     def bo_review(payment_id: str, body: ReviewIn, authorization: str | None = Header(None)):
         s = staff_for(authorization, "finance")
         override = False
         w = P.payments._get(payment_id)
-        if body.approve and P.players.open_cases(w["player_id"]):
+        if body.approve and P.payments.needs_override(w):
             s = staff_for(authorization, "admin")       # paying out past an open AML case is an admin decision (FM-007)
             override = True
         return P.bo_review_withdrawal(s["username"], payment_id, body.approve, aml_override=override)
@@ -819,11 +1000,13 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         spark = get_spark("casino-ui-pipeline")
         spark.sparkContext.setLogLevel("ERROR")
         dq = run_all(spark, str(P.lake), str(Path(__file__).resolve().parent.parent / "config" / "jurisdictions.json"),
-                     verbose=False)
+                     verbose=False, strict=False)
         read = lambda t: [r.asDict() for r in spark.read.parquet(str(P.lake / "gold" / t)).limit(200).collect()]
-        return {"dq": dq, "regulatory_daily": read("regulatory_daily"), "ggr_daily": read("ggr_daily"),
+        alerts = [r.asDict() for r in spark.read.parquet(str(P.lake / "gold" / "aml_features")).filter("aml_alert").collect()]
+        new_cases = P.import_batch_alerts(alerts)
+        return {"dq": dq, "problems": [d for d in dq if not d["passed"]], "new_aml_cases": new_cases, "regulatory_daily": read("regulatory_daily"), "ggr_daily": read("ggr_daily"),
                 "player_balances": read("player_balances"),
-                "aml_alerts": [r for r in read("aml_features") if r["aml_alert"]],
+                "aml_alerts": alerts,
                 "rg_alerts": [r for r in read("rg_features") if r["rg_alert"]],
                 "recon_breaks": read("recon_psp_breaks")}
 

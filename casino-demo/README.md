@@ -255,7 +255,7 @@ deposits before they can be withdrawn; the fairness seed and counters survive re
 
 | Stand-in | What it means | Needed before real money |
 |---|---|---|
-| Payment provider | `MockPSP`: cards are never charged, payouts go nowhere | A real PSP adapter behind `MockPSP`'s three methods |
+| Payment provider | `MockPSP`: cards are never charged, payouts go nowhere | A real PSP adapter with `MockPSP`'s methods, see "Connecting a real payment provider" below |
 | KYC / age / sanctions | Anyone can type any date of birth | A vendor adapter in `PlayerService._kyc_check` |
 | Geolocation | Real only when `CASINO_GEO_HEADER` is set to a header your proxy fills | A geolocation vendor at the proxy |
 | RNG and game maths | Provably fair HMAC RNG; not lab-certified | GLI-19 / equivalent certification |
@@ -286,10 +286,35 @@ Roles: `viewer` (read) < `support` (suspend players) < `finance` (review withdra
 | `CASINO_ALLOW_MULTI_WRITER=1` | Overrides the single-writer lock (by default a second process on the same data folder refuses to start). Only for a multi-writer database; with SQLite it re-opens double-payout races |
 | `CASINO_LEDGER_KEY` | Secret that keys the ledger hash chain. If unset, a random key is created in `<data dir>/ledger.key`. Back it up separately from the database |
 | `CASINO_ADOPT_LEGACY=1` | For ONE start only: accept a database from before signed records existed. Without it the app refuses to start when a signed record is missing |
+| `CASINO_ONE_ACCOUNT_PER_PERSON`, `CASINO_REQUIRE_PAYOUT_METHOD`, `CASINO_RETURN_TO_SOURCE`, `CASINO_REQUIRE_TERMS` | On in `prod`, off in `dev`: one account per person (name + date of birth), prizes only to an account in the player's own name, card money goes back to the card first, players must accept the rules |
+| `CASINO_PURCHASE_HOLD_DAYS` | Days after a card payment before a prize can be paid (14 in `prod`, 0 in `dev`) |
+| `CASINO_TERMS_VERSION` | Name of the present rules text. Change it when the text changes: every player is asked to accept again |
+| `CASINO_PSP_WEBHOOK_SECRET` | Secret (16+ characters) that signs the payment provider's messages to `/api/psp/webhook`. Required once the provider is real |
+| `CASINO_GEO_REGION_HEADER` | Header your proxy/CDN sets to the visitor's state. With it, blocked states are enforced by location and not only by what the player typed |
+| `CASINO_ANCHOR_FILE` | Outside record of the ledger's end (default `<data dir>/anchors.jsonl`). An old database copy put back by hand is refused at start. Put it where the casino's own account can only add lines: next to the database it does not stop somebody who can edit both |
 | `CASINO_TWO_PERSON=1` (default) | Second-admin approval for RTP changes and large credits |
 | `CASINO_ALERT_WEBHOOK` | Slack-style webhook for alerts |
 | `CASINO_ALERT_EMAIL_TO`, `CASINO_SMTP_HOST/PORT/USER/PASS/FROM` | Email alerts |
 | `CASINO_DATA_DIR` | Where the database and event files live (back this up) |
+
+#### Connecting a real payment provider
+
+Write a class with the methods of `MockPSP` in `casino/payments.py`. The comments there are the contract; the points that cost money when wrong:
+
+- `charge`, `payout`, `refund`: send our reference as the provider's **idempotency key**. Raise `ComplianceError("psp_declined", ...)` only for a clear refusal;
+  let every other error through, so that the payment stays "unconfirmed" and is looked up later.
+- `payout` receives `destination` (`bank` or `card` with the provider's token) and must refuse to pay without one.
+- `verify_destination(token, holder)` must confirm that the account belongs to that person.
+- `cancel` returns `True` only when the provider **confirms** that the money did not and will not move. Everything else is `False`.
+- `lookup` returns what the provider really did for a reference.
+
+Messages from the provider (disputes, returned payouts, late confirmations) arrive at `POST /api/psp/webhook`. The adapter translates them to:
+
+    X-Webhook-Signature: t=<unix time>,v1=<hex HMAC-SHA256 of "<t>.<body>">
+    {"id": "...", "type": "dispute.opened", "data": {"merchant_ref": "...", "reference": "...", "amount": 999, "currency": "USD"}}
+
+Types: `charge.succeeded`, `payout.paid`, `payout.returned`, `refund.succeeded`, `dispute.opened`, `dispute.won`, `dispute.lost`. Each id is applied once.
+A message that does not fit our records is kept and raises an alert. Cash-mode disputes are **not** booked automatically.
 
 ### 3. Put it behind HTTPS
 
@@ -306,6 +331,9 @@ Open `/backoffice` for staff; keep it off the public internet or behind your VPN
   after 3,000 rounds, at 4 standard errors, so normal swings do not alarm), biggest wins.
 - **Players**: search, balance, ledger, rounds, limits, suspend / reinstate, credit.
 - **Withdrawals & approvals**: held withdrawals, AML cases, pending second-person approvals.
+- **Prizes & free entry**: where each prize goes, its waiting period and what the player bought; search for free-entry codes and enter the day the card arrived.
+- **Privacy & tax**: closed accounts and deletion requests (this records the decision, it deletes nothing), and prizes per person and year.
+- **Player card**: open a compliance case, refund a purchase, take coins back, see other accounts of the same person.
 - **RTP**: Reef Blaster, Sky Ace Squadron and Lucky Koi Catch, 75.00% to 96.00% in steps of 0.01%. Each target's hit
   chance is RTP divided by its prize, so every target pays back the set percentage. A change applies from the next
   shot; every round records the RTP it was played at.
@@ -337,6 +365,7 @@ With `CASINO_ENV=prod` the site runs as a **sweepstakes casino** (turn off with 
 - **Placeholders to confirm:** package prices and free SC, VIP thresholds and rewards, wheel and streak prizes are modelled on industry practice, not on a verified copy of any operator.
 - **Not covered yet:** coin expiry; the Spark reconciliation covers cash mode only (sweeps purchases and redemptions are in their own tables and events); real payment, KYC and geolocation are still mocks.
 - Use a fresh `demo-data` folder: accounts made in the old cash model are not sweepstakes players.
+- Browser test of the production rules (own server, temporary data): `node tools/browser_preproduction.js`.
 - Browser test: `python tools/browser_sweeps.py --staff-user A --staff-pass P` against a running server.
 
 ## Fruit machines (5, 20, 30, 40 and 100 lines)

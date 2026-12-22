@@ -18,6 +18,7 @@ import secrets
 import uuid
 from datetime import date, datetime, timedelta
 
+from . import aml as aml_mod
 from .coins import CoinBook, acct
 from .compliance import ComplianceError
 
@@ -69,7 +70,13 @@ DEFAULTS = {
     "referral": {"min_friend_purchases_usd": 1000_00, "reward_sc": 25_00},
     "vip": [dict(zip(KEYS, t)) for t in VIP_TIERS],
     "age_min": 18,
+    "aml": dict(aml_mod.DEFAULTS),
+    # Prizes already won by players who may no longer play. Counsel decides these per state (audit FM3-004).
+    "tax": {"report_from_usd": 60000},        # prizes per person and year that go on the tax list; the tax adviser confirms the figure
+    "wind_down": {"excluded_can_redeem": True, "blocked_state_can_redeem": True, "waive_playthrough": False},
 }
+AMOE_PLACEHOLDER = DEFAULTS["amoe"]["address"]
+AMOE_LATE_DAYS = 90            # staff can still book a card that arrived in time for this long after its code ran out
 
 
 # Hard ceilings on any single free grant (audit FM-005): an approved-but-mistyped or malicious setting cannot mint more
@@ -111,6 +118,17 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
     request_id TEXT PRIMARY KEY, player_id TEXT NOT NULL, code TEXT UNIQUE NOT NULL, status TEXT NOT NULL,
     sc INTEGER NOT NULL, created_at TEXT NOT NULL, decided_at TEXT, decided_by TEXT, note TEXT);
 """)
+        for table, cols in (("sweeps_purchases", (("source_ref", "TEXT"), ("refunded", "INTEGER NOT NULL DEFAULT 0"))),
+                            ("sweeps_redemptions", tuple((c, "TEXT") for c in ("paying_at", "hold_until", "dest_kind", "dest_ref", "dest_label", "group_id"))
+                             + (("fee_pct", "INTEGER"), ("usd_amount", "INTEGER"))),
+                            ("sweeps_amoe", (("received_on", "TEXT"),))):          # databases from earlier versions
+            have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            for col, ddl in cols:
+                if col not in have:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        self.rules = aml_mod.CoinRules(conn, clock, players, self.settings)
+        self.require_amoe = False       # set by Platform: real payments need a working free-entry address (audit FM3-018)
+        self.payouts = self.disputes = self.payments = None                          # set by Platform
         players.gates.append(self._gate)
         self.version = 0                # changes with every saved setting: lets /api/config know when its cached answer is old
 
@@ -161,7 +179,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
                 if not all(k in t for k in KEYS) or not all(nn(t[k]) for k in KEYS[1:]) or t["sc_played"] <= last:
                     bad("tiers need every field and rising sc_played thresholds")
                 last = t["sc_played"]
-        elif key in ("redemption", "amoe", "streak", "referral", "signup_bonus"):
+        elif key in ("redemption", "amoe", "streak", "referral", "signup_bonus", "aml", "wind_down", "tax"):
             if not isinstance(v, dict):
                 bad("must be an object")
             base = DEFAULTS[key]
@@ -170,6 +188,9 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             v = {**base, **v}
             if key == "redemption" and not (isinstance(v.get("fee_pct"), int) and 0 <= v["fee_pct"] <= 50):
                 bad("fee_pct must be a whole number from 0 to 50")
+            if key == "amoe" and not (all(nn(v[k]) and v[k] >= 1 for k in ("sc", "per_day", "code_valid_days")) and str(v["address"]).strip()):
+                # without a working free entry, packages with free Sweeps Coins would be a paid lottery (audit FM3-018)
+                bad("free entry cannot be switched off: sc, per_day and code_valid_days must be at least 1 and the address must be filled in")
             for k, d in base.items():
                 if isinstance(d, bool):
                     if not isinstance(v[k], bool):
@@ -300,6 +321,18 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         """Packages on sale. One saved by an earlier version that costs less than its SC are worth is held back."""
         return [pk for pk in self.settings()["packages"] if not package_loses_money(pk)]
 
+    def store_problem(self) -> str | None:
+        """Why packages cannot be sold now, if so. With real payments a mailing address for free entry must exist first."""
+        if self.require_amoe and self.settings()["amoe"]["address"].strip() == AMOE_PLACEHOLDER:
+            return "set the real mailing address for free entry first (Sweepstakes settings > amoe)"
+        return None
+
+    def get_purchase(self, purchase_id: str) -> dict:
+        r = self.conn.execute("SELECT * FROM sweeps_purchases WHERE purchase_id=?", (purchase_id,)).fetchone()
+        if not r:
+            raise ComplianceError("not_found", "no such purchase")
+        return dict(r)
+
     def purchase(self, player_id: str, package_id: str, token: str, country: str, key: str) -> dict:
         k = f"{player_id}:{key}"
         prior = self.conn.execute("SELECT * FROM sweeps_purchases WHERE idempotency_key=?", (k,)).fetchone()
@@ -310,6 +343,8 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         pk = next((x for x in self.packages() if x["id"] == package_id), None)
         if not pk:
             raise ComplianceError("invalid_params", "unknown package")
+        if self.store_problem():
+            raise ComplianceError("store_closed", "the store is closed at the moment")
         day = self.clock.now().date().isoformat()
         pid_ = str(uuid.uuid4())
         with self.wallet.atomic():          # limit check (completed + in-flight purchases) and the pending row: one transaction
@@ -317,19 +352,24 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             if prior:
                 return dict(prior)
             today = int(self.conn.execute(
-                "SELECT COALESCE(SUM(price),0) FROM sweeps_purchases WHERE player_id=? AND status IN ('completed','pending') "
+                "SELECT COALESCE(SUM(price),0) FROM sweeps_purchases WHERE player_id=? AND status<>'failed' "
                 "AND substr(created_at,1,10)=?", (player_id, day)).fetchone()[0])
-            if today + pk["price"] > p["daily_deposit_limit"]:
-                raise ComplianceError("deposit_limit_exceeded")
-            self.conn.execute("INSERT INTO sweeps_purchases VALUES (?,?,?,?,?,?,?,?,?,?)",
-                              (pid_, player_id, pk["id"], pk["price"], pk["gc"], pk["sc"], "pending", None,
-                               self.clock.now().isoformat(), k))
+            over_limit = today + pk["price"] > p["daily_deposit_limit"]
+            if not over_limit:
+                self.conn.execute("INSERT INTO sweeps_purchases (purchase_id, player_id, package_id, price, gc, sc, status, created_at, "
+                                  "idempotency_key, source_ref) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                  (pid_, player_id, pk["id"], pk["price"], pk["gc"], pk["sc"], "pending", self.clock.now().isoformat(), k, token))
+        if over_limit:                      # outside the transaction, so the event is kept: a marker for problem gambling (audit FM3-050)
+            self.wallet.emit("payment.blocked", {"player_id": player_id, "jurisdiction": p["jurisdiction"], "direction": "deposit",
+                                                 "amount": pk["price"], "reason": "deposit_limit"})
+            raise ComplianceError("deposit_limit_exceeded")
         try:
             ref = self.psp.charge(token, pk["price"], "USD", pid_)
         except ComplianceError as e:
             self.conn.execute("DELETE FROM sweeps_purchases WHERE purchase_id=?", (pid_,))
             from .payments import record_attempt
             record_attempt(self.conn, self.clock, player_id, "purchase", pk["price"], "USD", "declined", getattr(e, "code", str(e))[:100], pid_)
+            self.rules.after_decline(player_id)
             raise
         except Exception as e:
             # outcome unknown: the card may or may not have been charged. Leave the row 'pending' for resolve_stuck_purchase().
@@ -364,7 +404,8 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             self.wallet.emit("sweeps.purchase", {"purchase_id": pid_, "player_id": player_id, "package_id": row["package_id"],
                                                  "price": row["price"], "gc": row["gc"], "sc": row["sc"]})
         if row["price"] >= self.jur[p["jurisdiction"]]["aml_large_deposit_threshold"]:
-            self.players.open_case(player_id, "large_purchase", f"amount={row['price']}")
+            self.players.open_case(player_id, "large_purchase", f"amount={row['price']}", ref_id=pid_)
+        self.rules.after_purchase(player_id)
         self.check_referral(player_id)
 
     def stuck_purchases(self, older_than_minutes: int = 10) -> list[dict]:
@@ -380,26 +421,21 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         row = dict(row)
         if row["status"] != "pending":
             raise ComplianceError("not_stuck", f"purchase is {row['status']}")
-        records = self.psp.lookup(purchase_id, "deposit")
-        if len(records) > 1:
-            raise ComplianceError("psp_ambiguous", "the PSP shows more than one charge for this purchase; handle it manually")
-        if records and (records[0]["amount"] != row["price"] or records[0]["currency"] != "USD"):
-            raise ComplianceError("psp_mismatch", "the PSP amount or currency differs from our record; handle it manually")
         p = self.players.get(row["player_id"])
-        if records:
-            self._complete_purchase(row, p, records[0]["psp_reference"])
+        rec = self.payments.settle_with_provider(purchase_id, "deposit", row["price"], "USD", row["created_at"])
+        if rec:
+            self._complete_purchase(row, p, rec["psp_reference"])
         else:
-            from .payments import PaymentService
-            if self.clock.now() - datetime.fromisoformat(row["created_at"]) < timedelta(minutes=PaymentService.RESOLVE_MIN_AGE_MINUTES):
-                raise ComplianceError("too_recent", "wait before concluding that the PSP did not charge this purchase")
-            self.psp.cancel(purchase_id, "deposit")
             self.conn.execute("UPDATE sweeps_purchases SET status='failed' WHERE purchase_id=? AND status='pending'", (purchase_id,))
         return dict(self.conn.execute("SELECT * FROM sweeps_purchases WHERE purchase_id=?", (purchase_id,)).fetchone())
 
     # ---- rewards --------------------------------------------------------------------------------------------------
+    def _home(self, p: dict) -> str:
+        return self.jur[p["jurisdiction"]]["allowed_countries"][0]
+
     def _claim(self, player_id: str, kind: str, period: str, gc: int, sc: int, detail: str = "", locked: bool = False) -> dict:
         p = self.players.get(player_id)
-        self.players.assert_can_play(p, self.jur[p["jurisdiction"]]["allowed_countries"][0])
+        self.players.assert_can_play(p, self._home(p))
         with self.wallet.atomic():
             try:
                 self.conn.execute("INSERT INTO sweeps_claims VALUES (?,?,?,?,?,?,?)",
@@ -457,7 +493,9 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             "vip_tiers": [{k: x[k] for k in KEYS} for x in cfg["vip"]],
         }
 
-    def claim(self, player_id: str, kind: str) -> dict:
+    def claim(self, player_id: str, kind: str, country: str | None = None) -> dict:
+        if country:                    # where the player really is, not where the account belongs (audit FM3-032)
+            self.players.check_geo(self.players.get(player_id), country)
         cfg = self.settings()
         today, now = self._today(), self.clock.now()
         if kind == "wheel":
@@ -518,7 +556,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
                              (row["referred_by"], referee_id)).fetchone():
             return
         cfg = self.settings()["referral"]
-        bought = int(self.conn.execute("SELECT COALESCE(SUM(price),0) FROM sweeps_purchases WHERE player_id=? AND status='completed'",
+        bought = int(self.conn.execute("SELECT COALESCE(SUM(price-refunded),0) FROM sweeps_purchases WHERE player_id=? AND status='completed'",
                                        (referee_id,)).fetchone()[0])
         if bought >= cfg["min_friend_purchases_usd"] and self.coins.state(referee_id)["rounds"] >= 1 and cfg["reward_sc"]:
             try:
@@ -527,17 +565,17 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
                 pass        # the referrer is suspended or blocked: the reward stays unpaid until staff look at it
 
     # ---- mail-in free entry (AMOE) ---------------------------------------------------------------------------------------------
-    def amoe_request(self, player_id: str) -> dict:
+    def amoe_request(self, player_id: str, country: str | None = None) -> dict:
         cfg = self.settings()["amoe"]
         p = self.players.get(player_id)
-        self.players.assert_can_play(p, self.jur[p["jurisdiction"]]["allowed_countries"][0])
+        self.players.assert_can_play(p, country or self._home(p))
         day = self._today()
         n = self.conn.execute("SELECT COUNT(*) FROM sweeps_amoe WHERE player_id=? AND substr(created_at,1,10)=?", (player_id, day)).fetchone()[0]
         if n >= cfg["per_day"]:
             raise ComplianceError("amoe_limit", f"you can request {cfg['per_day']} free-entry code(s) per day")
         rid, code = str(uuid.uuid4()), "AMOE-" + secrets.token_hex(4).upper()
-        self.conn.execute("INSERT INTO sweeps_amoe VALUES (?,?,?,?,?,?,?,?,?)",
-                          (rid, player_id, code, "issued", cfg["sc"], self.clock.now().isoformat(), None, None, None))
+        self.conn.execute("INSERT INTO sweeps_amoe (request_id, player_id, code, status, sc, created_at) VALUES (?,?,?,?,?,?)",
+                          (rid, player_id, code, "issued", cfg["sc"], self.clock.now().isoformat()))
         return self.amoe_view(rid)
 
     def amoe_view(self, rid: str) -> dict:
@@ -550,80 +588,133 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         return [self.amoe_view(r["request_id"]) for r in self.conn.execute(
             "SELECT request_id FROM sweeps_amoe WHERE player_id=? ORDER BY created_at DESC LIMIT 20", (player_id,)).fetchall()]
 
-    def amoe_review(self, staff: str, request_id: str, approve: bool, note: str = "") -> dict:
+    def amoe_review(self, staff: str, request_id: str, approve: bool, note: str = "", received_on: str | None = None) -> dict:
+        """`received_on` is the day the card arrived (or its postmark, if the rules say so). A valid card stays valid however long our own
+        queue is (audit FM3-033)."""
         r = self.conn.execute("SELECT * FROM sweeps_amoe WHERE request_id=?", (request_id,)).fetchone()
         if not r:
             raise ComplianceError("not_found", "no such request")
         if r["status"] != "issued":
             raise ComplianceError("not_pending", "already decided")
         valid = self.settings()["amoe"]["code_valid_days"]
-        if approve and self.clock.now() > datetime.fromisoformat(r["created_at"]) + timedelta(days=valid):
+        issued, today = datetime.fromisoformat(r["created_at"]).date(), self.clock.now().date()
+        try:
+            arrived = date.fromisoformat(received_on) if received_on else today
+        except ValueError:
+            raise ComplianceError("invalid_params", "the date must be YYYY-MM-DD")
+        if not issued <= arrived <= today:
+            raise ComplianceError("invalid_params", "the card cannot have arrived before the code was issued or after today")
+        if approve and arrived > issued + timedelta(days=valid):
             raise ComplianceError("code_expired", f"this code expired after {valid} days; reject it or ask the player to request a new one")
         with self.wallet.atomic():
             if approve:
                 p = self.players.get(r["player_id"])
                 self.coins.issue(r["player_id"], "SC", r["sc"], key=f"amoe:{request_id}", txn_type="amoe", ref_id=request_id,
                                  jurisdiction=p["jurisdiction"])
-            self.conn.execute("UPDATE sweeps_amoe SET status=?, decided_at=?, decided_by=?, note=? WHERE request_id=?",
-                              ("approved" if approve else "rejected", self.clock.now().isoformat(), staff, note[:200], request_id))
+            self.conn.execute("UPDATE sweeps_amoe SET status=?, decided_at=?, decided_by=?, note=?, received_on=? WHERE request_id=?",
+                              ("approved" if approve else "rejected", self.clock.now().isoformat(), staff, note[:200], arrived.isoformat(), request_id))
         return self.amoe_view(request_id)
 
-    def amoe_queue(self, status: str = "issued") -> list[dict]:
+    def amoe_queue(self, status: str = "issued", q: str = "", offset: int = 0) -> list[dict]:
+        """200 at a time, oldest first; `q` finds a code or username wherever it is in the queue (audit FM3-041)."""
+        dead = self.clock.now() - timedelta(days=self.settings()["amoe"]["code_valid_days"] + AMOE_LATE_DAYS)
+        self.conn.execute("UPDATE sweeps_amoe SET status='expired' WHERE status='issued' AND created_at < ?", (dead.isoformat(),))
+        q = q.strip().replace("%", "").replace("_", "")
         return [dict(r) for r in self.conn.execute(
             "SELECT a.*, u.username FROM sweeps_amoe a LEFT JOIN users u ON u.player_id=a.player_id WHERE a.status=? "
-            "ORDER BY a.created_at LIMIT 200", (status,)).fetchall()]
+            "AND (?='' OR a.code LIKE ? OR u.username LIKE ?) ORDER BY a.created_at, a.rowid LIMIT 200 OFFSET ?",
+            (status, q, f"%{q}%", f"%{q}%", max(0, offset))).fetchall()]
 
     # ---- redemptions ----------------------------------------------------------------------------------------------------------------
     def redeem(self, player_id: str, amount: int, country: str, key: str) -> dict:
         # Every check (play-through, balance, daily/weekly limits) and the write run inside ONE database transaction, so two
         # requests or processes cannot both pass the limit check before either is recorded (audit FM2-002).
+        # One request can become several payments: back to the card(s) it was bought with first, the rest to the payout account.
         with self.wallet.atomic():
-            rid, pay_now = self._redeem_request(player_id, amount, country, key)
-        if pay_now:
+            rids, pay_now = self._redeem_request(player_id, amount, country, key)
+        for rid in rids if pay_now else ():
             self._pay(rid, "auto")
-        return self.get_redemption(rid)
+        rows = [self.get_redemption(rid) for rid in rids]
+        return {**rows[0], "parts": len(rows), "total": sum(r["amount"] for r in rows)}
 
-    def _redeem_request(self, player_id: str, amount: int, country: str, key: str) -> tuple[str, bool]:
+    def assert_can_redeem(self, p: dict, country: str) -> None:
+        """Playing and collecting a prize are different things: a player who excluded themselves, or whose state was closed, may still
+        collect unless the setting 'wind_down' says otherwise. Identity, suspension, location and AML holds always apply (audit FM3-004)."""
+        if p["kyc_status"] != "verified":
+            raise ComplianceError("kyc_not_verified")
+        if p.get("suspended_reason"):
+            raise ComplianceError("account_suspended", "your account is suspended; contact support")
+        self.players.check_geo(p, country)
+        rule = self.settings()["wind_down"]
+        if self.players.is_excluded(p) and not rule["excluded_can_redeem"]:
+            raise ComplianceError("self_excluded")
+        if not rule["blocked_state_can_redeem"]:
+            self._gate(p)
+
+    def _winding_down(self, p: dict) -> bool:
+        try:
+            self._gate(p)
+        except ComplianceError:
+            return True
+        return self.players.is_excluded(p)
+
+    def _redeem_request(self, player_id: str, amount: int, country: str, key: str) -> tuple[list[str], bool]:
         k = f"{player_id}:{key}"
         prior = self.conn.execute("SELECT * FROM sweeps_redemptions WHERE idempotency_key=?", (k,)).fetchone()
         if prior:
-            return prior["redemption_id"], False
+            return [r[0] for r in self.conn.execute("SELECT redemption_id FROM sweeps_redemptions WHERE redemption_id=? OR group_id=? ORDER BY rowid",
+                                                    (prior["redemption_id"], prior["redemption_id"])).fetchall()], False
         if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
             raise ComplianceError("invalid_amount")
         p = self.players.get(player_id)
-        self.players.assert_can_play(p, country)
-        if p["kyc_status"] != "verified":
-            raise ComplianceError("kyc_not_verified")
+        self.assert_can_redeem(p, country)
         cfg = self.settings()
         rc = cfg["redemption"]
         if amount < rc["min_sc"]:
             raise ComplianceError("below_minimum", f"the minimum is {rc['min_sc'] / 100:,.2f} SC")
         ov = self.overview(player_id)
-        if not ov["playthrough"]["met"]:
+        if not ov["playthrough"]["met"] and not (cfg["wind_down"]["waive_playthrough"] and self._winding_down(p)):
             raise ComplianceError("playthrough_not_met",
                                   f"play {ov['playthrough']['remaining'] / 100:,.2f} more SC before redeeming")
-        bal = ov["balances"]["sc_redeemable"]
+        debt = self.disputes.debt(player_id) if self.disputes else 0
+        bal = max(0, ov["balances"]["sc_redeemable"] - debt)
         if amount > bal:
-            raise ComplianceError("insufficient_redeemable",
-                                  f"you can redeem up to {bal / 100:,.2f} SC (bonus SC cannot be redeemed)")
+            raise ComplianceError("insufficient_redeemable", f"you can redeem up to {bal / 100:,.2f} SC (bonus SC cannot be redeemed"
+                                  + (f"; {debt / 100:,.2f} SC are kept back for a disputed payment)" if debt else ")"))
         lim = ov["limits"]
         if lim["used_daily"] + amount > lim["daily"]:
             raise ComplianceError("daily_limit", f"daily redemption limit is ${lim['daily'] / 100:,.2f}")
         if lim["used_weekly"] + amount > lim["weekly"]:
             raise ComplianceError("weekly_limit", f"weekly redemption limit is ${lim['weekly'] / 100:,.2f}")
-        rid = str(uuid.uuid4())
+        parts = self.payouts.split(player_id, amount)
+        hold_until = self.payouts.hold_until(player_id)
+        self.rules.before_redemption(player_id, amount, ov["playthrough"]["played"])
         hold = "open_aml_case" if self.players.open_cases(player_id) else None
-        status = "held" if hold else ("pending_review" if rc["manual_review"] else "approved")
-        with self.wallet.atomic():
-            self.coins.open_accounts(player_id)
+        status = "held" if hold else ("pending_review" if rc["manual_review"] or hold_until else "approved")
+        rids: list[str] = []
+        self.coins.open_accounts(player_id)
+        for i, part in enumerate(parts):
+            rid, amount = str(uuid.uuid4()), part["amount"]
             self.wallet.post(idempotency_key=f"redeem-req:{rid}", txn_type="redemption_request", currency="SC", ref_id=rid,
                              player_id=player_id, jurisdiction=p["jurisdiction"],
                              legs=[(acct(player_id, "SC"), -amount), (acct(player_id, "SC", "pending"), amount)],
                              no_overdraft=(acct(player_id, "SC"),))
-            self.conn.execute("INSERT INTO sweeps_redemptions (redemption_id, player_id, amount, status, hold_reason, created_at, idempotency_key) "
-                              "VALUES (?,?,?,?,?,?,?)", (rid, player_id, amount, status, hold, self.clock.now().isoformat(), k))
+            self.conn.execute(
+                "INSERT INTO sweeps_redemptions (redemption_id, player_id, amount, status, hold_reason, created_at, idempotency_key, group_id, "
+                "hold_until, fee_pct, usd_amount, dest_kind, dest_ref, dest_label) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, player_id, amount, status, hold, self.clock.now().isoformat(), k if i == 0 else f"{k}#{i + 1}", rids[0] if rids else rid,
+                 hold_until, rc["fee_pct"], amount - amount * rc["fee_pct"] // 100,        # 1 SC = $1; the fee is the one shown now (FM3-021)
+                 part["kind"], part["ref"], part["label"]))
+            rids.append(rid)
             self.wallet.emit("sweeps.redemption", {"redemption_id": rid, "player_id": player_id, "amount": amount, "status": status})
-        return rid, status == "approved"
+        return rids, status == "approved"
+
+    def payout_amount(self, r: dict) -> tuple[int, int]:
+        """(cents to pay, fee percent) as fixed at the request; requests from earlier versions use today's fee."""
+        if r["usd_amount"] is not None:
+            return r["usd_amount"], r["fee_pct"]
+        pct = self.settings()["redemption"]["fee_pct"]
+        return r["amount"] - r["amount"] * pct // 100, pct
 
     def get_redemption(self, rid: str) -> dict:
         r = self.conn.execute("SELECT * FROM sweeps_redemptions WHERE redemption_id=?", (rid,)).fetchone()
@@ -638,6 +729,9 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         p = self.players.get(r["player_id"])
         if approve and p.get("suspended_reason"):
             raise ComplianceError("account_suspended", "the player is suspended; reinstate them before approving, or reject")   # FM-040
+        if approve:
+            self.payouts.assert_hold_over(r["hold_until"])
+            self.payouts.fill_destination("sweeps_redemptions", "redemption_id", r)
         if approve and self.players.open_cases(r["player_id"]) and not aml_override:
             # a case opened AFTER the request (status pending_review) is re-checked at decision time, like cash withdrawals (FM2-012)
             raise ComplianceError("aml_case_open", "an open AML case exists for this player; an admin must release it")
@@ -670,12 +764,13 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         if r["status"] != "approved":
             raise ComplianceError("not_pending", f"redemption is {r['status']}")
         p = self.players.get(r["player_id"])
-        fee_pct = self.settings()["redemption"]["fee_pct"]
-        usd = r["amount"] - r["amount"] * fee_pct // 100        # 1 SC = $1, so SC units equal cents
+        usd, _ = self.payout_amount(r)
         # 'paying' is committed before the PSP is called, exactly like cash withdrawals: a crash never re-pays.
         self._claim_redemption(rid, ("approved",), "paying")          # compare-and-set: a second caller loses before any PSP call
+        self.conn.execute("UPDATE sweeps_redemptions SET paying_at=? WHERE redemption_id=?", (self.clock.now().isoformat(), rid))
+        dest = self.payouts.destination(r["dest_kind"], r["dest_ref"])
         try:
-            ref = self.psp.payout(usd, "USD", rid)
+            ref = self.psp.payout(usd, "USD", rid, **({"destination": dest} if dest else {}))
         except Exception as e:
             # Outcome unknown: stay 'paying' (coins remain in sc_pending) for resolve_stuck(); never re-pay blindly (FM-009).
             raise ComplianceError("payout_unconfirmed", "the payout could not be confirmed; it is queued for review") from e
@@ -699,29 +794,25 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
     def stuck_redemptions(self, older_than_minutes: int = 10) -> list[dict]:
         cutoff = (self.clock.now() - timedelta(minutes=older_than_minutes)).isoformat()
         return [dict(r) for r in self.conn.execute(
-            "SELECT * FROM sweeps_redemptions WHERE status='paying' AND created_at <= ? ORDER BY created_at", (cutoff,)).fetchall()]
+            "SELECT * FROM sweeps_redemptions WHERE status IN ('paying','approved') AND COALESCE(paying_at, decided_at, created_at) <= ? ORDER BY created_at", (cutoff,)).fetchall()]
 
     def resolve_stuck(self, rid: str, who: str) -> dict:
         """Ask the PSP what happened to a redemption stuck in 'paying': paid -> book it; no payout -> return the coins to the
         player with a compensating entry. Same idempotency keys as the normal path (audit FM-009)."""
         r = self.get_redemption(rid)
+        if r["status"] == "approved":          # stopped between approval and payment: the PSP was never called, so review it again (FM3-019)
+            self.payments.assert_old_enough(r["decided_at"] or r["created_at"])
+            with self.wallet.atomic():
+                self._claim_redemption(rid, ("approved",), "held" if r["hold_reason"] else "pending_review")
+                self.conn.execute("UPDATE sweeps_redemptions SET decided_by=NULL, decided_at=NULL WHERE redemption_id=?", (rid,))
+            return self.get_redemption(rid)
         if r["status"] != "paying":
             raise ComplianceError("not_stuck", f"redemption is {r['status']}")
-        fee_pct = self.settings()["redemption"]["fee_pct"]
-        usd = r["amount"] - r["amount"] * fee_pct // 100
-        records = self.psp.lookup(rid, "withdrawal")
-        if len(records) > 1:
-            raise ComplianceError("psp_ambiguous", "the PSP shows more than one payout for this redemption; handle it manually")
-        if records and (records[0]["amount"] != usd or records[0]["currency"] != "USD"):
-            raise ComplianceError("psp_mismatch", "the PSP amount or currency differs from our record; handle it manually")
+        usd, _ = self.payout_amount(r)
         p = self.players.get(r["player_id"])
-        if not records:                       # same grace period + PSP-side cancel as cash payments (audit FM2-010)
-            from .payments import PaymentService
-            if self.clock.now() - datetime.fromisoformat(r["created_at"]) < timedelta(minutes=PaymentService.RESOLVE_MIN_AGE_MINUTES):
-                raise ComplianceError("too_recent", "wait before concluding that the PSP did not execute this payout")
-            self.psp.cancel(rid, "withdrawal")
-        if records:
-            self._finish_pay(r, p, usd, rid, records[0]["psp_reference"], who)
+        rec = self.payments.settle_with_provider(rid, "withdrawal", usd, "USD", r["paying_at"] or r["created_at"])
+        if rec:
+            self._finish_pay(r, p, usd, rid, rec["psp_reference"], who)
         else:
             with self.wallet.atomic():
                 self.wallet.post(idempotency_key=f"redeem-rev:{rid}", txn_type="redemption_reversal", currency="SC", ref_id=rid,
@@ -733,22 +824,24 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
 
     def redemptions_for(self, player_id: str, limit: int = 20) -> list[dict]:
         return [dict(r) for r in self.conn.execute(
-            "SELECT * FROM sweeps_redemptions WHERE player_id=? ORDER BY created_at DESC LIMIT ?", (player_id, limit)).fetchall()]
+            "SELECT * FROM sweeps_redemptions WHERE player_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?", (player_id, limit)).fetchall()]
 
     def redemption_queue(self, status: str) -> list[dict]:
         sts = ("pending_review", "held") if status == "open" else (status,)
         q = ",".join("?" * len(sts))
         return [dict(r) for r in self.conn.execute(
-            f"SELECT s.*, u.username FROM sweeps_redemptions s LEFT JOIN users u ON u.player_id=s.player_id "
+            f"SELECT s.*, u.username, (SELECT COALESCE(SUM(price-refunded),0) FROM sweeps_purchases b WHERE b.player_id=s.player_id AND b.status='completed') "
+            f"AS purchases_total, (SELECT MAX(created_at) FROM sweeps_purchases b WHERE b.player_id=s.player_id AND b.status='completed') AS last_purchase_at "
+            f"FROM sweeps_redemptions s LEFT JOIN users u ON u.player_id=s.player_id "
             f"WHERE s.status IN ({q}) ORDER BY s.created_at LIMIT 200", sts).fetchall()]
 
     # ---- numbers for the back office --------------------------------------------------------------------------------------------------
     def summary(self) -> dict:
         one = lambda sql, *a: self.conn.execute(sql, a).fetchone()[0] or 0
         return {
-            "purchases_usd": one("SELECT SUM(price) FROM sweeps_purchases WHERE status='completed'"),
+            "purchases_usd": one("SELECT SUM(price-refunded) FROM sweeps_purchases WHERE status='completed'"),
             "purchases_n": one("SELECT COUNT(*) FROM sweeps_purchases WHERE status='completed'"),
-            "redeemed_usd": one("SELECT SUM(amount) FROM sweeps_redemptions WHERE status='paid'"),
+            "redeemed_usd": one("SELECT SUM(COALESCE(usd_amount, amount)) FROM sweeps_redemptions WHERE status='paid'"),
             "redemptions_open": one("SELECT COUNT(*) FROM sweeps_redemptions WHERE status IN ('pending_review','held')"),
             "redemptions_open_usd": one("SELECT SUM(amount) FROM sweeps_redemptions WHERE status IN ('pending_review','held')"),
             "amoe_waiting": one("SELECT COUNT(*) FROM sweeps_amoe WHERE status='issued'"),

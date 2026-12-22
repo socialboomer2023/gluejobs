@@ -693,7 +693,7 @@ def test_fm026_abandoned_multi_step_round_expires_and_unblocks_rotation(tmp_path
     P.clock.advance(hours=25)
     assert P.games.rotate_seed()["revealed_seed_id"] is not None
     row = P.conn.execute("SELECT payout, outcome FROM game_rounds WHERE round_id=?", (r["round_id"],)).fetchone()
-    assert row["payout"] == 0 and "expired" in row["outcome"]
+    assert row["payout"] in (0, 500, 1000) and "expired" in row["outcome"]        # the hand stands: lost, push or won (FM3-025)
     assert P.conn.execute("SELECT COUNT(*) FROM open_rounds").fetchone()[0] == 0
     assert P.wallet.trial_balance() == 0
 
@@ -1237,7 +1237,7 @@ def test_fm2_005_legacy_database_upgrade_still_verifies(tmp_path):
     w1 = Wallet(conn, EventBus(tmp_path / "lk", Clock()), Clock(), ledger_key=b"k" * 32, adopt_legacy=True)
     w1.post(idempotency_key="x2", txn_type="t", currency="USD", legs=[("a", 7), ("b", -7)])
     assert w1.verify_chain() == []
-    assert [r[0] for r in conn.execute("SELECT hv FROM postings WHERE account_id='a' ORDER BY seq")] == [0, 1]
+    assert [r[0] for r in conn.execute("SELECT hv FROM postings WHERE account_id='a' ORDER BY seq")] == [0, 2]            # version 2 since FM3-039
     conn.execute("DROP TRIGGER postings_no_update")
     conn.execute("UPDATE postings SET hv=0 WHERE account_id='a' AND seq=2")                      # downgrade the keyed row
     assert "a" in w1.verify_chain()

@@ -92,6 +92,35 @@ class CoinBook:
                 self.add_required(player_id, amount)
         return txn
 
+    def take(self, player_id: str, coin: str, amount: int, *, key: str, txn_type: str, ref_id: str | None = None,
+             jurisdiction: str | None = None, locked_too: bool = False) -> dict:
+        """The opposite of issue(): coins leave the player and go back to where they came from (refunds, disputes, wrong staff credits).
+        Refused if the player does not have them. Redeemable coins taken away no longer need to be played through."""
+        if coin not in COINS or isinstance(amount, bool) or amount <= 0:
+            raise ComplianceError("invalid_amount")
+        w = self.wallet
+        with w.atomic():
+            free, locked = acct(player_id, coin), acct(player_id, coin, "locked")
+            from_free = amount
+            if coin == "SC" and locked_too:
+                from_free = min(amount, max(0, w.balance(free)))
+            legs = [(f"house:{coin.lower()}_issuance:{coin}", amount)]
+            legs += [(free, -from_free)] if from_free else []
+            legs += [(locked, from_free - amount)] if amount - from_free else []
+            done = w.conn.execute("SELECT 1 FROM transactions WHERE idempotency_key=?", (key,)).fetchone()
+            if done:                                  # a retry: how it was split the first time counts, not today's balance
+                prior = w._load(w.conn.execute("SELECT txn_id FROM transactions WHERE idempotency_key=?", (key,)).fetchone()[0], replayed=True)
+                if (prior["txn_type"], prior["currency"], prior["player_id"]) != (txn_type, coin, player_id) or legs[0] not in [
+                        (x["account_id"], x["amount"]) for x in prior["postings"]]:
+                    from .wallet import IdempotencyConflict
+                    raise IdempotencyConflict(f"idempotency key {key!r} was already used for a different request")
+                return prior
+            txn = w.post(idempotency_key=key, txn_type=txn_type, currency=coin, ref_id=ref_id, player_id=player_id, jurisdiction=jurisdiction,
+                         legs=legs, no_overdraft=(free, locked) if coin == "SC" else (free,))
+            if coin == "SC" and from_free:
+                w.conn.execute("UPDATE coin_state SET sc_required = MAX(0, sc_required - ?) WHERE player_id=?", (from_free, player_id))
+        return txn
+
     # ---- game stakes and payouts ----------------------------------------------------------------
     def debit(self, p: dict, coin: str, round_id: str, amount: int, key: str, jurisdiction: str) -> None:
         pid = p["player_id"]

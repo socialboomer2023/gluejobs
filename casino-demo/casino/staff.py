@@ -121,6 +121,41 @@ class StaffService:
             lid, h = (last["id"], last["hash"]) if last else (0, "GENESIS")
             conn.execute("INSERT INTO audit_head VALUES (1, ?, ?, ?, ?)", (lid, h, lid, self._head_mac(lid, h, lid)))
 
+        self._sign_old_approvals()
+
+    # ---- signed approval records (audit FM3-039) -------------------------------------------
+    APPROVAL_FIELDS = ("approval_id", "kind", "payload", "summary", "requested_by", "requested_at", "status", "decided_by", "decided_at", "note")
+
+    def _approval_mac(self, r) -> str:
+        msg = "|".join(f"{len(str(r[f]))}:{r[f]}" for f in self.APPROVAL_FIELDS)
+        return hmac.new(self._key, ("approval|" + msg).encode(), hashlib.sha256).hexdigest()
+
+    def _approval_ok(self, r) -> bool:
+        return not self._key or hmac.compare_digest(r["mac"] or "", self._approval_mac(r))
+
+    def _sign_old_approvals(self) -> None:
+        """Approvals from before signatures are signed once, at the upgrade. The signed staff log remembers it, so removing the
+        signatures later cannot make the server sign a changed record."""
+        if "mac" in {r[1] for r in self.conn.execute("PRAGMA table_info(approvals)").fetchall()}:
+            return
+        if self._key and self.conn.execute("SELECT 1 FROM audit_log WHERE action='approvals_signed'").fetchone():
+            raise ComplianceError("approvals_unsigned", "the signatures of the approval records were removed. Restore a backup and investigate")
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.execute("ALTER TABLE approvals ADD COLUMN mac TEXT")
+            rows = self.conn.execute("SELECT * FROM approvals").fetchall()
+            if self._key:
+                if rows:
+                    self.conn.execute("DROP TRIGGER approvals_decide_once")
+                    for r in rows:
+                        self.conn.execute("UPDATE approvals SET mac=? WHERE approval_id=?", (self._approval_mac(r), r["approval_id"]))
+                self.audit("system", "approvals_signed", {"existing": len(rows)})
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        self.conn.executescript(AUDIT_TRIGGERS)
+
     def _head_mac(self, last_id: int, h: str, cutoff: int) -> str:
         return hmac.new(self._key, f"audithead|{last_id}|{h}|{cutoff}".encode(), hashlib.sha256).hexdigest()
 
@@ -315,7 +350,7 @@ class StaffService:
             prev, last_id, last_hv = r["hash"], r["id"], r["hv"]
         if head and (head["last_id"] != last_id or (last_id and head["hash"] != prev)):
             return False
-        return True
+        return all(self._approval_ok(r) for r in conn.execute("SELECT * FROM approvals").fetchall())
 
     def audit_rows(self, limit: int = 200) -> list[dict]:
         return [{**dict(r), "detail": json.loads(r["detail"])} for r in self.conn.execute(
@@ -324,8 +359,10 @@ class StaffService:
     # ---- two-person approvals -------------------------------------------------------------
     def request_approval(self, kind: str, payload: dict, summary: str, by: str) -> dict:
         aid = str(uuid.uuid4())
-        self.conn.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?,'pending',NULL,NULL,NULL)",
-                          (aid, kind, json.dumps(payload), summary, by, self.clock.now().isoformat()))
+        rec = {"approval_id": aid, "kind": kind, "payload": json.dumps(payload), "summary": summary, "requested_by": by,
+               "requested_at": self.clock.now().isoformat(), "status": "pending", "decided_by": None, "decided_at": None, "note": None}
+        rec["mac"] = self._approval_mac(rec) if self._key else None
+        self.conn.execute(f"INSERT INTO approvals ({', '.join(rec)}) VALUES ({','.join('?' * len(rec))})", tuple(rec.values()))
         self.audit(by, "approval_requested", {"approval_id": aid, "kind": kind, "summary": summary})
         return {"pending_approval": aid, "summary": summary}
 
@@ -333,16 +370,20 @@ class StaffService:
         r = self.conn.execute("SELECT * FROM approvals WHERE approval_id=?", (aid,)).fetchone()
         if not r:
             raise ComplianceError("not_found", "no such approval")
-        return {**dict(r), "payload": json.loads(r["payload"])}
+        if not self._approval_ok(r):
+            raise ComplianceError("approval_changed", "this request was changed outside the application; do not approve it, investigate")
+        return {**{k: r[k] for k in self.APPROVAL_FIELDS}, "payload": json.loads(r["payload"])}
 
     def list_approvals(self, status: str | None = None, limit: int = 100) -> list[dict]:
         sql, args = "SELECT * FROM approvals", []
         if status:
             sql += " WHERE status=?"; args.append(status)
         sql += " ORDER BY requested_at DESC LIMIT ?"; args.append(limit)
-        return [{**dict(r), "payload": json.loads(r["payload"])} for r in self.conn.execute(sql, args).fetchall()]
+        return [{**{k: r[k] for k in self.APPROVAL_FIELDS}, "payload": json.loads(r["payload"])} for r in self.conn.execute(sql, args).fetchall()]
 
     def close_approval(self, aid: str, status: str, by: str, note: str) -> None:
-        self.conn.execute("UPDATE approvals SET status=?, decided_by=?, decided_at=?, note=? WHERE approval_id=?",
-                          (status, by, self.clock.now().isoformat(), note[:300], aid))
+        rec = dict(self.conn.execute("SELECT * FROM approvals WHERE approval_id=?", (aid,)).fetchone())
+        rec.update(status=status, decided_by=by, decided_at=self.clock.now().isoformat(), note=note[:300])
+        self.conn.execute("UPDATE approvals SET status=?, decided_by=?, decided_at=?, note=?, mac=? WHERE approval_id=?",
+                          (status, by, rec["decided_at"], rec["note"], self._approval_mac(rec) if self._key else None, aid))
         self.audit(by, f"approval_{status}", {"approval_id": aid, "note": note[:300]})

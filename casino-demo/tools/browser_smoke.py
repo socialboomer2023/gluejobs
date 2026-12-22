@@ -56,7 +56,7 @@ async def main():
         await pg.goto(a.url + "/"); await pg.wait_for_selector("#appView:not(.hidden)")
         notice = await pg.evaluate("$('notice') ? $('notice').textContent : ''")
         chk("no back-office tab or location dropdown on the player site", await pg.evaluate("!document.querySelector('[data-view=bo]') && !document.getElementById('geo')"))
-        r = await pg.evaluate("""(u) => api('/api/signup', {method:'POST', body:{username:u, password:'correct-horse', name:'Smoke Tester', dob:'1990-01-01', jurisdiction:'JUR-A'}})""", f"smoke-{tag}")
+        r = await pg.evaluate("""(u) => api('/api/signup', {method:'POST', body:{username:u, password:'correct-horse', name:'Smoke '+u, accepted_terms:CFG.terms_version, dob:'1990-01-01', jurisdiction:'JUR-A'}})""", f"smoke-{tag}")
         await pg.evaluate("t => localStorage.setItem('casino_token', t)", r["token"])
         await pg.reload(); await pg.wait_for_selector("#appView:not(.hidden)"); await pg.wait_for_timeout(800)
         await pg.evaluate("api('/api/deposit',{method:'POST',body:{amount:100000,idempotency_key:uuid()}})"); await pg.evaluate("refreshMe(false)")

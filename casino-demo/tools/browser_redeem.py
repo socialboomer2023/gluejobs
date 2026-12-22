@@ -13,7 +13,7 @@ async def main():
         pg.on("pageerror", lambda e: errs.append(str(e))); pg.on("request", lambda r: calls.append(r.url) if "/api/redeem" in r.url and r.method == "POST" else None)
         await pg.goto(a.url + "/"); await pg.wait_for_timeout(1000)
         u = "rd-" + "".join(random.choices(string.ascii_lowercase, k=6))
-        r = await pg.evaluate("(u)=>api('/api/signup',{method:'POST',body:{username:u,password:'correct-horse-1',name:'R D',dob:'1990-01-01',jurisdiction:'US-SWEEPS',state:'TX'}})", u)
+        r = await pg.evaluate("(u)=>api('/api/signup',{method:'POST',body:{username:u,password:'correct-horse-1',name:'R '+u,accepted_terms:CFG.terms_version,dob:'1990-01-01',jurisdiction:'US-SWEEPS',state:'TX'}})", u)
         await pg.evaluate("t=>localStorage.setItem('casino_token',t)", r["token"]); await pg.reload(); await pg.wait_for_selector("#appView:not(.hidden)"); await pg.wait_for_timeout(1000)
         # fund and play through via the same API the page uses
         await pg.evaluate("api('/api/store/purchase',{method:'POST',body:{package_id:'p9999',idempotency_key:crypto.randomUUID(),card_token:'tok_visa'}})")

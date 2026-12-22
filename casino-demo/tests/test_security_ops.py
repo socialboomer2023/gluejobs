@@ -27,6 +27,11 @@ def signup(c, name="alice", dob="1990-01-01"):
     return {"Authorization": "Bearer " + r.json()["token"]}, r.json()["player"]["player_id"]
 
 
+def signup_body(c, headers):
+    return c.post("/api/signup", json={"username": "alice", "password": "correct-horse", "name": "Alice", "dob": "1990-01-01", "jurisdiction": "JUR-A"},
+                  headers=headers)
+
+
 def deposit(c, h, amount=100_000):
     assert c.post("/api/deposit", json={"amount": amount, "idempotency_key": str(uuid.uuid4())}, headers=h).status_code == 201
 
@@ -93,7 +98,9 @@ def test_geo_comes_from_the_server_not_the_browser(tmp_path):
     assert r.status_code == 201
     # trusted-proxy mode: only the configured header counts, and no header means blocked
     p2 = Platform(tmp_path / "b", server_seed="s", config=Config(two_person=False, geo_header="CF-IPCountry"))
-    c2 = TestClient(create_app(p2)); h2, _ = signup(c2)
+    c2 = TestClient(create_app(p2))
+    assert signup_body(c2, {}).status_code == 403                                  # sign-up needs a permitted location too (FM3-032)
+    r2 = signup_body(c2, {"CF-IPCountry": "AA"}); h2 = {"Authorization": "Bearer " + r2.json()["token"]}
     assert c2.post("/api/deposit", json={"amount": 100_000, "idempotency_key": "d"}, headers={**h2, "CF-IPCountry": "AA"}).status_code == 201
     play = lambda hdr: c2.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"pick": "heads"}}, headers={**h2, **hdr})
     assert play({"CF-IPCountry": "AA"}).status_code == 201
@@ -204,7 +211,8 @@ def test_suspended_player_cannot_play_and_withdrawal_is_held(client, platform):
     r = client.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"pick": "heads"}}, headers=h)
     assert r.status_code == 403 and r.json()["error"] == "account_suspended"
     w = client.post("/api/withdraw", json={"amount": 1000, "idempotency_key": "w"}, headers=h).json()
-    assert w["status"] == "held"
+    assert w["status"] == "pending_review"                                         # the player is not told about the hold (FM3-017)
+    assert platform.payments._get(w["payment_id"])["status"] == "held"
     client.post(f"/api/backoffice/players/{pid}/suspend", json={"suspend": False}, headers=sh)
     assert client.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"pick": "heads"}}, headers=h).status_code == 201
 

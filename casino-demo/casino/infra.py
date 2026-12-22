@@ -121,6 +121,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA recursive_triggers=ON")     # INSERT OR REPLACE must run the append-only delete triggers too (audit FM3-039)
     return conn
 
 

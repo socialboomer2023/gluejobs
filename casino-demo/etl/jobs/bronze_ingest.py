@@ -33,7 +33,9 @@ def run(spark: SparkSession, lake_root: str) -> None:
         write_table(events, lake_root, "bronze", "events", partition_by=["topic", "event_date"])
 
     psp_dir = landing / "psp_settlement"
-    if psp_dir.exists():
+    if not psp_dir.exists():
+        psp_dir.mkdir(parents=True)               # no settlement file has arrived yet: an empty table, not a missing one
+    if any(psp_dir.rglob("*.csv")):
         psp = (
             spark.read.option("header", True)
             .schema("psp_reference string, merchant_ref string, direction string, amount_minor long, "
@@ -43,6 +45,10 @@ def run(spark: SparkSession, lake_root: str) -> None:
             .withColumn("ingest_ts", F.current_timestamp())
         )
         write_table(psp, lake_root, "bronze", "psp_settlement", partition_by=["settlement_date"])
+    else:
+        write_table(spark.createDataFrame([], "psp_reference string, merchant_ref string, direction string, amount_minor long, currency string, "
+                                              "settled_at string, settlement_date date, source_file string, ingest_ts timestamp"),
+                    lake_root, "bronze", "psp_settlement", partition_by=["settlement_date"])
 
 
 def main() -> None:

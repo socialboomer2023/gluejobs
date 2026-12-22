@@ -10,6 +10,7 @@ from pyspark.sql import functions as F
 
 from etl.common import get_spark, job_args, read_table, write_table
 
+LOW_WAGERING_MIN = 20_00        # below 20.00 paid in, little play means nothing
 RAPID_DEPOSITS_24H = 5          # count of deposits inside any 24 hour window
 STRUCTURING_BAND = (0.8, 1.0)   # deposits sitting just under the large-deposit threshold
 
@@ -44,9 +45,9 @@ def run(spark: SparkSession, lake_root: str, config_path: str) -> None:
     wdr_feats = wdrs.groupBy("player_id").agg(
         F.sum(F.when(F.col("status") == "paid", F.col("amount")).otherwise(0)).alias("withdrawals_paid"),
         F.sum(F.when(F.col("status").isin("held", "rejected"), 1).otherwise(0)).alias("withdrawals_held_or_rejected"))
-    # Wagering is compared with CASH deposits, so only cash rounds count: GC / SC stakes are a different unit and used to inflate
-    # the ratio, hiding sweepstakes players from the low-wagering flag (audit FM-030).
-    wager = (rounds.filter(~F.col("currency").isin("GC", "SC"))
+    # Wagering is compared with money paid in. A Sweeps Coin is worth a dollar and counts; Gold Coins have no value and would hide
+    # a player from the low-wagering flag (audit FM-030, FM3-050).
+    wager = (rounds.filter("currency <> 'GC'")
              .groupBy("player_id").agg(F.sum("stake").alias("wagered"), F.sum("payout").alias("won")))
 
     feats = (
@@ -60,6 +61,7 @@ def run(spark: SparkSession, lake_root: str, config_path: str) -> None:
         .withColumn("flag_rapid_deposits", F.col("max_deposits_in_24h") >= RAPID_DEPOSITS_24H)
         .withColumn("flag_structuring", F.col("near_threshold_deposits") >= 3)
         .withColumn("flag_low_wagering", (F.col("deposits_total") > 0) & (F.col("wager_to_deposit_ratio") < 1) &
+                    (F.col("deposits_total") >= LOW_WAGERING_MIN) &
                     (F.col("withdrawals_held_or_rejected") + F.col("withdrawals_paid") > 0))
         .withColumn("flag_large_deposit", F.col("had_large_deposit"))
     )

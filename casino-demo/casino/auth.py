@@ -133,6 +133,11 @@ class AuthService:
         keep = hash_token(keep_token) if keep_token else ""
         return self.conn.execute("DELETE FROM sessions WHERE player_id=? AND token != ?", (player_id, keep)).rowcount
 
+    def confirm_password(self, player_id: str, digest: str) -> None:
+        row = self.conn.execute("SELECT pw_hash FROM users WHERE player_id=?", (player_id,)).fetchone()
+        if not row or not hmac.compare_digest(row["pw_hash"], digest):
+            raise ComplianceError("bad_credentials", "wrong password")
+
     def change_password(self, player_id: str, old: str, new: str, keep_token: str | None = None,
                         old_digest: str | None = None, hashed: tuple[str, str] | None = None) -> int:
         """Verify the old password, set the new one, and revoke every other session. Returns the number revoked."""
