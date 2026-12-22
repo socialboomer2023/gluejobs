@@ -183,6 +183,14 @@ class StaffService:
         self.conn.execute("UPDATE staff_users SET active=? WHERE username=?", (1 if active else 0, username.lower()))
         if not active:
             self.conn.execute("DELETE FROM staff_sessions WHERE username=?", (username.lower(),))
+            for r in self.conn.execute("SELECT approval_id FROM approvals WHERE status='pending' AND requested_by=?", (username.lower(),)).fetchall():
+                self.close_approval(r["approval_id"], "cancelled", "system", "the account of the person who asked was switched off")    # FM3-089
+
+    def is_disabled(self, username: str) -> bool:
+        return bool(self.conn.execute("SELECT 1 FROM staff_users WHERE username=? AND active=0", (username.lower(),)).fetchone())
+
+    def count_admins(self) -> int:
+        return int(self.conn.execute("SELECT COUNT(*) FROM staff_users WHERE active=1 AND role='admin'").fetchone()[0])
 
     def count(self) -> int:
         return int(self.conn.execute("SELECT COUNT(*) FROM staff_users WHERE active=1").fetchone()[0])
@@ -357,7 +365,19 @@ class StaffService:
             "SELECT id, ts, staff, action, detail FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
 
     # ---- two-person approvals -------------------------------------------------------------
+    valid_hours = 72                 # set by Platform from Config: how long a request can be approved (audit FM3-069)
+
+    def expire_approvals(self) -> None:
+        limit = (self.clock.now() - timedelta(hours=self.valid_hours)).isoformat()
+        for r in self.conn.execute("SELECT approval_id FROM approvals WHERE status='pending' AND requested_at < ?", (limit,)).fetchall():
+            self.close_approval(r["approval_id"], "expired", "system", f"not decided within {self.valid_hours} hours")
+
     def request_approval(self, kind: str, payload: dict, summary: str, by: str) -> dict:
+        """The same request by the same person while the first still waits (a double click, a repeated call) is not a second one."""
+        same = self.conn.execute("SELECT approval_id, summary FROM approvals WHERE status='pending' AND kind=? AND requested_by=? AND payload=?",
+                                 (kind, by, json.dumps(payload))).fetchone()
+        if same:
+            return {"pending_approval": same["approval_id"], "summary": same["summary"]}
         aid = str(uuid.uuid4())
         rec = {"approval_id": aid, "kind": kind, "payload": json.dumps(payload), "summary": summary, "requested_by": by,
                "requested_at": self.clock.now().isoformat(), "status": "pending", "decided_by": None, "decided_at": None, "note": None}
@@ -375,11 +395,14 @@ class StaffService:
         return {**{k: r[k] for k in self.APPROVAL_FIELDS}, "payload": json.loads(r["payload"])}
 
     def list_approvals(self, status: str | None = None, limit: int = 100) -> list[dict]:
-        sql, args = "SELECT * FROM approvals", []
+        """Every request that still waits (oldest first), then the latest `limit` decided ones: a waiting one is never pushed off the list."""
+        self.expire_approvals()
+        get = lambda where, order, *a: self.conn.execute(f"SELECT * FROM approvals WHERE {where} ORDER BY requested_at {order} LIMIT ?", a).fetchall()
         if status:
-            sql += " WHERE status=?"; args.append(status)
-        sql += " ORDER BY requested_at DESC LIMIT ?"; args.append(limit)
-        return [{**{k: r[k] for k in self.APPROVAL_FIELDS}, "payload": json.loads(r["payload"])} for r in self.conn.execute(sql, args).fetchall()]
+            rows = get("status=?", "DESC", status, limit)
+        else:
+            rows = get("status='pending'", "ASC", 1000) + get("status<>'pending'", "DESC", limit)
+        return [{**{k: r[k] for k in self.APPROVAL_FIELDS}, "payload": json.loads(r["payload"])} for r in rows]
 
     def close_approval(self, aid: str, status: str, by: str, note: str) -> None:
         rec = dict(self.conn.execute("SELECT * FROM approvals WHERE approval_id=?", (aid,)).fetchone())

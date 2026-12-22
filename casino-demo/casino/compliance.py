@@ -77,7 +77,7 @@ class PlayerService:
         self.gates: list = []        # extra checks (e.g. the sweepstakes blocked-state list); each takes the player dict
         conn.executescript(SCHEMA)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(players)").fetchall()}
-        for col, ddl in (("suspended_reason", "TEXT"), ("daily_loss_limit", "INTEGER"), ("pending_loss_limit", "INTEGER"),
+        for col, ddl in (("suspended_reason", "TEXT"), ("suspended_kind", "TEXT"), ("daily_loss_limit", "INTEGER"), ("pending_loss_limit", "INTEGER"),
                          ("pending_loss_limit_at", "TEXT"), ("email", "TEXT")):          # databases from earlier versions
             if col not in cols:
                 conn.execute(f"ALTER TABLE players ADD COLUMN {col} {ddl}")
@@ -262,9 +262,13 @@ class PlayerService:
         return self.get(player_id)
 
     # ---- staff controls ----------------------------------------------------
-    def set_suspended(self, player_id: str, reason: str | None) -> dict:
+    def set_suspended(self, player_id: str, reason: str | None, kind: str = "compliance") -> dict:
+        """`kind` says who may lift it again: 'general' ones the support team, 'compliance' ones (fraud, disputes, everything the system
+        does by itself) only finance or an admin (audit FM3-084). An existing compliance suspension is never weakened."""
         p = self.get(player_id)
-        self.conn.execute("UPDATE players SET suspended_reason=? WHERE player_id=?", (reason, player_id))
+        if p.get("suspended_reason") and p.get("suspended_kind") != "general":
+            kind = "compliance"
+        self.conn.execute("UPDATE players SET suspended_reason=?, suspended_kind=? WHERE player_id=?", (reason, kind if reason else None, player_id))
         self.emit("rg.suspension", {"player_id": player_id, "jurisdiction": p["jurisdiction"],
                                            "suspended": bool(reason)})
         return self.get(player_id)

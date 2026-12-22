@@ -402,12 +402,13 @@ def test_published_paytable_follows_the_return_setting(client):
     for g in (gid, "gilded-scratch"):
         client.P.games._rtp[g] = 7500
     after = client.get("/api/config").json()
-    k = 7500 / 9600
+    from casino.returns import DESIGNED_BP
+    k = 7500 / DESIGNED_BP[gid]                     # the setting is the real return of the game (FM3-078)
     sym = next(iter(before["slots"][gid]["paytable"]))
     for n, v in before["slots"][gid]["paytable"][sym].items():
         assert after["slots"][gid]["paytable"][sym][n] == pytest.approx(v * k)
     assert after["slots"][gid]["scatter_pay"]["3"] == pytest.approx(before["slots"][gid]["scatter_pay"]["3"] * k)
-    assert after["scratch_pays"]["crown"] == pytest.approx(50 * k)
+    assert after["scratch_pays"]["crown"] == pytest.approx(50 * 7500 / DESIGNED_BP["gilded-scratch"])
     other = next(g for g in SLOT_GAMES if g not in games_mod.ADJUSTABLE_SLOTS)
     assert after["slots"][other] == before["slots"][other]
 

@@ -115,10 +115,11 @@ def test_prod_refuses_to_start_with_mocks_or_no_staff(tmp_path):
         create_app(bad)
     msg = str(e.value)
     assert "MOCK" in msg and "CASINO_GEO_HEADER" in msg and "staff account" in msg
-    ok = Platform(tmp_path / "q", server_seed="s", config=Config(env="prod", allow_mock_psp=True, allow_mock_kyc=True, geo_header="CF-IPCountry", trust_proxy=True))
+    ok = Platform(tmp_path / "q", server_seed="s", config=Config(env="prod", allow_mock_psp=True, allow_mock_kyc=True, geo_header="CF-IPCountry", trust_proxy=True,
+                                                                               accept_single_admin=True))
     ok.staff.create_user("boss", "a-long-staff-password", "admin")
     create_app(ok)
-    nogeo = Platform(tmp_path / "r", server_seed="s", config=Config(env="prod", allow_mock_psp=True, allow_mock_kyc=True, allow_no_geo=True))
+    nogeo = Platform(tmp_path / "r", server_seed="s", config=Config(env="prod", allow_mock_psp=True, allow_mock_kyc=True, allow_no_geo=True, accept_single_admin=True))
     nogeo.staff.create_user("boss", "a-long-staff-password", "admin")
     create_app(nogeo)                                                          # explicit "no location check" is allowed
     assert TestClient(create_app(ok)).get("/docs").status_code == 404           # API docs hidden in prod
@@ -213,7 +214,7 @@ def test_suspended_player_cannot_play_and_withdrawal_is_held(client, platform):
     w = client.post("/api/withdraw", json={"amount": 1000, "idempotency_key": "w"}, headers=h).json()
     assert w["status"] == "pending_review"                                         # the player is not told about the hold (FM3-017)
     assert platform.payments._get(w["payment_id"])["status"] == "held"
-    client.post(f"/api/backoffice/players/{pid}/suspend", json={"suspend": False}, headers=sh)
+    client.post(f"/api/backoffice/players/{pid}/suspend", json={"suspend": False, "reason": "all in order"}, headers=sh)
     assert client.post("/api/play", json={"game_id": "coin-flip", "stake": 100, "params": {"pick": "heads"}}, headers=h).status_code == 201
 
 

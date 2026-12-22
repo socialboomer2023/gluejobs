@@ -18,15 +18,13 @@ import threading
 import time
 import urllib.request
 from collections import deque
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 
+from . import returns
 from .infra import readonly_uri
 
-# Theoretical return of the fixed-maths games (None = not checked: depends on player choices or is simulated).
-EXPECTED_RTP = {"dice-over-under": 0.97, "coin-flip": 0.97, "lucky-wheel": 0.96, "fruit-slots": 0.9583,
-                "rocket-crash": 0.97, "roulette": 0.973}
-SHOOTERS = ("reef-blaster", "sky-ace", "koi-catch")
 MIN_ROUNDS_FOR_RTP_CHECK = 3000
 RTP_Z_LIMIT = 4.0
 
@@ -118,6 +116,11 @@ class HealthMonitor:
         self._chain = {"broken": [], "checked_at": None}
         self.anchor = None                   # set by Platform: writes the outside record of the ledger's end (audit FM3-048)
         self.anchor_problem = None           # set by Platform: compares the database with the newest outside record
+        self.audit_ok = None                 # set by Platform: does the staff log verify, read through the given connection
+        self.settings = None                 # set by Platform: the sweepstakes settings
+        self.now = lambda: datetime.now(timezone.utc)        # set by Platform: the clock the records are written with
+        self._audit = True
+        self._run = threading.Lock()         # one check at a time, whoever asks for it
         self.store_problem = None            # set by Platform: why Gold Coin packages cannot be sold, if so
 
     # ---- lifecycle ------------------------------------------------------------------------------
@@ -145,22 +148,51 @@ class HealthMonitor:
     def fresh(self, max_age_s: float = 15.0) -> dict:
         """Latest state, re-checked now if the background run is older than max_age_s (checks are quick: ~50 ms per 100k rounds)."""
         if time.time() - (self.state.get("checked_ts") or 0) > max_age_s:
-            self.run_once()
+            self.run_once(notify=False)       # somebody looking at the page never sends (or waits for) an email (audit FM3-083)
         return self.state
+
+    def _own(self, fn):
+        """Run a check on a connection of our own, so that it does not hold up the players (audit FM3-038)."""
+        with self._run:
+            conn = self._conn()
+            try:
+                return fn(conn)
+            finally:
+                conn.close()
+
+    def ledger_now(self) -> dict:
+        """The full check of the ledger, at this moment."""
+        return self._own(lambda c: {"trial_balance": self._trial(c), "broken_chains": self._verify_chain(c)})
+
+    def ledger_recent(self) -> dict:
+        """The trial balance at this moment; the hash chains from the last full check (at most 5 minutes old)."""
+        return {"trial_balance": self._own(self._trial), "broken_chains": self.chain_status()}
+
+    def audit_now(self) -> bool:
+        return self._own(self.audit_ok)
+
+    @staticmethod
+    def _trial(conn) -> int:
+        return int(conn.execute("SELECT COALESCE(SUM(amount),0) FROM postings").fetchone()[0])
 
     def chain_status(self) -> list[str]:
         """Accounts with a broken hash chain, from the last full check (re-run if older than 5 minutes)."""
         if time.time() - self._last_chain_check > 300:
-            conn = self._conn()
-            try:
+            def check(conn):
                 self._chain = {"broken": self._verify_chain(conn), "checked_at": time.strftime("%H:%M:%S UTC", time.gmtime())}
                 self._last_chain_check = time.time()
-            finally:
-                conn.close()
+            self._own(check)
         return self._chain["broken"]
 
     # ---- checks ---------------------------------------------------------------------------------
-    def run_once(self) -> dict:
+    def run_once(self, notify: bool = True) -> dict:
+        with self._run:
+            alerts = self._check()
+            if notify:
+                self._notify(alerts)
+        return self.state
+
+    def _check(self) -> list[dict]:
         alerts: list[dict] = []
         add = lambda key, sev, title, detail="": alerts.append({"key": key, "severity": sev, "title": title, "detail": detail})
         conn = self._conn()
@@ -168,6 +200,8 @@ class HealthMonitor:
             ledger = self._ledger(conn, add)
             games = self._games(conn, add)
             self._players(conn, add)
+            self._jackpots(conn, add)
+            self._sweeps(conn, add)
             money = self._money(conn)
             held = conn.execute("SELECT COUNT(*) FROM payments WHERE direction='withdrawal' AND status='held'").fetchone()[0]
             cases = conn.execute("SELECT COUNT(*) FROM aml_cases WHERE (status IN ('open','escalated') OR status LIKE 'reported%')").fetchone()[0]
@@ -209,13 +243,44 @@ class HealthMonitor:
             self.state = {"checked_ts": time.time(), "checked_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), "alerts": alerts,
                           "system": system, "ledger": ledger, "games": games, "money": money, "metrics": m,
                           "notifications_configured": self.notifier.configured}
-        self._notify(alerts)
-        return self.state
+        return alerts
 
-    @staticmethod
-    def _ago(seconds: int) -> str:
-        from datetime import datetime, timedelta, timezone
-        return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
+    def _ago(self, seconds: int) -> str:
+        return (self.now() - timedelta(seconds=seconds)).isoformat()
+
+    def _jackpots(self, conn, add) -> None:
+        """The pool shown to the players must be the money set aside for it in the ledger (audit FM3-036)."""
+        rows = conn.execute(
+            "SELECT cur, SUM(p) p, SUM(b) b FROM (SELECT CASE WHEN instr(game_id,'@') THEN substr(game_id, instr(game_id,'@')+1) ELSE 'USD' END cur, "
+            "pool p, 0 b FROM jackpots UNION ALL SELECT substr(account_id, 20), 0, balance FROM account_balances "
+            "WHERE account_id LIKE 'house:jackpot_pool:%') GROUP BY cur").fetchall()
+        wrong = [f"{r['cur']}: shown {r['p'] / 100:,.2f}, in the ledger {r['b'] / 100:,.2f}" for r in rows if r["p"] != r["b"]]
+        if wrong:
+            add("jackpot_pool", "critical", "The jackpot pool differs from the ledger", "; ".join(wrong))
+        edge = [f"{r['cur']}: {r['p'] / 100:,.2f}" for r in rows if r["p"] > self.JACKPOT_EVEN]
+        if edge:
+            add("jackpot_edge", "info", "The Grand jackpot is so high that Gold of the Titans pays more than it takes",
+                f"{'; '.join(edge)} (even at {self.JACKPOT_EVEN / 100:,.2f}, for stakes up to 10.00). Normal for a progressive jackpot: "
+                "the money is already set aside")
+
+    JACKPOT_EVEN = 1_031_800
+
+    def _sweeps(self, conn, add) -> None:
+        one = lambda sql, *a: conn.execute(sql, a).fetchone()
+        n, oldest = one("SELECT COUNT(*), MIN(created_at) FROM sweeps_redemptions WHERE status IN ('pending_review','held') "
+                        "AND (hold_until IS NULL OR hold_until <= ?)", self._ago(0))
+        if n:
+            late = n > 50 or oldest < self._ago(48 * 3600)
+            add("redemptions_waiting", "warning" if late else "info", f"{n} prize request(s) waiting for review", f"the oldest is from {oldest[:16]}")
+        if not self.settings:
+            return
+        rule, since = self.settings()["amoe"], self._ago(86400)
+        total = one("SELECT COALESCE(SUM(sc),0) FROM sweeps_amoe WHERE status='approved' AND decided_at >= ?", since)[0]
+        top = one("SELECT staff, SUM(norm_amount) FROM staff_credits WHERE kind='amoe' AND approved_by IS NULL AND created_at >= ? "
+                  "GROUP BY staff ORDER BY 2 DESC LIMIT 1", since)
+        if total > rule["alert_daily_sc"] or (top and top[1] >= 0.8 * rule["staff_daily_sc"]):
+            add("amoe_volume", "warning", f"{total / 100:,.2f} SC credited for free entries in 24 hours",
+                f"most by one person: {top[0]}, {top[1] / 100:,.2f} SC. Compare with the cards and the mail log" if top else "")
 
     def _system(self) -> dict:
         du = shutil.disk_usage(self.data_dir)
@@ -226,7 +291,7 @@ class HealthMonitor:
                 "disk_free_pct": round(100 * du.free / du.total, 1)}
 
     def _ledger(self, conn, add) -> dict:
-        trial = int(conn.execute("SELECT COALESCE(SUM(amount),0) FROM postings").fetchone()[0])
+        trial = self._trial(conn)
         drift = [dict(r) for r in conn.execute(
             "SELECT b.account_id, b.balance cached, COALESCE(s.t,0) actual FROM account_balances b "
             "LEFT JOIN (SELECT account_id, SUM(amount) t FROM postings GROUP BY 1) s USING (account_id) "
@@ -238,11 +303,14 @@ class HealthMonitor:
             self._chain = {"broken": self._verify_chain(conn), "checked_at": time.strftime("%H:%M:%S UTC", time.gmtime())}
             self._last_chain_check = time.time()
             self._copy = self.anchor_problem(conn) if self.anchor_problem else None
-            if self.anchor and not self._chain["broken"] and not self._copy:
+            self._audit = self.audit_ok(conn) if self.audit_ok else True
+            if self.anchor and self._audit and not self._chain["broken"] and not self._copy:
                 try:
                     self.anchor(conn)        # never record a state that does not verify
                 except OSError as exc:
                     self._copy = f"the outside record cannot be written: {exc}"
+        if not self._audit:
+            add("audit_chain", "critical", "The staff log or an approval was changed afterwards", "Restore a backup and investigate")
         if getattr(self, "_copy", None):
             add("anchor", "critical", "The database does not match its outside record", self._copy)
         if trial != 0:
@@ -276,50 +344,68 @@ class HealthMonitor:
                 f"player {r['player_id'][:8]}: {r['n']} rounds, staked {r['st'] / 100:,.2f}, won {r['po'] / 100:,.2f}")
 
     def _games(self, conn, add) -> list[dict]:
-        out = []
-        rows = conn.execute(
-            "SELECT game_id, COUNT(*) n, SUM(stake) stakes, SUM(payout) payouts, MAX(payout) biggest, "
-            "AVG(1.0*payout/stake) mean_r, AVG((1.0*payout/stake)*(1.0*payout/stake)) mean_r2, "
-            "AVG(COALESCE(rtp_bp, 9600)) avg_bp FROM game_rounds GROUP BY game_id ORDER BY game_id").fetchall()
-        for r in rows:
-            gid, n = r["game_id"], r["n"]
-            expected = (r["avg_bp"] / 10000) if gid in SHOOTERS else EXPECTED_RTP.get(gid)
-            observed = r["payouts"] / r["stakes"] if r["stakes"] else None
-            z = None
-            if expected is not None and n >= MIN_ROUNDS_FOR_RTP_CHECK:
-                var = max(r["mean_r2"] - r["mean_r"] ** 2, 1e-12)
-                z = (r["mean_r"] - expected) / math.sqrt(var / n)
-                if abs(z) > RTP_Z_LIMIT:
-                    add(f"rtp:{gid}", "warning", f"{gid}: return is outside the expected range",
-                        f"observed {r['mean_r']:.4f} vs expected {expected:.4f} over {n} rounds (z={z:.1f})")
-            # Table-free safety net (audit FM-028): EXPECTED_RTP covers only a few games, so also flag ANY game whose return is
-            # significantly ABOVE 100% - the house is losing money on it, whatever its designed return was.
-            if n >= MIN_ROUNDS_FOR_RTP_CHECK:
-                var1 = max(r["mean_r2"] - r["mean_r"] ** 2, 1e-12)
-                z_house = (r["mean_r"] - 1.0) / math.sqrt(var1 / n)
-                if z_house > RTP_Z_LIMIT:
-                    add(f"house_negative:{gid}", "critical", f"{gid}: players are winning more than they stake",
-                        f"observed return {r['mean_r']:.4f} over {n} rounds (z={z_house:.1f} above 100%)")
-            out.append({"game_id": gid, "rounds": n, "stakes": r["stakes"], "payouts": r["payouts"],
-                        "ggr": r["stakes"] - r["payouts"], "observed_rtp": round(observed, 4) if observed is not None else None,
-                        "expected_rtp": round(expected, 4) if expected is not None else None,
-                        "z": round(z, 2) if z is not None else None, "biggest_win": r["biggest"],
-                        "checked": z is not None})
-        return out
+        """Figures per game and coin; the return is judged per game over all coins, because the maths is the same."""
+        epoch = conn.execute("SELECT last_nominal FROM rtp_epoch").fetchone()[0]
+        rows = [dict(r) for r in conn.execute(
+            "SELECT game_id, COALESCE(coin,'cash') coin, COUNT(*) n, SUM(stake) stakes, SUM(payout) payouts, MAX(payout) biggest, "
+            "SUM(1.0*payout/stake) r, SUM((1.0*payout/stake)*(1.0*payout/stake)) r2, COUNT(rtp_bp) set_n, "
+            "COALESCE(SUM(CASE WHEN rowid <= ? THEN rtp_bp END),0) old_bp, COALESCE(SUM(CASE WHEN rowid > ? THEN rtp_bp END),0) new_bp "
+            "FROM game_rounds GROUP BY 1, 2 ORDER BY 1, 2", (epoch, epoch)).fetchall()]
+        verdict = {}
+        for gid in {r["game_id"] for r in rows}:
+            mine = [r for r in rows if r["game_id"] == gid]
+            verdict[gid] = self._judge(gid, {k: sum(r[k] for r in mine) for k in ("n", "r", "r2", "set_n", "old_bp", "new_bp")}, add)
+        return [{"game_id": r["game_id"], "coin": r["coin"], "rounds": r["n"], "stakes": r["stakes"], "payouts": r["payouts"],
+                 "ggr": r["stakes"] - r["payouts"], "observed_rtp": round(r["payouts"] / r["stakes"], 4) if r["stakes"] else None,
+                 "biggest_win": r["biggest"], **verdict[r["game_id"]]} for r in rows]
+
+    @staticmethod
+    def _judge(gid: str, t: dict, add) -> dict:
+        lo, hi = returns.expected(gid)
+        n, mean = t["n"], t["r"] / t["n"]
+        if t["set_n"]:
+            # the return each round was played at. Until the change of meaning (FM3-078) the record was a share of a nominal 96%.
+            lo = hi = (hi * t["old_bp"] / 9600 + t["new_bp"] / 10000 + hi * (n - t["set_n"])) / n
+        z = None
+        if hi is not None and n >= MIN_ROUNDS_FOR_RTP_CHECK:
+            err = math.sqrt(max(t["r2"] / n - mean * mean, 1e-12) / n)
+            # distance to the nearest value that is still fine. A game that depends on the player's skill can only be too generous.
+            top, bottom = hi + returns.TOLERANCE, lo - returns.TOLERANCE if lo is not None else -math.inf
+            z = (mean - top) / err if mean > top else (mean - bottom) / err if mean < bottom else 0.0
+            if abs(z) > RTP_Z_LIMIT:
+                want = f"{hi:.4f}" if lo == hi else f"at most {hi:.4f}" if lo is None else f"{lo:.4f} to {hi:.4f}"
+                add(f"rtp:{gid}", "warning", f"{gid}: return is outside the expected range",
+                    f"observed {mean:.4f} vs expected {want} over {n} rounds (z={z:.1f})")
+        # Safety net for every game, whatever its design: players win more than they stake (audit FM-028).
+        if n >= MIN_ROUNDS_FOR_RTP_CHECK:
+            z_house = (mean - 1.0) / math.sqrt(max(t["r2"] / n - mean * mean, 1e-12) / n)
+            if z_house > RTP_Z_LIMIT:
+                add(f"house_negative:{gid}", "critical", f"{gid}: players are winning more than they stake",
+                    f"observed return {mean:.4f} over {n} rounds (z={z_house:.1f} above 100%)")
+        return {"expected_rtp": round(hi, 4) if hi is not None else None, "expected_low": round(lo, 4) if lo is not None else None,
+                "z": round(z, 2) if z is not None else None, "checked": z is not None}
 
     def _money(self, conn) -> dict:
+        """Deposits, withdrawals and staff credits are the cash model; everything about play is kept apart per coin (audit FM3-031)."""
         q = lambda sql: int(conn.execute(sql).fetchone()[0] or 0)
+        owed = {r["cur"]: r["n"] for r in conn.execute(
+            "SELECT CASE a.kind WHEN 'gc' THEN 'GC' WHEN 'sc' THEN 'SC' WHEN 'sc_pending' THEN 'SC' ELSE 'cash' END cur, SUM(b.balance) n "
+            "FROM account_balances b JOIN accounts a USING (account_id) WHERE a.account_id LIKE 'player:%' "
+            "AND (a.kind IN ('gc','sc','sc_pending') OR a.account_id LIKE 'player:%:cash' OR a.account_id LIKE 'player:%:pending_withdrawal') GROUP BY 1")}
+        credits = {("cash" if r["currency"] not in ("GC", "SC") else r["currency"]): r["n"] for r in conn.execute(
+            "SELECT t.currency, SUM(p.amount) n FROM transactions t JOIN postings p USING (txn_id) "
+            "WHERE t.txn_type IN ('admin_adjustment','staff_credit','staff_debit') AND p.account_id LIKE 'player:%' GROUP BY 1")}
+        play = {r["coin"]: dict(r) for r in conn.execute(
+            "SELECT COALESCE(coin,'cash') coin, SUM(stake) stakes, SUM(payout) payouts FROM game_rounds GROUP BY 1")}
         return {
             "deposits": q("SELECT SUM(amount) FROM payments WHERE direction='deposit' AND status='completed'"),
             "withdrawals_paid": q("SELECT SUM(amount) FROM payments WHERE direction='withdrawal' AND status='paid'"),
             "withdrawals_held": q("SELECT SUM(amount) FROM payments WHERE direction='withdrawal' AND status='held'"),
-            "staff_credits": q("SELECT SUM(amount) FROM postings p JOIN transactions t USING (txn_id) "
-                               "WHERE t.txn_type='admin_adjustment' AND p.account_id LIKE 'player:%'"),
-            "player_liability": q("SELECT SUM(balance) FROM account_balances WHERE account_id LIKE 'player:%:cash' "
-                                  "OR account_id LIKE 'player:%:pending_withdrawal'"),
-            "stakes": q("SELECT SUM(stake) FROM game_rounds"), "payouts": q("SELECT SUM(payout) FROM game_rounds"),
+            "by_coin": [{"coin": c, "stakes": play.get(c, {}).get("stakes", 0), "payouts": play.get(c, {}).get("payouts", 0),
+                         "staff_credits": credits.get(c, 0), "player_liability": owed.get(c, 0)}
+                        for c in ("cash", "GC", "SC") if c in play or owed.get(c) or credits.get(c)],
             "biggest_wins": [dict(r) for r in conn.execute(
-                "SELECT round_id, player_id, game_id, stake, payout, created_at FROM game_rounds "
+                "SELECT round_id, player_id, game_id, COALESCE(coin,'cash') coin, stake, payout, created_at FROM game_rounds "
                 "ORDER BY payout DESC LIMIT 10").fetchall()],
         }
 

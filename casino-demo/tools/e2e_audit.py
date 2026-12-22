@@ -239,6 +239,8 @@ def main():
 
     # ------------------------------------------------------------------------------------------ F. play-through and redemption
     sec("F. redemption: play-through, limits, review, payout")
+    chk("a prize below the minimum is refused", c.post("/api/redeem", json={"amount": 500, "idempotency_key": "r0"}, headers=h1).json()["error"] == "below_minimum")
+    P.sweeps.set_setting("redemption", {"min_sc": 0})          # small amounts from here on
     chk("redeem before play-through is refused", c.post("/api/redeem", json={"amount": 500, "idempotency_key": "r0"}, headers=h1).status_code == 409)
     chk("redeem zero/negative refused", c.post("/api/redeem", json={"amount": 0, "idempotency_key": "r00"}, headers=h1).status_code == 422)
     # wager enough SC to satisfy the 10 SC requirement (cheap table of stakes)
@@ -348,7 +350,7 @@ def main():
     chk("suspended player cannot play", E.play(hv, "cherry-spark-5", 100, "GC").status_code in (403, 409), "")
     chk("suspended player cannot buy", E.buy(hv, "p199").status_code in (403, 409))
     chk("suspended player cannot redeem", c.post("/api/redeem", json={"amount": 100, "idempotency_key": "w4"}, headers=hv).status_code in (403, 409))
-    r = c.post(f"/api/backoffice/players/{pv}/suspend", json={"suspend": False, "reason": ""}, headers=S["sam"])
+    r = c.post(f"/api/backoffice/players/{pv}/suspend", json={"suspend": False, "reason": "audit finished"}, headers=S["sam"])
     chk("suspension can be lifted", E.play(hv, "cherry-spark-5", 100, "GC").status_code == 201)
     E.invariants("after AML/suspension")
 
@@ -389,7 +391,7 @@ def main():
     r = c.post(f"/api/backoffice/amoe/{rid_a}/review", json={"approve": True, "note": "card received"}, headers=S["fiona"])
     chk("finance credits 5.00 SC on receipt", r.status_code == 200 and E.bal(ha)["sc"] - before["sc"] == 500 and E.bal(ha)["sc_redeemable"] - before["sc_redeemable"] == 500, r.text[:150])
     chk("free-entry SC count toward the 1x play-through (same as a purchase)", E.me(ha)["sweeps"]["playthrough"]["required"] == 500)
-    chk("a request cannot be credited twice", c.post(f"/api/backoffice/amoe/{rid_a}/review", json={"approve": True, "note": ""}, headers=S["fiona"]).status_code in (409, 422))
+    chk("a request cannot be credited twice", c.post(f"/api/backoffice/amoe/{rid_a}/review", json={"approve": True, "note": "same card"}, headers=S["fiona"]).status_code in (409, 422))
     adv(days=1)
     ha = hdr(c.post("/api/login", json={"username": "mailer", "password": "correct-horse-1"}).json()["token"])
     r = c.post("/api/amoe", headers=ha); rid_b = r.json()["request_id"]
@@ -439,7 +441,7 @@ def main():
     chk("very large credit needs a second admin", r.status_code in (200, 201, 202) and "pending_approval" in r.json() and E.bal(hc)["sc"] == b1["sc"], r.text[:200])
     if "pending_approval" in r.json():
         aid = r.json()["pending_approval"]
-        chk("requester (finance) cannot approve", c.post(f"/api/backoffice/approvals/{aid}", json={"approve": True, "note": ""}, headers=S["fiona"]).status_code == 403)
+        chk("requester (finance) cannot approve", c.post(f"/api/backoffice/approvals/{aid}", json={"approve": True, "note": "same card"}, headers=S["fiona"]).status_code == 403)
         chk("one admin can approve another's request", c.post(f"/api/backoffice/approvals/{aid}", json={"approve": True, "note": "ok"}, headers=S["bob"]).status_code == 200 and E.bal(hc)["sc"] > b1["sc"])
         chk("an approval cannot be used twice", c.post(f"/api/backoffice/approvals/{aid}", json={"approve": True, "note": "ok"}, headers=S["alice"]).status_code in (409, 422))
     E.invariants("after staff credits")

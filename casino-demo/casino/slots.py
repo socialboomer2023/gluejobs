@@ -12,7 +12,7 @@ Games (all original names, themes and maths):
   bingo-reels     Bingo Blast Reels      bingo card + 5 number reels; 10 spins per game
   vault-breaker / solar-scarab           hold & spin coin games
   nine Vegas-classic "blitz" slots       sevens, bars, bells and cherries; 3-9 blitz scatters pay
-                                         anywhere and start free spins; ~96% RTP each (ClassicBlitz)
+                                         anywhere and start free spins; 94-97.5% RTP each (casino/returns.py)
 """
 from __future__ import annotations
 

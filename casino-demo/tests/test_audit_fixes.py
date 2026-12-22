@@ -75,6 +75,7 @@ def real(tmp_path):
 
 
 def _sw(P, name):
+    P.sweeps.set_setting("redemption", {"min_sc": 0})      # small amounts on purpose; the minimum itself is tested in test_shortterm_staff.py
     return P.register(name, "1990-01-01", "US", "US-SWEEPS", "TX")["player_id"]
 
 
@@ -732,8 +733,10 @@ def test_fm041_hold_reason_is_persisted_and_shown_to_reviewers(tmp_path):
     from casino.api import create_app
     from conftest import staff_headers
     c = TestClient(create_app(P))
-    held = c.get("/api/backoffice/summary", headers=staff_headers(c, "viewer", "viewer1")).json()["withdrawals_held"]
+    held = c.get("/api/backoffice/summary", headers=staff_headers(c, "finance", "finance1")).json()["withdrawals_held"]
     assert held[0]["hold_reason"] == "low_wagering_before_withdrawal" and held[0]["open_aml_cases"] == 1
+    held = c.get("/api/backoffice/summary", headers=staff_headers(c, "viewer", "viewer1")).json()["withdrawals_held"]
+    assert held[0]["hold_reason"] == "held"                                        # reasons are not for viewers (FM3-055)
 
 
 # ---------------------------------------------------------------- batch 2: FM-031 / FM-032 / FM-033 / FM-034 / FM-043
@@ -1317,6 +1320,7 @@ def test_fm2_012_api_requires_admin_when_a_case_exists(tmp_path):
     from casino.api import create_app
     from conftest import staff_headers
     P = Platform(tmp_path, server_seed="s", config=Config(two_person=False, sweeps_only=True))
+    P.sweeps.set_setting("redemption", {"min_sc": 0})
     c = TestClient(create_app(P))
     r = c.post("/api/signup", json={"username": "amlpl1", "password": "correct-horse-1", "name": "A", "dob": "1990-01-01",
                                     "jurisdiction": "US-SWEEPS", "state": "TX"})

@@ -115,7 +115,7 @@ async def main():
         chk("money tab lists reef-blaster rounds", await sp.locator("td:text-is('reef-blaster')").count() >= 1)
         await sp.screenshot(path=f"{OUT}/4-money.png", full_page=True)
         await sp.click("#tabs button[data-t=players]"); await sp.fill("#pq", f"smoke-{tag}"); await sp.click("#pgo"); await sp.wait_for_timeout(700)
-        await sp.click("a.lnk:text-is('open')"); await sp.wait_for_selector("text=Ledger (last 50)")
+        await sp.click("a.lnk:text-is('open')"); await sp.wait_for_selector("text=Ledger (last 50")
         chk("player page shows balance and ledger", await sp.locator("text=Recent rounds").count() == 1)
         await sp.screenshot(path=f"{OUT}/5-player.png", full_page=True)
         # RTP: request, second admin approves

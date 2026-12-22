@@ -299,3 +299,23 @@ Tests: `tests/test_preproduction_fixes.py`, `test_preproduction_payments.py`, `t
 - **FM3-032 / location:** checked at sign-up as well; state header supported. A location vendor is still missing.
 - **Older tests changed because the rule changed (none deleted):** expired rounds, ledger row version 2, sign-up location, hidden hold status, the $5,000 maximum, Sweeps Coins counted in the AML table, prizes of excluded players.
 - **Not done, needs others:** the real vendors (FM3-011, FM3-009), legal opinions per state, game and random-number certification. Not run here: Windows launchers and the Python browser tools (their sign-up was updated).
+
+---
+# Short-term fixes (round 3 audit, roadmap section 3, and the jackpot pool)
+Still against the MOCK payment and identity vendors; not a statement of legal compliance and not clearance for real money.
+Tests: `tests/test_shortterm_games.py`, `tests/test_shortterm_staff.py`, and new checks in `tools/browser_preproduction.js`.
+
+- **FM3-020, 064, 049, 070 / repeated requests:** a key stands for one exact request (a different amount, game or player with it is refused, 409); every round has a key, every move a number (`seq`), so a lost answer can be asked for again. Buttons on both pages lock and keep their key until the server has answered.
+- **FM3-027 / free entry:** a note is always needed; above 250 SC per staff member in 24 hours a second admin approves; an alert above 1,000 SC in total.
+- **FM3-028, 072, 082 / settings:** VIP grants and tasks have ceilings, a partial change keeps the other fields, an approval made for an older version of a setting is refused.
+- **FM3-069, 089 / approvals:** a request lapses after 72 hours (`CASINO_APPROVAL_TTL_HOURS`), and when its requester is no longer active; suspension is checked again when a credit is approved.
+- **FM3-073 / start in prod:** refused with fewer than two active admins or without two-person approval, unless `CASINO_ACCEPT_SINGLE_ADMIN=1`. `run_trial.bat` sets it, for a closed trial only.
+- **FM3-055, 084 / roles:** viewers get no names, reasons, codes or transactions and cannot search by name; lifting a suspension needs a reason, and one for fraud, disputes or legal reasons needs finance or an admin.
+- **FM3-031, 042, 059, 060, 083, 087 / monitoring:** figures per coin, a two-sided check for all games of pure chance (upper limit for games of skill), alerts for a changed staff log, waiting prizes, many free entries and a jackpot difference; a slow alert service no longer holds up the page. Prizes: minimum 10 SC, 5 open requests per player, paged queue.
+- **FM3-038, 056 / speed:** ledger, staff-log and health scans run outside the global lock.
+- **FM3-063, 065, 066, 076, 088 / game and page texts:** Double is hidden above the maximum stake, the stated returns are the exact or simulated ones (`casino/returns.py`), a balance carries the coin of its round, dice targets end at 96.
+- **FM3-078 / return setting:** the setting is now the real return of the game (before, it was a share of a nominal 96%). Saved settings are converted once so that players keep getting what they got.
+- **FM3-086 / play-through:** a changed multiplier counts for coins given from then on.
+- **Jackpot pool (FM2-024):** the Grand pool is an account of the main ledger; an existing pool is booked once at the first start. Known and unchanged: Gold of the Titans returns more at small stakes, because the Grand is paid in full from a stake of 10.00. Above a pool of about 10,318.00 the best return passes 100%; the back office then shows a note. Changing that is a decision about the game.
+- **Older tests changed because the rule changed (none deleted):** small prizes in tests switch the minimum off, free-entry approvals carry a note, reinstating carries a reason, one-admin starts say so, viewers see "held" instead of the reason, paytables follow the real return.
+- Not run here: the Windows launchers and the Python browser tools (both were edited).

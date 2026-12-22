@@ -143,7 +143,7 @@ def test_redemption_needs_1x_play_then_pays_out_after_review(platform):
     pid = new_player(P)
     P.sweeps.purchase(pid, "p1999", "tok_visa", "US", "k")          # +20 SC, needs 20 SC played
     with pytest.raises(ComplianceError) as e:
-        P.sweeps.redeem(pid, 5_00, "US", "r0")
+        P.sweeps.redeem(pid, 10_00, "US", "r0")
     assert e.value.code == "playthrough_not_met"
     # play 20 SC through (the 2.00 locked bonus is used first and also counts as played)
     while P.coins.state(pid)["sc_wagered"] < 20_00:
@@ -154,6 +154,7 @@ def test_redemption_needs_1x_play_then_pays_out_after_review(platform):
         P.sweeps.redeem(pid, bal + 1, "US", "r1")
     assert e.value.code == "insufficient_redeemable"
     amt = min(bal, 5_00)
+    P.sweeps.set_setting("redemption", {"min_sc": 0})          # what is left can be under the minimum
     r = P.sweeps.redeem(pid, amt, "US", "r2")
     assert r["status"] == "pending_review"
     assert P.sweeps.redeem(pid, amt, "US", "r2")["redemption_id"] == r["redemption_id"]       # replay is a no-op
@@ -196,7 +197,7 @@ def test_daily_and_weekly_limit_enforced(platform):
         P.coins.issue(pid, "SC", 5000_00, key="big", txn_type="reward", counts_toward_playthrough=False)
     P.sweeps.redeem(pid, 3000_00, "US", "a")
     with pytest.raises(ComplianceError) as e:
-        P.sweeps.redeem(pid, 1_00, "US", "b")
+        P.sweeps.redeem(pid, 10_00, "US", "b")
     assert e.value.code == "daily_limit"
 
 
@@ -206,11 +207,11 @@ def test_open_aml_case_holds_redemption_and_suspended_is_blocked(platform):
     with P.wallet.atomic():
         P.coins.issue(pid, "SC", 10_00, key="z", txn_type="reward", counts_toward_playthrough=False)
     P.players.open_case(pid, "test", "x")
-    r = P.sweeps.redeem(pid, 5_00, "US", "q")
+    r = P.sweeps.redeem(pid, 10_00, "US", "q")
     assert r["status"] == "held"
     P.players.set_suspended(pid, "fraud check")
     with pytest.raises(ComplianceError) as e:
-        P.sweeps.redeem(pid, 1_00, "US", "q2")
+        P.sweeps.redeem(pid, 10_00, "US", "q2")
     assert e.value.code == "account_suspended"
 
 
@@ -316,6 +317,7 @@ def test_settings_are_validated(platform):
 @pytest.fixture
 def sweeps_client(tmp_path):
     P = Platform(tmp_path, server_seed="seed", config=Config(two_person=True, sweeps_only=True))
+    P.sweeps.set_setting("redemption", {"min_sc": 0})      # small amounts on purpose; the minimum itself is tested in test_shortterm_staff.py
     return TestClient(create_app(P)), P
 
 
@@ -389,7 +391,7 @@ def test_http_back_office_for_sweeps(sweeps_client):
     q = c.get("/api/backoffice/amoe", headers=sup).json()
     assert any(i["request_id"] == amoe["request_id"] for i in q)
     assert c.post(f"/api/backoffice/amoe/{amoe['request_id']}/review", json={"approve": True}, headers=sup).status_code == 403
-    assert c.post(f"/api/backoffice/amoe/{amoe['request_id']}/review", json={"approve": True}, headers=fin).status_code == 200
+    assert c.post(f"/api/backoffice/amoe/{amoe['request_id']}/review", json={"approve": True, "note": "scan 17"}, headers=fin).status_code == 200
     summ = c.get("/api/backoffice/summary", headers=sup).json()
     assert "sweeps" in summ and summ["sweeps"]["amoe_waiting"] == 0
     prof = c.get(f"/api/backoffice/players/{pid}", headers=sup).json()
@@ -434,7 +436,7 @@ def test_late_free_entry_code_cannot_be_credited(sweeps_client):
     code = c.post("/api/amoe", headers=h).json()
     P.clock.advance(days=P.sweeps.settings()["amoe"]["code_valid_days"] + 1)
     fin = staff_headers(c, "finance", "fin9")
-    assert c.post(f"/api/backoffice/amoe/{code['request_id']}/review", json={"approve": True, "note": ""}, headers=fin).status_code == 409
+    assert c.post(f"/api/backoffice/amoe/{code['request_id']}/review", json={"approve": True, "note": "scan 18"}, headers=fin).status_code == 409
     assert c.post(f"/api/backoffice/amoe/{code['request_id']}/review", json={"approve": False, "note": "late"}, headers=fin).status_code == 200
 
 

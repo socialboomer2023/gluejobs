@@ -38,12 +38,12 @@ This is the whole picture in plain language: how to start it, how to create staf
 
 - Easiest: just run `run_trial.bat`. If there is no admin it asks for a username and then asks you to type a password.
 - Later, to add more: double-click **`create_staff.bat`**, type a username (3+ characters), choose a role, then type the password at the prompt. **You type the password yourself; it is hidden and is never stored in any file or shown to anyone else.** Do not send passwords to anyone, including me.
-- **Make two admins.** Risky actions need a second person to approve (see below). One admin cannot approve their own request.
+- **Make two admins.** Risky actions need a second person to approve (see below). One admin cannot approve their own request. A request nobody decides within 3 days lapses.
 
 | Role | Can do |
 |---|---|
-| viewer | Look at dashboards and players. |
-| support | Also suspend or unsuspend a player and see the free-entry queue. |
+| viewer | Look at dashboards and player figures. No names, reasons, e-mail or transactions. |
+| support | Also suspend a player, lift ordinary suspensions (fraud, dispute and legal ones need finance or an admin) and see the free-entry queue. |
 | finance | Also credit coins, approve or reject prize redemptions, credit free-entry cards. |
 | admin | Everything: settings, return (RTP) changes, approvals, audit log, releasing held redemptions. |
 
@@ -78,7 +78,7 @@ Back office, **Players**, click the player, then fill: **Coin** (GC or SC), **Am
 - Staff-credited SC carry the same **1x play-through** as bought coins before they can be redeemed.
 - Every credit is saved in the audit log with who did it and why.
 
-**C. Free ways players get coins:** welcome bonus (150,000 GC + 2 SC) at sign-up, daily wheel, daily streak, VIP rewards, tasks, referral, and the mail-in free entry (finance credits it when the card arrives).
+**C. Free ways players get coins:** welcome bonus (150,000 GC + 2 SC) at sign-up, daily wheel, daily streak, VIP rewards, tasks, referral, and the mail-in free entry (finance credits it when the card arrives and writes down the scan or mail-log number).
 
 ### In real production
 
@@ -114,7 +114,7 @@ So the player is buying fun tokens, and the prize tokens come as a free extra. T
 - **Privacy & tax tab:** closed accounts, deletion requests, and prizes per person for your tax adviser.
 - **Credit coins** when needed, **suspend** a player, **approve** risky changes as the second person.
 - **Change settings** (Sweepstakes settings tab): blocked states, packages, limits, bonuses, VIP tiers, and the mailing address for free entries. **You must set that mailing address before real players use it.**
-- **Set the game return (RTP)** between 75% and 96% for slots and the scratch card (RTP tab). Players do not see return figures; they see "Provably fair".
+- **Set the game return (RTP)** between 75% and 96% for slots and the scratch card (RTP tab). The number is the real return; next to it you see what the game was designed for. Players do not see return figures; they see "Provably fair".
 - **Watch the dashboard:** sales, prizes paid, coins outstanding and the money the casino owes players. These totals were checked against the ledger in the audit.
 
 ### The one rule of thumb

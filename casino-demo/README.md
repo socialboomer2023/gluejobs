@@ -133,8 +133,10 @@ gold_regulatory_report   daily summary per jurisdiction + CSV export per licence
 
 Every spin is decided on the server from the provably fair seed stream (`casino/slots.py`), and one paid
 spin plus all the free spins it triggers settles as one bet and one win in the ledger. Measured RTP over
-200,000+ simulated rounds each: Dragonfire Throne ~96%, Gold of the Titans ~96% (jackpots included),
-Abyssal Treasure ~94.5%, Bingo Blast Reels ~95%. `tests/test_video_slots.py` keeps them in band.
+2.4 million simulated rounds each: Abyssal Treasure ~95%, Bingo Blast Reels ~95%, Gold of the Titans ~94.2% at a stake
+of 100.00. Dragonfire Throne is 97.3% (exact). The Grand jackpot is paid in full from a stake of 10.00, so Gold of the Titans
+returns more at small stakes: about 97% with the pool at its start of 5,000.00, and 100% once the pool reaches about
+10,318.00 (the back office shows a note then). All figures are in `casino/returns.py`; tests recompute them.
 These are demo maths: a real launch needs certified game maths and a lab-tested RNG (GLI-11/GLI-19).
 
 ## Big screens, sound and Windows settings
@@ -148,7 +150,7 @@ These are demo maths: a real launch needs certified game maths and a lab-tested 
 
 Nine original Vegas-classic slots (sevens, bars, bells and cherries, 5 reels, 20 lines). BLITZ ⚡
 symbols pay anywhere on the screen, from 3 up to 9 of them, and 3 or more start free spins with a
-win multiplier. Each is tuned to about 96% RTP (`ClassicBlitz` in `casino/slots.py`).
+win multiplier. The designed returns lie between 94.1% and 97.5% (exact figure per game in `casino/returns.py`).
 
 | Game | Twist |
 |---|---|
@@ -180,7 +182,7 @@ reel 3, wilds ×2) and Thunder of the Sky Forge (hammer wilds on reels 2 and 4, 
 - Clicking any game tile (or opening a `#/game/<id>` link) as a guest opens the sign-up / log-in
   pop-up on the same page. After signing up or logging in, the game they clicked opens straight away.
   Escape, the ✕ button or a click outside closes it. Logging out returns to the guest lobby.
-- New slots (blitz engine, about 96% RTP each): Cosmo Kitty, Scrolls of the Mythic Peaks, Sunny
+- New slots (blitz engine, exact returns in `casino/returns.py`): Cosmo Kitty, Scrolls of the Mythic Peaks, Sunny
   Beach Bash, Wrath of the Sea King, Party Craze, Mob Kingpin, Stone Monkey Legend, Dragon Palace Quest.
 - New shooters on the Reef Blaster engine (96% per target): Sky Ace Squadron (aircraft, 2x-100x)
   and Lucky Koi Catch (pond creatures, 2x-100x). Lobby has a new Fishing & arcade row.
@@ -216,7 +218,7 @@ Reef Blaster, Sky Ace Squadron and Lucky Koi Catch now play like fish-table game
 ## Earlier additions
 
 - Slots: Bamboo Panda Fortune, Golden Dragon Fortune, Cosmic Stars, Blue Dragon Pearl, Money Rain
-  Mania, Cash Machine Classic and Lucky 777 Roll (about 96% RTP each).
+  Mania, Cash Machine Classic and Lucky 777 Roll (exact returns in `casino/returns.py`).
 - Reef Blaster: a fish-shooting arcade game. Each shot is one round; the hit chance is 96% divided
   by the fish's prize (2x to 100x), so every target returns 96%.
 - Mob Boss Hi-Lo: guess higher or lower, cash out any time; 97% of the fair price per guess.
@@ -235,7 +237,7 @@ Reef Blaster, Sky Ace Squadron and Lucky Koi Catch now play like fish-table game
 | Pharaoh's Tomb Mines | Gem Mines maths in an Egyptian tomb | 97% |
 | Baccarat | Punto banco, 8 decks; Player 1:1, Banker 0.95:1, Tie 8:1 | 98.9% / 98.8% / 85.6% |
 | Multi-Hand Blackjack | Up to 3 hands against one dealer, 6-deck shoe | ~99% |
-| Pairs & Surrender Blackjack | Pairs side bet 6/12/25 to 1, late surrender for half the stake | ~99% (side ~96%) |
+| Pairs & Surrender Blackjack | Pairs side bet 6/12/25 to 1, late surrender for half the stake | ~99% (side bet 93.9%) |
 
 Multi-step rounds (blackjack, video poker, mines) take the stake when the round starts and keep the
 deck or mine positions on the server only. If you leave mid-hand, the round is still open when you
@@ -268,7 +270,8 @@ deposits before they can be withdrawn; the fairness seed and counters survive re
     python tools/create_staff.py --username carla --role finance
 
 Roles: `viewer` (read) < `support` (suspend players) < `finance` (review withdrawals, credit players) < `admin`
-(RTP, seed rotation, pipeline, approvals, audit log). Keep at least **two admins**: RTP changes and credits above
+(RTP, seed rotation, pipeline, approvals, audit log). Production refuses to start with fewer than **two active admins** (or with `CASINO_TWO_PERSON=0`) unless
+`CASINO_ACCEPT_SINGLE_ADMIN=1` accepts the risk, as `run_trial.bat` does for a closed trial: RTP changes and credits above
 `CASINO_CREDIT_APPROVAL_THRESHOLD` (default 1,000.00) need a second admin to approve.
 
 ### 2. Settings (environment variables)
@@ -293,6 +296,8 @@ Roles: `viewer` (read) < `support` (suspend players) < `finance` (review withdra
 | `CASINO_GEO_REGION_HEADER` | Header your proxy/CDN sets to the visitor's state. With it, blocked states are enforced by location and not only by what the player typed |
 | `CASINO_ANCHOR_FILE` | Outside record of the ledger's end (default `<data dir>/anchors.jsonl`). An old database copy put back by hand is refused at start. Put it where the casino's own account can only add lines: next to the database it does not stop somebody who can edit both |
 | `CASINO_TWO_PERSON=1` (default) | Second-admin approval for RTP changes and large credits |
+| `CASINO_ACCEPT_SINGLE_ADMIN=1` | Start in prod with fewer than two admins, or without two-person approval. Closed trials only |
+| `CASINO_APPROVAL_TTL_HOURS` (72) | A request nobody decided in this time lapses |
 | `CASINO_ALERT_WEBHOOK` | Slack-style webhook for alerts |
 | `CASINO_ALERT_EMAIL_TO`, `CASINO_SMTP_HOST/PORT/USER/PASS/FROM` | Email alerts |
 | `CASINO_DATA_DIR` | Where the database and event files live (back this up) |
@@ -325,9 +330,10 @@ Open `/backoffice` for staff; keep it off the public internet or behind your VPN
 ### 4. Back office
 
 - **Overview**: alerts (ledger doesn't balance, cached balance mismatch, hash chain broken, slow shots, error spike,
-  low disk, stuck payments, a game's return outside the statistically expected range), live shots per minute and time
+  low disk, stuck payments, a game's return outside the statistically expected range, a changed staff log, a jackpot pool that differs from the
+  ledger, prizes waiting for review, unusually many free entries), live shots per minute and time
   per shot, database size, disk.
-- **Money & games**: deposits, withdrawals, GGR, player liability, observed vs expected return per game (checked only
+- **Money & games**: deposits, withdrawals; stakes, GGR and player liability per coin; observed vs expected return per game (checked only
   after 3,000 rounds, at 4 standard errors, so normal swings do not alarm), biggest wins.
 - **Players**: search, balance, ledger, rounds, limits, suspend / reinstate, credit.
 - **Withdrawals & approvals**: held withdrawals, AML cases, pending second-person approvals.
@@ -357,9 +363,9 @@ With `CASINO_ENV=prod` the site runs as a **sweepstakes casino** (turn off with 
 
 - **Two coins.** Gold Coins (GC) are play-only and are sold in packages. Sweeps Coins (SC) are never sold; they come free with packages, as the sign-up bonus, from rewards, from the daily wheel, referrals, staff credits and the mail-in free entry. 1 SC = $1 when redeemed.
 - **Sign-up bonus** is 150,000 GC + 2 SC. The bonus SC can be played but can never be redeemed; winnings from them can.
-- **Play-through 1x** on redeemable SC (purchases, staff credits, rewards) before any redemption. No minimum. Daily limit $3,000 + $2,000 per VIP tier, weekly = 5x daily.
+- **Play-through 1x** on redeemable SC (purchases, staff credits, rewards) before any redemption; a changed rule counts for coins given from then on. Minimum 10 SC and 5 open requests per player (not for players who are leaving). Daily limit $3,000 + $2,000 per VIP tier, weekly = 5x daily.
 - **Redemptions** go to the back office (Prizes & free entry): finance approves or rejects (rejected coins return). Open AML cases hold them automatically.
-- **Free entry (AMOE):** player gets a code, mails a card, staff credit 5 SC on receipt. **Set the mailing address in Back office > Sweepstakes settings > amoe before inviting anyone.**
+- **Free entry (AMOE):** player gets a code, mails a card, staff credit 5 SC on receipt and note where the card can be found. Above 250 SC per staff member in 24 hours a second admin approves. **Set the mailing address in Back office > Sweepstakes settings > amoe before inviting anyone.**
 - **Blocked states:** AZ, OR and states that ban sweepstakes (CA CT ID IN LA ME MI MT NJ NV NY OK TN WA at the time of writing, 19 Dec 2026). The state is self-declared (no geolocation vendor yet), so this is not hard enforcement. Laws change; have counsel confirm and replace the draft rules text.
 - **Settings:** every number (packages, VIP, rewards, limits, blocked states) is editable in the back office; the risky ones need a second admin.
 - **Placeholders to confirm:** package prices and free SC, VIP thresholds and rewards, wheel and streak prizes are modelled on industry practice, not on a verified copy of any operator.
@@ -380,7 +386,15 @@ Return figures are not shown to players: game screens show "Provably fair" inste
 
 ## Return settings (back office > RTP)
 
-Every blitz-engine slot (fruit machines and themed slots), the scratch card and the three shooters have a return setting between 75% and 96%, two-admin approval when two_person is on, and an audit trail. The **All slots + scratch card** row changes them together. Slots and the card are designed at about 96% (it differs a little per game); the setting scales every pay by setting / 96, so 80% pays five-sixths of the designed amount. The default is the designed value, and nothing is lowered until you change it. Players are not shown these figures. Table games, hold-and-spin, bingo and the progressive jackpot slot are not adjustable. The setting used is stored on every round.
+Every blitz-engine slot (fruit machines and themed slots), the scratch card and the three shooters have a return setting between 75% and 96%, two-admin approval when two_person is on, and an audit trail. The **All slots + scratch card** row changes them together. A setting is the real return: every pay is multiplied by setting / designed return of that game (`casino/returns.py`, 94.1% to 97.5%). The default is the designed value, nothing changes until you change it, and a game can always be set back to its design. Players are not shown these figures. Table games, hold-and-spin, bingo and the progressive jackpot slot are not adjustable. The setting used is stored on every round.
+
+## Jackpot pool in the ledger
+
+The Grand pool of Gold of the Titans is money set aside for the players, in the account `house:jackpot_pool:<USD|GC|SC>`: `jackpot_seed` (first start), `jackpot_contribution` (1% of each stake), `jackpot_win` (the prize leaves the pool; the player is paid through the round as before) and `jackpot_restart` (what the house adds to begin again at 5,000.00). A pool from an older database is booked once as `jackpot_opening`. The monitor compares the pool on screen with the ledger.
+
+## Repeated requests
+
+A key (`idempotency_key`) stands for one request: the same request gets the first answer again, a different one with that key is refused (409). Every round has a key, and every move inside a round carries `seq`, the number of moves already made, so a lost answer can be asked for again without playing twice.
 
 ## Store checkout (test mode)
 
@@ -400,6 +414,6 @@ database; use `reset.bat` for a clean start afterwards.
 
 ## End-to-end audit
 
-`python tools/e2e_audit.py` runs 286 checks in-process (sign-up rules, store, play on GC and SC, redemption review, daily/weekly limits, AML hold, suspension, self-exclusion, rewards, free entry, referral, staff credits and approvals, settings, dashboard totals against the ledger) and ends with the ledger, hash-chain, negative-balance and coin-conservation invariants after every phase. `tools/browser_redeem.py` checks the redemption screen and the staff queue in a real browser.
+`python tools/e2e_audit.py` runs 291 checks in-process (sign-up rules, store, play on GC and SC, redemption review, daily/weekly limits, AML hold, suspension, self-exclusion, rewards, free entry, referral, staff credits and approvals, settings, dashboard totals against the ledger) and ends with the ledger, hash-chain, negative-balance and coin-conservation invariants after every phase. `tools/browser_redeem.py` checks the redemption screen and the staff queue in a real browser.
 
 `python tools/sweeps_pipeline_check.py` (needs Java) runs the PySpark pipeline over sweepstakes data: every coin purchase and every paid redemption is matched against the PSP settlement file, and the regulatory report counts Sweeps Coin play only (Gold Coins have no cash value).

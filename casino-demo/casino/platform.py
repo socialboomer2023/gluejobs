@@ -1,6 +1,7 @@
 """Wires the services together. One object = one running casino."""
 from __future__ import annotations
 
+import json
 import os
 from datetime import timedelta
 from dataclasses import dataclass, field
@@ -31,6 +32,8 @@ class Config:
     """Runtime settings, read from environment variables (see README, "Running for real players")."""
     env: str = "dev"                          # "prod" turns on the start-up safety checks
     two_person: bool = True                   # RTP changes and large credits need a second admin to approve
+    accept_single_admin: bool = False         # prod: start with fewer than two admins, or with two_person off (audit FM3-073)
+    approval_valid_hours: int = 72            # a request that nobody decided in this time lapses (audit FM3-069)
     credit_approval_threshold: int = 100_000  # minor units: credits above this need approval (1,000.00)
     geo_header: str | None = None             # header set by YOUR trusted proxy/CDN with the visitor's country
     trust_proxy: bool = False                 # use X-Forwarded-For for the client address (only behind a proxy)
@@ -65,6 +68,8 @@ class Config:
             raise SystemExit(f"CASINO_ENV must be 'dev' or 'prod', not {e('CASINO_ENV')!r}")
         strict = "1" if env == "prod" else "0"
         return cls(env=env, two_person=flag("CASINO_TWO_PERSON", "1"),
+                   accept_single_admin=flag("CASINO_ACCEPT_SINGLE_ADMIN", "0"),
+                   approval_valid_hours=max(1, int(e("CASINO_APPROVAL_TTL_HOURS", "72"))),
                    single_writer=not flag("CASINO_ALLOW_MULTI_WRITER", "0"),
                    require_staff_mfa=flag("CASINO_REQUIRE_STAFF_MFA", strict),
                    one_account_per_person=flag("CASINO_ONE_ACCOUNT_PER_PERSON", strict),
@@ -84,7 +89,7 @@ class Config:
                    signups_per_hour=int(e("CASINO_SIGNUPS_PER_HOUR", "20")),
                    sweeps_only=flag("CASINO_SWEEPS_ONLY", "1" if env == "prod" else "0"))
 
-    def startup_problems(self, staff_count: int, staff_without_mfa: int = 0) -> list[str]:
+    def startup_problems(self, staff_count: int, staff_without_mfa: int = 0, admins: int | None = None) -> list[str]:
         """Things that must be true before real players are let in. Empty list = good to go."""
         if self.env != "prod":
             return []
@@ -115,6 +120,11 @@ class Config:
                        "share the proxy's address, and five wrong passwords by one would lock out all. Set CASINO_TRUST_PROXY=1.")
         if staff_count == 0:
             bad.append("No staff account exists. Create one: python tools/create_staff.py --username NAME --role admin")
+        elif not self.accept_single_admin and (not self.two_person or (admins is not None and admins < 2)):
+            why = ("Two-person approval is switched off (CASINO_TWO_PERSON=0)" if not self.two_person else
+                   f"There is only {admins} active admin account, so nobody could approve what that admin asks for")
+            bad.append(f"{why}. Real money needs two people for returns, large credits and settings: python tools/create_staff.py --username NAME "
+                       "--role admin. Set CASINO_ACCEPT_SINGLE_ADMIN=1 to accept the risk (closed trials only).")
         return bad
 
 
@@ -165,6 +175,7 @@ class Platform:
         self.privacy = PrivacyService(self.conn, self.clock, self.players, self.wallet, self.sweeps, self.games, self.payouts, cfg)
         self.staff = StaffService(self.conn, self.clock, key=self.wallet._key, adopt_legacy=adopt)
         self.staff.require_mfa = self.config.require_staff_mfa
+        self.staff.valid_hours = cfg.approval_valid_hours
         self.conn.execute("CREATE TABLE IF NOT EXISTS staff_credits (id INTEGER PRIMARY KEY AUTOINCREMENT, staff TEXT NOT NULL, "
                           "approved_by TEXT, player_id TEXT NOT NULL, norm_amount INTEGER NOT NULL, created_at TEXT NOT NULL)")
         if "kind" not in {r[1] for r in self.conn.execute("PRAGMA table_info(staff_credits)").fetchall()}:
@@ -179,6 +190,8 @@ class Platform:
         self.monitor.anchor = lambda conn: self.anchors.write(conn, self.clock.now().isoformat())
         self.monitor.anchor_problem = self._anchor_problem
         self.monitor.store_problem = self.sweeps.store_problem
+        self.monitor.audit_ok = lambda conn: self.staff.verify_audit(conn)
+        self.monitor.settings, self.monitor.now = self.sweeps.settings, self.clock.now
         self.login_limiter = RateLimiter(5, 15 * 60)            # wrong passwords per username / per address
         self.login_user_limiter = RateLimiter(100, 15 * 60)       # distributed guessing against one username (FM-031)
         self.ip_limiter = RateLimiter(30, 15 * 60)
@@ -418,21 +431,40 @@ class Platform:
         return self._resolve_stuck(staff, kind, ref_id)
 
     def bo_set_rtp(self, staff: str, game_id: str, rtp_bp: int) -> dict:
-        from .games import ADJUSTABLE, BULK_SLOTS, RTP_MAX_BP, RTP_MIN_BP
+        from .games import ADJUSTABLE, BULK_SLOTS, RTP_MIN_BP, rtp_max_bp
         if game_id != BULK_SLOTS and game_id not in ADJUSTABLE:
             raise ComplianceError("invalid_params", "the return cannot be set for this game")
-        if isinstance(rtp_bp, bool) or not isinstance(rtp_bp, int) or not RTP_MIN_BP <= rtp_bp <= RTP_MAX_BP:
-            raise ComplianceError("invalid_rtp", f"RTP must be between {RTP_MIN_BP / 100:.2f}% and {RTP_MAX_BP / 100:.2f}%")
+        if isinstance(rtp_bp, bool) or not isinstance(rtp_bp, int) or not RTP_MIN_BP <= rtp_bp <= rtp_max_bp(game_id):
+            raise ComplianceError("invalid_rtp", f"RTP must be between {RTP_MIN_BP / 100:.2f}% and {rtp_max_bp(game_id) / 100:.2f}%")
         if self.config.two_person:
             summary = (f"set ALL slots + scratch card RTP → {rtp_bp / 100:.2f}%" if game_id == BULK_SLOTS else
                        f"set {game_id} RTP {self.games.rtp_bp(game_id) / 100:.2f}% → {rtp_bp / 100:.2f}%")
-            return self.staff.request_approval("rtp", {"game_id": game_id, "rtp_bp": rtp_bp}, summary, staff)
+            return self.staff.request_approval("rtp", {"game_id": game_id, "rtp_bp": rtp_bp, "current": self._rtp_now(game_id)}, summary, staff)
         r = self.games.set_rtp(game_id, rtp_bp, staff)
         self.staff.audit(staff, "rtp_changed", r)
         return r
 
+    def _rtp_now(self, game_id: str):
+        from .games import ADJUSTABLE_SLOTS, BULK_SLOTS
+        if game_id != BULK_SLOTS:
+            return self.games.rtp_bp(game_id)
+        return {g: self.games.rtp_bp(g) for g in ADJUSTABLE_SLOTS + ("gilded-scratch",)}
+
+    def _assert_up_to_date(self, a: dict) -> None:
+        """A setting or return that was changed since the request was made must not be overwritten by it (audit FM3-072, FM3-082)."""
+        pl = a["payload"]
+        if "current" not in pl:
+            return
+        now = self._rtp_now(pl["game_id"]) if a["kind"] == "rtp" else json.loads(json.dumps(self.sweeps.settings().get(pl["key"])))
+        if now != pl["current"]:
+            self.staff.close_approval(a["approval_id"], "cancelled", "system", "the value was changed after this request was made")
+            raise ComplianceError("outdated", "this value was changed after the request was made; ask for the change again")
+
     def bo_decide(self, staff: str, approval_id: str, approve: bool, note: str) -> dict:
+        self.staff.expire_approvals()
         a = self.staff.get_approval(approval_id)
+        if a["status"] == "expired":
+            raise ComplianceError("approval_expired", f"nobody decided this within {self.config.approval_valid_hours} hours; ask for it again")
         if a["status"] != "pending":
             raise ComplianceError("not_pending", "this request was already decided")
         if a["requested_by"] == staff:
@@ -441,6 +473,10 @@ class Platform:
             self.staff.close_approval(approval_id, "rejected", staff, note)
             return {"approval_id": approval_id, "status": "rejected"}
         pl = a["payload"]
+        if self.staff.is_disabled(a["requested_by"]):
+            self.staff.close_approval(approval_id, "cancelled", "system", "the account of the person who asked is switched off")
+            raise ComplianceError("requester_inactive", "the account of the person who asked for this is switched off; the request was cancelled")
+        self._assert_up_to_date(a)
         try:
             result = self._execute(staff, a, pl)
         except ComplianceError as e:
@@ -456,6 +492,8 @@ class Platform:
         """Carry out an approved request. `staff` is the approver."""
         approval_id = a["approval_id"]
         if a["kind"] == "credit":
+            if self.players.get(pl["player_id"]).get("suspended_reason"):                # maybe suspended since (audit FM3-069)
+                raise ComplianceError("account_suspended", "the player is suspended; reinstate them first, or reject this request")
             result = self.admin_credit(pl["player_id"], pl["amount"], pl["reason"], operator=a["requested_by"],
                                        idempotency_key=pl.get("key") or f"adj-appr:{approval_id}", coin=pl.get("coin"),
                                        approved_by=staff)
@@ -470,7 +508,9 @@ class Platform:
             self.staff.audit(a["requested_by"], "sweeps_setting_changed",
                              {"key": pl["key"], "old": old, "new": result[pl["key"]], "approved_by": staff})
         elif a["kind"] == "refund":
-            result = self._refund(a["requested_by"], pl["purchase_id"], pl["amount"], pl["reason"], pl["allow_used"], approval_id, staff)
+            result = self._refund(a["requested_by"], pl["purchase_id"], pl["amount"], pl["reason"], pl["allow_used"], pl.get("key") or approval_id, staff)
+        elif a["kind"] == "amoe":
+            result = self._review_amoe(a["requested_by"], pl["request_id"], True, pl["note"], pl["received_on"], staff)
         elif a["kind"] == "debit":
             result = self._debit(a["requested_by"], pl["player_id"], pl["amount"], pl["reason"], pl["key"], pl["coin"], staff)
         elif a["kind"] == "payout_override":
@@ -526,7 +566,7 @@ class Platform:
         pur, amt = self.disputes.check_refund(purchase_id, amount)
         if self.config.two_person:
             return self.staff.request_approval(
-                "refund", {"purchase_id": purchase_id, "amount": amt, "reason": reason.strip()[:200], "allow_used": bool(allow_used)},
+                "refund", {"purchase_id": purchase_id, "amount": amt, "reason": reason.strip()[:200], "allow_used": bool(allow_used), "key": key},
                 f"refund ${amt / 100:,.2f} of ${pur['price'] / 100:,.2f} ({purchase_id[:8]}){' even if the coins were used' if allow_used else ''} "
                 f"\u2014 {reason.strip()[:80]}", staff)
         return self._refund(staff, purchase_id, amt, reason.strip()[:200], allow_used, key, None)
@@ -604,11 +644,19 @@ class Platform:
                                                       "outcome": outcome, "note": note.strip()[:300]})
         return c
 
-    def bo_suspend(self, staff: str, player_id: str, suspend: bool, reason: str) -> dict:
-        if suspend and len((reason or "").strip()) < 3:
+    def bo_suspend(self, staff: str, player_id: str, suspend: bool, reason: str, compliance: bool = False, role: str = "admin") -> dict:
+        """`role` is the role of the person who asks. The support team can lift only what the support team set as an ordinary suspension;
+        everything about fraud, disputes or an open compliance case is lifted by finance or an admin (audit FM3-084)."""
+        if len((reason or "").strip()) < 3:
             raise ComplianceError("reason_required", "give a reason")
-        p = self.players.set_suspended(player_id, reason.strip()[:200] if suspend else None)
-        self.staff.audit(staff, "suspend" if suspend else "reinstate", {"player_id": player_id, "reason": reason})
+        senior, before = self.staff.allowed(role, "finance"), self.players.get(player_id)
+        if not suspend and not senior and before.get("suspended_reason") and (
+                before.get("suspended_kind") != "general" or self.players.open_cases(player_id)):
+            raise ComplianceError("forbidden", "this suspension is a compliance matter; finance or an admin must lift it")
+        compliance = bool(suspend and (compliance or senior))
+        p = self.players.set_suspended(player_id, reason.strip()[:200] if suspend else None, "compliance" if compliance else "general")
+        self.staff.audit(staff, "suspend" if suspend else "reinstate", {
+            "player_id": player_id, "reason": reason.strip()[:200], **({"compliance": compliance} if suspend else {"was": before.get("suspended_reason")})})
         return p
 
     # EVERY sweepstakes setting needs a second admin when two-person approval is on (default-deny: wheel, tasks, streak,
@@ -616,10 +664,11 @@ class Platform:
     TWO_PERSON_SETTINGS = frozenset(SWEEPS_DEFAULTS)
 
     def bo_set_sweeps_setting(self, staff: str, key: str, value) -> dict:
-        self.sweeps._validate(key, value)                       # reject bad values before queuing anything
+        if key not in SWEEPS_DEFAULTS:
+            raise ComplianceError("invalid_params", f"unknown setting {key}")
+        value = self.sweeps._validate(key, value)               # reject bad values before queuing anything; fills in the fields left out
         if self.config.two_person and key in self.TWO_PERSON_SETTINGS:
-            import json as _j
-            cur, new = (_j.dumps(v, sort_keys=True, separators=(",", ":")) for v in (self.sweeps.settings().get(key), value))
+            cur, new = (json.dumps(v, sort_keys=True, separators=(",", ":")) for v in (self.sweeps.settings().get(key), value))
             clip = lambda t: t if len(t) <= 300 else t[:297] + "..."
             # the approver must see WHAT is being approved, not just which setting (audit FM2-008)
             return self.staff.request_approval("sweeps_setting", {"key": key, "value": value, "current": self.sweeps.settings().get(key)},
@@ -630,13 +679,34 @@ class Platform:
         return r
 
     def bo_review_amoe(self, staff: str, request_id: str, approve: bool, note: str, received_on: str | None = None) -> dict:
+        note = (note or "").strip()
+        if approve and len(note) < 3:        # who can credit coins must leave a trace that a card exists (audit FM3-027)
+            raise ComplianceError("reason_required", "write where the card can be found, for example the number of the scan or the mail log")
+        r, arrived = self.sweeps.amoe_check(request_id, approve, received_on)
+        cap = self.sweeps.settings()["amoe"]["staff_daily_sc"]
+        if approve and self.config.two_person and self._amoe_total(staff) + r["sc"] > cap:
+            waiting = self.conn.execute("SELECT approval_id, summary FROM approvals WHERE status='pending' AND kind='amoe' AND payload LIKE ?",
+                                        (f'%"{request_id}"%',)).fetchone()
+            if waiting:
+                return {"pending_approval": waiting["approval_id"], "summary": waiting["summary"]}
+            return self.staff.request_approval("amoe", {"request_id": request_id, "note": note[:200], "received_on": arrived.isoformat()},
+                                               f"free entry {r['code']}: credit {r['sc'] / 100:,.2f} SC \u2014 {note[:80]} ({staff} has reached "
+                                               f"{cap / 100:,.2f} SC in 24 hours)", staff)
+        return self._review_amoe(staff, request_id, approve, note, received_on, None)
+
+    def _amoe_total(self, staff: str) -> int:
+        since = (self.clock.now() - timedelta(hours=self.CREDIT_WINDOW_HOURS)).isoformat()
+        return int(self.conn.execute("SELECT COALESCE(SUM(norm_amount),0) FROM staff_credits WHERE kind='amoe' AND approved_by IS NULL "
+                                     "AND staff=? AND created_at >= ?", (staff, since)).fetchone()[0])
+
+    def _review_amoe(self, staff, request_id, approve, note, received_on, approved_by) -> dict:
         r = self.sweeps.amoe_review(staff, request_id, approve, note, received_on)
         if approve:
             # An approved free-entry request mints redeemable SC just like a staff credit, so whoever approved it must not also
             # release that player's payout (audit FM2-011).
-            self._log_staff_credit(staff, None, r["player_id"], r["sc"], kind="amoe")
+            self._log_staff_credit(staff, approved_by, r["player_id"], r["sc"], kind="amoe")
         self.staff.audit(staff, "amoe_approved" if approve else "amoe_rejected", {"request_id": request_id, "player_id": r["player_id"], "sc": r["sc"],
-                                                                                           "received_on": r["received_on"]})
+                                                                                           "received_on": r["received_on"], "note": note[:200], "approved_by": approved_by})
         return r
 
     def bo_rotate_seed(self, staff: str) -> dict:
@@ -651,7 +721,7 @@ class Platform:
         rounds = q1("SELECT COUNT(*) n, COALESCE(SUM(stake),0) stakes, COALESCE(SUM(payout),0) payouts FROM game_rounds WHERE player_id=?", player_id)
         pay = lambda d: int(q1("SELECT COALESCE(SUM(amount),0) FROM payments WHERE player_id=? AND direction=? AND status IN ('completed','paid')", player_id, d)[0])
         return {**{k: p[k] for k in ("player_id", "name", "jurisdiction", "currency", "kyc_status", "kyc_reason",
-                                      "daily_deposit_limit", "self_excluded_until", "suspended_reason", "created_at")},
+                                      "daily_deposit_limit", "self_excluded_until", "suspended_reason", "suspended_kind", "created_at")},
                 "dob": p["dob"], "username": user["username"] if user else None,
                 "balance": self.wallet.player_balance(player_id),
                 "pending_withdrawal": self.wallet.balance(f"player:{player_id}:pending_withdrawal"),
@@ -660,9 +730,13 @@ class Platform:
                 "other_accounts": self._other_accounts(p),
                 "deposits": pay("deposit"), "withdrawals": pay("withdrawal"),
                 "open_aml_cases": self.players.open_cases(player_id),
+                "play_by_coin": [dict(r) for r in self.conn.execute(
+                    "SELECT COALESCE(coin,'cash') coin, COUNT(*) rounds, SUM(stake) stakes, SUM(payout) payouts FROM game_rounds "
+                    "WHERE player_id=? GROUP BY 1 ORDER BY 1", (player_id,)).fetchall()],
+                # every account of the player: cash, both coins, locked and requested ones (audit FM3-031)
                 "ledger": [dict(r) for r in self.conn.execute(
-                    "SELECT t.created_at, t.txn_type, po.amount, t.ref_id FROM postings po JOIN transactions t USING (txn_id) "
-                    "WHERE po.account_id=? ORDER BY po.seq DESC LIMIT 50", (f"player:{player_id}:cash",)).fetchall()],
+                    "SELECT t.created_at, t.txn_type, t.currency, a.kind bucket, po.amount, t.ref_id FROM accounts a JOIN postings po USING (account_id) "
+                    "JOIN transactions t USING (txn_id) WHERE a.owner_id=? ORDER BY po.rowid DESC LIMIT 50", (player_id,)).fetchall()],
                 "recent_rounds": self.games.history(player_id, 25),
                 **({"sweeps": {**self.sweeps.overview(player_id), "redemptions": self.sweeps.redemptions_for(player_id, 10),
                                "purchases": [dict(r) for r in self.conn.execute(
@@ -671,6 +745,20 @@ class Platform:
                                "reversals": self.disputes.for_player(player_id), "debt": self.disputes.debt(player_id),
                                "amoe": self.sweeps.amoe_list(player_id)}}
                    if self.jurisdictions[p["jurisdiction"]].get("model") == "sweepstakes" else {})}
+
+    VIEWER_FIELDS = ("player_id", "username", "jurisdiction", "currency", "kyc_status", "balance", "pending_withdrawal", "rounds", "stakes", "payouts",
+                     "play_by_coin", "deposits", "withdrawals", "created_at")
+
+    def viewer_profile(self, player_id: str) -> dict:
+        """For the read-only role: figures, no identity, no reasons, no transactions. New fields stay hidden until listed (audit FM3-055)."""
+        p = self.player_profile(player_id)
+        out = {k: p[k] for k in self.VIEWER_FIELDS}
+        out.update(dob=(p["dob"] or "")[:4] + "-**-**", suspended_reason="suspended" if p["suspended_reason"] else None, limited_view=True,
+                   open_aml_cases=[], open_aml_case_count=len(p["open_aml_cases"]), ledger=[], recent_rounds=[])
+        if "sweeps" in p:
+            out["sweeps"] = {**{k: p["sweeps"][k] for k in ("balances", "playthrough", "vip", "limits", "state", "redemption")},
+                             "redemptions": [], "purchases": [], "reversals": [], "debt": 0, "amoe": []}
+        return out
 
     def _other_accounts(self, p: dict) -> list[str]:
         from .identity import accounts_of

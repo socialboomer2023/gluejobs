@@ -23,7 +23,7 @@ from typing import Annotated
 from pydantic import BaseModel, Field
 
 from .compliance import ComplianceError
-from .games import ADJUSTABLE_SLOTS, GAMES, MAX_WIN_STAKES, RTP_DEFAULT_BP, SCRATCH_PAYS, SCRATCH_SYMBOLS
+from .games import ADJUSTABLE_SLOTS, GAMES, MAX_WIN_STAKES, SCRATCH_PAYS, SCRATCH_SYMBOLS
 from .slots import SLOT_GAMES, slot_specs
 from .table_games import FISH, PAIR_PAYS, SHOOTERS, PEG_TABLES, VP_PAYS
 
@@ -48,7 +48,7 @@ STATUS_FOR = {
     "payment_unconfirmed": 502, "payout_unconfirmed": 502, "mfa_required": 401, "mfa_not_enrolled": 403, "too_recent": 409,
     "account_not_available": 403, "limit_too_high": 422, "store_closed": 409, "loss_limit": 403, "terms_required": 422, "account_closed": 403,
     "payout_method_required": 409, "payout_method_waiting": 409, "payout_method_rejected": 422, "purchase_hold": 409, "psp_cancel_unconfirmed": 409,
-    "approval_changed": 409, "not_refundable": 409, "coins_already_used": 409, "bad_signature": 401, "event_conflict": 409,
+    "approval_changed": 409, "approval_expired": 409, "requester_inactive": 409, "outdated": 409, "round_moved_on": 409, "too_many_open": 429, "not_refundable": 409, "coins_already_used": 409, "bad_signature": 401, "event_conflict": 409,
 }
 WEB = Path(__file__).resolve().parent / "web"
 
@@ -207,6 +207,7 @@ class ActIn(BaseModel):
     round_id: str
     action: str
     params: dict = {}
+    seq: int | None = Field(default=None, strict=True, ge=0, le=10_000, description="moves already made in this round; lets a lost answer be asked for again")
 
 
 class LoginIn(BaseModel):
@@ -236,11 +237,12 @@ class PlayIn(BaseModel):
 class SuspendIn(BaseModel):
     suspend: bool
     reason: str = Field(default="", max_length=200)
+    compliance: bool = Field(default=False, description="fraud, dispute or legal reason: only finance or an admin can lift it")
 
 
 class RtpIn(BaseModel):
     game_id: str
-    rtp_bp: int = Field(description="basis points: 9600 = 96.00%. Allowed 7500..9600")
+    rtp_bp: int = Field(description="basis points: 9600 = 96.00%. Allowed: 7500 up to 9600, or up to the designed return of the game where that is higher")
 
 
 class DecisionIn(BaseModel):
@@ -257,7 +259,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     cfg: Config = P.config
     if legacy_api and cfg.env == "prod":
         raise SystemExit("legacy_api is for the simulator only and cannot be enabled in prod")
-    problems = cfg.startup_problems(P.staff.count(), P.staff.count_without_mfa())
+    problems = cfg.startup_problems(P.staff.count(), P.staff.count_without_mfa(), P.staff.count_admins())
     if problems:
         raise SystemExit(f"Refusing to start in CASINO_ENV=prod (data folder: {P.data_dir.resolve()}):\n  - " + "\n  - ".join(problems))
 
@@ -293,7 +295,9 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     SMALL_BODY = {"/api/play": 16_000, "/api/act": 16_000}      # the largest real one is 60 roulette bets, about 4 kB (FM3-012)
     # These routes take the lock themselves, only for their short database steps: the deliberately slow password hashing (and the
     # cached public configuration) must not keep every other player waiting (audit FM3-006, FM3-056).
-    SELF_LOCKING = {"/api/login", "/api/signup", "/api/change-password", "/api/staff/login", "/api/config", "/api/payout-method"}
+    SELF_LOCKING = {"/api/login", "/api/signup", "/api/change-password", "/api/staff/login", "/api/config", "/api/payout-method",
+                    # long checks: they read through the monitor's own connection (audit FM3-038, FM3-083)
+                    "/api/backoffice/summary", "/api/backoffice/health", "/api/backoffice/ledger", "/api/backoffice/audit"}
     hash_slots = asyncio.Semaphore(max(1, min(4, (os.cpu_count() or 2) - 1)))       # leave a core for the players
 
     async def locked(fn, *args):
@@ -469,7 +473,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         return Response(config_cache["body"], media_type="application/json")
 
     def build_config() -> dict:
-        factor = lambda gid: P.games.rtp_bp(gid) / RTP_DEFAULT_BP
+        factor = P.games.scale_factor
         scratch = factor("gilded-scratch")
         notice = ("Closed trial · payments and identity checks are simulated · no real money moves" if cfg.allow_mock_psp or cfg.env != "prod"
                   else "")
@@ -641,7 +645,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     def ui_act(body: ActIn, request: Request, authorization: str | None = Header(None)):
         p = me(authorization)
         throttle(P.play_limiter, p["player_id"])
-        return P.games.act(p["player_id"], body.round_id, body.action, body.params, where(p, request))
+        return P.games.act(p["player_id"], body.round_id, body.action, body.params, where(p, request), body.seq)
 
     @app.get("/api/open-round")
     def ui_open_round(game_id: str, authorization: str | None = Header(None)):
@@ -794,28 +798,31 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
 
     # ---- back office (every route needs a staff token with a sufficient role) -------------------
     @app.get("/api/backoffice/summary")
-    def bo_summary(authorization: str | None = Header(None)):
-        staff_for(authorization, "viewer")
+    async def bo_summary(authorization: str | None = Header(None)):
+        s = await locked(staff_for, authorization, "viewer")
+        ledger = await run_in_threadpool(P.monitor.ledger_recent)
+        return {"ledger": ledger, **await locked(summary, P.staff.allowed(s["role"], "support"))}
+
+    def summary(details: bool) -> dict:
         q = lambda sql, *a: [dict(r) for r in P.conn.execute(sql, a).fetchall()]
         return {
-            "ledger": {"trial_balance": P.wallet.trial_balance(), "broken_chains": P.monitor.chain_status()},
             "players": q("SELECT jurisdiction, kyc_status, COUNT(*) n FROM players GROUP BY 1, 2"),
-            "games": q("SELECT game_id, COUNT(*) rounds, SUM(stake) stakes, SUM(payout) payouts, "
-                       "SUM(stake) - SUM(payout) ggr FROM game_rounds GROUP BY 1 ORDER BY 1"),
-            "aml_cases": q("SELECT rule, status, COUNT(*) n FROM aml_cases GROUP BY 1, 2"),
-            "withdrawals_held": q("SELECT p.payment_id, p.player_id, p.amount, p.created_at, p.hold_reason, pl.suspended_reason, "
+            "games": q("SELECT game_id, COALESCE(coin,'cash') coin, COUNT(*) rounds, SUM(stake) stakes, SUM(payout) payouts, "
+                       "SUM(stake) - SUM(payout) ggr FROM game_rounds GROUP BY 1, 2 ORDER BY 1, 2"),
+            "aml_cases": q("SELECT CASE WHEN ? THEN rule ELSE 'all' END rule, status, COUNT(*) n FROM aml_cases GROUP BY 1, 2", details),
+            "withdrawals_held": [w if details else {**w, "hold_reason": "held", "suspended_reason": "suspended" if w["suspended_reason"] else None} for w in q("SELECT p.payment_id, p.player_id, p.amount, p.created_at, p.hold_reason, pl.suspended_reason, "
                                   "(SELECT COUNT(*) FROM aml_cases c WHERE c.player_id=p.player_id AND (c.status IN ('open','escalated') OR c.status LIKE 'reported%')) AS open_aml_cases "
                                   "FROM payments p JOIN players pl ON pl.player_id=p.player_id "
-                                  "WHERE p.direction='withdrawal' AND p.status='held' ORDER BY p.created_at"),
+                                  "WHERE p.direction='withdrawal' AND p.status='held' ORDER BY p.created_at")],
             "sweeps": P.sweeps.summary(),
         }
 
     @app.get("/api/backoffice/health")
-    def bo_health(fresh: bool = False, authorization: str | None = Header(None)):
-        staff_for(authorization, "viewer")
-        st = dict(P.monitor.fresh(max_age_s=0 if fresh else 15))
+    async def bo_health(fresh: bool = False, authorization: str | None = Header(None)):
+        await locked(staff_for, authorization, "viewer")
+        st = dict(await run_in_threadpool(P.monitor.fresh, 0 if fresh else 15))
         st["metrics"] = P.metrics.snapshot(300)       # always live
-        st["audit_chain_ok"] = P.staff.verify_audit()
+        st["audit_chain_ok"] = await run_in_threadpool(P.monitor.audit_now)
         return st
 
     @app.get("/api/backoffice/players")
@@ -826,33 +833,31 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         rows = P.conn.execute(
             "SELECT u.username, p.player_id, p.name, p.jurisdiction, p.currency, p.kyc_status, p.suspended_reason FROM players p "
             "LEFT JOIN users u ON u.player_id = p.player_id "
-            "WHERE ?='%%' OR lower(COALESCE(u.username,'')) LIKE ? OR lower(p.name) LIKE ? OR p.player_id LIKE ? "
-            "ORDER BY u.username IS NULL, u.username LIMIT 200", (like, like, like, like)).fetchall()
+            "WHERE ?='%%' OR lower(COALESCE(u.username,'')) LIKE ? OR (? AND lower(p.name) LIKE ?) OR p.player_id LIKE ? "
+            "ORDER BY u.username IS NULL, u.username LIMIT 200", (like, like, not mask, like, like)).fetchall()
         out = []
         for r in rows:
             d = {**dict(r), "balance": P.wallet.player_balance(r["player_id"])}
             if P.coins.has_accounts(r["player_id"]):
                 b = P.coins.balances(r["player_id"])
                 d.update(gc=b["gc"], sc=b["sc"], balance=b["gc"])
-            if mask:
-                d["name"] = _mask_name(d["name"])
+            if mask:                      # no name (nor a search that would confirm one), no reason (audit FM3-055)
+                d.update(name=_mask_name(d["name"]), suspended_reason="suspended" if d["suspended_reason"] else None)
             out.append(d)
         return out
 
     @app.get("/api/backoffice/players/{player_id}")
     def bo_player(player_id: str, authorization: str | None = Header(None)):
         s = staff_for(authorization, "viewer")
-        prof = P.player_profile(player_id)
-        if not P.staff.allowed(s["role"], "support"):
-            # the read-only viewer role sees aggregates, not identity or the transaction list (audit FM-033)
-            prof = {**prof, "name": _mask_name(prof["name"]), "dob": (prof.get("dob") or "")[:4] + "-**-**", "ledger": [], "recent_rounds": []}
-        return prof
+        if P.staff.allowed(s["role"], "support"):
+            return P.player_profile(player_id)
+        return {**P.viewer_profile(player_id), "name": _mask_name(P.players.get(player_id)["name"])}
 
     @app.post("/api/backoffice/players/{player_id}/suspend")
     def bo_suspend(player_id: str, body: SuspendIn, authorization: str | None = Header(None)):
         s = staff_for(authorization, "support")
         P.players.get(player_id)
-        return P.bo_suspend(s["username"], player_id, body.suspend, body.reason)
+        return P.bo_suspend(s["username"], player_id, body.suspend, body.reason, body.compliance, s["role"])
 
     @app.post("/api/backoffice/credit", status_code=201)
     def bo_credit(body: CreditIn, authorization: str | None = Header(None)):
@@ -903,9 +908,9 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         return P.bo_set_sweeps_setting(s["username"], body.key, body.value)
 
     @app.get("/api/backoffice/redemptions")
-    def bo_redemptions(status: str = "open", authorization: str | None = Header(None)):
+    def bo_redemptions(status: str = "open", offset: int = 0, authorization: str | None = Header(None)):
         staff_for(authorization, "finance")
-        return P.sweeps.redemption_queue(status)
+        return P.sweeps.redemption_queue(status, offset)
 
     @app.post("/api/backoffice/redemptions/{rid}/review")
     def bo_redemption_review(rid: str, body: ReviewIn, authorization: str | None = Header(None)):
@@ -947,6 +952,14 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         s = staff_for(authorization, "admin")
         return P.bo_resolve_stuck(s["username"], body.kind, body.id)
 
+    @app.get("/api/backoffice/aml-cases")
+    def bo_aml_cases(authorization: str | None = Header(None)):
+        """Everything that is not decided yet, oldest first (audit FM3-031)."""
+        staff_for(authorization, "support")
+        return [dict(r) for r in P.conn.execute(
+            "SELECT c.*, u.username, p.suspended_reason FROM aml_cases c JOIN players p USING (player_id) LEFT JOIN users u USING (player_id) "
+            "WHERE c.status IN ('open','escalated') OR c.status LIKE 'reported%' ORDER BY c.opened_at LIMIT 500").fetchall()]
+
     @app.post("/api/backoffice/aml-cases/{case_id}/resolve")
     def bo_aml_resolve(case_id: str, body: CaseResolveIn, authorization: str | None = Header(None)):
         s = staff_for(authorization, "admin")
@@ -973,9 +986,9 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         return P.bo_decide(s["username"], approval_id, body.approve, body.note)
 
     @app.get("/api/backoffice/audit")
-    def bo_audit(authorization: str | None = Header(None)):
-        staff_for(authorization, "admin")
-        return {"chain_ok": P.staff.verify_audit(), "rows": P.staff.audit_rows(300)}
+    async def bo_audit(authorization: str | None = Header(None)):
+        await locked(staff_for, authorization, "admin")
+        return {"chain_ok": await run_in_threadpool(P.monitor.audit_now), "rows": await locked(P.staff.audit_rows, 300)}
 
     @app.post("/api/backoffice/rotate-seed")
     def bo_rotate(authorization: str | None = Header(None)):
@@ -983,9 +996,9 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         return P.bo_rotate_seed(s["username"])
 
     @app.get("/api/backoffice/ledger")
-    def ledger_health(authorization: str | None = Header(None)):
-        staff_for(authorization, "viewer")
-        return {"trial_balance": P.wallet.trial_balance(), "broken_chains": P.wallet.verify_chain()}
+    async def ledger_health(authorization: str | None = Header(None)):
+        await locked(staff_for, authorization, "viewer")
+        return await run_in_threadpool(P.monitor.ledger_now)
 
     @app.post("/api/backoffice/run-pipeline")
     def bo_pipeline(authorization: str | None = Header(None)):

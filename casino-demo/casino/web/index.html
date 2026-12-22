@@ -890,7 +890,7 @@ body.lite .tile:not(:hover) .ta .ticon,body.lite .tile:not(:hover) .ta::before{a
       <div class="hero-car" id="heroCar"></div>
       <div class="roller glass" id="roller"></div>
       <div class="guest-bar" id="guestBar">
-        <div class="gb-copy"><span class="gb-live">● WELCOME BONUS LIVE</span><h2>${GAME_COUNT} original games. Free to try.</h2><p>Browse everything below. Pick any game and sign up in seconds to play with 1,000.00 in free play money.</p></div>
+        <div class="gb-copy"><span class="gb-live">● WELCOME BONUS LIVE</span><h2><span id="gameCount"></span> original games. Free to try.</h2><p>Browse everything below. Pick any game and sign up in seconds to play with 1,000.00 in free play money.</p></div>
         <div class="gb-cta"><button class="btn gold" id="guestJoin" style="height:54px;font-size:17px;padding:0 30px">🎁 Sign up free</button><button class="btn ghost" id="guestLogin" style="height:54px">I have an account</button></div>
         <div class="trust"><span>🔒 Encrypted sign-in</span><span>🎲 Provably fair rounds</span><span>📒 Double-entry ledger</span><span>🛡️ Safer-gambling tools</span><span>🔞 18+ · play money only</span></div>
       </div>
@@ -986,7 +986,7 @@ body.lite .tile:not(:hover) .ta .ticon,body.lite .tile:not(:hover) .ta::before{a
     <div id="view-prizes" class="hidden">
       <div class="grid2">
         <div class="glass pad"><h3>Redeem Sweeps Coins for prizes</h3><div id="prizeInfo"></div>
-          <div class="row" style="margin-top:12px"><div style="width:190px"><label>Amount (SC)</label><input id="rdAmount" type="number" min="0.01" step="0.01"></div>
+          <div class="row" style="margin-top:12px"><div style="width:190px"><label>Amount (SC)</label><input id="rdAmount" type="number" min="0.01" step="0.01"><div class="muted" id="rdMin" style="font-size:12px"></div></div>
             <button class="btn gold" id="rdBtn" style="align-self:flex-end">Request redemption</button>
             <button class="btn ghost" id="rdAll" style="align-self:flex-end">All</button></div>
           <div id="rdMsg" class="msg"></div>
@@ -1005,8 +1005,8 @@ body.lite .tile:not(:hover) .ta .ticon,body.lite .tile:not(:hover) .ta::before{a
     <div id="view-rg" class="hidden">
       <div class="grid2">
         <div class="glass pad"><h3>Daily deposit limit</h3>
-          <p class="muted">Lowering takes effect now. Raising waits out the licence's cooling-off period (24h in JUR-A, 72h in JUR-B).</p>
-          <div class="row"><div style="width:180px"><label>New limit (<span class="cur"></span>)</label><input id="limitAmount" type="number" value="500"></div>
+          <p class="muted">Lowering takes effect now. Raising waits out the licence's cooling-off period (24 or 72 hours); the page then shows the exact time.</p>
+          <div class="row"><div style="width:180px"><label>New limit in $ per day</label><input id="limitAmount" type="number" value="500"></div>
             <button class="btn ghost" id="limitBtn" style="align-self:flex-end">Set limit</button></div>
           <div id="limitMsg" class="msg"></div>
           <h3 style="margin-top:22px">Daily loss limit</h3>
@@ -1281,7 +1281,7 @@ async function refreshConfig() { try { CFG = await api('/api/config'); } catch {
 let CFG = null, ME = null, GAME = 'dice-over-under', busy = false, shownBalance = 0;
 const token = () => localStorage.getItem('casino_token');
 const money = c => (c / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random());
+const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join(''));   // plain http has no randomUUID
 function show(el, text, ok) { const m = $(el); m.textContent = text; m.className = 'msg show ' + (ok ? 'ok' : 'err'); if (!ok) SFX.error(); }
 function hide(el) { $(el).className = 'msg'; }
 function toast(t) { const e = $('toast'); e.textContent = t; e.classList.add('show'); clearTimeout(e._t); e._t = setTimeout(() => e.classList.remove('show'), 2600); }
@@ -1295,11 +1295,22 @@ function setBalance(cents, animate = true) {
   if (to > from) { el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); }
   (function step(t0) { const t = Math.min(1, (t0 - start) / dur); put(Math.round(from + (to - from) * ease.outCubic(t))); if (t < 1) requestAnimationFrame(step); })(start);
 }
-function bigWin(payout, mult) {
+/* The balance after a round belongs to the coin it was played with, which may no longer be the one on screen. */
+function roundBalance(r, beforeWin = false, animate = true) {
+  const v = beforeWin ? r.balance - r.payout : r.balance;
+  if (ME && ME.sweeps && (r.coin === 'GC' || r.coin === 'SC')) {
+    ME[r.coin.toLowerCase()] = v; $(r.coin === 'GC' ? 'bGC' : 'bSC').textContent = money(v);
+    if (r.coin !== COIN) return;
+  }
+  setBalance(v, animate);
+}
+const noDouble = o => (o.double_blocked ? '<div class="muted" style="width:100%;text-align:center">No Double here: it would go above the maximum stake.</div>' : '');
+const coinOf = r => (r.coin && r.coin !== 'cash' ? r.coin : ME ? ME.currency : '');
+function bigWin(payout, mult, cur) {
   const b = $('bigwin'); $('bwTitle').textContent = mult >= 20 ? 'MEGA WIN' : mult >= 8 ? 'SUPER WIN' : 'BIG WIN';
   b.classList.add('show'); SFX.bigWin(); FX.coins(90); FX.confetti(innerWidth / 2, innerHeight / 2, 180);
   const start = performance.now();
-  (function step(t0) { const t = Math.min(1, (t0 - start) / 1600); $('bwAmt').textContent = money(Math.round(payout * ease.outCubic(t))) + ' ' + ME.currency; if (t < 1) requestAnimationFrame(step); })(start);
+  (function step(t0) { const t = Math.min(1, (t0 - start) / 1600); $('bwAmt').textContent = money(Math.round(payout * ease.outCubic(t))) + ' ' + cur; if (t < 1) requestAnimationFrame(step); })(start);
   return new Promise(res => { const close = () => { b.classList.remove('show'); b.onclick = null; res(); }; b.onclick = close; setTimeout(close, 3600); });
 }
 function resultPop(win, text) { const p = $('resPop'); if (!p) return; p.textContent = text; p.className = 'result-pop ' + (win ? 'w' : 'l'); void p.offsetWidth; p.classList.add('show'); }
@@ -1331,12 +1342,24 @@ let PLAY_BUSY = 0, PLAY_LAST = 0;
 async function api(path, opts = {}) {
   const isPlay = path === '/api/play' || path.startsWith('/api/play/') || path === '/api/act' || path === '/api/open-round';
   if (isPlay) { PLAY_BUSY++; PLAY_LAST = Date.now(); }
-  try { const r = await api_(path, opts); if (isPlay) playNote(r); return r; } finally { if (isPlay) { PLAY_BUSY--; PLAY_LAST = Date.now(); } }
+  // Every round carries its own key and every move its number, so asking again after a lost answer cannot play (or charge) twice.
+  if (path === '/api/play') opts = { ...opts, body: { idempotency_key: uuid(), ...(ME && ME.sweeps ? { coin: COIN } : {}), ...opts.body } };
+  let again = false;
+  const send = async () => {
+    try { return await api_(path, opts); }
+    catch (e) {
+      if (e.status || !isPlay || !opts.body) throw e;                 // an answer of the server, also a refusal, is final
+      await sleep(800); again = true;
+      try { return await api_(path, opts); }
+      catch (e2) { if (!e2.status) { e2.message = 'No connection to the casino. If the round was played, you find it in your history.'; setTimeout(() => refreshMe(false).catch(() => {}), 3000); } throw e2; }
+    }
+  };
+  try { const r = await send(); if (isPlay) playNote(r, again); return r; } finally { if (isPlay) { PLAY_BUSY--; PLAY_LAST = Date.now(); } }
 }
 /* Reality check: every hour of play the page says how long the player has been playing and what it cost (or won) so far. */
 const PLAYED = { since: null, last: 0, net: {} };
-function playNote(r) {
-  if (!r || r.status !== 'settled' || r.replayed) return;
+function playNote(r, ownRetry) {
+  if (!r || r.status !== 'settled' || (r.replayed && !ownRetry)) return;
   const now = Date.now(), c = r.coin === 'cash' ? (ME ? ME.currency : '') : r.coin;
   if (!PLAYED.since || now - PLAYED.last > 30 * 60000) { PLAYED.since = now; PLAYED.net = {}; }         // half an hour's break starts a new session
   PLAYED.last = now; PLAYED.net[c] = (PLAYED.net[c] || 0) + r.payout - r.stake;
@@ -1361,9 +1384,19 @@ function dialog(title, html, buttons) {
   document.body.appendChild(ov); return ov;
 }
 
+/* Money buttons: locked while a request runs, and the same request keeps its key until it is answered, so neither a double click nor a
+   second try after a lost connection can pay twice. Returns null when a request is already running. */
+const ONCE = {};
+async function once(name, ids, body, send) {
+  const o = ONCE[name] || (ONCE[name] = {}); if (o.busy) return null;
+  const sig = JSON.stringify(body); if (o.sig !== sig) { o.sig = sig; o.key = uuid(); }
+  o.busy = true; ids.forEach(i => { if ($(i)) $(i).disabled = true; });
+  try { const r = await send({ ...body, idempotency_key: o.key }); o.sig = null; return r; }
+  catch (e) { if (e.status && e.status < 500) o.sig = null; throw e; }
+  finally { o.busy = false; ids.forEach(i => { if ($(i)) $(i).disabled = false; }); }
+}
 async function api_(path, opts = {}) {
   if (ME && ME.sweeps) {   // sweepstakes accounts play on the selected coin
-    if (path === '/api/play' && opts.body) opts = { ...opts, body: { ...opts.body, coin: COIN } };
     if (path === '/api/jackpots') path = '/api/jackpots?coin=' + COIN;
   }
   const headers = { 'Content-Type': 'application/json' };
@@ -1386,7 +1419,7 @@ function busyBtn(id, on, text) { const b = $(id); if (on) { b.dataset.label = b.
 function validateSignup() {
   const u = $('suUser').value.trim(), p = $('suPass').value, n = $('suName').value.trim(), d = $('suDob').value;
   if (u.length < 3) return 'Username needs at least 3 characters.';
-  if (p.length < 8) return 'Password needs at least 8 characters.';
+  if (p.length < 10) return 'Password needs at least 10 characters.';
   if (!n) return 'Please enter your full name (used for the KYC check).';
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return 'Please pick your date of birth.';
   if (!CFG) return 'Still connecting to the server. Wait a second and try again.';
@@ -1544,7 +1577,9 @@ $('vol').onchange = () => SFX.chip();
 async function deposit(amountMajor, msgEl) {
   if (ME && ME.sweeps) { go('store'); return; }
   try {
-    const r = await api('/api/deposit', { method: 'POST', body: { amount: Math.round(amountMajor * 100), idempotency_key: uuid() } });
+    const r = await once('deposit', ['quickDeposit', 'hdrDeposit', 'lobbyDeposit', 'depositBtn'], { amount: Math.round(amountMajor * 100) },
+      body => api('/api/deposit', { method: 'POST', body }));
+    if (!r) return;
     await refreshMe(); SFX.deposit(); FX.coins(30);
     if (msgEl) show(msgEl, `Deposited ${money(r.amount)} ${ME.currency}.`, true);
     toast(`💰 +${money(r.amount)} ${ME.currency}`);
@@ -1555,7 +1590,8 @@ $('hdrDeposit').onclick = () => deposit(1000, null);
 $('lobbyDeposit').onclick = () => ME ? deposit(1000, 'lobbyMsg') : openAuth('signup');
 $('depositBtn').onclick = () => deposit(Number($('depAmount').value), 'depMsg');
 $('withdrawBtn').onclick = async () => {
-  try { const r = await api('/api/withdraw', { method: 'POST', body: { amount: Math.round(Number($('wdAmount').value) * 100), idempotency_key: uuid() } });
+  try { const r = await once('withdraw', ['withdrawBtn'], { amount: Math.round(Number($('wdAmount').value) * 100) }, body => api('/api/withdraw', { method: 'POST', body }));
+    if (!r) return;
     await refreshMe(); SFX.chip();
     show('wdMsg', r.status === 'paid' ? `Withdrawal of ${money(r.amount)} paid.` : `Withdrawal of ${money(r.amount)} is held for a compliance review. We will release it once checked.`, r.status === 'paid');
   } catch (err) { show('wdMsg', err.message, false); }
@@ -1572,7 +1608,7 @@ $('exclBtn').onclick = async () => {
 };
 
 /* ---------------- stake controls ---------------- */
-const clampStake = v => Math.max(.1, Math.round(v * 100) / 100);
+const clampStake = v => Math.max(1, Math.round(v * 100) / 100);
 const stakeChanged = () => { const g = GAMEDEF[GAME]; if (g.update) g.update(); };
 $('half').onclick = () => { SFX.chip(); $('stake').value = clampStake($('stake').value / 2); stakeChanged(); };
 $('dbl').onclick = () => { SFX.chip(); $('stake').value = clampStake($('stake').value * 2); stakeChanged(); };
@@ -1589,7 +1625,6 @@ const WCOL = { 0: ['#2a2350', '#171233'], 1.2: ['#3b82f6', '#1d4ed8'], 2: ['#22c
 const ICON = { 'gilded-scratch': '🎟️', 'dice-over-under': '🎲', 'coin-flip': '🪙', 'lucky-wheel': '🎡', 'fruit-slots': '🎰', 'rocket-crash': '🚀' };
 const ART = { 'gilded-scratch': 'art-slots', 'dice-over-under': 'art-dice', 'coin-flip': 'art-coin', 'lucky-wheel': 'art-wheel', 'fruit-slots': 'art-slots', 'rocket-crash': 'art-crash' };
 const BLURB = { 'gilded-scratch': 'Scratch 9 cells · match 3 for up to 150×', 'dice-over-under': 'Set your odds, roll under', 'coin-flip': 'Heads or tails, 1.94×', 'lucky-wheel': 'Spin for up to 5×', 'fruit-slots': '3 reels, up to 74×', 'rocket-crash': 'Cash out before it blows' };
-const RTPS = { 'dice-over-under': '97%', 'coin-flip': '97%', 'lucky-wheel': '96%', 'fruit-slots': '95.8%', 'rocket-crash': '97%' };
 const PIPS = { 1: [4], 2: [0, 8], 3: [0, 4, 8], 4: [0, 2, 6, 8], 5: [0, 2, 4, 6, 8], 6: [0, 2, 3, 5, 6, 8] };
 const headSvg = `<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="44" fill="none" stroke="#8a5a00" stroke-width="3" stroke-dasharray="3 4"/><path d="M50 18 L58 40 L82 40 L63 54 L70 77 L50 63 L30 77 L37 54 L18 40 L42 40Z" fill="#a86b00" opacity=".85"/><text x="50" y="93" font-size="9" text-anchor="middle" fill="#7a4d00" font-weight="900">HEADS</text></svg>`;
 const tailSvg = `<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="44" fill="none" stroke="#4b5366" stroke-width="3" stroke-dasharray="3 4"/><path d="M50 16 L78 48 L50 80 L22 48Z" fill="#59627a" opacity=".85"/><path d="M50 32 L64 48 L50 64 L36 48Z" fill="#e5e8f0"/><text x="50" y="93" font-size="9" text-anchor="middle" fill="#3b4254" font-weight="900">TAILS</text></svg>`;
@@ -1604,7 +1639,7 @@ const GAMEDEF = {
     stage: id => `${stageHead(id)}<div class="dice-wrap">
       <div class="dice-cubes"><div class="cube" id="cubeA"></div><div class="cube" id="cubeB"></div></div>
       <div class="dice-num" id="diceNum">--.--</div>
-      <div class="track" id="track" style="--t:50%"><input id="target" type="range" min="2" max="98" value="50"><div class="handle" id="tHandle">50</div><div class="marker" id="marker"><div id="markerTxt">0</div></div></div>
+      <div class="track" id="track" style="--t:50%"><input id="target" type="range" min="2" max="96" value="50"><div class="handle" id="tHandle">50</div><div class="marker" id="marker"><div id="markerTxt">0</div></div></div>
       <div class="ticks"><span>0</span><span>25</span><span>50</span><span>75</span><span>100</span></div>
       <div class="dstats"><div><small>Roll under</small><b id="sT">50</b></div><div><small>Win chance</small><b id="sC">50%</b></div><div><small>Multiplier</small><b id="sM">1.94×</b></div><div><small>Win pays</small><b id="sP">19.40</b></div></div></div>`,
     init() {
@@ -1788,30 +1823,30 @@ const GAMEDEF = {
    the browser draws the reels, win lines, features and sound.
    ===================================================================== */
 const VSDEF = {
-  'dragon-throne': { theme: 'dragon', icon: '🐉', art: 'art-dragon', blurb: 'Expanding dragon wilds · free spins ×2', rtp: '96%',
+  'dragon-throne': { theme: 'dragon', icon: '🐉', art: 'art-dragon', blurb: 'Expanding dragon wilds · free spins ×2',
     syms: { W: ['🐉', '#ff9a3c', '#7f1d1d', 'gold', 'WILD'], S: ['🏰', '#c084fc', '#3b0764', 'gold', 'BONUS'], K: ['👑', '#f87171', '#450a0a', 'gold'], Q: ['⚔️', '#60a5fa', '#172554', 'gold'],
       A: ['🛡️', '#4ade80', '#052e16', 'gold'], B: ['🏆', '#fbbf24', '#451a03', 'gold'], C: ['🔥', '#94a3b8', '#0f172a', 'silver'], D: ['📜', '#a8a29e', '#1c1917', 'silver'] },
     names: { W: 'Dragon wild', S: 'Castle gate', K: 'Crown', Q: 'Swords', A: 'Shield', B: 'Goblet', C: 'Torch', D: 'Scroll' },
     info: '20 lines. Dragon wilds land on reels 2, 3 and 4 and expand to fill the whole reel. 3 or more castle gates anywhere pay and award 8, 10 or 15 free spins where every win is doubled.',
     idle: '3+ 🏰 CASTLE GATES ANYWHERE = FREE SPINS ×2' },
-  'olympus-gold': { theme: 'titan', icon: '⚡', art: 'art-titan', blurb: 'Lightning multipliers · progressive Grand jackpot', rtp: '96%',
+  'olympus-gold': { theme: 'titan', icon: '⚡', art: 'art-titan', blurb: 'Lightning multipliers · progressive Grand jackpot',
     syms: { W: ['⚡', '#fde68a', '#1e3a8a', 'gold', 'WILD'], S: ['🌕', '#fff7d1', '#b45309', 'gold', 'JACKPOT'], Z: ['🦅', '#fcd34d', '#78350f', 'gold'], H: ['🏛️', '#e2e8f0', '#334155', 'gold'],
       P: ['🏺', '#fb923c', '#7c2d12', 'gold'], T: ['🔱', '#5eead4', '#134e4a', 'gold'], L: ['🍇', '#c4b5fd', '#2e1065', 'silver'], V: ['🌿', '#86efac', '#14532d', 'silver'] },
     names: { W: 'Lightning wild', S: 'Golden orb', Z: 'Eagle', H: 'Temple', P: 'Amphora', T: 'Trident', L: 'Grapes', V: 'Laurel' },
     info: '20 lines. Every lightning wild carries a 2× or 3× multiplier, and several wilds on one line add up. 3 or more golden orbs start the jackpot pick: match 3 to win Mini, Major or the progressive Grand. 1% of every stake grows the Grand for all players; it pays in full at a stake of 10.00 or more.' },
-  'abyss-treasure': { theme: 'abyss', icon: '🐙', art: 'art-abyss', blurb: 'Free spins with sticky pearl wilds', rtp: '94.5%',
+  'abyss-treasure': { theme: 'abyss', icon: '🐙', art: 'art-abyss', blurb: 'Free spins with sticky pearl wilds',
     syms: { W: ['🦪', '#e0f2fe', '#0369a1', 'gold', 'WILD'], S: ['💰', '#fde68a', '#065f46', 'gold', 'BONUS'], O: ['🐙', '#f472b6', '#500724', 'gold'], N: ['🐢', '#4ade80', '#064e3b', 'gold'],
       J: ['🐠', '#fb923c', '#7c2d12', 'gold'], F: ['🦀', '#f87171', '#450a0a', 'gold'], C: ['🐚', '#fbcfe8', '#4a044e', 'silver'], E: ['⭐', '#fde047', '#422006', 'silver'] },
     names: { W: 'Pearl wild', S: 'Treasure chest', O: 'Octopus', N: 'Turtle', J: 'Reef fish', F: 'Crab', C: 'Shell', E: 'Starfish' },
     info: '20 lines. 5 pearl wilds on a line pay 500× the line bet. 3 or more treasure chests pay and award 10, 12 or 15 free spins; every pearl wild that lands in free spins locks in place until the feature ends.',
     idle: '3+ 💰 TREASURE CHESTS = FREE SPINS WITH STICKY WILDS' },
-  'vault-breaker': { theme: 'vault', icon: '🪙', art: 'art-vault', blurb: 'Hold & Spin coins · Mini, Minor, Major, Grand', rtp: '96%',
+  'vault-breaker': { theme: 'vault', icon: '🪙', art: 'art-vault', blurb: 'Hold & Spin coins · Mini, Minor, Major, Grand',
     syms: { W: ['🏦', '#93c5fd', '#1e3a8a', 'gold', 'WILD'], C: ['🪙', '#fff3c4', '#b45309', 'gold'], D: ['💎', '#67e8f9', '#164e63', 'gold'], K: ['🔑', '#fde68a', '#713f12', 'gold'],
       V: ['💵', '#86efac', '#14532d', 'gold'], B: ['🧨', '#fca5a5', '#7f1d1d', 'gold'], R: ['💍', '#e9d5ff', '#3b0764', 'silver'], H: ['⌚', '#cbd5e1', '#1e293b', 'silver'] },
     names: { W: 'Vault wild', C: 'Gold coin', D: 'Diamond', K: 'Key', V: 'Cash', B: 'Dynamite', R: 'Ring', H: 'Watch' },
     info: '20 lines. Gold coins carry a cash prize or a Mini (10×), Minor (25×) or Major (100×) jackpot. 6 or more coins start Hold & Spin: coins lock, you get 3 respins, and every new coin resets them to 3. Fill all 15 spots for the GRAND (1000× stake).',
     idle: '6+ 🪙 GOLD COINS = HOLD & SPIN · FILL THE SCREEN FOR THE GRAND' },
-  'solar-scarab': { theme: 'sun', icon: '🪲', art: 'art-sun', blurb: 'Sun-disc link · scarab collects every disc', rtp: '95%',
+  'solar-scarab': { theme: 'sun', icon: '🪲', art: 'art-sun', blurb: 'Sun-disc link · scarab collects every disc',
     syms: { W: ['👁️', '#fde68a', '#1e3a8a', 'gold', 'WILD'], C: ['☀️', '#fff7d1', '#c2410c', 'gold'], X: ['🪲', '#5eead4', '#134e4a', 'gold', 'COLLECT'], K: ['🐈', '#fcd34d', '#422006', 'gold'],
       Q: ['🐍', '#86efac', '#14532d', 'gold'], A: ['🐫', '#fdba74', '#7c2d12', 'gold'], B: ['🌴', '#a7f3d0', '#064e3b', 'gold'], L: ['📿', '#c4b5fd', '#2e1065', 'silver'], M: ['🌙', '#fef08a', '#1e1b4b', 'silver'] },
     names: { W: 'Eye wild', C: 'Sun disc', X: 'Golden scarab', K: 'Temple cat', Q: 'Cobra', A: 'Camel', B: 'Palm', L: 'Beads', M: 'Moon' },
@@ -1898,7 +1933,7 @@ function clScene(c) {
 Object.entries(CLDEF).forEach(([id, c]) => {
   const th = 'cl-' + c.k; VS_SCENE[th] = clScene(c);
   const wildLab = c.wild[3] || 'WILD';
-  VSDEF[id] = { theme: th, classic: c, icon: c.icon, art: 'art-cl art-' + th, blurb: c.blurb, rtp: '~96%', tall: c.wild[0], tileSyms: c.tile,
+  VSDEF[id] = { theme: th, classic: c, icon: c.icon, art: 'art-cl art-' + th, blurb: c.blurb, tall: c.wild[0], tileSyms: c.tile,
     syms: { W: [c.wild[0], c.wild[1], c.wild[2], 'gold', wildLab], S: ['⚡', '#fef08a', '#7c2d12', 'gold', 'BLITZ'], R: ['#7', '#fecaca', '#7f1d1d', 'gold'], G: ['#7', c.g7[0], c.g7[1], 'gold'],
       T: ['#B3', '#e2e8f0', '#1e293b', 'silver'], D: ['#B2', '#e2e8f0', '#1e293b', 'silver'], O: ['#B1', '#e2e8f0', '#1e293b', 'silver'], L: ['🔔', '#fef3c7', '#92400e', 'silver'], H: ['🍒', '#fecdd3', '#881337', 'silver'] },
     names: { W: wildLab.includes('×') ? `${wildLab.split(' ')[0]} wild` : 'Wild', S: 'Blitz scatter', R: 'Red seven', G: id === 'frost-flame' ? 'Ice seven' : 'Lucky seven', T: 'Triple bar', D: 'Double bar', O: 'Bar', L: 'Bell', H: 'Cherry' },
@@ -1996,7 +2031,7 @@ Object.assign(VBDEF, VBDEF2);
 Object.entries(VBDEF2).forEach(([id, c]) => {
   const th = 'cl-' + c.k; VS_SCENE[th] = clScene(c);
   const sy = Object.fromEntries(Object.entries(c.sy).map(([k, v]) => [k, [v[0], v[1], v[2], k === 'W' || 'RG'.includes(k) ? 'gold' : 'silver', k === 'W' ? (v[3] || 'WILD') : undefined]]));
-  VSDEF[id] = { theme: th, classic: c, video: true, icon: c.icon, art: 'art-cl art-' + th, blurb: c.blurb, rtp: '~96%', tall: c.sy.W[0], tileSyms: c.tile,
+  VSDEF[id] = { theme: th, classic: c, video: true, icon: c.icon, art: 'art-cl art-' + th, blurb: c.blurb, tall: c.sy.W[0], tileSyms: c.tile,
     syms: { W: sy.W, S: ['⚡', '#fef08a', '#7c2d12', 'gold', 'BLITZ'], R: sy.R, G: sy.G, T: sy.T, D: sy.D, O: sy.O, L: sy.L, H: sy.H }, names: { ...c.nm, S: 'Blitz scatter' }, info: '',
     idle: '⚡ 3 TO 9 BLITZ SYMBOLS PAY ANYWHERE · 3+ START FREE SPINS' };
 });
@@ -2069,7 +2104,7 @@ Object.entries(VBDEF).forEach(([id, c]) => {
   const th = 'cl-' + c.k; VS_SCENE[th] = clScene(c);
   const sy = Object.fromEntries(Object.entries(c.sy).map(([k, v]) => [k, [v[0], v[1], v[2], k === 'W' || 'RG'.includes(k) ? 'gold' : 'silver', k === 'W' ? (v[3] || 'WILD') : undefined]]));
   sy.S = ['⚡', '#fef08a', '#7c2d12', 'gold', 'BLITZ'];
-  VSDEF[id] = { theme: th, classic: c, video: true, icon: c.icon, art: 'art-cl art-' + th, blurb: c.blurb, rtp: '~96%', tall: c.sy.W[0], tileSyms: c.tile,
+  VSDEF[id] = { theme: th, classic: c, video: true, icon: c.icon, art: 'art-cl art-' + th, blurb: c.blurb, tall: c.sy.W[0], tileSyms: c.tile,
     syms: { W: sy.W, S: sy.S, R: sy.R, G: sy.G, T: sy.T, D: sy.D, O: sy.O, L: sy.L, H: sy.H }, names: { ...c.nm, S: 'Blitz scatter' }, info: '',
     idle: '⚡ 3 TO 9 BLITZ SYMBOLS PAY ANYWHERE · 3+ START FREE SPINS' };
 });
@@ -2097,7 +2132,7 @@ Object.entries(FRDEF).forEach(([id, c]) => {
   const th = 'cl-' + c.k; VS_SCENE[th] = clScene(c); CL_FEATURE[id] = c.feat;
   const sy = Object.fromEntries(Object.entries(c.sy).map(([k, v]) => [k, [v[0], v[1], v[2], k === 'W' || 'RG'.includes(k) ? 'gold' : 'silver', k === 'W' ? (v[3] || 'WILD') : undefined]]));
   sy.S = ['⭐', '#fef08a', '#7c2d12', 'gold', 'STAR'];
-  VSDEF[id] = { theme: th, classic: c, video: true, icon: c.icon, art: 'art-cl art-' + th, blurb: c.blurb, rtp: '~96%', tall: c.sy.W[0], tileSyms: c.tile,
+  VSDEF[id] = { theme: th, classic: c, video: true, icon: c.icon, art: 'art-cl art-' + th, blurb: c.blurb, tall: c.sy.W[0], tileSyms: c.tile,
     syms: { W: sy.W, S: sy.S, R: sy.R, G: sy.G, T: sy.T, D: sy.D, O: sy.O, L: sy.L, H: sy.H }, names: c.nm, info: '',
     idle: `⭐ 3 TO 9 STARS PAY ANYWHERE · 3+ START FREE SPINS · ${c.lines} LINES` };
 });
@@ -2477,8 +2512,8 @@ const BINGO_DEF = {
 };
 
 Object.assign(GAMEDEF, Object.fromEntries(Object.keys(VSDEF).map(id => [id, makeVideoSlot(id)])), { 'bingo-reels': BINGO_DEF });
-Object.entries(VSDEF).forEach(([id, d]) => { ICON[id] = d.icon; ART[id] = d.art; BLURB[id] = d.blurb; RTPS[id] = d.rtp; });
-Object.assign(ICON, { 'bingo-reels': '🎱' }); Object.assign(ART, { 'bingo-reels': 'art-bingo' }); Object.assign(BLURB, { 'bingo-reels': 'Bingo card meets 5 reels · full card 2000×' }); Object.assign(RTPS, { 'bingo-reels': '95%' });
+Object.entries(VSDEF).forEach(([id, d]) => { ICON[id] = d.icon; ART[id] = d.art; BLURB[id] = d.blurb; });
+Object.assign(ICON, { 'bingo-reels': '🎱' }); Object.assign(ART, { 'bingo-reels': 'art-bingo' }); Object.assign(BLURB, { 'bingo-reels': 'Bingo card meets 5 reels · full card 2000×' });
 
 let AUTO = 0;
 function wireAuto() {
@@ -2538,7 +2573,7 @@ const TABLEDEF = {
         this.shown[who][i] = c; SFX.card(); await sleep(action === 'resume' ? 60 : 330);
       }
       $('bjPT').textContent = o.player_total; $('bjDT').textContent = o.dealer_total;
-      $('bjActs').innerHTML = (o.actions || []).map(a => `<button class="btn ${a === 'stand' ? 'red' : a === 'double' ? 'gold' : 'green'} tact" data-a="${a}">${{ hit: 'Hit', stand: 'Stand', double: 'Double' }[a]}</button>`).join('');
+      $('bjActs').innerHTML = (o.actions || []).map(a => `<button class="btn ${a === 'stand' ? 'red' : a === 'double' ? 'gold' : 'green'} tact" data-a="${a}">${{ hit: 'Hit', stand: 'Stand', double: 'Double' }[a]}</button>`).join('') + noDouble(o);
       document.querySelectorAll('#bjActs .tact').forEach(b => b.onclick = () => { SFX.chip(); actRound(b.dataset.a); });
       if (r.status === 'open') { $('bjMsg').textContent = o.player_total === 21 ? '21!' : 'Hit, stand or double?'; }
       else if (o.result) { const [t, k] = BJ_MSG[o.result]; const m = $('bjMsg'); m.textContent = t; m.className = 'bj-msg show ' + k; if (k === 'l') SFX.thud(); }
@@ -2726,7 +2761,7 @@ Object.assign(GAMEDEF, TABLEDEF);
 Object.assign(ICON, { 'blackjack': '🃏', 'roulette': '🎯', 'video-poker': '♠️', 'peg-drop': '🔻', 'gem-mines': '💣' });
 Object.assign(ART, { 'blackjack': 'art-bj', 'roulette': 'art-rl', 'video-poker': 'art-vp', 'peg-drop': 'art-pg', 'gem-mines': 'art-mn' });
 Object.assign(BLURB, { 'blackjack': 'Beat the dealer to 21 · pays 3:2', 'roulette': 'European single zero · 35 to 1', 'video-poker': 'Jacks or Better · royal 800×', 'peg-drop': 'Drop the ball · up to 170×', 'gem-mines': 'Find gems, dodge mines, cash out' });
-Object.assign(RTPS, { 'blackjack': '~99%', 'roulette': '97.3%', 'video-poker': '~97.3%', 'peg-drop': '97%', 'gem-mines': '97%' });
+
 
 /* ---------- Bingo Big Spin Booster: bingo reels + booster wheel ---------- */
 const BINGO_BOOST = Object.assign(Object.create(BINGO_DEF), {
@@ -2749,7 +2784,7 @@ const BINGO_BOOST = Object.assign(Object.create(BINGO_DEF), {
 });
 GAMEDEF['bingo-boost'] = BINGO_BOOST;
 Object.assign(ICON, { 'bingo-boost': '🎡' }); Object.assign(ART, { 'bingo-boost': 'art-bingo art-bb' });
-Object.assign(BLURB, { 'bingo-boost': 'Bingo reels · booster wheel up to 10×' }); Object.assign(RTPS, { 'bingo-boost': '~96%' });
+Object.assign(BLURB, { 'bingo-boost': 'Bingo reels · booster wheel up to 10×' });
 
 /* ---------- Baccarat ---------- */
 TABLEDEF['baccarat'] = GAMEDEF['baccarat'] = {
@@ -2817,7 +2852,7 @@ function makeBJPro(id, multi) {
         const res = h.result ? `<b class="${['win', 'blackjack'].includes(h.result) ? 'w' : h.result === 'push' ? 'p' : 'l'}">${BJP_MSG[h.result] || h.result}</b>` : '';
         const pair = h.side ? (h.pair ? `<i class="w">PAIRS ${h.pair.toUpperCase()} +${money(h.side_win)}</i>` : '<i>no pair</i>') : '';
         $('bpr' + i).innerHTML = res + pair; });
-      $('bpActs').innerHTML = (o.actions || []).map(a => `<button class="btn ${a === 'stand' ? 'red' : a === 'double' ? 'gold' : a === 'surrender' ? 'ghost' : 'green'} tact" data-a="${a}">${{ hit: 'Hit', stand: 'Stand', double: 'Double', surrender: 'Surrender' }[a]}</button>`).join('');
+      $('bpActs').innerHTML = (o.actions || []).map(a => `<button class="btn ${a === 'stand' ? 'red' : a === 'double' ? 'gold' : a === 'surrender' ? 'ghost' : 'green'} tact" data-a="${a}">${{ hit: 'Hit', stand: 'Stand', double: 'Double', surrender: 'Surrender' }[a]}</button>`).join('') + noDouble(o);
       document.querySelectorAll('#bpActs .tact').forEach(b => b.onclick = () => { SFX.chip(); actRound(b.dataset.a); });
       const m = $('bpMsg');
       if (r.status === 'open') { m.textContent = H.length > 1 ? `Hand ${o.active + 1}: hit, stand or double?` : (o.actions.includes('surrender') ? 'Hit, stand, double or surrender?' : 'Hit or stand?'); }
@@ -2838,7 +2873,7 @@ GAMEDEF['pharaoh-mines'] = Object.assign(Object.create(TABLEDEF['gem-mines']), {
 Object.assign(ICON, { 'baccarat': '🀄', 'multihand-blackjack': '🂡', 'pairs-blackjack': '♦️', 'pharaoh-mines': '🏺' });
 Object.assign(ART, { 'baccarat': 'art-bc', 'multihand-blackjack': 'art-bj', 'pairs-blackjack': 'art-bjp', 'pharaoh-mines': 'art-tomb' });
 Object.assign(BLURB, { 'baccarat': 'Player, Banker or Tie · 8 decks', 'multihand-blackjack': 'Play up to 3 hands at once', 'pairs-blackjack': 'Pairs side bet · surrender', 'pharaoh-mines': 'Find treasure, dodge the curse' });
-Object.assign(RTPS, { 'baccarat': '98.9%', 'multihand-blackjack': '~99%', 'pairs-blackjack': '~99%', 'pharaoh-mines': '97%' });
+
 
 /* ---------- Reef Blaster: fish-shooting arcade (one shot = one provably fair round) ---------- */
 const FISH_LOOK = { clownfish: ['🐠', 34], pufferfish: ['🐡', 38], turtle: ['🐢', 46], shark: ['🦈', 62], whale: ['🐋', 80], 'sea-dragon': ['🐉', 88, 'hue-rotate(160deg) saturate(1.6)'], kraken: ['🐙', 104] };
@@ -2918,7 +2953,7 @@ GAMEDEF['reef-blaster'] = {
     }
     this.reserved += stake; this.showBal(); if ($('shNoFunds')) $('shNoFunds').classList.remove('show');
     const sp = 17, a = this.ang, lv = this.lvl();
-    this.bullets.push({ x: 600 + Math.sin(a) * 74, y: 548 - Math.cos(a) * 74, vx: Math.sin(a) * sp, vy: -Math.cos(a) * sp, life: 0, stake, lock: this.lock, lv });
+    this.bullets.push({ x: 600 + Math.sin(a) * 74, y: 548 - Math.cos(a) * 74, vx: Math.sin(a) * sp, vy: -Math.cos(a) * sp, life: 0, stake, coin: ME.sweeps ? COIN : null, lock: this.lock, lv });
     this.last = now; this.kick = 1; SFX.cannon();
   },
   spawn(anywhere) {
@@ -2928,14 +2963,14 @@ GAMEDEF['reef-blaster'] = {
   },
   hitFish(b, f) {
     this.nets.push({ x: b.x, y: b.y, t: 0, r: 34 + b.lv * 5 }); f.flash = 1; this.inflight++;
-    const x = b.x, y = b.y, stake = b.stake;
+    const x = b.x, y = b.y, stake = b.stake, coin = b.coin;
     // rounds settle one after another so every balance the server returns is the latest one
-    this.q = this.q.then(() => this.round(f, stake, x, y));
+    this.q = this.q.then(() => this.round(f, stake, x, y, coin));
   },
-  async round(f, stake, x, y) {
+  async round(f, stake, x, y, coin) {
     try {
-      const r = await api('/api/play', { method: 'POST', body: { game_id: this.gid, stake, params: { target: f.kind } } });
-      this.reserved -= stake; setBalance(r.balance, false); this.showBal(); const o = r.outcome; if ($('shNoFunds') && shownBalance - this.reserved >= this.stakeC()) $('shNoFunds').classList.remove('show');
+      const r = await api('/api/play', { method: 'POST', body: { game_id: this.gid, stake, params: { target: f.kind }, ...(coin ? { coin } : {}) } });
+      this.reserved -= stake; roundBalance(r, false, false); this.showBal(); const o = r.outcome; if ($('shNoFunds') && shownBalance - this.reserved >= this.stakeC()) $('shNoFunds').classList.remove('show');
       if (o.hit) {
         f.hit = .01; SFX.splash(true); if (this.lock === f) this.lock = null;
         this.fx.push({ x, y, txt: `+${money(r.payout)}`, col: '#ffd166', t: 0, big: o.multiplier >= 20 });
@@ -3039,7 +3074,7 @@ GAMEDEF['koi-catch'] = Object.assign(Object.create(GAMEDEF['reef-blaster']), {
   },
 });
 Object.assign(ICON, { 'sky-ace': '✈️', 'koi-catch': '🎏' }); Object.assign(ART, { 'sky-ace': 'art-sky', 'koi-catch': 'art-koi' });
-Object.assign(BLURB, { 'sky-ace': 'Shoot down planes for 2× to 100×', 'koi-catch': 'Net lucky koi for 2× to 100×' }); Object.assign(RTPS, { 'sky-ace': '96%', 'koi-catch': '96%' });
+Object.assign(BLURB, { 'sky-ace': 'Shoot down planes for 2× to 100×', 'koi-catch': 'Net lucky koi for 2× to 100×' });
 
 /* ---------- Mob Boss Hi-Lo: higher or lower, cash out any time ---------- */
 GAMEDEF['mob-hilo'] = {
@@ -3069,7 +3104,7 @@ GAMEDEF['mob-hilo'] = {
   },
 };
 Object.assign(ICON, { 'reef-blaster': '🦈', 'mob-hilo': '🎩' }); Object.assign(ART, { 'reef-blaster': 'art-reef', 'mob-hilo': 'art-mob' });
-Object.assign(BLURB, { 'reef-blaster': 'Shoot fish for 2× to 100×', 'mob-hilo': 'Higher or lower · cash out any time' }); Object.assign(RTPS, { 'reef-blaster': '96%', 'mob-hilo': '97%/guess' });
+Object.assign(BLURB, { 'reef-blaster': 'Shoot fish for 2× to 100×', 'mob-hilo': 'Higher or lower · cash out any time' });
 
 function renderCards() { renderLobby(); renderHero(); renderRoller(); }
 /* =====================================================================
@@ -3226,7 +3261,7 @@ async function playOnce() {
   busy = true; $('playBtn').disabled = true;
   try {
     const r = await api('/api/play', { method: 'POST', body: { game_id: GAME, stake, params: g.params() } });
-    SFX.chip(); setBalance(r.balance - r.payout);
+    SFX.chip(); roundBalance(r, true);
     if (r.status === 'open') { g.round = r; await g.animate(r, 'deal'); ROUND_OPEN = true; }
     else { if (g.multi) g.round = null; await g.animate(r, 'deal'); await showResult(r); }
   } catch (err) { show('playMsg', err.message, false); ok = false; }
@@ -3285,19 +3320,22 @@ async function showResult(r) {
   const mult = r.payout / r.stake;
   if (r.payout > r.stake) {
     resultPop(true, `+${money(r.payout)} · ${mult.toFixed(2)}×`);
-    if (mult >= 5) await bigWin(r.payout, mult);
+    if (mult >= 5) await bigWin(r.payout, mult, coinOf(r));
     else { SFX.win(mult); const st = $('stage').getBoundingClientRect(); FX.confetti(st.left + st.width / 2, st.top + st.height / 2, 70 + mult * 25); }
   } else if (r.payout > 0) { resultPop(true, r.payout === r.stake ? `Stake back · ${money(r.payout)}` : `Returned ${money(r.payout)} · ${mult.toFixed(2)}×`); SFX.ding(); }
   else { resultPop(false, `No win · −${money(r.stake)}`); SFX.lose(); }
-  setBalance(r.balance); loadHistory();
+  roundBalance(r); loadHistory();
 }
 async function actRound(action, params = {}) {
   const g = GAMEDEF[GAME]; if (busy || !g.round) return; busy = true; $('playBtn').disabled = true; hide('playMsg');
   try {
-    const r = await api('/api/act', { method: 'POST', body: { round_id: g.round.round_id, action, params } });
-    if (r.status === 'open') { setBalance(r.balance); g.round = r; await g.animate(r, action); }
-    else { setBalance(r.balance - r.payout); await g.animate(r, action); g.round = null; ROUND_OPEN = false; await showResult(r); }
-  } catch (err) { show('playMsg', err.message, false); }
+    const r = await api('/api/act', { method: 'POST', body: { round_id: g.round.round_id, action, params, seq: g.round.seq } });
+    if (r.status === 'open') { roundBalance(r); g.round = r; await g.animate(r, action); }
+    else { roundBalance(r, true); await g.animate(r, action); g.round = null; ROUND_OPEN = false; await showResult(r); }
+  } catch (err) {
+    show('playMsg', err.message, false);
+    if (err.code === 'round_moved_on' || err.code === 'round_not_open') { busy = false; selectGame(GAME, false); show('playMsg', 'This round went on in another window. This is where it stands now.', false); return; }
+  }
   busy = false; setRoundOpen(!!g.round);
 }
 function routeHash(view) { return view === 'play' ? '#/game/' + GAME : '#/' + view; }
@@ -3502,6 +3540,7 @@ async function loadPrizes() {
     <div class="bar"><i style="width:${pt.required ? Math.min(100, Math.round(100 * pt.played / pt.required)) : 100}%"></i></div>
     <p class="muted">Redemptions are reviewed by our team and paid to your verified account. Winnings from bonus SC are redeemable; the bonus SC themselves are not.</p>`;
   if (CFG.rules.purchase_hold_days) $('prizeInfo').innerHTML += `<p class="muted">After a card payment, prizes are paid ${CFG.rules.purchase_hold_days} days later at the earliest.${CFG.rules.return_to_source ? ' What you paid by card goes back to that card first; the rest goes to your payout account.' : ''}</p>`;
+  $('rdMin').textContent = o.redemption.min_sc ? `At least ${money(o.redemption.min_sc)} SC` : '';
   $('rdAmount').value = (b.sc_redeemable / 100).toFixed(2);
   const pm = ME.payout_method;
   $('payoutBox').innerHTML = `<p>${pm ? `Prizes are paid to <b>${escH(pm.label)}</b>${new Date(pm.usable_from) > new Date() ? ` (usable from ${new Date(pm.usable_from).toLocaleString()})` : ''}.` : 'You have not added a payout account yet.'}</p>
@@ -3532,7 +3571,8 @@ $('rdBtn').onclick = () => {
   $('rdNo').onclick = () => box.remove();
   $('rdYes').onclick = async () => {
     $('rdYes').disabled = true;
-    try { const r = await api('/api/redeem', { method: 'POST', body: { amount: amt, idempotency_key: uuid() } });
+    try { const r = await once('redeem', ['rdYes', 'rdBtn'], { amount: amt }, body => api('/api/redeem', { method: 'POST', body }));
+      if (!r) return;
       box.remove(); await loadPrizes(); SFX.chip(); msgOK('rdMsg', r.status === 'paid' ? 'Redemption paid.' : `Request received${r.parts > 1 ? ` (${r.parts} payments: what you paid by card goes back to the card)` : ''}. Our team will review it.`);
     } catch (e) { box.remove(); msgErr('rdMsg', e); }
   };
@@ -3572,7 +3612,7 @@ $('closeAccBtn').onclick = () => dialog('Close your account?', `<p>You will be s
   try { CFG = await api('/api/config'); }
   catch (e) { show('authMsg', 'Cannot reach the casino server. Is run.bat still running?', false); return; }
   if (CFG.notice) { $('notice').textContent = CFG.notice; $('notice').style.display = ''; }
-  for (const [gid, pct] of Object.entries(CFG.shooter_rtp || {})) RTPS[gid] = (+pct.toFixed(2)) + '%';   // set by the operator
+  $('gameCount').textContent = CFG.games.length;
   swSignupForm();
   if (CFG.terms_required) $('suAgreeBox').style.display = 'block', $('suAgreeBox').classList.remove('hidden');
   $('suJur').innerHTML = Object.entries(CFG.jurisdictions).map(([k, v]) => `<option value="${k}">${k} · ${v.currency} · ${v.min_age}+</option>`).join('');

@@ -15,7 +15,7 @@ async function serve(extra = {}) {
 }
 const stop = () => new Promise(r => { srv.once('exit', r); srv.kill(); });
 (async () => {
-  execFileSync(PY, ['-c', "import sys; from pathlib import Path; from casino.platform import Config, Platform; P=Platform(Path(sys.argv[1]), config=Config()); [P.staff.create_user(u,'a-long-staff-password','admin') for u in ('boss','boss2')]; P.conn.close()", data], { cwd: ROOT, env: { ...process.env, CASINO_ENV: 'dev' } });
+  execFileSync(PY, ['-c', "import sys; from pathlib import Path; from casino.platform import Config, Platform; P=Platform(Path(sys.argv[1]), config=Config()); [P.staff.create_user(u,'a-long-staff-password','admin') for u in ('boss','boss2')]; P.staff.create_user('looker','a-long-staff-password','viewer'); P.conn.close()", data], { cwd: ROOT, env: { ...process.env, CASINO_ENV: 'dev' } });
   await serve();
   const b = await chromium.launch(); const ctx = await b.newContext({ viewport: { width: 1400, height: 900 }, acceptDownloads: true }); ctx.setDefaultTimeout(8000);
   const pg = await ctx.newPage(); pg.on('pageerror', e => errs.push(String(e)));
@@ -40,7 +40,24 @@ const stop = () => new Promise(r => { srv.once('exit', r); srv.kill(); });
   t = await acc('tok_bank_other', 'correct-horse-1'); ck("somebody else's account is refused", /own name/.test(t), t);
   t = await acc('tok_bank_test6789', 'wrong-password'); ck('a wrong password is refused and the player stays signed in', /password/i.test(t) && await pg.evaluate(() => !!ME), t);
   t = await acc('tok_bank_test6789', 'correct-horse-1'); ck('own account saved and shown', /6789/.test(await T(pg, '#payoutBox')), t);
-  await pg.fill('#rdAmount', '5.00'); await pg.click('#rdBtn'); await pg.click('#rdYes'); await sleep(1300);
+  // a lost answer: the server did the work, the page never heard of it
+  const lose = async (url, n = 1) => { let c = 0; await pg.route(url, async rt => { if (c++ < n) { await rt.fetch(); await rt.abort(); } else await rt.continue(); }); return () => pg.unroute(url).then(() => c); };
+  const flip = () => pg.evaluate(() => api('/api/play', { method: 'POST', body: { game_id: 'coin-flip', stake: 100, coin: 'GC', params: { pick: 'heads' } } }));
+  const n0 = (await flip()).nonce; let end = await lose('**/api/play');
+  let x = await flip(), calls = await end();
+  ck('a lost answer is asked for again and plays one round only', x.replayed && calls === 2 && x.nonce === n0 + 1 && (await flip()).nonce === n0 + 2, { calls, n0, nonce: x.nonce, replayed: x.replayed });
+  x = await pg.evaluate(() => api('/api/play', { method: 'POST', body: { game_id: 'hilo', stake: 100, coin: 'GC', params: {} } }).catch(e => ({ err: e.message })));
+  if (x.err) x = await pg.evaluate(() => api('/api/play', { method: 'POST', body: { game_id: 'gem-mines', stake: 100, coin: 'GC', params: { mines: 1 } } }));
+  end = await lose('**/api/act'); const mv = await pg.evaluate(x => api('/api/act', { method: 'POST', body: { round_id: x.round_id, action: 'reveal', params: { cell: 0 }, seq: x.seq } }), x); await end();
+  ck('a lost move is not made twice', mv.replayed && (mv.status === 'settled' || mv.seq === 1), mv);
+  if (mv.status === 'open') await pg.evaluate(x => api('/api/act', { method: 'POST', body: { round_id: x.round_id, action: 'cashout', params: {}, seq: 1 } }), x);
+  // a result shown after the player has switched coins
+  x = await pg.evaluate(() => { COIN = 'GC'; const sc = shownBalance; COIN = 'SC'; const before = shownBalance; roundBalance({ coin: 'GC', balance: 12345, payout: 0 }, false, false); return { same: shownBalance === before, gc: $('bGC').textContent }; });
+  ck('a Gold Coin result never replaces the Sweeps Coin balance', x.same && x.gc === '123.45', x); await pg.evaluate(() => refreshMe(false));
+  await pg.fill('#rdAmount', '5.00'); await pg.click('#rdBtn'); if (await pg.isVisible('#rdYes')) { await pg.click('#rdYes'); await sleep(900); } t = await T(pg, '#rdMsg');
+  ck('a prize under the minimum is refused, and the page says the minimum', /10\.00/.test(t) && /10\.00/.test(await T(pg, '#rdMin')), t);
+  let sent = 0; const count = q => { if (q.url().endsWith('/api/redeem') && q.method() === 'POST') sent++; }; pg.on('request', count);
+  await pg.fill('#rdAmount', '10.00'); await pg.click('#rdBtn'); await pg.dblclick('#rdYes').catch(() => {}); await sleep(1300); ck('a double click asks for one prize', sent === 1, String(sent));
   t = await T(pg, '#rdList'); ck('request listed with destination and earliest day', /to:/.test(t) && /not before/.test(t), t + await T(pg, '#rdMsg')); await shot(pg, 'prizes');
   // safer gambling, own data
   await pg.evaluate(() => go('rg')); await pg.fill('#lossAmount', '20'); await pg.click('#lossBtn'); await sleep(700); t = await T(pg, '#lossNow'); ck('loss limit set and shown', /20\.00/.test(t), t);
@@ -64,6 +81,20 @@ const stop = () => new Promise(r => { srv.once('exit', r); srv.kill(); });
   await bo.click('text=[escalate] >> nth=0'); await sleep(900); await bo.click('text=[mark reported] >> nth=0'); await sleep(900); t = await T(bo, 'body'); ck('a reported case holds payouts until released', t.includes('[release: allow payouts again]'), t.slice(-500)); await shot(bo, 'bo-player');
   answers = ['10.00', 'test refund']; await bo.click('text=[refund] >> nth=0'); await sleep(1800); t = await T(bo, '#pmsg'); ck('refund button works', /Refunded|second person/.test(t), t);
   await bo.fill('#cra', '1.00'); await bo.fill('#crr', 'test debit'); await bo.click("button:has-text('Take back')"); await sleep(900); t = await T(bo, '#pmsg'); ck('take back works', /Taken back|second person/.test(t), t); await shot(bo, 'bo-refund');
+  // smaller screens of the short-term list
+  let credits = 0; bo.on('request', q => { if (q.url().endsWith('/api/backoffice/credit')) credits++; });
+  await bo.fill('#cra', '1.00'); await bo.fill('#crr', 'double click test'); await bo.dblclick('[data-lock=credit]'); await sleep(1200); ck('a double click on Credit is one credit', credits === 1, String(credits));
+  await bo.click("button:text-is('Suspend player')"); await sleep(700); t = await T(bo, '#pmsg'); ck('suspending needs a reason', /reason/i.test(t), t);
+  await bo.fill('#susr', 'browser test'); await bo.click("button:text-is('Suspend player')"); await sleep(900); t = await T(bo, 'body'); ck('suspended with a reason', /Player suspended/.test(t) && /browser test/.test(t), t.slice(-400));
+  await bo.fill('#susr', 'test over'); await bo.click("button:text-is('Reinstate')"); await sleep(900); t = await T(bo, '#pmsg'); ck('reinstated with a reason', /reinstated/i.test(t), t);
+  await bo.evaluate(() => show('approvals')); await sleep(900); t = await T(bo, 'body'); ck('open compliance cases are listed with the player', /Open compliance cases/i.test(t) && /dana/.test(t), t); await shot(bo, 'bo-approvals');
+  await bo.evaluate(() => show('money')); await sleep(900); t = await T(bo, 'body'); ck('play is shown per coin with expected returns', /Play and balances per coin/i.test(t) && /\bGC\b/.test(t) && /\bSC\b/.test(t), t); await shot(bo, 'bo-money');
+  await bo.evaluate(() => show('rtp')); await sleep(900); t = await T(bo, 'body'); ck('return tab shows now and designed', /designed 9\d\.\d\d%/.test(t), t.slice(0, 400)); await shot(bo, 'bo-rtp');
+  await bo.evaluate(() => { const i = document.querySelector('#main input[id^="rtp-"]:not([id="rtp-@slots"])'); i.value = '99'; i.parentElement.querySelector('button').click(); }); await sleep(500); t = await T(bo, '#rmsg'); ck('a return above the limit is refused', /between 75/.test(t), t);
+  const lctx = await b.newContext({ viewport: { width: 1400, height: 900 } }), lo = await lctx.newPage(); lo.on('pageerror', e => errs.push('viewer ' + e));
+  await lo.goto(URL_ + '/backoffice'); await sleep(800); await lo.fill('#lu', 'looker'); await lo.fill('#lp', 'a-long-staff-password'); await lo.click('#lgo'); await sleep(1200);
+  for (const tab of await lo.evaluate(() => TABS.map(t => t[0]))) { if (!await lo.evaluate(t => !!document.querySelector(`#tabs [data-t=${t}]`), tab)) continue; await lo.evaluate(t => show(t), tab); await sleep(500); t = await T(lo, 'body'); ck(`viewer: tab '${tab}' opens without personal data`, !/undefined|NaN|\[object|Dana Test|test@example/.test(t), (t.match(/.{80}(undefined|NaN|\[object|Dana Test|test@example).{80}/s) || [''])[0]); }
+  await lo.evaluate(() => show('players')); await sleep(500); await lo.evaluate(id => openPlayer(id), me.player_id); await sleep(900); t = await T(lo, 'body'); ck('viewer: player card without name, e-mail and transactions', /figures only/.test(t) && !/Dana Test|test@example|1990-01-01|undefined|browser test/.test(t), t); await shot(lo, 'bo-viewer'); await lctx.close();
   // a new version of the rules, then closing the account
   await stop(); await serve({ CASINO_TERMS_VERSION: 'draft-2' });
   await pg.goto(URL_); await sleep(2000); t = await pg.isVisible('#dlg') ? await T(pg, '#dlg') : ''; ck('changed rules are shown after signing in', /rules have changed/i.test(t), t); await shot(pg, 'terms');

@@ -21,6 +21,7 @@ from datetime import date, datetime, timedelta
 from . import aml as aml_mod
 from .coins import CoinBook, acct
 from .compliance import ComplianceError
+from .wallet import IdempotencyConflict
 
 US_STATES = set("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK "
                 "OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split())
@@ -55,10 +56,13 @@ DEFAULTS = {
         {"id": "p9999", "price": 9999, "gc": 1_500_000_00, "sc": 100_00},
     ],
     "playthrough_x": 1,
-    "redemption": {"min_sc": 0, "daily_base_usd": 3000_00, "tier_step_usd": 2000_00, "weekly_multiplier": 5,
+    # a payout costs the operator a fee and staff time, so tiny and endless requests are refused (audit FM3-042)
+    "redemption": {"min_sc": 10_00, "max_open": 5, "daily_base_usd": 3000_00, "tier_step_usd": 2000_00, "weekly_multiplier": 5,
                    "manual_review": True, "fee_pct": 0},
     "amoe": {"sc": 5_00, "per_day": 1, "card": "4 x 6 inch card, handwritten, one request per #10 envelope",
-             "address": "SET THE MAILING ADDRESS IN BACK OFFICE > SWEEPSTAKES SETTINGS", "code_valid_days": 14},
+             "address": "SET THE MAILING ADDRESS IN BACK OFFICE > SWEEPSTAKES SETTINGS", "code_valid_days": 14,
+             # one person can credit cards worth this much in 24 hours; more needs a second person. An alert comes above alert_daily_sc.
+             "staff_daily_sc": 250_00, "alert_daily_sc": 1_000_00},
     "wheel": [{"gc": 1_000_00, "sc": 0, "w": 40}, {"gc": 2_500_00, "sc": 0, "w": 25}, {"gc": 5_000_00, "sc": 0, "w": 15},
               {"gc": 10_000_00, "sc": 0, "w": 8}, {"gc": 0, "sc": 10, "w": 8}, {"gc": 0, "sc": 25, "w": 3}, {"gc": 0, "sc": 100, "w": 1}],
     "streak": {"gc_per_day": 2_000_00, "max_days_scaling": 7, "sc_every_7_days": 50},
@@ -92,6 +96,7 @@ def package_loses_money(pk: dict) -> bool:
 
 
 MAX_GC_GRANT = 1_000_000_00
+MAX_VIP_GC_GRANT = 10_000_000_00          # one VIP reward in Gold Coins, which cannot be redeemed
 
 
 class SweepsService:
@@ -130,6 +135,8 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         self.require_amoe = False       # set by Platform: real payments need a working free-entry address (audit FM3-018)
         self.payouts = self.disputes = self.payments = None                          # set by Platform
         players.gates.append(self._gate)
+        coins.playthrough_x = lambda: self.settings()["playthrough_x"]
+        coins.multiply_old_requirements()
         self.version = 0                # changes with every saved setting: lets /api/config know when its cached answer is old
 
     # ---- settings -------------------------------------------------------------------------------
@@ -137,7 +144,9 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         cfg = copy.deepcopy(DEFAULTS)
         for r in self.conn.execute("SELECT key, value FROM sweeps_settings").fetchall():
             if r["key"] in cfg:
-                cfg[r["key"]] = json.loads(r["value"])
+                v, default = json.loads(r["value"]), cfg[r["key"]]
+                # a value saved by an earlier version may lack fields that exist now
+                cfg[r["key"]] = {**default, **v} if isinstance(v, dict) and isinstance(default, dict) else v
         return cfg
 
     def set_setting(self, key: str, value) -> dict:
@@ -172,12 +181,18 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
                     bad(f"package {pk['id']}: {pk['sc'] / 100:.2f} SC can be turned into more than its price of ${pk['price'] / 100:.2f}")
                 seen.add(pk["id"])
         elif key == "vip":
-            if not isinstance(v, list) or len(v) < 1 or v[0].get("sc_played") != 0:
+            if not isinstance(v, list) or not v or not all(isinstance(t, dict) for t in v):
+                bad("must be a list of tiers, each an object")
+            if v[0].get("sc_played") != 0:
                 bad("the first tier must start at 0")
             last = -1
             for t in v:
                 if not all(k in t for k in KEYS) or not all(nn(t[k]) for k in KEYS[1:]) or t["sc_played"] <= last:
                     bad("tiers need every field and rising sc_played thresholds")
+                if not isinstance(t["name"], str) or not t["name"].strip():
+                    bad("every tier needs a name")
+                if any(t[k] > MAX_SC_GRANT for k in KEYS if k.endswith("_sc")) or any(t[k] > MAX_VIP_GC_GRANT for k in KEYS if k.endswith("_gc")):
+                    bad(f"a single reward may not exceed {MAX_SC_GRANT / 100:.2f} SC or {MAX_VIP_GC_GRANT / 100:.2f} GC")
                 last = t["sc_played"]
         elif key in ("redemption", "amoe", "streak", "referral", "signup_bonus", "aml", "wind_down", "tax"):
             if not isinstance(v, dict):
@@ -185,9 +200,11 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             base = DEFAULTS[key]
             if set(v) - set(base):
                 bad("unknown field " + ", ".join(sorted(set(v) - set(base))))
-            v = {**base, **v}
+            v = {**self.settings()[key], **v}                  # fields left out keep their CURRENT value, not the default (audit FM3-072)
             if key == "redemption" and not (isinstance(v.get("fee_pct"), int) and 0 <= v["fee_pct"] <= 50):
                 bad("fee_pct must be a whole number from 0 to 50")
+            if key == "redemption" and not (nn(v["max_open"]) and v["max_open"] >= 1):
+                bad("max_open must be at least 1")
             if key == "amoe" and not (all(nn(v[k]) and v[k] >= 1 for k in ("sc", "per_day", "code_valid_days")) and str(v["address"]).strip()):
                 # without a working free entry, packages with free Sweeps Coins would be a paid lottery (audit FM3-018)
                 bad("free entry cannot be switched off: sc, per_day and code_valid_days must be at least 1 and the address must be filled in")
@@ -211,6 +228,10 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
                     bad("wheel entries need a weight w >= 1")
                 if key == "tasks" and not (isinstance(e.get("id"), str) and e.get("metric") in ("rounds", "purchases") and nn(e.get("target"))):
                     bad("tasks need id, metric (rounds or purchases) and target")
+                if key == "tasks" and not (e["id"].strip() and isinstance(e.get("title"), str) and e["title"].strip()):
+                    bad("tasks need an id and a title")
+            if key == "tasks" and len({e["id"] for e in v}) != len(v):
+                bad("every task needs its own id")
         if key in ("streak", "referral", "signup_bonus", "amoe"):
             caps = {"sc": MAX_SC_GRANT, "sc_every_7_days": MAX_SC_GRANT, "reward_sc": MAX_SC_GRANT,
                     "gc": MAX_GC_GRANT, "gc_per_day": MAX_GC_GRANT}
@@ -299,7 +320,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
     def overview(self, player_id: str) -> dict:
         cs = self.coins.state(player_id)
         cfg = self.settings()
-        need = cs["sc_required"] * cfg["playthrough_x"]
+        need = cs["sc_required"]                 # each grant times the rule of its day (audit FM3-086)
         row = self.conn.execute("SELECT * FROM sweeps_players WHERE player_id=?", (player_id,)).fetchone()
         v = self.vip(player_id)
         refs = self.conn.execute("SELECT COUNT(*) FROM sweeps_players WHERE referred_by=?", (player_id,)).fetchone()[0]
@@ -313,7 +334,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             "state": row["us_state"] if row else None,
             "referral": {"code": row["referral_code"] if row else None, "friends": refs, "rewarded": rewarded,
                          "reward_sc": cfg["referral"]["reward_sc"], "friend_min": cfg["referral"]["min_friend_purchases_usd"]},
-            "redemption": {"min_sc": cfg["redemption"]["min_sc"]},
+            "redemption": {"min_sc": cfg["redemption"]["min_sc"], "max_open": cfg["redemption"]["max_open"]},
         }
 
     # ---- store ---------------------------------------------------------------------------------------------
@@ -335,9 +356,15 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
 
     def purchase(self, player_id: str, package_id: str, token: str, country: str, key: str) -> dict:
         k = f"{player_id}:{key}"
-        prior = self.conn.execute("SELECT * FROM sweeps_purchases WHERE idempotency_key=?", (k,)).fetchone()
+
+        def earlier():
+            r = self.conn.execute("SELECT * FROM sweeps_purchases WHERE idempotency_key=?", (k,)).fetchone()
+            if r and r["package_id"] != package_id:
+                raise IdempotencyConflict(f"idempotency key {key!r} was already used for another package")
+            return dict(r) if r else None
+        prior = earlier()
         if prior:
-            return dict(prior)
+            return prior
         p = self.players.get(player_id)
         self.players.assert_can_play(p, country)
         pk = next((x for x in self.packages() if x["id"] == package_id), None)
@@ -348,9 +375,9 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         day = self.clock.now().date().isoformat()
         pid_ = str(uuid.uuid4())
         with self.wallet.atomic():          # limit check (completed + in-flight purchases) and the pending row: one transaction
-            prior = self.conn.execute("SELECT * FROM sweeps_purchases WHERE idempotency_key=?", (k,)).fetchone()
+            prior = earlier()
             if prior:
-                return dict(prior)
+                return prior
             today = int(self.conn.execute(
                 "SELECT COALESCE(SUM(price),0) FROM sweeps_purchases WHERE player_id=? AND status<>'failed' "
                 "AND substr(created_at,1,10)=?", (player_id, day)).fetchone()[0])
@@ -588,9 +615,8 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         return [self.amoe_view(r["request_id"]) for r in self.conn.execute(
             "SELECT request_id FROM sweeps_amoe WHERE player_id=? ORDER BY created_at DESC LIMIT 20", (player_id,)).fetchall()]
 
-    def amoe_review(self, staff: str, request_id: str, approve: bool, note: str = "", received_on: str | None = None) -> dict:
-        """`received_on` is the day the card arrived (or its postmark, if the rules say so). A valid card stays valid however long our own
-        queue is (audit FM3-033)."""
+    def amoe_check(self, request_id: str, approve: bool, received_on: str | None = None) -> tuple[dict, date]:
+        """Can this request be decided that way? Returns it and the day the card arrived."""
         r = self.conn.execute("SELECT * FROM sweeps_amoe WHERE request_id=?", (request_id,)).fetchone()
         if not r:
             raise ComplianceError("not_found", "no such request")
@@ -606,6 +632,14 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             raise ComplianceError("invalid_params", "the card cannot have arrived before the code was issued or after today")
         if approve and arrived > issued + timedelta(days=valid):
             raise ComplianceError("code_expired", f"this code expired after {valid} days; reject it or ask the player to request a new one")
+        if approve and self.players.get(r["player_id"]).get("suspended_reason"):
+            raise ComplianceError("account_suspended", "the player is suspended; reinstate them before crediting")
+        return dict(r), arrived
+
+    def amoe_review(self, staff: str, request_id: str, approve: bool, note: str = "", received_on: str | None = None) -> dict:
+        """`received_on` is the day the card arrived (or its postmark, if the rules say so). A valid card stays valid however long our own
+        queue is (audit FM3-033)."""
+        r, arrived = self.amoe_check(request_id, approve, received_on)
         with self.wallet.atomic():
             if approve:
                 p = self.players.get(r["player_id"])
@@ -662,16 +696,23 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         k = f"{player_id}:{key}"
         prior = self.conn.execute("SELECT * FROM sweeps_redemptions WHERE idempotency_key=?", (k,)).fetchone()
         if prior:
-            return [r[0] for r in self.conn.execute("SELECT redemption_id FROM sweeps_redemptions WHERE redemption_id=? OR group_id=? ORDER BY rowid",
-                                                    (prior["redemption_id"], prior["redemption_id"])).fetchall()], False
+            parts = self.conn.execute("SELECT redemption_id, amount FROM sweeps_redemptions WHERE redemption_id=? OR group_id=? ORDER BY rowid",
+                                      (prior["redemption_id"], prior["redemption_id"])).fetchall()
+            if sum(r["amount"] for r in parts) != amount:
+                raise IdempotencyConflict(f"idempotency key {key!r} was already used for another amount")
+            return [r["redemption_id"] for r in parts], False
         if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
             raise ComplianceError("invalid_amount")
         p = self.players.get(player_id)
         self.assert_can_redeem(p, country)
         cfg = self.settings()
         rc = cfg["redemption"]
-        if amount < rc["min_sc"]:
+        if amount < rc["min_sc"] and not self._winding_down(p):            # who leaves can collect the last coins too
             raise ComplianceError("below_minimum", f"the minimum is {rc['min_sc'] / 100:,.2f} SC")
+        waiting = self.conn.execute("SELECT COUNT(DISTINCT COALESCE(group_id, redemption_id)) FROM sweeps_redemptions WHERE player_id=? "
+                                    "AND status IN ('pending_review','held','approved','paying')", (player_id,)).fetchone()[0]
+        if waiting >= rc["max_open"]:
+            raise ComplianceError("too_many_open", f"{waiting} of your prize requests are still being checked; wait until one is finished")
         ov = self.overview(player_id)
         if not ov["playthrough"]["met"] and not (cfg["wind_down"]["waive_playthrough"] and self._winding_down(p)):
             raise ComplianceError("playthrough_not_met",
@@ -826,14 +867,15 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         return [dict(r) for r in self.conn.execute(
             "SELECT * FROM sweeps_redemptions WHERE player_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?", (player_id, limit)).fetchall()]
 
-    def redemption_queue(self, status: str) -> list[dict]:
+    def redemption_queue(self, status: str, offset: int = 0) -> list[dict]:
+        """200 at a time, oldest first."""
         sts = ("pending_review", "held") if status == "open" else (status,)
         q = ",".join("?" * len(sts))
         return [dict(r) for r in self.conn.execute(
             f"SELECT s.*, u.username, (SELECT COALESCE(SUM(price-refunded),0) FROM sweeps_purchases b WHERE b.player_id=s.player_id AND b.status='completed') "
             f"AS purchases_total, (SELECT MAX(created_at) FROM sweeps_purchases b WHERE b.player_id=s.player_id AND b.status='completed') AS last_purchase_at "
             f"FROM sweeps_redemptions s LEFT JOIN users u ON u.player_id=s.player_id "
-            f"WHERE s.status IN ({q}) ORDER BY s.created_at LIMIT 200", sts).fetchall()]
+            f"WHERE s.status IN ({q}) ORDER BY s.created_at, s.rowid LIMIT 200 OFFSET ?", (*sts, max(0, offset))).fetchall()]
 
     # ---- numbers for the back office --------------------------------------------------------------------------------------------------
     def summary(self) -> dict:

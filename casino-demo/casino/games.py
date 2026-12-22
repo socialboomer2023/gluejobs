@@ -6,18 +6,19 @@ The server publishes sha256(server_seed) before play, so any round can be recomp
 Production replaces this with a lab-certified RNG (GLI-19) and certified game maths.
 
 Game              Player chooses                     Theoretical RTP
-dice-over-under   target 2..98, win if roll < target    97.0%
+dice-over-under   target 2..96, win if roll < target    97.0%
 coin-flip         heads or tails, pays 1.94x            97.0%
 lucky-wheel       nothing, 20 segments                  96.0%
 fruit-slots       nothing, 3 reels x 6 symbols          ~95.8%
 rocket-crash      auto cash-out multiplier 1.01..100    97.0%
 
-Video slots (casino/slots.py, 5x3 reels, 20 lines; RTP measured over 200k+ simulated rounds):
-dragon-throne     Dragonfire Throne                     ~96%
-olympus-gold      Gold of the Titans                    ~96% incl. jackpots (+1% to the progressive Grand)
-abyss-treasure    Abyssal Treasure                      ~94.5%
+Video slots (casino/slots.py, 5x3 reels, 20 lines; figures from exact calculation or 2.4 million rounds, see casino/returns.py):
+dragon-throne     Dragonfire Throne                     97.3%
+olympus-gold      Gold of the Titans                    ~97% at stakes up to 10.00 with the Grand at its start of 5,000.00;
+                                                        94.4% at 100.00. Rises as the pool grows (100% at about 10,318.00)
+abyss-treasure    Abyssal Treasure                      ~95%
 bingo-reels       Bingo Blast Reels                     ~95%
-vault-breaker     Vault Breaker (hold & spin)           ~96%
+vault-breaker     Vault Breaker (hold & spin)           ~96.7%
 solar-scarab      Solar Scarab Link (hold & spin)       ~95%
 
 Table and instant games (casino/table_games.py): blackjack ~99% (good play), roulette 97.3%,
@@ -33,6 +34,7 @@ import uuid
 from datetime import timedelta
 
 from .coins import COINS, CoinBook
+from . import returns
 from . import rng as rng_mod
 from .compliance import ComplianceError, PlayerService
 from .infra import Clock, EventBus
@@ -99,6 +101,14 @@ CREATE TABLE IF NOT EXISTS jackpots (
     last_won   INTEGER,
     last_won_at TEXT
 );
+-- What a round key (or a multi-step round) was used for, and the last move made in it: a repeated request is answered, not played
+-- again, and a different request with the same key is refused (audit FM3-020, FM3-064).
+CREATE TABLE IF NOT EXISTS round_requests (
+    round_id    TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    seq         INTEGER NOT NULL DEFAULT 0,     -- moves made so far
+    last_move   TEXT
+);
 """
 
 DICE_RTP = 0.97
@@ -126,6 +136,12 @@ def payout_for(stake: int, target: int) -> int:
 # RTP of the shooting games is adjustable by staff, stored as whole basis points (96.00% = 9600) so no
 # floating-point rounding can creep into the hit chance. Limits: 75.00% .. 96.00%.
 RTP_MIN_BP, RTP_MAX_BP, RTP_DEFAULT_BP = 7500, 9600, 9600
+
+
+def rtp_max_bp(game_id: str) -> int:
+    """96%, or the designed return where that is higher: a changed game can always be set back to its design."""
+    return max(RTP_MAX_BP, returns.DESIGNED_BP.get(game_id, 0))
+
 
 
 RTP = DICE_RTP  # backwards-compatible name
@@ -181,7 +197,7 @@ def clean_action(action: str, params) -> dict:
 
 def play_dice(stake, params, seeds):
     target = int(params.get("target", 50))
-    if not 2 <= target <= 98:
+    if not 2 <= target <= 96:          # at 97 and above a "win" would pay no more than the stake (audit FM3-088)
         raise ComplianceError("invalid_target")
     r = roll(*seeds)
     win = r < target
@@ -272,8 +288,8 @@ GAMES = {
     **{gid: (g.name, None) for gid, g in MULTI_GAMES.items()},
 }
 # Games whose return the operator can set in the back office: the shooters, every blitz-engine slot and the scratch card.
-# Slots and the scratch card are designed at about 96% (the measured figure differs a little per game); the setting scales
-# every pay by setting / 96%, so 80% pays 5/6 of the designed amount on every win.
+# The setting is the real return: every pay is scaled by setting / designed return of that game (casino/returns.py). Without a setting a
+# game runs, and is recorded, at its designed return (audit FM3-078).
 ADJUSTABLE_SLOTS = tuple(gid for gid, g in SLOT_GAMES.items() if isinstance(g, ClassicBlitz))
 ADJUSTABLE = tuple(SHOOTERS) + ADJUSTABLE_SLOTS + ("gilded-scratch",)
 BULK_SLOTS = "@slots"                      # one change for every adjustable slot and the scratch card
@@ -313,6 +329,7 @@ class GameService:
         wallet.conn.executescript(SCHEMA)
         self._migrate()
         self.coins = CoinBook(wallet)
+        self._book_old_pools()
         self._fixed_seed = server_seed          # tests pass a seed; production keeps it in the database
         self._load_seed()
         self._upgrade_seed_grammar()
@@ -329,12 +346,27 @@ class GameService:
         scols = {r[1] for r in self.wallet.conn.execute("PRAGMA table_info(server_seeds)").fetchall()}
         if "grammar" not in scols:      # seeds created before the injective RNG message format (casino/rng.py) are grammar 1
             self.wallet.conn.execute("ALTER TABLE server_seeds ADD COLUMN grammar INTEGER NOT NULL DEFAULT 1")
+        if not self.wallet.conn.execute("SELECT 1 FROM sqlite_master WHERE name='rtp_epoch'").fetchone():
+            # Up to this round the recorded rtp_bp was the setting relative to a nominal 96%, afterwards it is the real return (FM3-078).
+            # A saved setting keeps paying what it paid, now under its true name.
+            with self.wallet.atomic():
+                self.wallet.conn.execute("CREATE TABLE rtp_epoch (last_nominal INTEGER NOT NULL)")
+                self.wallet.conn.execute("INSERT INTO rtp_epoch SELECT COALESCE(MAX(rowid),0) FROM game_rounds")
+                for gid, designed in returns.DESIGNED_BP.items():
+                    self.wallet.conn.execute("UPDATE game_settings SET rtp_bp=CAST(ROUND(rtp_bp*?/9600.0) AS INTEGER) WHERE game_id=?", (designed, gid))
         ocols = {r[1] for r in self.wallet.conn.execute("PRAGMA table_info(open_rounds)").fetchall()}
         if "coin" not in ocols:
             self.wallet.conn.execute("ALTER TABLE open_rounds ADD COLUMN coin TEXT DEFAULT 'cash'")
         if "seed_id" not in ocols:      # until now a seed could not change while a round was open, so it is the active one
             self.wallet.conn.execute("ALTER TABLE open_rounds ADD COLUMN seed_id INTEGER")
             self.wallet.conn.execute("UPDATE open_rounds SET seed_id=(SELECT MAX(seed_id) FROM server_seeds WHERE revealed_at IS NULL)")
+
+    def _book_old_pools(self) -> None:
+        """Jackpot pools from before they were part of the ledger are taken over once (audit FM3-036)."""
+        for r in self.wallet.conn.execute("SELECT game_id, pool FROM jackpots").fetchall():
+            if r["pool"] > 0 and not self.wallet.conn.execute("SELECT 1 FROM transactions WHERE txn_type LIKE 'jackpot%' AND ref_id=? LIMIT 1", (r["game_id"],)).fetchone():
+                cur = r["game_id"].split("@")[1] if "@" in r["game_id"] else "USD"
+                book_jackpot(self.wallet, "opening", r["game_id"], cur, r["pool"], f"open:{r['game_id']}")
 
     # ---- provably fair seed ---------------------------------------------------------------
     def _load_seed(self) -> None:
@@ -477,11 +509,18 @@ class GameService:
     def rtp_bp(self, game_id: str) -> int | None:
         if game_id not in ADJUSTABLE:
             return None
-        return self._rtp.get(game_id, RTP_DEFAULT_BP)
+        return self._rtp.get(game_id, returns.DESIGNED_BP.get(game_id, RTP_DEFAULT_BP))
+
+    def scale_factor(self, game_id: str) -> float:
+        """What every pay of a slot or the scratch card is multiplied by, so that it returns what the setting says."""
+        designed = returns.DESIGNED_BP[game_id]
+        bp = self.rtp_bp(game_id)
+        return 1.0 if bp == designed else bp / designed
 
     def rtp_table(self) -> list[dict]:
         return [{"game_id": g, "name": GAMES[g][0], "rtp_bp": self.rtp_bp(g), "rtp_percent": self.rtp_bp(g) / 100,
-                 "min_bp": RTP_MIN_BP, "max_bp": RTP_MAX_BP,
+                 "designed_percent": returns.DESIGNED_BP.get(g, RTP_DEFAULT_BP) / 100,
+                 "min_bp": RTP_MIN_BP, "max_bp": rtp_max_bp(g),
                  "kind": "shooter" if g in SHOOTERS else "scale"} for g in ADJUSTABLE]
 
     def set_rtp(self, game_id: str, rtp_bp: int, staff: str, approved_by: str | None = None) -> dict:
@@ -492,8 +531,8 @@ class GameService:
             return {"game_id": BULK_SLOTS, "rtp_bp": rtp_bp, "games": len(done), "old_bp": None}
         if game_id not in ADJUSTABLE:
             raise ComplianceError("invalid_params", "the return cannot be set for this game")
-        if isinstance(rtp_bp, bool) or not isinstance(rtp_bp, int) or not RTP_MIN_BP <= rtp_bp <= RTP_MAX_BP:
-            raise ComplianceError("invalid_rtp", f"RTP must be between {RTP_MIN_BP / 100:.2f}% and {RTP_MAX_BP / 100:.2f}%")
+        if isinstance(rtp_bp, bool) or not isinstance(rtp_bp, int) or not RTP_MIN_BP <= rtp_bp <= rtp_max_bp(game_id):
+            raise ComplianceError("invalid_rtp", f"RTP must be between {RTP_MIN_BP / 100:.2f}% and {rtp_max_bp(game_id) / 100:.2f}%")
         old = self.rtp_bp(game_id)
         now = self.clock.now().isoformat()
         with self.wallet.atomic():
@@ -528,6 +567,10 @@ class GameService:
             raise ComplianceError("invalid_params", "this account does not use coins")
         return coin
 
+    @staticmethod
+    def _fingerprint(game_id, stake, coin, params, client_seed) -> str:
+        return hashlib.sha256(json.dumps([game_id, stake, coin, params, client_seed], sort_keys=True).encode()).hexdigest()
+
     def _jk(self, coin: str) -> str:
         return "" if coin == "cash" else "@" + coin
 
@@ -542,7 +585,8 @@ class GameService:
         else:
             params = clean_options(game_id, params)
         if round_id:                    # a retry with the same idempotency key returns the original round (audit FM2-022)
-            prior = self._stored_round(round_id, player_id, game_id, stake)
+            prior = self._stored_round(round_id, player_id, game_id, stake, self._fingerprint(
+                game_id, stake, self._coin_for(self.players.get(player_id), coin), params, str(client_seed)))
             if prior:
                 return prior
         client_seed = str(client_seed)
@@ -560,7 +604,10 @@ class GameService:
                 raise ComplianceError("stake_out_of_range", f"stake must be between {cfg.get('min_stake', MIN_STAKE_DEFAULT) / 100:.2f} and {cfg['max_stake'] / 100:.2f}")
 
             self.players.assert_loss_limit(p, coin, stake)
-            round_id = round_id or str(uuid.uuid4())
+            keyed, round_id = bool(round_id), round_id or str(uuid.uuid4())
+            if keyed or game_id in MULTI_GAMES:
+                self.wallet.conn.execute("INSERT INTO round_requests (round_id, fingerprint) VALUES (?,?)",
+                                         (round_id, self._fingerprint(game_id, stake, coin, params, client_seed)))
             nonce = self._next_nonce(player_id)
             # The RNG input is bound to the player: two accounts using the same client_seed (e.g. the default
             # "demo") never share a stream, so one account cannot scout outcomes for another (audit FM-001).
@@ -573,16 +620,16 @@ class GameService:
             try:
                 if game_id in SLOT_GAMES:
                     validate_slot_params(params)
-                    ctx = _JackpotCtx(self.wallet.conn, self._jk(coin))
+                    ctx = _JackpotCtx(self.wallet, self._jk(coin), p["currency"] if coin == "cash" else coin, round_id, p["jurisdiction"])
                     if game_id in ADJUSTABLE_SLOTS:
                         rtp_bp = self.rtp_bp(game_id)
-                        payout, outcome = GAMES[game_id][1](stake, params, seeds, ctx, rtp_bp / RTP_DEFAULT_BP)
+                        payout, outcome = GAMES[game_id][1](stake, params, seeds, ctx, self.scale_factor(game_id))
                         outcome["rtp_bp"] = rtp_bp
                     else:
                         payout, outcome = GAMES[game_id][1](stake, params, seeds, ctx)
                 elif game_id == "gilded-scratch":
                     rtp_bp = self.rtp_bp(game_id)
-                    payout, outcome = play_scratch(stake, params, seeds, rtp_bp / RTP_DEFAULT_BP)
+                    payout, outcome = play_scratch(stake, params, seeds, self.scale_factor(game_id))
                     outcome["rtp_bp"] = rtp_bp
                 elif game_id in SHOOTERS:
                     rtp_bp = self.rtp_bp(game_id)
@@ -654,26 +701,42 @@ class GameService:
     def _bet(self, p, round_id, amount, key, coin="cash"):
         self._take(p, coin, round_id, amount, key)
 
-    def _stored_round(self, round_id: str, player_id: str, game_id: str, stake: int) -> dict | None:
-        c = self.wallet.conn
-        row = c.execute("SELECT * FROM game_rounds WHERE round_id=?", (round_id,)).fetchone()
-        if row:
-            if row["player_id"] != player_id or row["game_id"] != game_id or row["stake"] != stake:
+    def _settled_view(self, p: dict, row) -> dict:
+        """The stored answer for a round that is over."""
+        coin = row["coin"] or "cash"
+        return {"round_id": row["round_id"], "player_id": p["player_id"], "jurisdiction": p["jurisdiction"], "game_id": row["game_id"],
+                "currency": p["currency"] if coin == "cash" else coin, "stake": row["stake"], "payout": row["payout"],
+                "outcome": json.loads(row["outcome"]), "client_seed": row["client_seed"], "nonce": row["nonce"],
+                "server_seed_hash": row["seed_hash"], "status": "settled", "coin": coin, "replayed": True,
+                "balance": self.coins.balance(p["player_id"], coin)}
+
+    def _request(self, round_id: str):
+        return self.wallet.conn.execute("SELECT * FROM round_requests WHERE round_id=?", (round_id,)).fetchone()
+
+    def _stored_round(self, round_id: str, player_id: str, game_id: str, stake: int, fingerprint: str) -> dict | None:
+        c, req = self.wallet.conn, self._request(round_id)
+        for table in ("game_rounds", "open_rounds"):
+            row = c.execute(f"SELECT * FROM {table} WHERE round_id=?", (round_id,)).fetchone()
+            if not row:
+                continue
+            # the whole request must be the same: also the coin and the options (FM3-020). The stake alone is compared for rounds from
+            # earlier versions; a doubled round stores the doubled stake, so for newer ones the original request counts.
+            if row["player_id"] != player_id or (req["fingerprint"] != fingerprint if req and req["fingerprint"] else row["game_id"] != game_id or row["stake"] != stake):
                 raise IdempotencyConflict("that idempotency key was already used for a different round")
-            coin = row["coin"] or "cash"
             p = self.players.get(player_id)
-            return {"round_id": round_id, "player_id": player_id, "jurisdiction": p["jurisdiction"], "game_id": game_id,
-                    "currency": p["currency"] if coin == "cash" else coin, "stake": stake, "payout": row["payout"],
-                    "outcome": json.loads(row["outcome"]), "client_seed": row["client_seed"], "nonce": row["nonce"],
-                    "server_seed_hash": row["seed_hash"], "status": "settled", "coin": coin, "replayed": True,
-                    "balance": self.coins.balance(player_id, coin)}
-        row = c.execute("SELECT * FROM open_rounds WHERE round_id=?", (round_id,)).fetchone()
-        if row:
-            if row["player_id"] != player_id or row["game_id"] != game_id or row["stake"] != stake:
-                raise IdempotencyConflict("that idempotency key was already used for a different round")
-            return {**self._open_view(self.players.get(player_id), row, json.loads(row["state"]).get("_public"), coin=row["coin"] or "cash"),
-                    "replayed": True}
+            if table == "game_rounds":
+                return self._settled_view(p, row)
+            return {**self._open_view(p, row, json.loads(row["state"]).get("_public"), coin=row["coin"] or "cash"), "replayed": True}
         return None
+
+    def _offer(self, p: dict, public: dict, stake: int) -> dict:
+        """Do not offer "double" when it would take the round above the maximum stake (audit FM3-063)."""
+        if "double" not in (public.get("actions") or ()):
+            return public
+        extra = public["hands"][public["active"]]["stake"] if public.get("hands") else public["stake"]
+        if stake + extra <= self.jur[p["jurisdiction"]]["max_stake"]:
+            return public
+        return {**public, "actions": [a for a in public["actions"] if a != "double"], "double_blocked": "max_stake"}
 
     def _cap_payout(self, cfg: dict, payout: int, outcome: dict) -> int:
         """Per-round maximum win (jurisdiction `max_win`, default 200x the maximum stake). Rare games could otherwise promise
@@ -712,7 +775,8 @@ class GameService:
         return (row["seed_id"], row["seed_hash"]) if row else (self.seed_id, self.server_seed_hash)
 
     def _open_view(self, p, row, public, status="open", coin="cash"):
-        return {"round_id": row["round_id"], "game_id": row["game_id"], "stake": row["stake"], "payout": 0,
+        req = self._request(row["round_id"])
+        return {"round_id": row["round_id"], "game_id": row["game_id"], "stake": row["stake"], "payout": 0, "seq": req["seq"] if req else 0,
                 "status": status, "outcome": public, "coin": coin, "balance": self.coins.balance(p["player_id"], coin)}
 
     def _start_multi(self, p, game_id, stake, params, client_seed, round_id, nonce, coin="cash", entropy=None):
@@ -729,6 +793,7 @@ class GameService:
         self._bump_nonce(p["player_id"], nonce)
         if done:
             return self._settle(p, game_id, round_id, stake, payout, params, public, client_seed, nonce, coin)
+        public = self._offer(p, public, stake)
         state["_public"] = public
         self.wallet.conn.execute(
             "INSERT INTO open_rounds (round_id, player_id, game_id, stake, params, state, client_seed, nonce, created_at, coin, seed_id) "
@@ -737,15 +802,27 @@ class GameService:
              client_seed, nonce, self.clock.now().isoformat(), coin, self.seed_id))
         return self._open_view(p, {"round_id": round_id, "game_id": game_id, "stake": stake}, public, coin=coin)
 
-    def act(self, player_id: str, round_id: str, action: str, params: dict, country: str) -> dict:
+    def act(self, player_id: str, round_id: str, action: str, params: dict, country: str, seq: int | None = None) -> dict:
+        """One move in an open round. `seq` is the number of moves the caller has seen: if the same move is sent again because its answer
+        got lost, the stored answer comes back; any other move for an earlier position is refused (audit FM3-064)."""
         params = clean_action(action, params)
+        move = json.dumps([action, params], sort_keys=True)
         with self.wallet.atomic():
             p = self.players.get(player_id)
             self.players.assert_can_play(p, country, finishing_round=True)       # a started round can always be finished (FM2-033)
             row = self.wallet.conn.execute("SELECT * FROM open_rounds WHERE round_id=? AND player_id=?",
                                            (round_id, player_id)).fetchone()
+            req = self._request(round_id)
+            if seq is not None and req and seq == req["seq"] - 1 and move == req["last_move"]:
+                if row:
+                    return {**self._open_view(p, row, json.loads(row["state"])["_public"], coin=row["coin"] or "cash"), "replayed": True}
+                over = self.wallet.conn.execute("SELECT * FROM game_rounds WHERE round_id=? AND player_id=?", (round_id, player_id)).fetchone()
+                if over:
+                    return self._settled_view(p, over)
             if not row:
                 raise ComplianceError("round_not_open", "that round is already finished")
+            if seq is not None and seq != (req["seq"] if req else 0):
+                raise ComplianceError("round_moved_on", "this round has moved on; reload it")
             g = MULTI_GAMES[row["game_id"]]
             try:
                 state, public, done, payout, extra = g.act(json.loads(row["state"]), action, params or {})
@@ -753,6 +830,8 @@ class GameService:
                 raise ComplianceError("invalid_params", "that action is not valid")
             stake = row["stake"]
             coin = row["coin"] or "cash"
+            self.wallet.conn.execute("INSERT INTO round_requests VALUES (?, '', 1, ?) ON CONFLICT(round_id) DO UPDATE SET seq=seq+1, last_move=excluded.last_move",
+                                     (round_id, move))
             if extra:
                 if stake + extra > self.jur[p["jurisdiction"]]["max_stake"]:
                     raise ComplianceError("stake_out_of_range")
@@ -762,6 +841,7 @@ class GameService:
             if done:
                 return self._settle(p, row["game_id"], round_id, stake, payout, json.loads(row["params"]), public,
                                     row["client_seed"], row["nonce"], coin)
+            public = self._offer(p, public, stake)
             state["_public"] = public
             self.wallet.conn.execute("UPDATE open_rounds SET state=?, stake=? WHERE round_id=?",
                                      (json.dumps(state), stake, round_id))
@@ -792,11 +872,22 @@ class GameService:
         return [{**dict(r), "params": json.loads(r["params"]), "outcome": json.loads(r["outcome"])} for r in rows]
 
 
+def book_jackpot(wallet: Wallet, kind: str, game_id: str, cur: str, amount: int, key: str, jurisdiction: str | None = None) -> None:
+    """Move money between the house's game revenue and the jackpot pool. The pool is owed to the players, so it is a liability account
+    of its own and not part of the revenue (audit FM3-036). Positive = into the pool."""
+    account, revenue = f"house:jackpot_pool:{cur}", f"house:game_revenue:{cur}"
+    wallet.ensure_account(account, "house", "jackpot_pool", cur)
+    wallet.ensure_account(revenue, "house", "game_revenue", cur)
+    wallet.post(idempotency_key=f"jackpot-{key}", txn_type=f"jackpot_{kind}", currency=cur, ref_id=game_id, jurisdiction=jurisdiction,
+                legs=[(revenue, -amount), (account, amount)])
+
+
 class _JackpotCtx:
     """Buffers progressive jackpot changes for one round; committed after the bet is posted."""
 
-    def __init__(self, conn, suffix=""):
-        self.conn, self.changes, self.sfx = conn, {}, suffix
+    def __init__(self, wallet, suffix, currency, round_id, jurisdiction):
+        self.wallet, self.conn, self.changes, self.sfx = wallet, wallet.conn, {}, suffix
+        self.currency, self.round_id, self.jurisdiction = currency, round_id, jurisdiction
 
     def _pool(self, game_id, seed):
         game_id = game_id + self.sfx
@@ -807,7 +898,8 @@ class _JackpotCtx:
 
     def jackpot_add(self, game_id: str, amount: int, seed: int) -> int:
         pool = self._pool(game_id, seed) + amount
-        self.changes.setdefault(game_id + self.sfx, {"won": None})["pool"] = pool
+        c = self.changes.setdefault(game_id + self.sfx, {"won": None, "added": 0, "seed": seed})
+        c["pool"], c["added"] = pool, c["added"] + amount
         return pool
 
     def keep_unpaid(self, unpaid: int) -> None:
@@ -823,10 +915,19 @@ class _JackpotCtx:
         pool = self._pool(game_id, seed)
         # a part-stake Grand leaves the rest of the pool in place; a full Grand resets to the seed
         left = pool - won
-        self.changes[game_id + self.sfx] = {"pool": max(seed, left) if left > 0 else seed, "won": won, "seed": seed, "before": pool}
+        added = self.changes.get(game_id + self.sfx, {"added": 0})["added"]
+        self.changes[game_id + self.sfx] = {"pool": max(seed, left) if left > 0 else seed, "won": won, "seed": seed, "before": pool, "added": added}
 
     def commit(self, now: str) -> None:
         for gid, c in self.changes.items():
+            row = self.conn.execute("SELECT pool FROM jackpots WHERE game_id=?", (gid,)).fetchone()
+            # the first start of a pool, 1% of the stake, the prize, and what the house adds to start again: each its own ledger entry
+            before = row["pool"] if row else c["seed"]
+            won = c["won"] or 0
+            for kind, amount in (("seed", 0 if row else c["seed"]), ("contribution", c["added"]), ("win", -won),
+                                 ("restart", c["pool"] - (before + c["added"] - won))):
+                if amount:
+                    book_jackpot(self.wallet, kind, gid, self.currency, amount, f"{kind}:{gid}:{self.round_id}", self.jurisdiction)
             self.conn.execute(
                 "INSERT INTO jackpots (game_id, pool) VALUES (?, ?) ON CONFLICT(game_id) DO UPDATE SET pool=excluded.pool",
                 (gid, c["pool"]))

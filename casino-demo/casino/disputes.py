@@ -106,7 +106,8 @@ class DisputeService:
         self.conn.execute("UPDATE sweeps_purchases SET refunded = refunded + ? WHERE purchase_id=?", (amount, pur["purchase_id"]))
         for coin, n in (("GC", gc), ("SC", sc)):
             if n:
-                self.coins.take(pid, coin, n, key=f"rev-{coin.lower()}:{rid}", txn_type="purchase_reversal", ref_id=rid, jurisdiction=p["jurisdiction"])
+                self.coins.take(pid, coin, n, key=f"rev-{coin.lower()}:{rid}", txn_type="purchase_reversal", ref_id=rid, jurisdiction=p["jurisdiction"],
+                                    grant_ref=pur["purchase_id"])
         return self.get(rid)
 
     def _undo(self, r: dict) -> None:
@@ -115,7 +116,7 @@ class DisputeService:
         for coin, n in (("GC", r["gc"]), ("SC", r["sc"])):
             if n:
                 self.coins.issue(r["player_id"], coin, n, key=f"rev-undo-{coin.lower()}:{r['reversal_id']}", txn_type="reversal_undone",
-                                 ref_id=r["reversal_id"], jurisdiction=p["jurisdiction"])
+                                 ref_id=r["reversal_id"], jurisdiction=p["jurisdiction"], grant_ref=r["target_id"])
         self.conn.execute("UPDATE sweeps_purchases SET refunded = refunded - ? WHERE purchase_id=?", (r["amount"], r["target_id"]))
 
     def _usd(self, r: dict, sign: int, txn_type: str, house: str, payment_id: str, direction: str, ref: str | None) -> None:

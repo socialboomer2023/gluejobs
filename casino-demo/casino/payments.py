@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .compliance import ComplianceError, PlayerService
 from .infra import Clock, EventBus
-from .wallet import Wallet
+from .wallet import IdempotencyConflict, Wallet
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS payments (
@@ -169,7 +169,7 @@ class PaymentService:
 
     # ---- deposits ------------------------------------------------------------
     def deposit(self, player_id: str, amount: int, token: str, country: str, idempotency_key: str) -> dict:
-        prior = self._by_key(player_id, idempotency_key)
+        prior = self._by_key(player_id, idempotency_key, "deposit", amount)
         if prior:
             return prior
         if amount <= 0:
@@ -185,7 +185,7 @@ class PaymentService:
         # (or two processes) cannot both pass the check before either is recorded (audit FM2-002 / TS2-002).
         payment_id = str(uuid.uuid4())
         with self.wallet.atomic():
-            prior = self._by_key(player_id, idempotency_key)
+            prior = self._by_key(player_id, idempotency_key, "deposit", amount)
             if prior:
                 return prior
             deposited_today = self._deposited_on(player_id, self.clock.now().date().isoformat(), include_pending=True)
@@ -226,7 +226,7 @@ class PaymentService:
 
     # ---- withdrawals ----------------------------------------------------------
     def request_withdrawal(self, player_id: str, amount: int, country: str, idempotency_key: str) -> dict:
-        prior = self._by_key(player_id, idempotency_key)
+        prior = self._by_key(player_id, idempotency_key, "withdrawal", amount)
         if prior:
             return prior
         if amount <= 0:
@@ -468,8 +468,11 @@ class PaymentService:
             raise ComplianceError("not_found", "no such payment")
         return dict(row)
 
-    def _by_key(self, player_id: str, key: str) -> dict | None:
+    def _by_key(self, player_id: str, key: str, direction: str, amount: int) -> dict | None:
+        """The earlier answer to the same request. The same key with another amount or direction is refused (audit FM3-020)."""
         r = self.conn.execute("SELECT * FROM payments WHERE idempotency_key=?", (f"{player_id}:{key}",)).fetchone()
+        if r and (r["direction"], r["amount"]) != (direction, amount):
+            raise IdempotencyConflict(f"idempotency key {key!r} was already used for a different request")
         return dict(r) if r else None
 
     def _credited(self, player_id: str) -> int:

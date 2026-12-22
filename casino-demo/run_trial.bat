@@ -40,6 +40,8 @@ REM Staff two-factor sign-in stays on (the default in prod). Accounts without it
 set "CASINO_ALLOW_MOCK_PSP=1"
 set "CASINO_ALLOW_MOCK_KYC=1"
 set "CASINO_ALLOW_NO_GEO=1"
+REM A closed trial may start with one admin. Real money needs two: remove this line then.
+set "CASINO_ACCEPT_SINGLE_ADMIN=1"
 REM set CASINO_ALERT_WEBHOOK=https://hooks.slack.com/services/XXX/YYY/ZZZ
 if "%CASINO_PORT%"=="" set "CASINO_PORT=8000"
 netstat -ano | findstr /R /C:":%CASINO_PORT% .*LISTENING" >nul

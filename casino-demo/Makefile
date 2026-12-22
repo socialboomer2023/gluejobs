@@ -4,7 +4,7 @@ DATA ?= demo-data
 install:
 	$(PY) -m pip install -r requirements.txt
 
-test:            ## unit + end-to-end tests (about 1 minute)
+test:            ## unit + end-to-end tests (several minutes)
 	$(PY) -m pytest -q -W ignore tests
 
 SIM ?= demo-sim-data

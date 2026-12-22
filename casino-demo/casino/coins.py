@@ -20,7 +20,7 @@ COINS = ("GC", "SC")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS coin_state (
     player_id   TEXT PRIMARY KEY,
-    sc_required INTEGER NOT NULL DEFAULT 0,   -- SC that must be played once before redemption (1x)
+    sc_required INTEGER NOT NULL DEFAULT 0,   -- SC that must be staked before redemption (each grant x the rule of its day)
     sc_wagered  INTEGER NOT NULL DEFAULT 0,   -- all SC staked, ever (also drives VIP)
     gc_wagered  INTEGER NOT NULL DEFAULT 0,
     rounds      INTEGER NOT NULL DEFAULT 0
@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS round_stakes (
     free     INTEGER NOT NULL DEFAULT 0
 );
 """
+# How often the coins of one grant must be played. A later change of the rule does not reach back to them (audit FM3-086).
+GRANTS = ("CREATE TABLE IF NOT EXISTS coin_grants (grant_key TEXT PRIMARY KEY, player_id TEXT NOT NULL, ref_id TEXT, amount INTEGER NOT NULL, "
+          "x INTEGER NOT NULL)", "CREATE INDEX IF NOT EXISTS idx_coin_grants_ref ON coin_grants (player_id, ref_id)")
 
 
 def acct(player_id: str, coin: str, bucket: str = "") -> str:
@@ -40,7 +43,18 @@ def acct(player_id: str, coin: str, bucket: str = "") -> str:
 class CoinBook:
     def __init__(self, wallet):
         self.wallet = wallet
+        self.playthrough_x = lambda: 1         # set by SweepsService: the rule for coins granted now
         wallet.conn.executescript(SCHEMA)
+        if not wallet.conn.execute("SELECT 1 FROM coin_state LIMIT 1").fetchone():
+            self.multiply_old_requirements()   # a new database: only creates the table
+
+    def multiply_old_requirements(self) -> None:
+        """Until now the total was stored unmultiplied and today's rule applied to all of it: fix it once, at today's rule."""
+        if not self.wallet.conn.execute("SELECT 1 FROM sqlite_master WHERE name='coin_grants'").fetchone():
+            with self.wallet.atomic():
+                self.wallet.conn.execute("UPDATE coin_state SET sc_required = sc_required * ?", (self.playthrough_x(),))
+                for ddl in GRANTS:
+                    self.wallet.conn.execute(ddl)
 
     # ---- accounts / balances ------------------------------------------------------------
     def open_accounts(self, player_id: str) -> None:
@@ -77,9 +91,15 @@ class CoinBook:
         self.wallet.conn.execute("INSERT OR IGNORE INTO coin_state (player_id) VALUES (?)", (player_id,))
         self.wallet.conn.execute("UPDATE coin_state SET sc_required = sc_required + ? WHERE player_id=?", (amount, player_id))
 
+    def _times(self, player_id: str, grant_ref: str | None) -> int:
+        """How often coins must be played: as asked for when `grant_ref` (a purchase) gave them, else by today's rule."""
+        g = self.wallet.conn.execute("SELECT x FROM coin_grants WHERE player_id=? AND ref_id=? LIMIT 1", (player_id, grant_ref)).fetchone() if grant_ref else None
+        return g["x"] if g else self.playthrough_x()
+
     # ---- issuing coins (purchases, bonuses, staff credits) ----------------------------------
     def issue(self, player_id: str, coin: str, amount: int, *, key: str, txn_type: str, locked: bool = False,
-              counts_toward_playthrough: bool = True, ref_id: str | None = None, jurisdiction: str | None = None) -> dict:
+              counts_toward_playthrough: bool = True, ref_id: str | None = None, jurisdiction: str | None = None,
+              grant_ref: str | None = None) -> dict:
         if coin not in COINS or amount <= 0:
             raise ComplianceError("invalid_amount")
         with self.wallet.atomic():
@@ -89,13 +109,16 @@ class CoinBook:
                 jurisdiction=jurisdiction,
                 legs=[(f"house:{coin.lower()}_issuance:{coin}", -amount), (target, amount)])
             if coin == "SC" and not locked and counts_toward_playthrough and not txn.get("replayed"):
-                self.add_required(player_id, amount)
+                x = self._times(player_id, grant_ref)
+                self.wallet.conn.execute("INSERT INTO coin_grants (grant_key, player_id, ref_id, amount, x) VALUES (?,?,?,?,?)", (key, player_id, ref_id, amount, x))
+                self.add_required(player_id, amount * x)
         return txn
 
     def take(self, player_id: str, coin: str, amount: int, *, key: str, txn_type: str, ref_id: str | None = None,
-             jurisdiction: str | None = None, locked_too: bool = False) -> dict:
+             jurisdiction: str | None = None, locked_too: bool = False, grant_ref: str | None = None) -> dict:
         """The opposite of issue(): coins leave the player and go back to where they came from (refunds, disputes, wrong staff credits).
-        Refused if the player does not have them. Redeemable coins taken away no longer need to be played through."""
+        Refused if the player does not have them. Redeemable coins taken away no longer need to be played through:
+        as often as was asked for them when they were given, if `grant_ref` (the purchase) is known, else by today's rule."""
         if coin not in COINS or isinstance(amount, bool) or amount <= 0:
             raise ComplianceError("invalid_amount")
         w = self.wallet
@@ -118,7 +141,8 @@ class CoinBook:
             txn = w.post(idempotency_key=key, txn_type=txn_type, currency=coin, ref_id=ref_id, player_id=player_id, jurisdiction=jurisdiction,
                          legs=legs, no_overdraft=(free, locked) if coin == "SC" else (free,))
             if coin == "SC" and from_free:
-                w.conn.execute("UPDATE coin_state SET sc_required = MAX(0, sc_required - ?) WHERE player_id=?", (from_free, player_id))
+                w.conn.execute("UPDATE coin_state SET sc_required = MAX(0, sc_required - ?) WHERE player_id=?",
+                               (from_free * self._times(player_id, grant_ref), player_id))
         return txn
 
     # ---- game stakes and payouts ----------------------------------------------------------------

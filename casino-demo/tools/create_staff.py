@@ -1,7 +1,8 @@
 """Create a back-office staff account. The password is typed here, at the prompt: never put it in a file or a chat.
 
     python tools/create_staff.py --username amira --role admin
-    python tools/create_staff.py --username ben   --role finance
+    python tools/create_staff.py --username ben   --role admin        (production needs two admins)
+    python tools/create_staff.py --username carla --role finance
 
 Roles: viewer < support < finance < admin. Make at least TWO admins: RTP changes and large credits need a
 second admin to approve (CASINO_TWO_PERSON=1, the default).

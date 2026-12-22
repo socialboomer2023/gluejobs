@@ -13,7 +13,7 @@ peg-drop        12 rows of pegs, ball lands in 13 slots; 3 risks    ~97%
 gem-mines       5x5 grid, 1-24 mines, cash out any time              97%
 baccarat        punto banco, 8 decks; banker 5% commission          98.9% banker / 98.8% player
 multihand-blackjack / pairs-blackjack   6-deck shoe, up to 3 seats; pairs side bet
-                                        (6/12/25 to 1, ~95.9%) and late surrender
+                                        (6/12/25 to 1, 93.9%) and late surrender
 pharaoh-mines   Gem Mines maths, Egyptian theme                       97%
 reef-blaster / sky-ace / koi-catch   shooting: hit chance = 96% / fish multiplier     96%
 mob-hilo        higher/lower cards, cash out any time                 97% per guess

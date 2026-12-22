@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS postings (
 );
 -- _load() fetches a transaction's legs by txn_id after every post; without this it scanned every posting ever made
 CREATE INDEX IF NOT EXISTS idx_postings_txn ON postings (txn_id);
+CREATE INDEX IF NOT EXISTS idx_accounts_owner ON accounts (owner_id);
 -- Running balance per account, updated in the same transaction as the postings. It is a cache of
 -- SUM(postings.amount): reading a balance is O(1) instead of scanning an account's whole history
 -- (the house revenue account holds every bet ever placed, so the scan made each shot slower than the last).
