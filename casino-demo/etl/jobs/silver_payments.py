@@ -21,7 +21,8 @@ def run(spark: SparkSession, lake_root: str) -> None:
     first = events.groupBy("payment_id").agg(F.min("event_ts").alias("requested_ts"))
     payments = (ranked.withColumn("rn", F.row_number().over(w)).filter("rn = 1").drop("rn", "status_rank")
                 .join(first, "payment_id")
-                .withColumn("requested_date", F.to_date("requested_ts")))
+                .withColumn("requested_date", F.to_date("requested_ts"))
+                .withColumn("settled_date", F.to_date("event_ts")))          # the day of the present status, e.g. when it was paid
     DQ.check("silver.payments", "payment_id unique",
              payments.count() == payments.select("payment_id").distinct().count())
     DQ.check("silver.payments", "amount positive", payments.filter("amount <= 0").count() == 0)

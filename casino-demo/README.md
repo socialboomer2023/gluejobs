@@ -57,6 +57,8 @@ The games and back office work with Python alone. The **Run ETL pipeline** butto
 - Hadoop's `winutils.exe` and `hadoop.dll` for your Spark's Hadoop version in `C:\hadoop\bin`,
   with `HADOOP_HOME=C:\hadoop` and `C:\hadoop\bin` on `PATH`. Spark needs these to write files on Windows.
 
+The pipeline and the `.bat` files have been checked as text only, never run on Windows by the developer. Please report what goes wrong.
+
 ## Run the tests and the batch demo
 
 Needs Python 3.11+ and Java 17 or 21 (for Spark).
@@ -64,7 +66,7 @@ Needs Python 3.11+ and Java 17 or 21 (for Spark).
 ```bash
 python -m venv .venv && source .venv/bin/activate
 make install
-make test     # 100 unit, slot-maths, UI-flow and end-to-end tests, about 1-2 minutes
+make test     # unit, slot-maths, UI-flow, regression and end-to-end tests, several minutes
 make demo     # simulate 3 days of traffic, then run the full ETL pipeline into demo-data/lake
 make api      # browse and call the API at http://127.0.0.1:8000/docs
 ```
@@ -73,7 +75,7 @@ make api      # browse and call the API at http://127.0.0.1:8000/docs
 
 | Folder | Contents | Becomes on AWS |
 | --- | --- | --- |
-| `casino/` | Wallet ledger, payments + mock PSP, player accounts and logins, KYC, geolocation, responsible gaming, AML case rules, nine games (slot maths in `slots.py`), FastAPI app |
+| `casino/` | Wallet ledger, payments + mock PSP, player accounts and logins, KYC, geolocation, responsible gaming, AML case rules, all games (slot maths in `slots.py`), FastAPI app |
 | `casino/web/` | The browser UI (one HTML file, no build step) | A real front end (React or similar) behind CloudFront | Services on EKS, Aurora PostgreSQL per service |
 | `casino/infra.py` | SQLite, JSONL event bus, simulated clock | Aurora, Kafka on MSK + S3 sink, system time |
 | `etl/jobs/` | 11 PySpark jobs, each with `run()` for tests and a Glue-compatible `main()` | AWS Glue jobs writing Iceberg tables (this folder moves into the gluejobs repo) |
@@ -295,6 +297,8 @@ Roles: `viewer` (read) < `support` (suspend players) < `finance` (review withdra
 | `CASINO_PSP_WEBHOOK_SECRET` | Secret (16+ characters) that signs the payment provider's messages to `/api/psp/webhook`. Required once the provider is real |
 | `CASINO_GEO_REGION_HEADER` | Header your proxy/CDN sets to the visitor's state. With it, blocked states are enforced by location and not only by what the player typed |
 | `CASINO_ANCHOR_FILE` | Outside record of the ledger's end (default `<data dir>/anchors.jsonl`). An old database copy put back by hand is refused at start. Put it where the casino's own account can only add lines: next to the database it does not stop somebody who can edit both |
+| `CASINO_CASH_REVIEW_FROM` (100000 in `prod`) | Cash withdrawals from this amount (minor units, so 1,000.00) wait for staff review |
+| `CASINO_ALLOW_MODE_CHANGE=1` | Open data that was used with `CASINO_ENV=prod` in `dev` anyway. Without it the app refuses, so that the demo launcher cannot switch off the trial's rules |
 | `CASINO_TWO_PERSON=1` (default) | Second-admin approval for RTP changes and large credits |
 | `CASINO_ACCEPT_SINGLE_ADMIN=1` | Start in prod with fewer than two admins, or without two-person approval. Closed trials only |
 | `CASINO_APPROVAL_TTL_HOURS` (72) | A request nobody decided in this time lapses |
@@ -319,11 +323,11 @@ Messages from the provider (disputes, returned payouts, late confirmations) arri
     {"id": "...", "type": "dispute.opened", "data": {"merchant_ref": "...", "reference": "...", "amount": 999, "currency": "USD"}}
 
 Types: `charge.succeeded`, `payout.paid`, `payout.returned`, `refund.succeeded`, `dispute.opened`, `dispute.won`, `dispute.lost`. Each id is applied once.
-A message that does not fit our records is kept and raises an alert. Cash-mode disputes are **not** booked automatically.
+A message that does not fit our records is kept and raises an alert. Cash-mode disputes and refunds are booked too; what the player cannot cover becomes a debt that staff can settle on the player card. Messages that fit nothing are listed under **Withdrawals & approvals**.
 
 ### 3. Put it behind HTTPS
 
-Run one process (`python -m uvicorn casino.api:app --host 127.0.0.1 --port 8000`, never several workers: SQLite is
+Run one process (`python -m uvicorn casino.api:app --host 127.0.0.1 --port 8000 --no-proxy-headers`, never several workers: SQLite is
 single-writer) behind Caddy, nginx or a CDN that terminates TLS and sets the geo header. Do not expose port 8000.
 Open `/backoffice` for staff; keep it off the public internet or behind your VPN / IP allow-list if you can.
 
@@ -338,7 +342,7 @@ Open `/backoffice` for staff; keep it off the public internet or behind your VPN
 - **Players**: search, balance, ledger, rounds, limits, suspend / reinstate, credit.
 - **Withdrawals & approvals**: held withdrawals, AML cases, pending second-person approvals.
 - **Prizes & free entry**: where each prize goes, its waiting period and what the player bought; search for free-entry codes and enter the day the card arrived.
-- **Privacy & tax**: closed accounts and deletion requests (this records the decision, it deletes nothing), and prizes per person and year.
+- **Privacy & tax**: closed accounts and deletion requests ("Done" on a deletion request deletes the sign-in, e-mail and payout accounts at once and the name after 5 years; counsel must confirm that period), and prizes per person and year.
 - **Player card**: open a compliance case, refund a purchase, take coins back, see other accounts of the same person.
 - **RTP**: Reef Blaster, Sky Ace Squadron and Lucky Koi Catch, 75.00% to 96.00% in steps of 0.01%. Each target's hit
   chance is RTP divided by its prize, so every target pays back the set percentage. A change applies from the next
@@ -354,7 +358,11 @@ Running the data pipeline pauses all play for 30 to 60 seconds, so do it when no
 
 Back up before every session with `python tools/backup_db.py --data-dir demo-data --out backups/` (safe while running) and keep `ledger.key`
 somewhere else. To go back: stop the server, then `python tools/backup_db.py --data-dir demo-data --restore backups/casino-....db`. Do not copy
-`casino.db` by hand: only this tool marks the copy, so that open rounds are refunded and everyone is signed out. After the trial, run the stress test again against the database
+`casino.db` by hand: only this tool marks the copy, so that open rounds are refunded and everyone is signed out.
+
+**After a restore the casino stays closed.** The tool compares the replaced database with the backup, puts exclusions, limits, suspensions and staff switch-offs
+back, and lists payments made in between. An admin settles them with the provider and reads the list on **Overview > After the restore**, then opens the casino.
+On Windows, `backup.bat` and `restore.bat` do the same. After the trial, run the stress test again against the database
 the players built up.
 
 ## Sweepstakes mode (default in closed trial)

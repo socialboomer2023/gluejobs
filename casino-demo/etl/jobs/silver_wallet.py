@@ -7,7 +7,7 @@ from __future__ import annotations
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
-from etl.common import DQ, bronze_topic, get_spark, job_args, payload, write_table
+from etl.common import DQ, bronze_topic, get_spark, job_args, payload, without_lost, write_table
 
 SCHEMA = """txn_id string, idempotency_key string, txn_type string, ref_id string, player_id string,
 jurisdiction string, currency string, created_at string,
@@ -17,6 +17,7 @@ postings array<struct<account_id:string, amount:long>>"""
 def run(spark: SparkSession, lake_root: str) -> None:
     txns = (payload(bronze_topic(spark, lake_root, "wallet.transaction"), SCHEMA)
             .dropDuplicates(["txn_id"]))  # same txn delivered under two event_ids would still be caught
+    txns = without_lost(txns, spark, lake_root, "txn_ids", "txn_id")
     postings = (
         txns.select("txn_id", "idempotency_key", "txn_type", "ref_id", "player_id", "jurisdiction", "currency",
                     F.to_timestamp("created_at").alias("created_ts"), "event_date",

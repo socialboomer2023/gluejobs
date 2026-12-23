@@ -115,7 +115,7 @@ def test_prod_refuses_to_start_with_mocks_or_no_staff(tmp_path):
         create_app(bad)
     msg = str(e.value)
     assert "MOCK" in msg and "CASINO_GEO_HEADER" in msg and "staff account" in msg
-    ok = Platform(tmp_path / "q", server_seed="s", config=Config(env="prod", allow_mock_psp=True, allow_mock_kyc=True, geo_header="CF-IPCountry", trust_proxy=True,
+    ok = Platform(tmp_path / "q", server_seed="s", config=Config(env="prod", allow_mock_psp=True, allow_mock_kyc=True, geo_header="CF-IPCountry", trust_proxy=True, geo_region_header="CF-Region-Code",
                                                                                accept_single_admin=True))
     ok.staff.create_user("boss", "a-long-staff-password", "admin")
     create_app(ok)

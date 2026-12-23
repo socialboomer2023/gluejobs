@@ -8,6 +8,7 @@ Clock            -> system time (injectable so the simulator can play out severa
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import uuid
@@ -58,8 +59,9 @@ class EventBus:
         self._count = 0
         self._lock = threading.Lock()
 
-    def publish(self, topic: str, payload: dict, event_id: str | None = None) -> dict:
-        now = self.clock.now()
+    def publish(self, topic: str, payload: dict, event_id: str | None = None, at: str | None = None) -> dict:
+        """`at` is when it happened. An event that could be written only later still belongs to that day in the reports (audit TS4-014)."""
+        now = datetime.fromisoformat(at) if at else self.clock.now()
         event = {
             "event_id": event_id or str(uuid.uuid4()),
             "topic": topic,
@@ -117,6 +119,12 @@ def readonly_uri(db_path: Path) -> str:
 
 
 def connect(db_path: Path) -> sqlite3.Connection:
+    if os.name == "posix":                            # readable by the casino's own account only; the -wal file gets the same rights (EV4-028)
+        os.close(os.open(db_path, os.O_RDWR | os.O_CREAT, 0o600))
+        try:
+            os.chmod(db_path, 0o600)
+        except PermissionError:
+            pass                                      # the file belongs to another account
     conn = sqlite3.connect(str(db_path), check_same_thread=False, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")

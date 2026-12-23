@@ -117,10 +117,15 @@ class HealthMonitor:
         self.anchor = None                   # set by Platform: writes the outside record of the ledger's end (audit FM3-048)
         self.anchor_problem = None           # set by Platform: compares the database with the newest outside record
         self.audit_ok = None                 # set by Platform: does the staff log verify, read through the given connection
+        self.ledger_end = None               # set by Platform: (row, hash) of the last posting committed by this process
+        self.records_changed = None          # set by Platform: staff and payout accounts whose signature is wrong
+        self._changed: list[str] = []
+        self._seen: dict | None = None       # the end of the ledger and of the staff log at the last check
         self.settings = None                 # set by Platform: the sweepstakes settings
         self.now = lambda: datetime.now(timezone.utc)        # set by Platform: the clock the records are written with
         self._audit = True
         self._run = threading.Lock()         # one check at a time, whoever asks for it
+        self.restore_hold = None             # set by Platform: the record of a restore that nobody has checked yet
         self.store_problem = None            # set by Platform: why Gold Coin packages cannot be sold, if so
 
     # ---- lifecycle ------------------------------------------------------------------------------
@@ -178,11 +183,49 @@ class HealthMonitor:
     def chain_status(self) -> list[str]:
         """Accounts with a broken hash chain, from the last full check (re-run if older than 5 minutes)."""
         if time.time() - self._last_chain_check > 300:
-            def check(conn):
-                self._chain = {"broken": self._verify_chain(conn), "checked_at": time.strftime("%H:%M:%S UTC", time.gmtime())}
-                self._last_chain_check = time.time()
-            self._own(check)
+            self._own(self._integrity)
         return self._chain["broken"]
+
+    def _integrity(self, conn) -> None:
+        """The expensive checks, always all together: whoever asks for one of them must not put off the others (audit EV4-007)."""
+        self._chain = {"broken": self._verify_chain(conn), "checked_at": time.strftime("%H:%M:%S UTC", time.gmtime())}
+        self._last_chain_check = time.time()
+        self._copy = self.anchor_problem(conn) if self.anchor_problem else None
+        self._audit = self.audit_ok(conn) if self.audit_ok else True
+        self._changed = (self.records_changed(conn) if self.records_changed else []) + self._unbooked(conn)
+        if self.anchor and self._audit and not self._chain["broken"] and not self._copy:
+            try:
+                self.anchor(conn)        # never record a state that does not verify
+            except OSError as exc:
+                self._copy = f"the outside record cannot be written: {exc}"
+
+    @staticmethod
+    def _unbooked(conn) -> list[str]:
+        """Records that say money moved although the ledger has no such entry, and more play than the ledger shows (audit TS4-007, TS4-008)."""
+        out = []
+        for what, table, key, prefix, where in (
+                ("prize request", "sweeps_redemptions", "redemption_id", "redeem-req:", "1"),
+                ("purchase", "sweeps_purchases", "purchase_id", "buy:", "r.status NOT IN ('pending','failed')"),
+                ("withdrawal", "payments", "payment_id", "wdr-req:", "r.direction='withdrawal'"),
+                ("deposit", "payments", "payment_id", "dep:", "r.direction='deposit' AND r.status='completed'")):
+            out += [f"{what} {r[0]} has no ledger entry" for r in conn.execute(
+                f"SELECT r.{key} FROM {table} r WHERE {where} AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.idempotency_key=? || r.{key}) LIMIT 5", (prefix,))]
+        out += [f"player {r[0]} is credited with more play than the ledger shows" for r in conn.execute(
+            "SELECT s.player_id FROM coin_state s LEFT JOIN (SELECT t.player_id, -SUM(p.amount) n FROM transactions t JOIN postings p USING (txn_id) "
+            "WHERE t.txn_type='bet' AND t.currency='SC' AND p.account_id LIKE 'player:%' GROUP BY 1) b USING (player_id) WHERE s.sc_wagered > COALESCE(b.n,0) LIMIT 5")]
+        return out
+
+    def _tail(self, conn) -> str | None:
+        """Entries that were there a moment ago must still be there. Between two outside records only this sees a deleted end (audit TS4-007)."""
+        from .anchors import snapshot
+        end, seen = self.ledger_end() if self.ledger_end else None, self._seen
+        for table, col, n, want in ([("postings", "rowid", *end)] if end else []) + ([("postings", "rowid", seen["rows"], seen["hash"]),
+                                    ("audit_log", "id", seen["audit_rows"], seen["audit_hash"])] if seen else []):
+            row = conn.execute(f"SELECT hash FROM {table} WHERE {col}=?", (n,)).fetchone() if n else None
+            if n and (not row or row["hash"] != want):
+                return f"{table} entry {n}, written by this server, is missing or changed"
+        self._seen = snapshot(conn)
+        return None
 
     # ---- checks ---------------------------------------------------------------------------------
     def run_once(self, notify: bool = True) -> dict:
@@ -205,13 +248,15 @@ class HealthMonitor:
             money = self._money(conn)
             held = conn.execute("SELECT COUNT(*) FROM payments WHERE direction='withdrawal' AND status='held'").fetchone()[0]
             cases = conn.execute("SELECT COUNT(*) FROM aml_cases WHERE (status IN ('open','escalated') OR status LIKE 'reported%')").fetchone()[0]
-            unmatched = conn.execute("SELECT COUNT(*) FROM psp_events WHERE result='unmatched'").fetchone()[0]
+            unmatched = conn.execute("SELECT COUNT(*) FROM psp_events WHERE result IN ('waiting','unmatched')").fetchone()[0]
             cutoff = self._ago(600)
             stuck = (conn.execute("SELECT COUNT(*) FROM payments WHERE status IN ('pending','paying','approved') AND created_at < ?", (cutoff,)).fetchone()[0]
                      + conn.execute("SELECT COUNT(*) FROM sweeps_reversals WHERE status='pending' AND created_at < ?", (cutoff,)).fetchone()[0]
                      + conn.execute("SELECT COUNT(*) FROM sweeps_purchases WHERE status='pending' AND created_at < ?", (cutoff,)).fetchone()[0]
                      + conn.execute("SELECT COUNT(*) FROM sweeps_redemptions WHERE status IN ('paying','approved') AND COALESCE(paying_at, decided_at, created_at) < ?", (cutoff,)).fetchone()[0])   # FM2-009
+            failures = conn.execute("SELECT COUNT(*) FROM staff_login_failures WHERE at > ?", (self._ago(3600),)).fetchone()[0]
             outbox = conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+            hold = self.restore_hold(conn) if self.restore_hold else None
         finally:
             conn.close()
         system = self._system()
@@ -229,11 +274,16 @@ class HealthMonitor:
             add("held", "info", f"{held} withdrawal(s) waiting for review")
         if cases:
             add("aml", "info", f"{cases} open AML case(s)")
+        if failures >= 10:
+            add("staff_login", "warning", f"{failures} failed staff sign-ins in the last hour", "Look at the staff log. If nobody was mistyping, somebody is guessing")
         if stuck:
             add("stuck_payments", "warning", f"{stuck} payment(s) stuck in pending/paying for 10+ minutes",
                 "Compare with the PSP before retrying; do not pay twice")
         if unmatched:
-            add("psp_messages", "warning", f"{unmatched} payment provider message(s) could not be matched", "Look them up with the provider")
+            add("psp_messages", "warning", f"{unmatched} payment provider message(s) could not be matched", "Back office > Health > Messages from the payment provider: compare each with the provider, act, then close it")
+        if hold:
+            add("restore_hold", "critical", "The casino is closed: a restored database must be checked", "Back office > Overview > After the restore"
+                + ("" if hold["readable"] else ". The replaced database could not be read, so nothing was brought back"))
         closed = self.store_problem() if self.store_problem else None
         if closed:
             add("store_closed", "warning", "Gold Coin packages are not on sale", closed)
@@ -300,15 +350,12 @@ class HealthMonitor:
             "SELECT account_id, balance FROM account_balances WHERE balance < 0 AND account_id LIKE 'player:%' LIMIT 20").fetchall()]
         # the hash chain is the expensive check: every 5 minutes
         if time.time() - self._last_chain_check > 300:
-            self._chain = {"broken": self._verify_chain(conn), "checked_at": time.strftime("%H:%M:%S UTC", time.gmtime())}
-            self._last_chain_check = time.time()
-            self._copy = self.anchor_problem(conn) if self.anchor_problem else None
-            self._audit = self.audit_ok(conn) if self.audit_ok else True
-            if self.anchor and self._audit and not self._chain["broken"] and not self._copy:
-                try:
-                    self.anchor(conn)        # never record a state that does not verify
-                except OSError as exc:
-                    self._copy = f"the outside record cannot be written: {exc}"
+            self._integrity(conn)
+        gone = self._tail(conn)
+        if gone:
+            add("ledger_tail", "critical", "Entries were deleted from the ledger or the staff log", gone + ". Stop the server and investigate")
+        if self._changed:
+            add("records", "critical", "Records were changed outside the application", "; ".join(self._changed[:5]))
         if not self._audit:
             add("audit_chain", "critical", "The staff log or an approval was changed afterwards", "Restore a backup and investigate")
         if getattr(self, "_copy", None):

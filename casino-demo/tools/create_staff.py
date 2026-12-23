@@ -95,6 +95,9 @@ def main() -> None:
         print(f"Authenticator secret for {a.username} (shown once, give it to them privately):\n  {m['secret']}\n  {m['uri']}")
         raise SystemExit(0)
     if a.disable:
+        admins = [r[0] for r in P.conn.execute("SELECT username FROM staff_users WHERE role='admin' AND active=1").fetchall()]
+        if admins == [a.username.lower()]:
+            raise SystemExit(f"{a.username} is the last active admin: nobody could approve anything any more. Create another admin first.")
         P.staff.set_active(a.username, False)
         P.staff.audit("system", "staff_disabled", {"username": a.username})
         print(f"{a.username} disabled.")
@@ -104,7 +107,6 @@ def main() -> None:
         raise SystemExit("Passwords differ.")
     try:
         if a.reset:
-            import secrets
             if len(pw) < 12:
                 raise SystemExit("Password must be 12+ characters.")
             name = a.username.lower()
@@ -113,9 +115,7 @@ def main() -> None:
                 raise SystemExit(f"No staff account named {a.username}.")
             if not row["active"] and not a.reactivate:
                 raise SystemExit("That account is disabled. Re-run with --reactivate only if you really mean to re-enable it.")
-            salt = secrets.token_hex(16)
-            P.conn.execute("UPDATE staff_users SET salt=?, pw_hash=?, active=1 WHERE username=?", (salt, _hash(pw, salt), name))
-            P.conn.execute("DELETE FROM staff_sessions WHERE username=?", (name,))
+            P.staff.reset_password(name, pw)
             operator = f"os:{getpass.getuser()}"          # who ran the tool on the server, not an anonymous 'system'
             P.staff.audit(operator, "staff_password_reset", {"username": name, "reactivated": not row["active"]})
             print(f"Password for {a.username} reset" + (" and the account re-enabled." if not row["active"] else "."))

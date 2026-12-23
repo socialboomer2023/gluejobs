@@ -54,18 +54,26 @@ class CoinRules:
             if n >= limit:
                 self.players.open_case(player_id, "card_testing", f"24h declined={n}")
 
-    def before_redemption(self, player_id: str, amount: int, played: int) -> None:
+    def _asked(self, player_id: str, since: str) -> int:
+        return int(self.conn.execute("SELECT COALESCE(SUM(amount),0) FROM sweeps_redemptions WHERE player_id=? AND created_at>? "
+                                     "AND status NOT IN ('rejected','failed','returned')", (player_id, since)).fetchone()[0])
+
+    def _played_since_buying(self, player_id: str, since: str) -> int:
+        """Sweeps Coins staked since the first purchase of the window: older play says nothing about this money."""
+        return int(self.conn.execute(
+            "SELECT COALESCE(SUM(stake),0) FROM game_rounds WHERE player_id=? AND coin='SC' AND created_at>=(SELECT MIN(created_at) FROM sweeps_purchases "
+            "WHERE player_id=? AND created_at>? AND status NOT IN ('pending','failed'))", (player_id, player_id, since)).fetchone()[0])
+
+    def before_redemption(self, player_id: str, amount: int) -> None:
         """Runs inside the redemption's transaction, before it is decided whether the request is held."""
         c = self.settings()["aml"]
         since = self._since(player_id, "cumulative_redemptions", 720)
         if since and c["redemptions_30d_usd"]:
-            total = amount + self.conn.execute(
-                "SELECT COALESCE(SUM(amount),0) FROM sweeps_redemptions WHERE player_id=? AND created_at>? AND status NOT IN ('rejected','failed','returned')",
-                (player_id, since)).fetchone()[0]
+            total = amount + self._asked(player_id, since)
             if total >= c["redemptions_30d_usd"]:
                 self.players.open_case(player_id, "cumulative_redemptions", f"30d total={total}")
         since = self._since(player_id, "low_play_redemption", 720)
-        if since and c["low_play_times"] and amount >= c["low_play_min_usd"]:
-            sc = self._purchases(player_id, since)["sc"]
+        if since and c["low_play_times"] and amount + self._asked(player_id, since) >= c["low_play_min_usd"]:       # all requests together (EV4-003)
+            sc, played = self._purchases(player_id, since)["sc"], self._played_since_buying(player_id, since)
             if sc >= c["low_play_min_usd"] and played < c["low_play_times"] * sc:
                 self.players.open_case(player_id, "low_play_redemption", f"bought_sc={sc} played={played} redeeming={amount}")

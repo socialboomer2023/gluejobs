@@ -855,7 +855,7 @@ body.lite .tile:not(:hover) .ta .ticon,body.lite .tile:not(:hover) .ta::before{a
         <div class="row"><div style="flex:1"><label>Username</label><input id="suUser" required minlength="3" autocomplete="username"></div>
           <div style="flex:1"><label>Password (10+)</label><input id="suPass" type="password" required minlength="10" autocomplete="new-password"></div></div>
         <div style="margin-top:12px"><label>Full name (for KYC)</label><input id="suName" required></div>
-        <div class="row" style="margin-top:12px"><div style="flex:1"><label>Date of birth</label><input id="suDob" type="date" required value="1990-01-01"></div>
+        <div class="row" style="margin-top:12px"><div style="flex:1"><label>Date of birth</label><input id="suDob" type="date" required></div>
           <div style="flex:1.3" id="suJurBox"><label>Licence</label><select id="suJur"></select></div>
           <div style="flex:1.3" class="hidden" id="suStateBox"><label>State you live in</label><select id="suState"></select></div></div>
         <div style="margin-top:12px"><label>Email (optional)</label><input id="suEmail" type="email" maxlength="254" autocomplete="email"></div>
@@ -1280,6 +1280,9 @@ const times = x => String(Number(Number(x).toPrecision(4)));
 async function refreshConfig() { try { CFG = await api('/api/config'); } catch { /* keep the last one */ } }
 let CFG = null, ME = null, GAME = 'dice-over-under', busy = false, shownBalance = 0;
 const token = () => localStorage.getItem('casino_token');
+/* No round pays more than this, so no screen may show more either (audit EV4-030). */
+const maxWin = () => (CFG && CFG.rules && CFG.rules.max_win[ME ? ME.jurisdiction : Object.keys(CFG.jurisdictions)[0]]) || Infinity;
+const payable = c => money(Math.min(c, maxWin()));
 const money = c => (c / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join(''));   // plain http has no randomUUID
 function show(el, text, ok) { const m = $(el); m.textContent = text; m.className = 'msg show ' + (ok ? 'ok' : 'err'); if (!ok) SFX.error(); }
@@ -1367,14 +1370,20 @@ function playNote(r, ownRetry) {
 }
 function realityCheck() {
   const every = CFG && CFG.rules ? CFG.rules.reality_check_minutes * 60000 : 0;
-  if (!ME || !every || !PLAYED.since || busy || ROUND_OPEN || document.hidden || Date.now() - PLAYED.last > 5 * 60000) return;
+  if (!ME || !every || !PLAYED.since || $('dlg') || busy || ROUND_OPEN || document.hidden || Date.now() - PLAYED.last > 5 * 60000) return;
   if (Date.now() - (PLAYED.asked || PLAYED.since) < every || PLAYED.since > Date.now() - every) return;
-  PLAYED.asked = Date.now();
+  PLAYED.asked = Date.now(); stopPlay();
   const nets = Object.entries(PLAYED.net).map(([c, v]) => `<b>${v < 0 ? '−' : '+'}${money(Math.abs(v))} ${c}</b>`).join(' · ');
   dialog('Time for a break?', `<p>You have been playing for <b>${Math.round((Date.now() - PLAYED.since) / 60000)} minutes</b>.</p><p>Result so far: ${nets}</p>`,
     [['Take a break', () => go('rg')], ['Keep playing', () => {}]]);
 }
 setInterval(realityCheck, 15000);
+/* While a message is open nothing plays on behind it: no autoplay, no automatic fire, no keys (audit FM4-018). */
+function stopPlay() { AUTO = 0; const g = GAMEDEF[GAME]; if (g) { if (g.auto || g.firing) { g.auto = g.firing = false; if (g.ui) g.ui(); } } }
+/* How long the player has been playing is known to the server, so a reload does not start the hour again. */
+async function resumePlayClock() {
+  try { const s = await api('/api/play-session'); if (s.since && !PLAYED.since) { PLAYED.since = Date.now() - s.minutes * 60000; PLAYED.last = Date.now(); for (const [c, v] of Object.entries(s.net)) PLAYED.net[c === 'cash' ? ME.currency : c] = v; } } catch (e) {}
+}
 function dialog(title, html, buttons) {
   const old = $('dlg'); if (old) old.remove();
   const ov = document.createElement('div'); ov.id = 'dlg'; ov.setAttribute('role', 'dialog'); ov.setAttribute('aria-modal', 'true');
@@ -1404,7 +1413,7 @@ async function api_(path, opts = {}) {
   const r = await fetch(path, { ...opts, headers, body: opts.body ? JSON.stringify(opts.body) : undefined });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
-    if (r.status === 401 && token() && !['/api/login', '/api/signup', '/api/payout-method'].includes(path)) logout();
+    if (r.status === 401 && token() && !['/api/login', '/api/signup', '/api/payout-method', '/api/close-account'].includes(path)) logout();
     const code = data.error || '';
     const e = new Error(FRIENDLY[code] || (typeof data.detail === 'string' ? data.detail.replace(/^[a-z_]+: /, '') : JSON.stringify(data.detail || data)));
     e.code = code; e.status = r.status; throw e;
@@ -1450,7 +1459,7 @@ $('loginForm').onsubmit = async e => {
 };
 async function logout() {
   try { if (token()) await fetch('/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token() } }); } catch (e) {}
-  localStorage.removeItem('casino_token'); ME = null;
+  localStorage.removeItem('casino_token'); ME = null; PLAYED.since = PLAYED.asked = null; PLAYED.net = {};
   document.body.classList.remove('in-game'); SFX.musicStop(); history.replaceState(null, '', location.pathname);
   if (GAMEDEF[GAME] && GAMEDEF[GAME].onLeave) GAMEDEF[GAME].onLeave();
   enterGuest();
@@ -1491,6 +1500,7 @@ async function enter() {
   document.querySelectorAll('.cur').forEach(e => e.textContent = ME.currency);
   ['quickDeposit', 'hdrDeposit'].forEach(i => $(i).textContent = '+ Add 1,000.00 ' + ME.currency);
   $('lobbyDeposit').textContent = '💳 Add 1,000.00 ' + ME.currency + ' play money';
+  resumePlayClock();
   $('welcome').textContent = 'Welcome, ' + ME.name.split(' ')[0];
   swUi();
   const pending = PENDING_GAME; PENDING_GAME = null;
@@ -1833,7 +1843,7 @@ const VSDEF = {
     syms: { W: ['⚡', '#fde68a', '#1e3a8a', 'gold', 'WILD'], S: ['🌕', '#fff7d1', '#b45309', 'gold', 'JACKPOT'], Z: ['🦅', '#fcd34d', '#78350f', 'gold'], H: ['🏛️', '#e2e8f0', '#334155', 'gold'],
       P: ['🏺', '#fb923c', '#7c2d12', 'gold'], T: ['🔱', '#5eead4', '#134e4a', 'gold'], L: ['🍇', '#c4b5fd', '#2e1065', 'silver'], V: ['🌿', '#86efac', '#14532d', 'silver'] },
     names: { W: 'Lightning wild', S: 'Golden orb', Z: 'Eagle', H: 'Temple', P: 'Amphora', T: 'Trident', L: 'Grapes', V: 'Laurel' },
-    info: '20 lines. Every lightning wild carries a 2× or 3× multiplier, and several wilds on one line add up. 3 or more golden orbs start the jackpot pick: match 3 to win Mini, Major or the progressive Grand. 1% of every stake grows the Grand for all players; it pays in full at a stake of 10.00 or more.' },
+    info: '20 lines. Every lightning wild carries a 2× or 3× multiplier, and several wilds on one line add up. 3 or more golden orbs win the Mini, the Major or the progressive Grand; which one is decided by the spin, and the orbs you open only show it. 1% of every stake grows the Grand for all players; it pays in full at a stake of 10.00 or more.' },
   'abyss-treasure': { theme: 'abyss', icon: '🐙', art: 'art-abyss', blurb: 'Free spins with sticky pearl wilds',
     syms: { W: ['🦪', '#e0f2fe', '#0369a1', 'gold', 'WILD'], S: ['💰', '#fde68a', '#065f46', 'gold', 'BONUS'], O: ['🐙', '#f472b6', '#500724', 'gold'], N: ['🐢', '#4ade80', '#064e3b', 'gold'],
       J: ['🐠', '#fb923c', '#7c2d12', 'gold'], F: ['🦀', '#f87171', '#450a0a', 'gold'], C: ['🐚', '#fbcfe8', '#4a044e', 'silver'], E: ['⭐', '#fde047', '#422006', 'silver'] },
@@ -2217,10 +2227,10 @@ function makeVideoSlot(gid) {
     params: () => ({}),
     /* ---------- jackpots (titan) ---------- */
     async loadJackpots() { try { const j = await api('/api/jackpots'); this.grand = j[gid].pool; this.ticker(); } catch (e) {} },
-    jpValues() { const stake = Math.round((Number($('stake').value) || 0) * 100), J = this.spec().jackpots; return { mini: stake * J.mini, major: stake * J.major, grand: this.grand ?? 500000 }; },
+    jpValues() { const stake = Math.round((Number($('stake').value) || 0) * 100), J = this.spec().jackpots; return { mini: stake * J.mini, major: stake * J.major, grand: (this.grand ?? 500000) * Math.min(1, stake / (J.grand_full_stake || 1)) }; },
     ticker() {
       const t = $('vsTop'); if (!t) return; const v = this.jpValues();
-      t.innerHTML = `<div class="jp-ticker"><div class="jp mini"><small>MINI</small><b>${money(v.mini)}</b></div><div class="jp grand"><small>GRAND · PROGRESSIVE</small><b id="jpGrand">${money(v.grand)}</b></div><div class="jp major"><small>MAJOR</small><b>${money(v.major)}</b></div></div>`;
+      t.innerHTML = `<div class="jp-ticker"><div class="jp mini"><small>MINI</small><b>${payable(v.mini)}</b></div><div class="jp grand"><small>GRAND · PROGRESSIVE</small><b id="jpGrand">${payable(Math.floor(v.grand))}</b></div><div class="jp major"><small>MAJOR</small><b>${payable(v.major)}</b></div></div>`;
     },
     /* ---------- drawing helpers ---------- */
     geom(r, row) { const c = $(`vr${r}`), h = c.offsetHeight / 3; return { x: c.offsetLeft, y: c.offsetTop + row * h, w: c.offsetWidth, h }; },
@@ -2239,7 +2249,7 @@ function makeVideoSlot(gid) {
       const on = new Set(cells.map(([r, row]) => r + '_' + row));
       document.querySelectorAll('#vsGrid .vs-cell[id]').forEach(c => { const k = c.id.slice(2); c.classList.toggle('win', on.has(k)); c.classList.toggle('dim', !on.has(k)); });
     },
-    setWin(cents, flash) { const w = $('vsWin'); if (!w) return; w.querySelector('b').textContent = money(Math.floor(cents)); if (flash) { w.classList.remove('on'); void w.offsetWidth; w.classList.add('on'); } },
+    setWin(cents, flash) { const w = $('vsWin'); if (!w) return; w.querySelector('b').textContent = payable(Math.floor(cents)); if (flash) { w.classList.remove('on'); void w.offsetWidth; w.classList.add('on'); } },
     wait(ms) { return sleep(this.turbo ? ms * .35 : ms); },
     overlay(html, ms) {
       return new Promise(res => { const o = $('vsOv'); o.innerHTML = html + '<div class="hint">Click to continue</div>'; o.classList.add('show');
@@ -2249,8 +2259,8 @@ function makeVideoSlot(gid) {
     async paytable() {
       await refreshConfig();
       const sp = this.spec(), lb = Math.round((Number($('stake').value) || 0) * 100) / sp.lines.length, st = Math.round((Number($('stake').value) || 0) * 100);
-      const rows = keys.map(k => { const p = sp.paytable[k] || {}; const pays = Object.entries(p).reverse().map(([n, m]) => `${n}× <b>${money(m * lb)}</b>`).join('<br>');
-        const sc = k === 'S' ? (Object.keys(sp.scatter_pay).length ? Object.entries(sp.scatter_pay).reverse().map(([n, m]) => `${n}× <b>${money(m * st)}</b>`).join('<br>') : '3+ starts the<br><b>jackpot pick</b>') : '';
+      const rows = keys.map(k => { const p = sp.paytable[k] || {}; const pays = Object.entries(p).reverse().map(([n, m]) => `${n}× <b>${payable(m * lb)}</b>`).join('<br>');
+        const sc = k === 'S' ? (Object.keys(sp.scatter_pay).length ? Object.entries(sp.scatter_pay).reverse().map(([n, m]) => `${n}× <b>${payable(m * st)}</b>`).join('<br>') : '3+ starts the<br><b>jackpot pick</b>') : '';
         return `<div><svg viewBox="0 0 100 100">${vsCell(gid, k).replace(/^<svg[^>]*>|<\/svg>$/g, '')}</svg><br><small>${D.names[k]}</small><br>${pays || sc || (k === 'W' ? 'substitutes' : '')}</div>`; }).join('');
       const o = $('vsOv'); o.innerHTML = `<div><h2>PAYTABLE · stake ${money(st)}</h2><div class="pt-grid">${rows}</div><p>${this.info}</p><div class="hint">Click anywhere to close</div></div>`;
       o.classList.add('show'); o.onclick = () => { o.classList.remove('show'); o.onclick = null; };
@@ -2314,7 +2324,7 @@ function makeVideoSlot(gid) {
       const step = () => {
         if (tok !== this.ctok || !$('vsLines') || busy) return;
         const w = wins[i++ % wins.length]; this.drawLines([w]); this.hl(w.cells);
-        $('vsInfo').innerHTML = `Line ${w.line + 1} · ${w.count}× ${VSDEF[gid].syms[w.symbol][0][0] === '#' ? VSDEF[gid].names[w.symbol] : VSDEF[gid].syms[w.symbol][0]}${w.mult > 1 ? ` ×${w.mult}` : ''} · <b style="color:#ffd166">${money(Math.floor(w.amount))}</b>`;
+        $('vsInfo').innerHTML = `Line ${w.line + 1} · ${w.count}× ${VSDEF[gid].syms[w.symbol][0][0] === '#' ? VSDEF[gid].names[w.symbol] : VSDEF[gid].syms[w.symbol][0]}${w.mult > 1 ? ` ×${w.mult}` : ''} · <b style="color:#ffd166">${payable(Math.floor(w.amount))}</b>`;
         setTimeout(step, 1400);
       };
       setTimeout(step, 400);
@@ -2326,8 +2336,8 @@ function makeVideoSlot(gid) {
       SFX.featureIntro(); FX.coins(50);
       return new Promise(res => {
         const o = $('vsOv'); let k = 0, last = Date.now(); const cnt = { mini: 0, major: 0, grand: 0 };
-        o.innerHTML = `<div><h1 style="font-size:46px">JACKPOT BONUS</h1><h2>Pick golden orbs · match 3 to win</h2>
-          <div class="jp-row">${['mini', 'grand', 'major'].map(t => `<div class="jp ${t}" id="jpr-${t}"><small>${t.toUpperCase()}</small><b>${money(v[t])}</b><br>${'<i></i>'.repeat(3)}</div>`).join('')}</div>
+        o.innerHTML = `<div><h1 style="font-size:46px">JACKPOT BONUS</h1><h2>Open the orbs to see your jackpot</h2><p>The spin has already decided it: the order in which you open them changes nothing.</p>
+          <div class="jp-row">${['mini', 'grand', 'major'].map(t => `<div class="jp ${t}" id="jpr-${t}"><small>${t.toUpperCase()}</small><b>${payable(Math.floor(v[t]))}</b><br>${'<i></i>'.repeat(3)}</div>`).join('')}</div>
           <div class="jp-pick">${Array.from({ length: 12 }, (_, i) => `<button class="orb" data-i="${i}">?</button>`).join('')}</div></div>`;
         o.classList.add('show'); o.onclick = null;
         const reveal = btn => {
@@ -2337,7 +2347,7 @@ function makeVideoSlot(gid) {
           if (k === seq.length) {
             clearInterval(auto); document.querySelectorAll('.orb.open.' + T).forEach(x => x.classList.add('won')); $('jpr-' + T).classList.add('hit');
             SFX.jackpot(); FX.coins(120); const r = o.getBoundingClientRect(); FX.confetti(r.left + r.width / 2, r.top + r.height / 2, 200);
-            setTimeout(() => { o.insertAdjacentHTML('beforeend', `<div style="position:absolute;inset:auto 0 30px;text-align:center"><div class="amt">${T.toUpperCase()} JACKPOT ${money(Math.floor(b.amount))}</div></div>`); }, 500);
+            setTimeout(() => { o.insertAdjacentHTML('beforeend', `<div style="position:absolute;inset:auto 0 30px;text-align:center"><div class="amt">${T.toUpperCase()} JACKPOT ${payable(Math.floor(b.amount))}</div></div>`); }, 500);
             setTimeout(() => { o.classList.remove('show'); res(); }, this.turbo ? 1600 : 3200);
           }
         };
@@ -2346,7 +2356,7 @@ function makeVideoSlot(gid) {
       });
     },
     /* ---------- hold & spin (vault-breaker, solar-scarab) ---------- */
-    coinLabel(v, stake) { return typeof v === 'string' ? v.toUpperCase() : money(Math.round(v * stake)); },
+    coinLabel(v, stake) { return typeof v === 'string' ? v.toUpperCase() : payable(Math.round(v * stake)); },
     coinHtml(v, stake, kind) {
       const jp = typeof v === 'string';
       return `${vsCell(gid, kind === 'collector' ? 'X' : 'C')}<div class="coin-val ${jp ? 'jp ' + v : ''}">${this.coinLabel(v, stake)}</div>`;
@@ -2357,7 +2367,7 @@ function makeVideoSlot(gid) {
       const tgt = $(`vc4_${row}`).getBoundingClientRect();
       for (const [r, rw] of s.coins) { const c = $(`vc${r}_${rw}`).getBoundingClientRect(); FX.sparks(c.left + c.width / 2, c.top + c.height / 2, 18, ['#ffd166', '#fff']); SFX.reveal(r); await this.wait(140); }
       FX.sparks(tgt.left + tgt.width / 2, tgt.top + tgt.height / 2, 70, ['#ffd166', '#22d3ee', '#fff']); SFX.lineWin(5);
-      $('vsInfo').innerHTML = `🪲 Scarab collects <b style="color:#ffd166">${money(Math.round(s.collect * stake))}</b>`;
+      $('vsInfo').innerHTML = `🪲 Scarab collects <b style="color:#ffd166">${payable(Math.round(s.collect * stake))}</b>`;
       await this.wait(1000);
     },
     async holdFeature(h, stake, base) {
@@ -2369,7 +2379,7 @@ function makeVideoSlot(gid) {
       for (let r = 0; r < 5; r++) for (let row = 0; row < 3; row++) { const c = cell(r, row); c.className = 'vs-cell hs-empty'; c.innerHTML = '<div class="hs-slot"></div>'; }
       const put = (r, row, v, kind, fresh) => { held.set(r + '_' + row, v); const c = cell(r, row); c.className = 'vs-cell hs-coin' + (fresh ? ' fresh' : '') + (kind === 'collector' ? ' collector' : ''); c.innerHTML = this.coinHtml(v, stake, kind); };
       for (const [r, row, v] of h.start) put(r, row, v);
-      const banner = left => { $('vsTop').innerHTML = `<div class="vs-banner fs">RESPINS ${'●'.repeat(left)}${'○'.repeat(3 - left)} · ${held.size} / 15 · MINI ${money(stake * J.mini)} · MINOR ${money(stake * J.minor)} · MAJOR ${money(stake * J.major)} · GRAND ${money(stake * J.grand)}</div>`; };
+      const banner = left => { $('vsTop').innerHTML = `<div class="vs-banner fs">RESPINS ${'●'.repeat(left)}${'○'.repeat(3 - left)} · ${held.size} / 15 · MINI ${payable(stake * J.mini)} · MINOR ${payable(stake * J.minor)} · MAJOR ${payable(stake * J.major)} · GRAND ${payable(stake * J.grand)}</div>`; };
       banner(3); await this.wait(700);
       for (const st of h.steps) {
         document.querySelectorAll('#vsGrid .hs-empty').forEach(c => c.classList.add('spin')); SFX.reelLoop(true);
@@ -2385,12 +2395,12 @@ function makeVideoSlot(gid) {
         banner(st.respins); await this.wait(st.new.length ? 500 : 350);
       }
       let sum = 0; this.setWin(base);
-      if (h.full) { SFX.jackpot(); await this.overlay(`<h1>GRAND!</h1><div class="amt">${money(stake * J.grand)}</div><h2>ALL 15 SPOTS FILLED</h2>`, 3000); sum += J.grand; this.setWin(base + sum * stake, true); }
+      if (h.full) { SFX.jackpot(); await this.overlay(`<h1>GRAND!</h1><div class="amt">${payable(stake * J.grand)}</div><h2>ALL 15 SPOTS FILLED</h2>`, 3000); sum += J.grand; this.setWin(base + sum * stake, true); }
       for (let r = 0; r < 5; r++) for (let row = 0; row < 3; row++) {
         const k = r + '_' + row; if (!held.has(k)) continue; const v = held.get(k), m = typeof v === 'string' ? J[v] : v;
         sum += m; const c = cell(r, row); c.classList.add('counted'); this.setWin(base + sum * stake, true); SFX.reveal(r + row); await this.wait(typeof v === 'string' ? 420 : 140);
       }
-      await this.overlay(`<h2>HOLD &amp; SPIN WIN</h2><h1>${money(Math.round(h.total_mult * stake))}</h1><p>${h.coins} ${theme === 'sun' ? 'discs' : 'coins'} · ${h.total_mult.toFixed(1)}× your stake</p>`, 2600);
+      await this.overlay(`<h2>HOLD &amp; SPIN WIN</h2><h1>${payable(Math.round(h.total_mult * stake))}</h1><p>${h.coins} ${theme === 'sun' ? 'discs' : 'coins'} · ${h.total_mult.toFixed(1)}× your stake</p>`, 2600);
       stg.classList.remove('fs', 'hold'); SFX.music(theme, false);
       this.cur.forEach((col, r) => this.place(r, col));
       return h.total_mult * stake;
@@ -2410,7 +2420,7 @@ function makeVideoSlot(gid) {
         const extra = (o.hold ? o.hold.total_mult * stake : 0) + (s.collect ? s.collect * stake : 0), pre = s.win - extra;
         if (pre > 0.001) { total += pre; await this.showWins({ ...s, win: pre }, stake); this.setWin(total, true); }
         if (D.classic && s.scatters.length >= 5 && s.scatter_pay) { this.hl(s.scatters); SFX.blitz(s.scatters.length); const rc = $('stage').getBoundingClientRect(); FX.confetti(rc.left + rc.width / 2, rc.top + rc.height / 3, 60 + s.scatters.length * 20);
-          await this.overlay(`<h2>${s.scatters.length} ${D.classic && D.classic.lines ? 'STAR' : 'BLITZ'} SYMBOLS</h2><h1>${D.classic && D.classic.lines ? '⭐ STARS! ⭐' : '⚡ BLITZ! ⚡'}</h1><div class="amt">${money(Math.floor(s.scatter_pay))}</div>`, 2200); }
+          await this.overlay(`<h2>${s.scatters.length} ${D.classic && D.classic.lines ? 'STAR' : 'BLITZ'} SYMBOLS</h2><h1>${D.classic && D.classic.lines ? '⭐ STARS! ⭐' : '⚡ BLITZ! ⚡'}</h1><div class="amt">${payable(Math.floor(s.scatter_pay))}</div>`, 2200); }
         if (s.collect) { await this.collectAnim(s, stake); total += s.collect * stake; this.setWin(total, true); }
         if (o.hold) { total += await this.holdFeature(o.hold, stake, total); }
         if (s.bonus) { await this.jackpotPick(s.bonus, stake); this.loadJackpots(); }
@@ -2421,7 +2431,7 @@ function makeVideoSlot(gid) {
         }
       }
       if (inFS) {
-        SFX.featureIntro(); await this.overlay(`<h2>FREE SPINS COMPLETE</h2><h1>${money(Math.floor(total))}</h1><p>${fsDone} free spins · ${(total / stake).toFixed(1)}× your stake</p>`, 2600);
+        SFX.featureIntro(); await this.overlay(`<h2>FREE SPINS COMPLETE</h2><h1>${payable(Math.floor(total))}</h1><p>${fsDone} free spins · ${(total / stake).toFixed(1)}× your stake</p>`, 2600);
         $('stage').classList.remove('fs'); SFX.music(theme, false); $('vsLayer').innerHTML = '';
       }
       this.idle(); this.update(); if (theme === 'titan') this.loadJackpots();
@@ -2456,7 +2466,7 @@ const BINGO_DEF = {
   ladder(n) {
     const L = $('bgLadder'); if (!L) return; const sp = this.spec(), st = Math.round((Number($('stake').value) || 0) * 100);
     const items = Object.entries(sp.pay).map(([k, m]) => [k, m]).concat([['FULL', sp.blackout]]);
-    L.innerHTML = items.map(([k, m]) => `<div class="${String(n) === k || (n >= 8 && k === '8') ? 'on' : ''}">${k === 'FULL' ? 'FULL CARD' : k + (k === '8' ? '+' : '') + (k === '1' ? ' line' : ' lines')}<b>${money(Math.round(st * m))}</b></div>`).join('');
+    L.innerHTML = items.map(([k, m]) => `<div class="${String(n) === k || (n >= 8 && k === '8') ? 'on' : ''}">${k === 'FULL' ? 'FULL CARD' : k + (k === '8' ? '+' : '') + (k === '1' ? ' line' : ' lines')}<b>${payable(Math.round(st * m))}</b></div>`).join('');
   },
   drawCard(card, deal) {
     const g = $('bgGrid'); let h = '';
@@ -2501,7 +2511,7 @@ const BINGO_DEF = {
         lines = ls.length; ls.flat().forEach(([c, row]) => $(`bc${c}_${row}`).classList.add('line')); SFX.bingo();
         $('bgLines').textContent = `${lines} LINE${lines > 1 ? 'S' : ''}`; this.lines = lines; this.ladder(lines);
         const m = o.blackout && i === o.spins.length - 1 ? this.spec().blackout : this.spec().pay[String(Math.min(8, lines))] || 0;
-        $('bgWin').textContent = `WIN ${money(Math.floor(r.stake * m))}`;
+        $('bgWin').textContent = `WIN ${payable(Math.floor(r.stake * m))}`;
         const rc = $('bgGrid').getBoundingClientRect(); FX.sparks(rc.left + rc.width / 2, rc.top + rc.height / 2, 50, ['#22e584', '#fde68a', '#fff']);
       }
       await wait(sp.marks.length ? 260 : 380);
@@ -2524,7 +2534,7 @@ function wireAuto() {
       if (busy) return; AUTO = 10; const game = GAME;
       while (AUTO > 0 && GAME === game) {
         AUTO--; document.querySelectorAll('.autoBtn').forEach(x => x.textContent = `STOP (${AUTO + 1})`);
-        const ok = await playOnce(); if (!ok) { AUTO = 0; break; }
+        const ok = await playOnce(); realityCheck(); if (!ok) { AUTO = 0; break; }
         await sleep(450);
       }
       AUTO = 0; document.querySelectorAll('.autoBtn').forEach(x => x.textContent = 'AUTO ×10');
@@ -2595,7 +2605,7 @@ const TABLEDEF = {
     },
     update(hit) {
       const st = this.round ? this.round.stake : Math.round((Number($('stake').value) || 0) * 100);
-      if ($('vpPay')) $('vpPay').innerHTML = CFG.vp_pays.map(([k, m]) => `<tr class="${hit === k ? 'hit' : ''}"><td>${this.names[k]}</td><td>${m}×</td><td>${money(st * m)}</td></tr>`).join('');
+      if ($('vpPay')) $('vpPay').innerHTML = CFG.vp_pays.map(([k, m]) => `<tr class="${hit === k ? 'hit' : ''}"><td>${this.names[k]}</td><td>${m}×</td><td>${payable(st * m)}</td></tr>`).join('');
     },
     params: () => ({}),
     async animate(r, action) {
@@ -2620,7 +2630,7 @@ const TABLEDEF = {
     multi: true, label: 'Start', mines: 3,
     controls: `<div><label>Mines</label><div class="pickrow" id="mnPick">${[1, 3, 5, 10, 24].map(n => `<button class="pick" data-m="${n}">${n}</button>`).join('')}</div></div>`,
     primary() { return actRound('cashout'); },
-    primaryLabel() { const o = this.round && this.round.outcome; return o && o.revealed.length ? `Cash out ${money(Math.floor(this.round.stake * o.multiplier))}` : 'Pick a tile'; },
+    primaryLabel() { const o = this.round && this.round.outcome; return o && o.revealed.length ? `Cash out ${payable(Math.floor(this.round.stake * o.multiplier))}` : 'Pick a tile'; },
     canPrimary() { return !!(this.round && this.round.outcome.revealed.length); },
     stage: id => `${stageHead(id)}<div class="mn"><div class="mn-grid" id="mnGrid">${Array.from({ length: 25 }, (_, i) => `<button class="mn-t" data-c="${i}"></button>`).join('')}</div>
       <div class="mn-side"><div><small>MULTIPLIER</small><b id="mnMult">1.00×</b></div><div><small>NEXT GEM</small><b id="mnNext">–</b></div><div><small>GEMS LEFT</small><b id="mnLeft">–</b></div><div class="mn-note" id="mnNote">Choose mines, then Start</div></div></div>`,
@@ -2643,7 +2653,7 @@ const TABLEDEF = {
         const t = document.querySelector(`.mn-t[data-c="${o.hit}"]`); t.className = 'mn-t mine boom'; t.textContent = this.bomb || '💣'; SFX.boom();
         const q = t.getBoundingClientRect(); FX.sparks(q.left + q.width / 2, q.top + q.height / 2, 90); $('mnNote').textContent = 'Boom! You hit a mine.';
         await sleep(450);
-      } else { SFX.cashout(); $('mnNote').textContent = `Cashed out at ${o.multiplier.toFixed(2)}×`; }
+      } else { SFX.cashout(); $('mnNote').textContent = o.max_win_reached ? `Largest win per round reached: ${money(r.payout)}` : `Cashed out at ${o.multiplier.toFixed(2)}×`; }
       for (const c of o.mine_cells) { const t = document.querySelector(`.mn-t[data-c="${c}"]`); if (!t.classList.contains('boom')) { t.className = 'mn-t mine dim'; t.textContent = this.bomb || '💣'; } }
       this.round = null;
     },
@@ -2943,6 +2953,7 @@ GAMEDEF['reef-blaster'] = {
     this.lockKind = k; if (f) this.setLock(f); else { this.lock = null; $('reefMsg').textContent = `Waiting for a ${k.replace('-', ' ')}…`; this.ui(); } },
   fireOnce() { SFX.init(); this.fire(true); },
   fire(manual) {
+    if ($('dlg')) { if (this.auto || this.firing) { this.auto = this.firing = false; this.ui(); } return; }
     const now = performance.now(); if (now < (this.pauseUntil || 0) || now - this.last < (manual ? 120 : 190) || this.bullets.length >= 10 || this.inflight >= 12) return;   // inflight = hits whose result is still queued: if the server falls behind, slow the firing instead of piling up a hidden backlog
     const stake = this.stakeC(); if (!(stake > 0)) { show('playMsg', 'Enter a bet per shot above 0.', false); this.auto = false; this.ui(); return; }
     if (!ME) return;
@@ -3081,7 +3092,7 @@ GAMEDEF['mob-hilo'] = {
   info: 'The boss turns a card. Guess if the next card is HIGHER or LOWER (equal counts as a win both ways; aces are high). Each right guess multiplies your stake, and riskier guesses multiply more. Cash out whenever you like; one wrong guess loses the stake. Pays 97% of the fair price on every guess.',
   multi: true, label: 'Deal', controls: '',
   primary() { return actRound('cashout'); },
-  primaryLabel() { const o = this.round && this.round.outcome; return o && o.steps ? `Cash out ${money(Math.floor(this.round.stake * o.multiplier))}` : 'Make a guess'; },
+  primaryLabel() { const o = this.round && this.round.outcome; return o && o.steps ? `Cash out ${payable(Math.floor(this.round.stake * o.multiplier))}` : 'Make a guess'; },
   canPrimary() { return !!(this.round && this.round.outcome.steps); },
   stage: id => `${stageHead(id)}<div class="mob"><div class="mob-lamp"></div><div class="mob-title">THE BOSS IS DEALING</div>
     <div class="mob-row"><button class="mob-btn hi" id="hlHi" disabled>▲ HIGHER<small id="hlHiM">–</small></button><div class="mob-card" id="hlCard">${cardHtml('??')}</div><button class="mob-btn lo" id="hlLo" disabled>▼ LOWER<small id="hlLoM">–</small></button></div>
@@ -3179,7 +3190,7 @@ function renderLobby() {
   const row = (title, list, key) => list.length ? `<div class="lrow"><div class="lrow-h"><h3>${title}</h3><span class="n">${list.length} games</span>${key ? `<button class="see" data-see="${key}">See all ›</button>` : ''}<button class="arr" data-dir="-1">‹</button><button class="arr" data-dir="1">›</button></div><div class="tiles">${list.map(tileHtml).join('')}</div></div>` : '';
   if (q || LOBBY.cat !== 'all') {
     const list = games.filter(g => (LOBBY.cat === 'all' || (GMETA[g.id] || { cats: [] }).cats.includes(LOBBY.cat)) && (!q || (g.name + ' ' + BLURB[g.id]).toLowerCase().includes(q)));
-    const label = q ? `Results for “${LOBBY.q.trim()}”` : CATS.find(c => c[0] === LOBBY.cat)[2];
+    const label = q ? `Results for “${escH(LOBBY.q.trim())}”` : CATS.find(c => c[0] === LOBBY.cat)[2];
     html = `<div class="lrow"><div class="lrow-h"><h3>${label}</h3><span class="n">${list.length} games</span></div>${list.length ? `<div class="tiles grid">${list.map(tileHtml).join('')}</div>` : '<div class="lempty">No games match. Try another word or category.</div>'}</div>`;
   } else {
     const hot = games.filter(g => GMETA[g.id] && GMETA[g.id].hot).sort((a, b) => GMETA[a.id].hot - GMETA[b.id].hot);
@@ -3254,7 +3265,7 @@ function selectGame(id, sound = true) {
 
 $('playBtn').onclick = () => { const g = GAMEDEF[GAME]; if (g.shooter) return g.fireOnce(); if (ROUND_OPEN && g.primary) return g.primary(); if (ROUND_OPEN) return; return playOnce(); };
 async function playOnce() {
-  if (busy || ROUND_OPEN) return false; SFX.init(); hide('playMsg'); let ok = true;
+  if (busy || ROUND_OPEN || $('dlg')) return false; SFX.init(); hide('playMsg'); let ok = true;
   const g = GAMEDEF[GAME], stake = g.stake ? g.stake() : Math.round(Number($('stake').value) * 100);
   if (!(stake > 0)) { show('playMsg', g.stake ? 'Place a chip on the table first.' : 'Enter a stake above 0.', false); return false; }
   if (stake < MIN_STAKE) { show('playMsg', 'The minimum stake is 1.00.', false); return false; }
@@ -3267,7 +3278,7 @@ async function playOnce() {
   } catch (err) { show('playMsg', err.message, false); ok = false; }
   busy = false; setRoundOpen(ROUND_OPEN); return ok;
 }
-document.addEventListener('keydown', e => { if (e.code === 'Space' && !$('view-play').classList.contains('hidden') && document.activeElement.tagName !== 'INPUT') { e.preventDefault(); $('playBtn').click(); } });
+document.addEventListener('keydown', e => { if (e.code === 'Space' && !$('dlg') && !$('view-play').classList.contains('hidden') && document.activeElement.tagName !== 'INPUT') { e.preventDefault(); $('playBtn').click(); } });
 
 function resultText(h) {
   const o = h.outcome;
@@ -3327,7 +3338,7 @@ async function showResult(r) {
   roundBalance(r); loadHistory();
 }
 async function actRound(action, params = {}) {
-  const g = GAMEDEF[GAME]; if (busy || !g.round) return; busy = true; $('playBtn').disabled = true; hide('playMsg');
+  const g = GAMEDEF[GAME]; if (busy || !g.round || $('dlg')) return; busy = true; $('playBtn').disabled = true; hide('playMsg');
   try {
     const r = await api('/api/act', { method: 'POST', body: { round_id: g.round.round_id, action, params, seq: g.round.seq } });
     if (r.status === 'open') { roundBalance(r); g.round = r; await g.animate(r, action); }
@@ -3353,7 +3364,7 @@ $('gbDep').onclick = () => { SFX.click(); deposit(1000, null); };
 $('gbHist').onclick = () => { SFX.click(); loadHistory(); document.querySelector('.side').classList.add('open'); $('drawerBg').classList.add('show'); };
 $('drawerBg').onclick = closeDrawer; $('drawerClose').onclick = closeDrawer;
 $('gbInfo').onclick = () => { SFX.click(); const g = GAMEDEF[GAME], name = CFG.games.find(x => x.id === GAME).name;
-  $('gInfoBody').innerHTML = `<h2 style="margin:0 0 8px">${ICON[GAME]} ${name}</h2><p>${g.info}</p><p class="muted">Largest win per round: <b>${money(CFG.rules.max_win[ME ? ME.jurisdiction : Object.keys(CFG.jurisdictions)[0]])}</b>. A round you leave open is ended after ${CFG.rules.open_round_hours} hours at what it is worth then.</p><p class="muted">Every round is provably fair: server seed hash <code style="word-break:break-all">${CFG.server_seed_hash.slice(0, 24)}…</code></p>${$('vsPt') ? '<button class="btn gold" id="gInfoPt">Open paytable</button>' : ''}`;
+  $('gInfoBody').innerHTML = `<h2 style="margin:0 0 8px">${ICON[GAME]} ${name}</h2><p>${g.info}</p><p class="muted">Largest win per round: <b>${money(CFG.rules.max_win[ME ? ME.jurisdiction : Object.keys(CFG.jurisdictions)[0]])}</b>. At high stakes the top prizes of some games would be above that; they are paid at this limit, so the return is lower there. A round you leave open is ended after ${CFG.rules.open_round_hours} hours at what it is worth then.</p><p class="muted">Every round is provably fair: server seed hash <code style="word-break:break-all">${CFG.server_seed_hash.slice(0, 24)}…</code></p>${$('vsPt') ? '<button class="btn gold" id="gInfoPt">Open paytable</button>' : ''}`;
   $('gInfo').classList.add('show'); if ($('gInfoPt')) $('gInfoPt').onclick = () => { $('gInfo').classList.remove('show'); $('vsPt').click(); }; };
 $('gInfo').onclick = e => { if (e.target === $('gInfo') || e.target.id === 'gInfoClose') $('gInfo').classList.remove('show'); };
 $('gbMute').onclick = () => { SFX.init(); const m = SFX.toggle(); $('gbMute').textContent = m ? '🔇' : '🔊'; $('muteBtn').textContent = m ? '🔇' : '🔊'; };
@@ -3462,7 +3473,7 @@ function openCheckout(pk) {
     <div style="background:#78350f;color:#fde68a;padding:6px 10px;border-radius:8px;font-size:12px;margin-bottom:12px">TEST MODE · no real card is charged. Use a test card below.</div>
     <h3 style="margin:0 0 4px">Checkout</h3>
     <div style="display:flex;justify-content:space-between;margin:8px 0"><span>🪙 ${money(pk.gc)} Gold Coins${pk.sc ? '<br>⭐ ' + money(pk.sc) + ' Sweeps Coins free' : ''}</span><b style="font-size:22px">$${(pk.price / 100).toFixed(2)}</b></div>
-    <p class="muted" style="margin:0 0 10px;font-size:12px">Gold Coins are for entertainment. Sweeps Coins cannot be bought; they come free with this package. Purchases are final.</p>
+    <p class="muted" style="margin:0 0 10px;font-size:12px">Gold Coins are for entertainment. Sweeps Coins cannot be bought; they come free with this package. Something wrong with a purchase? Contact support.</p>
     <label>Name on card</label><input id="ckName" value="Test Player" autocomplete="off">
     <label>Card number</label><input id="ckNum" value="4242 4242 4242 4242" inputmode="numeric" autocomplete="off">
     <div class="row"><div style="flex:1"><label>Expiry</label><input id="ckExp" value="12/30" autocomplete="off"></div><div style="flex:1"><label>CVC</label><input id="ckCvc" value="123" autocomplete="off"></div></div>
@@ -3586,7 +3597,7 @@ function renderRules() {
   <h3>Two kinds of coins</h3><ul><li><b>Gold Coins (GC)</b> are for entertainment only and have no cash value.</li><li><b>Sweeps Coins (SC)</b> can be redeemed for prizes. They can never be bought. They come free with Gold Coin packages, by mail-in request, from daily rewards, VIP rewards, tasks, referrals and promotions. 1 SC = $1.00.</li></ul>
   <h3>Getting Sweeps Coins without buying anything</h3><p>Request a free-entry code under Prizes, write it on a card with your username and mail it to the address shown there. One request per day. Mail-in Sweeps Coins are identical to any others.</p>
   <h3>Redeeming prizes</h3><ul><li>Sweeps Coins must be played through ${c.playthrough_x}x before they can be redeemed. The sign-up bonus Sweeps Coins are for play only; winnings from them can be redeemed.</li><li>Identity verification is required. Limits apply per day and per week and rise with your VIP tier.</li><li>Requests are reviewed by staff before they are paid.</li>${CFG.rules.purchase_hold_days ? `<li>After a card payment, prizes are paid ${CFG.rules.purchase_hold_days} days later at the earliest.</li>` : ''}${CFG.rules.return_to_source ? '<li>What you paid by card goes back to that card first; the rest goes to a payout account in your own name.</li>' : ''}</ul>
-  <h3>Rounds</h3><ul><li>The largest win per round is ${money(Object.entries(CFG.rules.max_win).find(([k]) => (CFG.jurisdictions[k] || {}).model === 'sweepstakes')?.[1] || 0)} in either coin.</li><li>A round you leave open is ended after ${CFG.rules.open_round_hours} hours at what it is worth then: Mines and Hi-Lo are cashed out, blackjack stands, video poker holds all cards. If you had made no move in Mines or Hi-Lo, your stake is returned.</li></ul>
+  <h3>Rounds</h3><ul><li>The largest win per round is ${money(Object.entries(CFG.rules.max_win).find(([k]) => (CFG.jurisdictions[k] || {}).model === 'sweepstakes')?.[1] || 0)} in either coin. A prize that would be above it is paid at this amount, so at high stakes the return of games with very large top prizes is lower. Mines and Hi-Lo are cashed out for you when they reach it.</li><li>A round you leave open is ended after ${CFG.rules.open_round_hours} hours at what it is worth then: Mines and Hi-Lo are cashed out, blackjack stands, video poker holds all cards. If you had made no move in Mines or Hi-Lo, your stake is returned.</li></ul>
   <h3>Where you can play</h3><p>Not available in: ${c.blocked_states.map(s => US_STATES[s] || s).join(', ')}.</p>
   <h3>Gold Coin packages (optional)</h3><ul>${pk.map(x => `<li>$${(x.price / 100).toFixed(2)}: ${money(x.gc)} GC${x.sc ? ' + ' + money(x.sc) + ' SC free' : ''}</li>`).join('')}</ul>
   <h3>Fair play and responsible play</h3><p>Every round is provably fair. Use Safer gambling to set a daily purchase or loss limit or take a break. If gaming stops being fun, call 1-800-GAMBLER.</p>`;
@@ -3604,8 +3615,9 @@ $('myDataBtn').onclick = async () => {
     a.download = 'my-windfall-data.json'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); msgOK('closeMsg', 'Your file is ready.'); } catch (e) { msgErr('closeMsg', e); }
 };
 $('closeAccBtn').onclick = () => dialog('Close your account?', `<p>You will be signed out and cannot play or buy any more. Request your prizes first if you have any left.</p>
-  <label style="display:flex;gap:8px"><input type="checkbox" id="clErase" style="width:auto"> <span>Also delete my personal data as far as the law allows</span></label>`,
-  [['Keep my account', () => {}], ['Close it', async () => { try { await api('/api/close-account', { method: 'POST', body: { erase: $('clErase').checked } }); await logout(); toast('Your account is closed.'); } catch (e) { msgErr('closeMsg', e); } }]]);
+  <label style="display:flex;gap:8px"><input type="checkbox" id="clErase" style="width:auto"> <span>Also delete my personal data as far as the law allows</span></label>
+  <div style="margin-top:12px"><label>Your password</label><input id="clPass" type="password" autocomplete="current-password"></div><p id="clMsg" class="lose" role="alert" style="min-height:1em"></p>`,
+  [['Keep my account', () => {}], ['Close it', async () => { try { await api('/api/close-account', { method: 'POST', body: { erase: $('clErase').checked, password: $('clPass').value } }); await logout(); toast('Your account is closed.'); } catch (e) { $('clMsg').textContent = e.code === 'bad_credentials' ? 'That password is not right.' : e.message; return false; } }]]);
 
 /* ---------------- boot ---------------- */
 (async () => {

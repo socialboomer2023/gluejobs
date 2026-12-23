@@ -12,10 +12,11 @@ import os
 from pathlib import Path
 
 import re
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Header, Request
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
@@ -30,7 +31,7 @@ from .table_games import FISH, PAIR_PAYS, SHOOTERS, PEG_TABLES, VP_PAYS
 TABLE_IDS = {"blackjack", "roulette", "video-poker", "peg-drop", "gem-mines", "baccarat", "multihand-blackjack",
              "pairs-blackjack", "pharaoh-mines", "reef-blaster", "mob-hilo", "sky-ace", "koi-catch"}
 from .auth import validate_credentials
-from .infra import RealClock
+from .infra import RealClock, readonly_uri
 from .platform import Config, Platform
 from .sweeps import US_STATES
 from .wallet import IdempotencyConflict, InsufficientFunds
@@ -47,6 +48,7 @@ STATUS_FOR = {
     "aml_case_open": 409, "segregation_of_duties": 403, "not_stuck": 409, "not_open": 409, "psp_ambiguous": 409, "psp_mismatch": 409,
     "payment_unconfirmed": 502, "payout_unconfirmed": 502, "mfa_required": 401, "mfa_not_enrolled": 403, "too_recent": 409,
     "account_not_available": 403, "limit_too_high": 422, "store_closed": 409, "loss_limit": 403, "terms_required": 422, "account_closed": 403,
+    "maintenance": 503, "payments_unsettled": 409, "case_reported": 409, "return_to_card_first": 409, "cash_closed": 403, "balance_left": 409, "debt_open": 409,
     "payout_method_required": 409, "payout_method_waiting": 409, "payout_method_rejected": 422, "purchase_hold": 409, "psp_cancel_unconfirmed": 409,
     "approval_changed": 409, "approval_expired": 409, "requester_inactive": 409, "outdated": 409, "round_moved_on": 409, "too_many_open": 429, "not_refundable": 409, "coins_already_used": 409, "bad_signature": 401, "event_conflict": 409,
 }
@@ -130,6 +132,14 @@ class CaseResolveIn(BaseModel):
     note: str = Field(min_length=3, max_length=300)
 
 
+class NoteIn(BaseModel):
+    note: str = Field(min_length=3, max_length=300)
+
+
+class MessageCloseIn(NoteIn):
+    event_id: str = Field(min_length=1, max_length=200)
+
+
 class CaseOpenIn(BaseModel):
     note: str = Field(min_length=3, max_length=300)
 
@@ -144,6 +154,7 @@ class PayoutMethodIn(BaseModel):
 
 
 class CloseIn(BaseModel):
+    password: str = Field(max_length=200)
     erase: bool = False
 
 
@@ -251,6 +262,13 @@ class DecisionIn(BaseModel):
     note: str = Field(default="", max_length=300)
 
 
+def _plain_case(c) -> dict:
+    """What support sees. That the authorities were told, and by whom, is for finance and admins: every further person who knows can warn the
+    player, which can be an offence (audit TS4-025)."""
+    c = {k: v for k, v in dict(c).items() if k != "reported_by"}
+    return {**c, "status": "escalated" if c["status"].startswith("reported") else c["status"]}
+
+
 def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     """`legacy_api=True` adds the original unauthenticated batch-demo routes (player id in the request body, caller
     chooses the country). They exist ONLY so the traffic simulator and its end-to-end test can run; they are
@@ -295,7 +313,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     SMALL_BODY = {"/api/play": 16_000, "/api/act": 16_000}      # the largest real one is 60 roulette bets, about 4 kB (FM3-012)
     # These routes take the lock themselves, only for their short database steps: the deliberately slow password hashing (and the
     # cached public configuration) must not keep every other player waiting (audit FM3-006, FM3-056).
-    SELF_LOCKING = {"/api/login", "/api/signup", "/api/change-password", "/api/staff/login", "/api/config", "/api/payout-method",
+    SELF_LOCKING = {"/api/login", "/api/signup", "/api/change-password", "/api/staff/login", "/api/config", "/api/payout-method", "/api/close-account",
                     # long checks: they read through the monitor's own connection (audit FM3-038, FM3-083)
                     "/api/backoffice/summary", "/api/backoffice/health", "/api/backoffice/ledger", "/api/backoffice/audit"}
     hash_slots = asyncio.Semaphore(max(1, min(4, (os.cpu_count() or 2) - 1)))       # leave a core for the players
@@ -373,6 +391,10 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     async def compliance_error(_: Request, exc: ComplianceError):
         return JSONResponse(status_code=STATUS_FOR.get(exc.code, 403), content={"error": exc.code, "detail": str(exc)})
 
+    @app.exception_handler(UnicodeEncodeError)
+    async def broken_text(_: Request, exc: UnicodeEncodeError):
+        return JSONResponse(status_code=422, content={"error": "invalid_params", "detail": "the text contains characters that cannot be stored"})
+
     @app.exception_handler(IdempotencyConflict)
     async def idem_conflict(_: Request, exc: IdempotencyConflict):
         return JSONResponse(status_code=409, content={"error": "idempotency_conflict", "detail": "that key was already used for a different request"})
@@ -440,6 +462,16 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
 
     @app.get("/healthz", include_in_schema=False)
     def healthz():
+        """Green only while the database answers. Through a connection of its own, so it never waits for a round."""
+        try:
+            c = sqlite3.connect(readonly_uri(P.data_dir / "casino.db"), uri=True, timeout=2)
+            try:
+                c.execute("SELECT 1 FROM players LIMIT 1").fetchone()
+            finally:
+                c.close()
+            P.conn.total_changes            # raises when the server's own connection was closed
+        except sqlite3.Error:
+            return JSONResponse({"ok": False}, status_code=503)
         return {"ok": True}
 
     @app.post("/api/client-log", include_in_schema=False)
@@ -647,6 +679,11 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         throttle(P.play_limiter, p["player_id"])
         return P.games.act(p["player_id"], body.round_id, body.action, body.params, where(p, request), body.seq)
 
+    @app.get("/api/play-session")
+    def ui_play_session(authorization: str | None = Header(None)):
+        """How long the player has been playing without half an hour's break, for the reality check after a reload (audit TS4-026)."""
+        return P.games.play_session(me(authorization)["player_id"])
+
     @app.get("/api/open-round")
     def ui_open_round(game_id: str, authorization: str | None = Header(None)):
         pid = me(authorization)["player_id"]
@@ -717,6 +754,17 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         return player_view(P.players.self_exclude(me(authorization)["player_id"], body.days))
 
     # ---- payout account, terms, own data, closing (audit FM3-043, FM3-037) ----------------------------------
+    async def right_password(authorization: str | None, password: str) -> str:
+        pid = (await locked(me, authorization))["player_id"]
+        key = f"pw|{pid}"
+        P.login_limiter.check(key)
+        P.login_limiter.fail(key)
+        salt, iters = await locked(P.auth.password_params, pid)
+        digest = await hashing(P.auth.hash_with, password, salt, iters)
+        await locked(P.auth.confirm_password, pid, digest)
+        P.login_limiter.undo(key)
+        return pid
+
     @app.get("/api/payout-method")
     async def ui_payout_method(authorization: str | None = Header(None)):
         return await locked(lambda: {"method": P.payouts.view(me(authorization)["player_id"])})
@@ -724,14 +772,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     @app.post("/api/payout-method", status_code=201)
     async def ui_payout_method_set(body: PayoutMethodIn, authorization: str | None = Header(None)):
         """Asks for the password again: a stolen session must not be enough to send prizes to another account."""
-        pid = (await locked(me, authorization))["player_id"]
-        key = f"pw|{pid}"
-        P.login_limiter.check(key)
-        P.login_limiter.fail(key)
-        salt, iters = await locked(P.auth.password_params, pid)
-        digest = await hashing(P.auth.hash_with, body.password, salt, iters)
-        await locked(P.auth.confirm_password, pid, digest)
-        P.login_limiter.undo(key)
+        pid = await right_password(authorization, body.password)
         return {"method": await locked(P.payouts.add, pid, body.token)}
 
     @app.post("/api/accept-terms")
@@ -749,11 +790,15 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         return P.privacy.export(pid)
 
     @app.post("/api/close-account")
-    def ui_close(body: CloseIn, authorization: str | None = Header(None)):
-        pid = me(authorization)["player_id"]
-        r = P.privacy.close(pid, body.erase)
-        P.auth.logout_everywhere(pid)
-        return r
+    async def ui_close(body: CloseIn, authorization: str | None = Header(None)):
+        """Asks for the password: a stolen session or a borrowed phone must not be enough to close an account."""
+        pid = await right_password(authorization, body.password)
+
+        def close() -> dict:
+            r = P.privacy.close(pid, body.erase)
+            P.auth.logout_everywhere(pid)
+            return r
+        return await locked(close)
 
     # ---- messages from the payment provider (audit FM3-007) ------------------------------------------------
     @app.post("/api/psp/webhook", include_in_schema=False)
@@ -780,6 +825,8 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         try:
             r = await locked(P.staff.login, body.username, body.password, body.otp, digest)
         except ComplianceError as e:
+            if e.code == "bad_credentials":
+                await locked(P.staff.login_failed, user, ip)
             if e.code in ("mfa_required", "mfa_not_enrolled"):       # the password was right; being asked for the code is no failure
                 password_was_right(clear=False)
             raise
@@ -850,7 +897,10 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
     def bo_player(player_id: str, authorization: str | None = Header(None)):
         s = staff_for(authorization, "viewer")
         if P.staff.allowed(s["role"], "support"):
-            return P.player_profile(player_id)
+            d = P.player_profile(player_id)
+            if not P.staff.allowed(s["role"], "finance"):
+                d["open_aml_cases"] = [_plain_case(c) for c in d["open_aml_cases"]]
+            return d
         return {**P.viewer_profile(player_id), "name": _mask_name(P.players.get(player_id)["name"])}
 
     @app.post("/api/backoffice/players/{player_id}/suspend")
@@ -908,7 +958,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         return P.bo_set_sweeps_setting(s["username"], body.key, body.value)
 
     @app.get("/api/backoffice/redemptions")
-    def bo_redemptions(status: str = "open", offset: int = 0, authorization: str | None = Header(None)):
+    def bo_redemptions(status: str = "open", offset: int = Query(0, ge=0, le=10**9), authorization: str | None = Header(None)):
         staff_for(authorization, "finance")
         return P.sweeps.redemption_queue(status, offset)
 
@@ -923,7 +973,7 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         return P.bo_review_redemption(s["username"], rid, body.approve, aml_override=override)
 
     @app.get("/api/backoffice/amoe")
-    def bo_amoe(status: str = "issued", q: str = "", offset: int = 0, authorization: str | None = Header(None)):
+    def bo_amoe(status: str = "issued", q: str = "", offset: int = Query(0, ge=0, le=10**9), authorization: str | None = Header(None)):
         staff_for(authorization, "support")
         return P.sweeps.amoe_queue(status, q[:60], offset)
 
@@ -952,11 +1002,47 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         s = staff_for(authorization, "admin")
         return P.bo_resolve_stuck(s["username"], body.kind, body.id)
 
+    @app.get("/api/backoffice/provider-messages")
+    def bo_messages(authorization: str | None = Header(None)):
+        staff_for(authorization, "finance")
+        return P.disputes.messages()
+
+    @app.post("/api/backoffice/provider-messages/retry")
+    def bo_messages_retry(authorization: str | None = Header(None)):
+        staff_for(authorization, "finance")
+        return {"done": P.disputes.retry_waiting(), "left": len(P.disputes.messages())}
+
+    @app.post("/api/backoffice/provider-messages/close")
+    def bo_message_close(body: MessageCloseIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "finance")
+        return P.bo_close_message(s["username"], body.event_id, body.note)
+
+    @app.post("/api/backoffice/players/{player_id}/settle-debt")
+    def bo_settle_debt(player_id: str, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "finance")
+        return P.bo_settle_debt(s["username"], player_id)
+
+    @app.get("/api/backoffice/recovery")
+    def bo_recovery(authorization: str | None = Header(None)):
+        staff_for(authorization, "finance")
+        return P.recovery.status()
+
+    @app.post("/api/backoffice/recovery/settle")
+    def bo_recovery_settle(authorization: str | None = Header(None)):
+        s = staff_for(authorization, "admin")
+        return P.recovery.settle_all(s["username"])
+
+    @app.post("/api/backoffice/recovery/open")
+    def bo_recovery_open(body: NoteIn, authorization: str | None = Header(None)):
+        s = staff_for(authorization, "admin")
+        return P.bo_reopen(s["username"], body.note)
+
     @app.get("/api/backoffice/aml-cases")
     def bo_aml_cases(authorization: str | None = Header(None)):
         """Everything that is not decided yet, oldest first (audit FM3-031)."""
-        staff_for(authorization, "support")
-        return [dict(r) for r in P.conn.execute(
+        s = staff_for(authorization, "support")
+        view = dict if P.staff.allowed(s["role"], "finance") else _plain_case
+        return [view(r) for r in P.conn.execute(
             "SELECT c.*, u.username, p.suspended_reason FROM aml_cases c JOIN players p USING (player_id) LEFT JOIN users u USING (player_id) "
             "WHERE c.status IN ('open','escalated') OR c.status LIKE 'reported%' ORDER BY c.opened_at LIMIT 500").fetchall()]
 
@@ -1014,14 +1100,21 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         spark.sparkContext.setLogLevel("ERROR")
         dq = run_all(spark, str(P.lake), str(Path(__file__).resolve().parent.parent / "config" / "jurisdictions.json"),
                      verbose=False, strict=False)
-        read = lambda t: [r.asDict() for r in spark.read.parquet(str(P.lake / "gold" / t)).limit(200).collect()]
+        full = {}
+
+        def read(t: str, where: str = "true") -> list[dict]:
+            """The first 200 rows that matter; `shown_of` says how many there are, so that nothing is hidden quietly (audit EV4-019)."""
+            df = spark.read.parquet(str(P.lake / "gold" / t)).filter(where)
+            full[t] = df.count()
+            return [r.asDict() for r in df.limit(200).collect()]
         alerts = [r.asDict() for r in spark.read.parquet(str(P.lake / "gold" / "aml_features")).filter("aml_alert").collect()]
         new_cases = P.import_batch_alerts(alerts)
-        return {"dq": dq, "problems": [d for d in dq if not d["passed"]], "new_aml_cases": new_cases, "regulatory_daily": read("regulatory_daily"), "ggr_daily": read("ggr_daily"),
+        out = {"dq": dq, "problems": [d for d in dq if not d["passed"]], "new_aml_cases": new_cases, "regulatory_daily": read("regulatory_daily"), "ggr_daily": read("ggr_daily"),
                 "player_balances": read("player_balances"),
                 "aml_alerts": alerts,
-                "rg_alerts": [r for r in read("rg_features") if r["rg_alert"]],
+                "rg_alerts": read("rg_features", "rg_alert"),
                 "recon_breaks": read("recon_psp_breaks")}
+        return {**out, "shown_of": full}
 
     if legacy_api:
         @app.post("/players", status_code=201)

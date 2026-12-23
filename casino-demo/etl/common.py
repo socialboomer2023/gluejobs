@@ -129,6 +129,13 @@ class DQ:
         return [r for r in cls.results if not r["passed"] and r["severity"] == severity]
 
 
+def without_lost(df: DataFrame, spark: SparkSession, lake_root, field: str, col: str) -> DataFrame:
+    """Leave out what a restore from a backup removed from the books: the event files still have it, the ledger does not. The server lists it
+    in `ledger.restored` events. Payments are kept: they really happened, and are booked again after asking the provider."""
+    lost = payload(bronze_topic(spark, lake_root, "ledger.restored"), "txn_ids array<string>, round_ids array<string>")
+    return df.join(lost.select(F.explode(field).alias(col)).distinct(), col, "left_anti")
+
+
 def bronze_topic(spark: SparkSession, lake_root, topic: str) -> DataFrame:
     """Bronze events for one topic, deduplicated on event_id (MSK delivery is at-least-once)."""
     return (read_table(spark, lake_root, "bronze", "events")

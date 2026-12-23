@@ -26,9 +26,11 @@ This is the whole picture in plain language: how to start it, how to create staf
 |---|---|
 | `create_staff.bat` | Adds a staff login (admin, finance, support or viewer). |
 | `reset.bat` | **Deletes every account, balance and record** and starts fresh. Use between test rounds. Cannot be undone. |
+| `backup.bat` | Makes a backup in the folder `backups`. Safe while the casino runs. |
+| `restore.bat` | Puts a backup back. Close the casino first. |
 | `run_tests.bat` | Runs the automatic tests. |
 
-**Where your data lives:** the `demo-data` folder next to the bat files. Back it up by copying it while the server is stopped.
+**Where your data lives:** the `demo-data` folder next to the bat files. Back it up with `backup.bat` (see "Backups" below), not by copying files.
 
 **Friends testing from their own computers:** `127.0.0.1` only works on your PC. To let friends in you need the site behind HTTPS (a proxy such as Caddy or Cloudflare in front of it). Do not just open the port on your router. The README section "Running for real players" has the settings. Run it as **one** server process only.
 
@@ -143,12 +145,8 @@ Before real money: real card/payout provider, real identity and location vendor,
 
 ## Backups
 
-Before every session, in a command window in this folder:
+Before every session, double-click **`backup.bat`**.
 
-    .venv\Scripts\python tools\backup_db.py --data-dir demo-data --out backups
+Also keep one copy of `demo-data\ledger.key` somewhere else (a backup cannot be used without it). To go back to a backup, close the casino first, then double-click **`restore.bat`**.
 
-Also keep one copy of `demo-data\ledger.key` somewhere else (a backup cannot be used without it). To go back to a backup, close the casino first, then:
-
-    .venv\Scripts\python tools\backup_db.py --data-dir demo-data --restore backups\casino-....db
-
-Everyone is signed out and open rounds are refunded. Please do not copy `casino.db` by hand.
+Everyone is signed out and open rounds are refunded. **The casino then stays closed** until an admin signs in to the back office, reads **Overview > After the restore** and presses "Open the casino again". Please do not copy `casino.db` by hand.

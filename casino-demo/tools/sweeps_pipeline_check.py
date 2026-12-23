@@ -1,11 +1,12 @@
 """Runs the PySpark pipeline over a small sweepstakes data set and checks that PSP reconciliation matches every purchase and
 redemption and that the regulatory report counts SC (not GC). Needs Java.  python tools/sweeps_pipeline_check.py"""
-import sys, tempfile, uuid
+import random, sys, tempfile, uuid
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient
 from casino.api import create_app
 from casino.platform import Config, Platform
+rnd=random.Random(7); uuid.uuid4=lambda: uuid.UUID(int=rnd.getrandbits(128),version=4)      # the same ids, so the same rounds, in every run
 d=Path(tempfile.mkdtemp())
 P=Platform(d,server_seed="s",config=Config(two_person=True,sweeps_only=True,signups_per_hour=999))
 c=TestClient(create_app(P))
@@ -18,6 +19,8 @@ for i in range(300):
     if c.get("/api/me",headers=h).json()["sweeps"]["playthrough"]["met"]: break
     c.post("/api/play",json={"game_id":"cherry-spark-5","stake":2000,"coin":"SC"},headers=h)
 for i in range(30): c.post("/api/play",json={"game_id":"cherry-spark-5","stake":2000,"coin":"GC"},headers=h)
+for coin in ("GC","SC"):
+    r=c.post("/api/play",json={"game_id":"olympus-gold","stake":100,"coin":coin},headers=h); assert r.status_code==201, r.text      # a jackpot game: its pool entries once stopped all reports
 red=c.post("/api/redeem",json={"amount":5000,"idempotency_key":"p1"},headers=h).json()
 print("redeem",red["status"], c.post(f"/api/backoffice/redemptions/{red['redemption_id']}/review",json={"approve":True},headers=f).json()["status"])
 from etl.common import get_spark

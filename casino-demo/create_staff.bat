@@ -12,10 +12,12 @@ REM Try the packages themselves: an interrupted first install is noticed here an
 "%PY%" -c "import fastapi, uvicorn, pydantic, httpx, importlib.util as u, sys; sys.exit(u.find_spec('pyspark') is None)" >nul 2>nul
 if not errorlevel 1 goto :ready
 echo Installing requirements...
-"%PY%" -m pip install -q -r requirements.txt
+REM The tested versions first; if one of them does not exist for this Python, the newest suitable ones.
+"%PY%" -m pip install -q -r requirements.lock.txt
+if errorlevel 1 "%PY%" -m pip install -q -r requirements.txt
 if errorlevel 1 goto :fail
 :ready
-set "CASINO_DATA_DIR=%CD%\demo-data"
+if "%CASINO_DATA_DIR%"=="" set "CASINO_DATA_DIR=%CD%\demo-data"
 set "U=%~1"
 set "R=%~2"
 if "%U%"=="" set /p U=Username for the new staff account (3+ characters, e.g. amira): 

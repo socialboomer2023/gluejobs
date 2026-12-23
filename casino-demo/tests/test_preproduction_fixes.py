@@ -674,7 +674,8 @@ def test_player_can_download_their_data_and_ask_for_deletion(P):
         d = c.get("/api/my-data", headers=h)
         assert d.status_code == 200 and d.json()["profile"]["name"] == "Alice Smith" and d.json()["ledger"]
         assert not [s for s in SECRETS if s in d.text.lower()]
-        assert c.post("/api/close-account", json={"erase": True}, headers=h).status_code == 200
+        assert c.post("/api/close-account", json={"erase": True, "password": "wrong-password-1"}, headers=h).status_code == 401
+        assert c.post("/api/close-account", json={"erase": True, "password": "correct-horse-1"}, headers=h).status_code == 200
         assert c.get("/api/me", headers=h).status_code == 401
         adm = staff_headers(P, "admin", "ann")
         q = c.get("/api/backoffice/privacy-requests", headers=adm).json()

@@ -1,7 +1,8 @@
 """Gold: gross gaming revenue (GGR) per day, jurisdiction, game and currency, with gaming tax.
 
 GGR = stakes - payouts. This table is the basis for gaming duty returns, so it is cross-checked
-against the ledger: GGR must equal the net movement on the house game_revenue account.
+against the ledger: GGR must equal the net movement on the house game_revenue account together with the jackpot pool. Money for a
+progressive jackpot is moved from the revenue to the pool, which is owed to the players; stakes less payouts do not see that transfer.
 """
 from __future__ import annotations
 
@@ -26,9 +27,9 @@ def run(spark: SparkSession, lake_root: str, config_path: str) -> None:
     )
 
     postings = read_table(spark, lake_root, "silver", "wallet_postings")
-    ledger_ggr = (postings.filter("account_kind = 'game_revenue'").agg(F.sum("amount")).first()[0]) or 0
+    ledger_ggr = (postings.filter("account_kind IN ('game_revenue','jackpot_pool')").agg(F.sum("amount")).first()[0]) or 0
     report_ggr = ggr.agg(F.sum("ggr")).first()[0] or 0
-    DQ.check("gold.ggr_daily", "GGR equals ledger game_revenue movement", ledger_ggr == report_ggr,
+    DQ.check("gold.ggr_daily", "GGR equals ledger movement of game revenue and jackpot pool", ledger_ggr == report_ggr,
              f"ledger={ledger_ggr} report={report_ggr}")
     DQ.check("gold.ggr_daily", "every jurisdiction has a tax rate", ggr.filter("gaming_tax_rate IS NULL").count() == 0)
     write_table(ggr, lake_root, "gold", "ggr_daily", partition_by=["event_date"])

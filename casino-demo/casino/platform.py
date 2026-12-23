@@ -1,6 +1,8 @@
 """Wires the services together. One object = one running casino."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 from datetime import timedelta
@@ -21,10 +23,16 @@ from .privacy import PrivacyService
 from .security import RateLimiter
 from .sweeps import DEFAULTS as SWEEPS_DEFAULTS, SweepsService
 from .table_games import SHOOTERS
+from .recovery import RecoveryService
 from .staff import StaffService
 from .wallet import LedgerError, Wallet
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def backup_mac(key: bytes, created_at: str | None, previous: str | None) -> str:
+    """Signature of the mark that tells the server that a database is a restored backup."""
+    return hmac.new(key, f"backup|{created_at}|{previous or ''}".encode(), hashlib.sha256).hexdigest()
 
 
 @dataclass
@@ -55,6 +63,8 @@ class Config:
     terms_version: str = "draft-1"
     webhook_secret: str | None = None         # shared secret for the payment provider's messages
     geo_region_header: str | None = None      # header with the visitor's state, set by YOUR trusted proxy/CDN
+    cash_review_from: int = 0                 # cash mode: withdrawals from this sum per day, and a player's first one, wait for finance (0 = off)
+    allow_mode_change: bool = False           # open data that was used with the production rules in dev mode
     single_writer: bool = False               # refuse to start if another process already runs on this data folder (set by from_env)
 
     @classmethod
@@ -86,6 +96,8 @@ class Config:
                    plays_per_minute=int(e("CASINO_PLAYS_PER_MINUTE", "600")),
                    money_ops_per_minute=int(e("CASINO_MONEY_OPS_PER_MINUTE", "20")),
                    allow_mock_psp=flag("CASINO_ALLOW_MOCK_PSP", "0"), allow_mock_kyc=flag("CASINO_ALLOW_MOCK_KYC", "0"), allow_no_geo=flag("CASINO_ALLOW_NO_GEO", "0"),
+                   cash_review_from=int(e("CASINO_CASH_REVIEW_FROM", "100000" if env == "prod" else "0")),
+                   allow_mode_change=flag("CASINO_ALLOW_MODE_CHANGE", "0"),
                    signups_per_hour=int(e("CASINO_SIGNUPS_PER_HOUR", "20")),
                    sweeps_only=flag("CASINO_SWEEPS_ONLY", "1" if env == "prod" else "0"))
 
@@ -112,6 +124,9 @@ class Config:
             bad.append("No trusted location source: set CASINO_GEO_HEADER to the header your proxy/CDN fills with the "
                        "visitor's country (e.g. CF-IPCountry), or set CASINO_ALLOW_NO_GEO=1 to confirm that location "
                        "is NOT checked (every player counts as being at home).")
+        if not self.geo_region_header and not self.allow_no_geo:         # blocked states are the main location rule of the sweepstakes model (EV4-009)
+            bad.append("No trusted source for the visitor's state: set CASINO_GEO_REGION_HEADER to the header your proxy/CDN fills with it "
+                       "(e.g. CF-Region-Code). Without it a player only has to type another state at sign-up. CASINO_ALLOW_NO_GEO=1 accepts that.")
         if self.require_staff_mfa and staff_without_mfa:
             bad.append(f"{staff_without_mfa} active staff account(s) have no two-factor sign-in. Enrol each: "
                        "python tools/create_staff.py --enroll-mfa --username NAME (or set CASINO_REQUIRE_STAFF_MFA=0 to accept the risk).")
@@ -135,7 +150,10 @@ class Platform:
         self.config = config or Config()
         self.data_dir = Path(data_dir)
         self.lake = self.data_dir / "lake"
+        new_folder = not self.data_dir.exists()
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        if new_folder and os.name == "posix":
+            os.chmod(self.data_dir, 0o700)              # names, dates of birth and event files: for the casino's own account only (EV4-028)
         self.clock = clock or Clock()
         self.jurisdictions = load_jurisdictions(jurisdictions_path or ROOT / "config" / "jurisdictions.json")
         self._writer_lock = self._acquire_writer_lock() if self.config.single_writer else None
@@ -165,10 +183,10 @@ class Platform:
                                     self.jurisdictions)
         cfg = self.config
         self.players.one_account_per_person = cfg.one_account_per_person
-        self.payouts = PayoutService(self.conn, self.clock, self.wallet, self.players, self.psp, cfg)
+        self.payouts = PayoutService(self.conn, self.clock, self.wallet, self.players, self.psp, cfg, key=self.wallet._key)
         self.disputes = DisputeService(self.conn, self.clock, self.wallet, self.players, self.coins, self.sweeps, self.payments,
                                        self.psp, cfg.webhook_secret)
-        self.payments.payouts = self.payouts
+        self.payments.payouts, self.payments.disputes = self.payouts, self.disputes
         self.sweeps.payouts, self.sweeps.disputes, self.sweeps.payments = self.payouts, self.disputes, self.payments
         self.sweeps.require_amoe = cfg.env == "prod" and not cfg.allow_mock_psp
         self.auth = AuthService(self.conn, self.clock)
@@ -180,6 +198,15 @@ class Platform:
                           "approved_by TEXT, player_id TEXT NOT NULL, norm_amount INTEGER NOT NULL, created_at TEXT NOT NULL)")
         if "kind" not in {r[1] for r in self.conn.execute("PRAGMA table_info(staff_credits)").fetchall()}:
             self.conn.execute("ALTER TABLE staff_credits ADD COLUMN kind TEXT NOT NULL DEFAULT 'credit'")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS case_payouts (ref TEXT PRIMARY KEY, player_id TEXT NOT NULL, staff TEXT NOT NULL, "
+                          "amount INTEGER NOT NULL, created_at TEXT NOT NULL)")       # payouts one person released in spite of, or after closing, a case
+        self.sweeps.is_closed = self.privacy._closed
+        self._sign_old_records()
+        self._value_checks()
+        self.payments.review_from = cfg.cash_review_from
+        if cfg.sweeps_only:
+            self.players.gates.append(self._cash_closed)
+        self.recovery = RecoveryService(self)
         self.anchors = Anchors(Path(os.environ.get("CASINO_ANCHOR_FILE", "").strip() or self.data_dir / "anchors.jsonl"), self.wallet._key)
         if not self._restored():                          # an official restore is older on purpose; start_session() records it
             problem = self.anchors.problem(self.conn)
@@ -191,6 +218,9 @@ class Platform:
         self.monitor.anchor_problem = self._anchor_problem
         self.monitor.store_problem = self.sweeps.store_problem
         self.monitor.audit_ok = lambda conn: self.staff.verify_audit(conn)
+        self.monitor.ledger_end = lambda: self.wallet.end
+        self.monitor.records_changed = lambda conn: self.staff.changed_accounts(conn) + self.payouts.changed(conn)
+        self.monitor.restore_hold = lambda conn: conn.execute("SELECT * FROM restore_hold").fetchone()
         self.monitor.settings, self.monitor.now = self.sweeps.settings, self.clock.now
         self.login_limiter = RateLimiter(5, 15 * 60)            # wrong passwords per username / per address
         self.login_user_limiter = RateLimiter(100, 15 * 60)       # distributed guessing against one username (FM-031)
@@ -201,6 +231,43 @@ class Platform:
         self.play_limiter = RateLimiter(self.config.plays_per_minute, 60, "too_many_requests")       # per player (FM-058)
         self.money_limiter = RateLimiter(self.config.money_ops_per_minute, 60, "too_many_requests")
         self.log_limiter = RateLimiter(20, 60, "too_many_requests")
+
+    def _sign_old_records(self) -> None:
+        """Staff accounts and payout accounts from before they were signed are signed once, at the upgrade. The staff log remembers it, so
+        taking the signatures away later cannot make the server sign a changed record (audit TS4-008)."""
+        old = [(s, t) for s, t in ((self.staff, "staff_users"), (self.payouts, "payout_methods"))
+               if "mac" not in {r[1] for r in self.conn.execute(f"PRAGMA table_info({t})").fetchall()}]
+        if not old:
+            return
+        if self.wallet._key and self.conn.execute("SELECT 1 FROM audit_log WHERE action='records_signed'").fetchone():
+            raise ComplianceError("records_unsigned", "the signatures of the staff or payout accounts were removed. Restore a backup and investigate")
+        with self.wallet.atomic():
+            for service, table in old:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN mac TEXT")
+                service.sign_all()
+            if self.wallet._key:
+                self.staff.audit("system", "records_signed", {"tables": [t for _, t in old]})
+
+    def _cash_closed(self, p: dict) -> None:
+        """Cash accounts from earlier settings: no deposits and no play any more; what is left can be withdrawn (FM4-020)."""
+        if self.jurisdictions[p["jurisdiction"]].get("model") != "sweepstakes":
+            raise ComplianceError("cash_closed", "cash play has ended. You can still withdraw your balance")
+
+    VALUE_CHECKS = {
+        "payments": ("amount", ("pending", "completed", "failed", "blocked", "held", "approved", "paying", "paid", "rejected", "returned", "cancelled", "declined")),
+        "sweeps_purchases": ("price", ("pending", "completed", "failed", "refunded", "disputed", "charged_back", "cancelled", "declined")),
+        "sweeps_redemptions": ("amount", ("held", "pending_review", "approved", "paying", "paid", "rejected", "returned", "cancelled", "failed")),
+    }
+
+    def _value_checks(self) -> None:
+        """The last line of defence in the database itself: no amount of zero or less, no unknown status, no unknown player (FM4-057)."""
+        for table, (amount, states) in self.VALUE_CHECKS.items():
+            for when in ("INSERT", "UPDATE"):
+                self.conn.execute(f"DROP TRIGGER IF EXISTS {table}_ok_{when.lower()}")
+                self.conn.execute(
+                    f"CREATE TRIGGER {table}_ok_{when.lower()} BEFORE {when} ON {table} WHEN NEW.{amount}<=0 OR typeof(NEW.{amount})<>'integer' OR NEW.status NOT IN "
+                    f"({','.join(repr(s) for s in states)}) OR NOT EXISTS (SELECT 1 FROM players WHERE player_id=NEW.player_id) "
+                    f"BEGIN SELECT RAISE(ABORT, 'impossible values in {table}'); END")
 
     def _restored(self) -> bool:
         return bool(self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='backup_info'").fetchone())
@@ -215,23 +282,49 @@ class Platform:
         """Record the present end of the ledger outside the database (audit FM3-048)."""
         return self.anchors.write(self.conn, self.clock.now().isoformat(), kind)
 
+    def _check_mode(self) -> None:
+        """Data that was used with the production rules must not be opened without them by a double-click on the wrong file (FM4-053)."""
+        self.conn.execute("CREATE TABLE IF NOT EXISTS run_mode (mode TEXT PRIMARY KEY, first_used TEXT NOT NULL)")
+        if self.config.env == "prod":
+            self.conn.execute("INSERT OR IGNORE INTO run_mode VALUES ('prod', ?)", (self.clock.now().isoformat(),))
+        elif self.config.single_writer and not self.config.allow_mode_change and self.conn.execute("SELECT 1 FROM run_mode WHERE mode='prod'").fetchone():
+            raise SystemExit(f"The accounts in {self.data_dir} belong to a trial or a live casino. The open demo mode would switch its rules off (second factor, "
+                             "one account per person, waiting times).\nStart it with run_trial.bat, or use another folder for the demo: set CASINO_DATA_DIR to it. "
+                             "CASINO_ALLOW_MODE_CHANGE=1 opens it anyway.")
+
+    def _check_restore_mark(self, made: dict) -> None:
+        key = self.wallet._key
+        if key and not hmac.compare_digest(made.get("mac") or "", backup_mac(key, made.get("created_at"), made.get("previous"))):
+            raise SystemExit("This database carries a restore mark that was not made with this casino's key. An old copy of casino.db cannot be used like that "
+                             "(audit FM4-052). Restore a backup with: python tools/backup_db.py --restore FILE")
+
     def start_session(self) -> None:
         """Runs once when the server starts (not for the command-line tools): new seed, and the clean-up after a restore."""
+        self._check_mode()
         restored = self._restored()
         with self.wallet.atomic():
-            made = self.conn.execute("SELECT created_at FROM backup_info").fetchone() if restored else None
+            made = dict(self.conn.execute("SELECT * FROM backup_info").fetchone() or {}) if restored else {}
+            if restored:
+                self._check_restore_mark(made)
             n = self.games.start_session(new_seed=self.config.single_writer, restored=bool(restored))
             if restored:
                 self.conn.execute("DELETE FROM sessions")          # signed-out or stolen sessions must not come back to life
                 self.conn.execute("DELETE FROM staff_sessions")
                 self.conn.execute("DROP TABLE backup_info")
-                self.staff.audit("system", "database_restored", {"backup_made": made[0] if made else None, "open_rounds_refunded": n})
+                rep = self.recovery.begin(made.get("created_at"), made.get("previous"))
+                self.staff.audit("system", "database_restored", {"backup_made": made.get("created_at"), "open_rounds_refunded": n, "replaced": made.get("previous"),
+                                                                 "payments": len(rep["payments"]), "protections": len(rep["protections"]), "staff": rep["staff"]})
             self.games.expire_open_rounds()
-            self.anchor("restored" if restored else "start")       # before the commit: a crash here leaves the restore mark in place
+            self.privacy.purge_due()
+            if restored:
+                self.anchor("restored")       # before the commit: a crash here leaves the restore mark in place
+        if not restored:
+            self.anchor("start")              # after the commit: a crash in between must not leave a record of something never saved
         if self.sweeps.store_problem():
             print("WARNING: Gold Coin packages are not on sale: " + self.sweeps.store_problem(), flush=True)
         if restored:
-            print(f"This database was restored from a backup: new server seed, everyone signed out, {n} open round(s) refunded.", flush=True)
+            print(f"This database was restored from a backup: new server seed, everyone signed out, {n} open round(s) refunded.\n"
+                  "Play, purchases and payouts stay CLOSED until an admin has checked it: Back office > Overview > After the restore.", flush=True)
 
     def _acquire_writer_lock(self):
         """SQLite plus the in-process request lock only serialise ONE process. A second process on the same data folder would
@@ -284,13 +377,11 @@ class Platform:
             raise ComplianceError("unknown_jurisdiction", "this casino is sweepstakes only")
         st = self.sweeps.check_state(state) if sweeps else None      # refuse a blocked state before anything is created
         if sweeps:                                                   # refuse under-age sign-ups before anything (or any bonus) is created
-            from datetime import date as _d
-            from .compliance import _age_on
-            try:
-                born = _d.fromisoformat(dob)
-            except (TypeError, ValueError):
-                raise ComplianceError("invalid_params", "date of birth must be YYYY-MM-DD")
+            from .compliance import _age_on, parse_dob
+            born = parse_dob(dob)
             today = self.clock.now().date()
+            if _age_on(born, today) > 120:
+                raise ComplianceError("invalid_params", "please check your date of birth")
             if born > today or _age_on(born, today) < max(self.sweeps.settings()["age_min"], self.jurisdictions[jurisdiction]["min_age"]):
                 raise ComplianceError("underage", "you must be at least 18 to play")
         with self.wallet.atomic():           # player, accounts, enrolment and their events succeed or fail together (FM-046)
@@ -362,11 +453,11 @@ class Platform:
         self.conn.execute("INSERT INTO staff_credits (staff, approved_by, player_id, norm_amount, created_at, kind) VALUES (?,?,?,?,?,?)",
                           (staff, approved_by, player_id, norm_amount, self.clock.now().isoformat(), kind))
 
-    def _unapproved_credit_total(self, *, staff: str | None = None, player_id: str | None = None) -> int:
+    def _unapproved_credit_total(self, *, staff: str | None = None, player_id: str | None = None, kind: str = "credit") -> int:
         """Credits in the last 24h that no second person approved, in money-equivalent minor units (GC / 100)."""
         since = (self.clock.now() - timedelta(hours=self.CREDIT_WINDOW_HOURS)).isoformat()
         # free-entry (AMOE) approvals are logged for segregation of duties but are routine, so they do not use up the credit cap
-        sql, args = "SELECT COALESCE(SUM(norm_amount),0) FROM staff_credits WHERE approved_by IS NULL AND kind='credit' AND created_at >= ?", [since]
+        sql, args = "SELECT COALESCE(SUM(norm_amount),0) FROM staff_credits WHERE approved_by IS NULL AND kind=? AND created_at >= ?", [kind, since]
         if staff:
             sql += " AND staff=?"; args.append(staff)
         if player_id:
@@ -377,7 +468,7 @@ class Platform:
         """Whoever put staff money into a player's account (or approved it) must not also release that player's payout."""
         if not self.config.two_person:
             return
-        hit = self.conn.execute("SELECT 1 FROM staff_credits WHERE player_id=? AND (staff=? OR approved_by=?) LIMIT 1",
+        hit = self.conn.execute("SELECT 1 FROM staff_credits WHERE player_id=? AND kind<>'debit' AND (staff=? OR approved_by=?) LIMIT 1",
                                 (player_id, staff, staff)).fetchone()
         if hit:
             raise ComplianceError("segregation_of_duties", "you credited this player (or approved a credit); another person must release the payout")
@@ -453,6 +544,10 @@ class Platform:
     def _assert_up_to_date(self, a: dict) -> None:
         """A setting or return that was changed since the request was made must not be overwritten by it (audit FM3-072, FM3-082)."""
         pl = a["payload"]
+        if a["kind"] == "payout_override":           # the approver decided about the cases of that day, not about newer ones (audit TS4-029)
+            if {c["case_id"] for c in self.players.open_cases(self._payout_row(pl["kind"], pl["id"])[0]["player_id"])} - set(pl.get("cases", [])):
+                self.staff.close_approval(a["approval_id"], "cancelled", "system", "a new compliance case was opened after this request was made")
+                raise ComplianceError("outdated", "a new compliance case was opened after this request was made; look at it and ask again")
         if "current" not in pl:
             return
         now = self._rtp_now(pl["game_id"]) if a["kind"] == "rtp" else json.loads(json.dumps(self.sweeps.settings().get(pl["key"])))
@@ -513,11 +608,23 @@ class Platform:
             result = self._review_amoe(a["requested_by"], pl["request_id"], True, pl["note"], pl["received_on"], staff)
         elif a["kind"] == "debit":
             result = self._debit(a["requested_by"], pl["player_id"], pl["amount"], pl["reason"], pl["key"], pl["coin"], staff)
+        elif a["kind"] == "reopen":
+            result = self.recovery.reopen(a["requested_by"], pl["note"], approved_by=staff)
         elif a["kind"] == "payout_override":
             result = self._review_payout(staff, pl["kind"], pl["id"], True, True, requested_by=a["requested_by"])
         else:
             raise ComplianceError("invalid_params", "unknown request type")
         return result
+
+    def bo_reopen(self, staff: str, note: str) -> dict:
+        """Open the casino again after a restore was checked."""
+        if len((note or "").strip()) < 3:
+            raise ComplianceError("reason_required", "write what you compared")
+        h = self.recovery.assert_can_reopen()
+        if self.config.two_person:
+            return self.staff.request_approval("reopen", {"note": note.strip()[:300], "restored_at": h["restored_at"]},
+                                               f"open the casino again after the restore of {h['restored_at'][:16]} \u2014 {note.strip()[:120]}", staff)
+        return self.recovery.reopen(staff, note.strip())
 
     # ---- releasing payouts -----------------------------------------------------------------
     def bo_review_withdrawal(self, staff: str, payment_id: str, approve: bool, aml_override: bool = False) -> dict:
@@ -534,25 +641,60 @@ class Platform:
         r = self.sweeps.get_redemption(ref)
         return r, r["status"] == "held" or bool(self.players.open_cases(r["player_id"]))
 
+    CASE_WINDOW_DAYS = 30
+
+    def _assert_not_reported(self, player_id: str) -> None:
+        """A reported case holds every payout until another admin releases the case; no override goes past it (audit TS4-029)."""
+        if any(c["status"].startswith("reported") for c in self.players.open_cases(player_id)):
+            raise ComplianceError("case_reported", "a case of this player was reported: another admin must release the case before anything is paid")
+
+    def _past_case_total(self, player_id: str) -> int:
+        since = (self.clock.now() - timedelta(days=self.CASE_WINDOW_DAYS)).isoformat()
+        return int(self.conn.execute("SELECT COALESCE(SUM(amount),0) FROM case_payouts WHERE player_id=? AND created_at>=?", (player_id, since)).fetchone()[0])
+
+    def _cleared_by(self, staff: str, player_id: str) -> bool:
+        """Did this person close a case of the player lately? Then paying a large amount is not theirs alone to decide (audit EV4-004)."""
+        since = (self.clock.now() - timedelta(days=self.CASE_WINDOW_DAYS)).isoformat()
+        return bool(self.conn.execute("SELECT 1 FROM aml_cases WHERE player_id=? AND closed_at>=? AND status IN (?,?)",
+                                      (player_id, since, f"cleared_by_{staff}", f"released_by_{staff}")).fetchone())
+
     def _review(self, staff: str, kind: str, ref: str, approve: bool, aml_override: bool) -> dict:
         row, blocked = self._payout_row(kind, ref)
-        if approve and blocked and aml_override and self.config.two_person and row["amount"] > self.config.credit_approval_threshold \
-                and row["status"] in ("held", "pending_review"):
-            # A large payout past an open compliance case is never one person's decision (audit FM3-017)
-            self._assert_not_funder(staff, row["player_id"])
-            self.payouts.assert_hold_over(row["hold_until"])
-            return self.staff.request_approval("payout_override", {"kind": kind, "id": ref},
-                                               f"pay {kind} of {row['amount'] / 100:,.2f} although a compliance case is open ({ref[:8]})", staff)
+        pid = row["player_id"]
+        if approve and row["status"] in ("held", "pending_review"):
+            self._assert_not_reported(pid)
+            own = self._cleared_by(staff, pid)
+            if self.config.two_person and (blocked and aml_override or own) \
+                    and row["amount"] + self._past_case_total(pid) > self.config.credit_approval_threshold:
+                # A large payout past a compliance case is never one person's decision (audit FM3-017), nor is the same sum in small parts
+                self._assert_not_funder(staff, pid)
+                self.payouts.assert_hold_over(row["hold_until"])
+                cases = self.players.open_cases(pid)
+                why = f"although {len(cases)} compliance case(s) are open: {', '.join(sorted({c['rule'] for c in cases}))}" if cases else \
+                    f"soon after {staff} closed a compliance case of this player" if own else "although it was held"
+                return self.staff.request_approval("payout_override", {"kind": kind, "id": ref, "cases": sorted(c["case_id"] for c in cases)},
+                                                   f"pay {kind} of {row['amount'] / 100:,.2f} {why} ({ref[:8]})", staff)
         return self._review_payout(staff, kind, ref, approve, aml_override)
 
     def _review_payout(self, staff: str, kind: str, ref: str, approve: bool, aml_override: bool, requested_by: str | None = None) -> dict:
-        row, _ = self._payout_row(kind, ref)
+        row, blocked = self._payout_row(kind, ref)
         if approve:
+            self._assert_not_reported(row["player_id"])
             for who in {staff, requested_by or staff}:
                 self._assert_not_funder(who, row["player_id"])
+        past_case = approve and not requested_by and (blocked or self._cleared_by(staff, row["player_id"]))
+        if past_case:                    # before the provider is called, so that an unanswered payment counts too
+            self.conn.execute("INSERT OR REPLACE INTO case_payouts VALUES (?,?,?,?,?)", (ref, row["player_id"], staff, row["amount"], self.clock.now().isoformat()))
         cases = [c["case_id"] for c in self.players.open_cases(row["player_id"])]
-        r = self.payments.review_withdrawal(ref, approve, aml_override=aml_override, staff=staff) if kind == "withdrawal" else \
-            self.sweeps.review_redemption(staff, ref, approve, aml_override=aml_override)
+        if approve and row["status"] in ("held", "pending_review"):          # first the log, then the money: no payout without a trace (FM4-055)
+            self.staff.audit(staff, f"{kind}_payout_decided", {"payment_id" if kind == "withdrawal" else "redemption_id": ref, "amount": row["amount"]})
+        try:
+            r = self.payments.review_withdrawal(ref, approve, aml_override=aml_override, staff=staff) if kind == "withdrawal" else \
+                self.sweeps.review_redemption(staff, ref, approve, aml_override=aml_override)
+        except ComplianceError as e:
+            if past_case and e.code != "payout_unconfirmed":
+                self.conn.execute("DELETE FROM case_payouts WHERE ref=?", (ref,))
+            raise
         self.staff.audit(staff, f"{kind}_approved" if approve else f"{kind}_rejected",
                          {"payment_id" if kind == "withdrawal" else "redemption_id": ref, "player_id": r["player_id"], "amount": r["amount"],
                           "aml_cases_open_at_decision": cases, "aml_override": bool(approve and cases and aml_override),
@@ -588,8 +730,13 @@ class Platform:
         coin = (coin or "GC") if model == "sweepstakes" else None
         if coin not in (None, "GC", "SC"):
             raise ComplianceError("invalid_params", "take back Gold Coins (GC) or Sweeps Coins (SC)")
+        if (self.disputes.debt(pid) if coin == "SC" else 0 if coin else self.payments.debt(pid)):
+            raise ComplianceError("debt_open", "this player owes something for a disputed payment. Settle that first (on this page), or they would pay twice")
         key = f"staffdebit:{key}"
-        if self.config.two_person and amount > self.config.credit_approval_threshold * (100 if coin == "GC" else 1):
+        norm, cap = amount // 100 if coin == "GC" else amount, self.config.credit_approval_threshold
+        # one amount, or many small ones in a day by one person or from one player (audit EV4-008)
+        if self.config.two_person and (norm > cap or self._unapproved_credit_total(staff=staff, kind="debit") + norm > cap
+                                       or self._unapproved_credit_total(player_id=pid, kind="debit") + norm > cap):
             return self.staff.request_approval("debit", {"player_id": pid, "amount": amount, "reason": reason, "key": key, "coin": coin},
                                                f"take back {amount / 100:,.2f} {coin or ''} from {player_ref} \u2014 {reason.strip()[:80]}".replace("  ", " "), staff)
         return self._debit(staff, pid, amount, reason, key, coin, None)
@@ -608,10 +755,31 @@ class Platform:
             if not txn.get("replayed"):
                 self.wallet.emit("backoffice.adjustment", {"txn_id": txn["txn_id"], "player_id": pid, "amount": -amount, "currency": cur,
                                                            "reason": reason.strip()[:200], "operator": staff})
+                self._log_staff_credit(staff, approved_by, pid, amount // 100 if coin == "GC" else amount, kind="debit")
                 self.staff.audit(staff, "staff_debit", {"player_id": pid, "amount": amount, "currency": cur, "reason": reason.strip()[:200],
                                                         "txn_id": txn["txn_id"], "approved_by": approved_by})
         return {"txn_id": txn["txn_id"], "player_id": pid, "amount": -amount, "currency": cur,
                 "balance": self.coins.balance(pid, coin) if coin else self.wallet.player_balance(pid)}
+
+    def bo_settle_debt(self, staff: str, player_id: str) -> dict:
+        """Collect what the player owes (a lost dispute, for example) from their present balance."""
+        p = self.players.get(player_id)
+        sweeps = self.jurisdictions[p["jurisdiction"]].get("model") == "sweepstakes"
+        with self.wallet.atomic():
+            r = self.disputes.settle_debt(staff, player_id) if sweeps else self.payments.settle_debt(player_id)
+            if not r["settled"]:
+                raise ComplianceError("not_pending", "nothing is owed, or the player has nothing to take it from")
+            self.staff.audit(staff, "debt_settled", r)
+        return r
+
+    def bo_close_message(self, staff: str, event_id: str, note: str) -> dict:
+        """A provider message that did not fit our records has been dealt with by hand."""
+        if len((note or "").strip()) < 3:
+            raise ComplianceError("reason_required", "write what was done about it")
+        with self.wallet.atomic():
+            self.disputes.close_message(event_id)
+            self.staff.audit(staff, "provider_message_closed", {"event_id": event_id, "note": note.strip()[:300]})
+        return {"event_id": event_id, "result": "closed"}
 
     # ---- compliance cases ----------------------------------------------------------------------
     def bo_open_case(self, staff: str, player_id: str, note: str) -> dict:
@@ -626,12 +794,16 @@ class Platform:
     BATCH_RULES = ("rapid_deposits", "structuring", "low_wagering", "large_deposit")
 
     def import_batch_alerts(self, rows: list[dict]) -> int:
-        """Findings of the nightly report become cases, once per player and rule (audit FM3-010). Returns how many are new."""
+        """Findings of the nightly report become cases (audit FM3-010). A finding that staff have judged comes back only when something
+        new happened since: `<rule>_at` is the last payment it rests on (audit EV4-010). Returns how many are new."""
         n = 0
         for r in rows:
             for rule in self.BATCH_RULES:
-                if r.get(f"flag_{rule}") and not self.conn.execute("SELECT 1 FROM aml_cases WHERE player_id=? AND rule=?",
-                                                                   (r["player_id"], f"batch_{rule}")).fetchone():
+                if not r.get(f"flag_{rule}"):
+                    continue
+                last = self.conn.execute("SELECT closed_at FROM aml_cases WHERE player_id=? AND rule=? ORDER BY closed_at IS NOT NULL, closed_at DESC LIMIT 1",
+                                         (r["player_id"], f"batch_{rule}")).fetchone()
+                if not last or (last["closed_at"] and str(r.get(f"{rule}_at") or "") > last["closed_at"]):
                     self.players.open_case(r["player_id"], f"batch_{rule}", "found by the daily report")
                     n += 1
         return n
@@ -657,6 +829,8 @@ class Platform:
         p = self.players.set_suspended(player_id, reason.strip()[:200] if suspend else None, "compliance" if compliance else "general")
         self.staff.audit(staff, "suspend" if suspend else "reinstate", {
             "player_id": player_id, "reason": reason.strip()[:200], **({"compliance": compliance} if suspend else {"was": before.get("suspended_reason")})})
+        if not suspend:
+            self.sweeps.retry_referrals(player_id)
         return p
 
     # EVERY sweepstakes setting needs a second admin when two-person approval is on (default-deny: wheel, tasks, streak,
@@ -729,7 +903,7 @@ class Platform:
                 "email": p["email"], "daily_loss_limit": p["daily_loss_limit"], "payout_account": self.payouts.view(player_id),
                 "other_accounts": self._other_accounts(p),
                 "deposits": pay("deposit"), "withdrawals": pay("withdrawal"),
-                "open_aml_cases": self.players.open_cases(player_id),
+                "open_aml_cases": self.players.open_cases(player_id), "cash_debt": self.payments.debt(player_id),
                 "play_by_coin": [dict(r) for r in self.conn.execute(
                     "SELECT COALESCE(coin,'cash') coin, COUNT(*) rounds, SUM(stake) stakes, SUM(payout) payouts FROM game_rounds "
                     "WHERE player_id=? GROUP BY 1 ORDER BY 1", (player_id,)).fetchall()],

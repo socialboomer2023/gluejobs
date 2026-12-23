@@ -133,6 +133,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
         self.rules = aml_mod.CoinRules(conn, clock, players, self.settings)
         self.require_amoe = False       # set by Platform: real payments need a working free-entry address (audit FM3-018)
+        self.is_closed = lambda player_id: False              # set by Platform: did the player close the account
         self.payouts = self.disputes = self.payments = None                          # set by Platform
         players.gates.append(self._gate)
         coins.playthrough_x = lambda: self.settings()["playthrough_x"]
@@ -287,7 +288,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             self.coins.open_accounts(pid)
             self.conn.execute("INSERT INTO sweeps_players (player_id, us_state, referral_code, referred_by, created_at) VALUES (?,?,?,?,?)",
                               (pid, state, code, referrer, self.clock.now().isoformat()))
-            b = self.settings()["signup_bonus"]
+            b = self.settings()["signup_bonus"] if player["kyc_status"] == "verified" else {"gc": 0, "sc": 0}       # nothing for refused people (FM4-056)
             if b["gc"]:
                 self.coins.issue(pid, "GC", b["gc"], key=f"signup:gc:{pid}", txn_type="signup_bonus", jurisdiction=player["jurisdiction"])
             if b["sc"]:
@@ -430,10 +431,13 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
                                                  "status": "completed", "psp_reference": ref})      # feeds PSP reconciliation, AML and regulatory reports
             self.wallet.emit("sweeps.purchase", {"purchase_id": pid_, "player_id": player_id, "package_id": row["package_id"],
                                                  "price": row["price"], "gc": row["gc"], "sc": row["sc"]})
-        if row["price"] >= self.jur[p["jurisdiction"]]["aml_large_deposit_threshold"]:
-            self.players.open_case(player_id, "large_purchase", f"amount={row['price']}", ref_id=pid_)
-        self.rules.after_purchase(player_id)
-        self.check_referral(player_id)
+            # part of the same transaction: a stop right after the booking must not skip the checks (audit TS4-015)
+            if row["price"] >= self.jur[p["jurisdiction"]]["aml_large_deposit_threshold"]:
+                self.players.open_case(player_id, "large_purchase", f"amount={row['price']}", ref_id=pid_)
+            self.rules.after_purchase(player_id)
+            self.check_referral(player_id)
+        if self.disputes:
+            self.disputes.retry_waiting()          # a message about this purchase may have come first
 
     def stuck_purchases(self, older_than_minutes: int = 10) -> list[dict]:
         cutoff = (self.clock.now() - timedelta(minutes=older_than_minutes)).isoformat()
@@ -591,6 +595,33 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             except ComplianceError:
                 pass        # the referrer is suspended or blocked: the reward stays unpaid until staff look at it
 
+    def retry_referrals(self, referrer_id: str) -> None:
+        """Rewards that came due while the referrer was suspended or excluded are paid now (audit TS4-030)."""
+        for r in self.conn.execute("SELECT player_id FROM sweeps_players WHERE referred_by=?", (referrer_id,)).fetchall():
+            self.check_referral(r["player_id"])
+
+    def undo_referral(self, referee_id: str) -> None:
+        """The friend's purchases were refunded or charged back for good and no longer reach the condition: the reward goes back (audit EV4-015).
+        It can be earned only once."""
+        row = self.conn.execute("SELECT c.player_id, c.sc FROM sweeps_claims c WHERE c.kind='referral' AND c.period=? AND c.detail='friend qualified'", (referee_id,)).fetchone()
+        if not row:
+            return
+        kept = int(self.conn.execute("SELECT COALESCE(SUM(price-refunded),0) FROM sweeps_purchases WHERE player_id=? AND status IN ('completed','disputed')",
+                                     (referee_id,)).fetchone()[0])
+        if kept >= self.settings()["referral"]["min_friend_purchases_usd"]:
+            return
+        pid, sc = row["player_id"], row["sc"]
+        with self.wallet.atomic():
+            self.conn.execute("UPDATE sweeps_claims SET detail='taken back: purchases refunded' WHERE player_id=? AND kind='referral' AND period=?", (pid, referee_id))
+            have = min(sc, max(0, self.coins.balances(pid)["sc_redeemable"]))
+            if have:
+                self.coins.take(pid, "SC", have, key=f"referral-back:{pid}:{referee_id}", txn_type="reward_reversal", ref_id=referee_id,
+                                jurisdiction=self.players.get(pid)["jurisdiction"])
+            if sc - have:
+                self.conn.execute("INSERT INTO sweeps_reversals (reversal_id, kind, target_id, player_id, amount, sc, sc_short, status, reason, created_at) "
+                                  "VALUES (?,'referral_undone',?,?,0,?,?,'open','the friend was refunded',?)",
+                                  (str(uuid.uuid4()), referee_id, pid, have, sc - have, self.clock.now().isoformat()))
+
     # ---- mail-in free entry (AMOE) ---------------------------------------------------------------------------------------------
     def amoe_request(self, player_id: str, country: str | None = None) -> dict:
         cfg = self.settings()["amoe"]
@@ -632,8 +663,14 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             raise ComplianceError("invalid_params", "the card cannot have arrived before the code was issued or after today")
         if approve and arrived > issued + timedelta(days=valid):
             raise ComplianceError("code_expired", f"this code expired after {valid} days; reject it or ask the player to request a new one")
-        if approve and self.players.get(r["player_id"]).get("suspended_reason"):
+        p = self.players.get(r["player_id"])
+        if approve and p.get("suspended_reason"):
             raise ComplianceError("account_suspended", "the player is suspended; reinstate them before crediting")
+        if approve and self.is_closed(p["player_id"]):
+            raise ComplianceError("account_closed", "the player closed this account; reject the request")
+        if approve and self.players.is_excluded(p):              # new coins would invite them back (audit EV4-014)
+            raise ComplianceError("self_excluded", f"the player excluded themselves until {p['self_excluded_until'][:10]}; decide this card after that day "
+                                  "(enter the day it arrived, so that it stays valid)")
         return dict(r), arrived
 
     def amoe_review(self, staff: str, request_id: str, approve: bool, note: str = "", received_on: str | None = None) -> dict:
@@ -674,6 +711,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
     def assert_can_redeem(self, p: dict, country: str) -> None:
         """Playing and collecting a prize are different things: a player who excluded themselves, or whose state was closed, may still
         collect unless the setting 'wind_down' says otherwise. Identity, suspension, location and AML holds always apply (audit FM3-004)."""
+        self.players.assert_open()
         if p["kyc_status"] != "verified":
             raise ComplianceError("kyc_not_verified")
         if p.get("suspended_reason"):
@@ -707,7 +745,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         self.assert_can_redeem(p, country)
         cfg = self.settings()
         rc = cfg["redemption"]
-        if amount < rc["min_sc"] and not self._winding_down(p):            # who leaves can collect the last coins too
+        if amount < rc["min_sc"] and not self._winding_down(p) and not self.is_closed(player_id):            # who leaves can collect the last coins too
             raise ComplianceError("below_minimum", f"the minimum is {rc['min_sc'] / 100:,.2f} SC")
         waiting = self.conn.execute("SELECT COUNT(DISTINCT COALESCE(group_id, redemption_id)) FROM sweeps_redemptions WHERE player_id=? "
                                     "AND status IN ('pending_review','held','approved','paying')", (player_id,)).fetchone()[0]
@@ -729,7 +767,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
             raise ComplianceError("weekly_limit", f"weekly redemption limit is ${lim['weekly'] / 100:,.2f}")
         parts = self.payouts.split(player_id, amount)
         hold_until = self.payouts.hold_until(player_id)
-        self.rules.before_redemption(player_id, amount, ov["playthrough"]["played"])
+        self.rules.before_redemption(player_id, amount)
         hold = "open_aml_case" if self.players.open_cases(player_id) else None
         status = "held" if hold else ("pending_review" if rc["manual_review"] or hold_until else "approved")
         rids: list[str] = []
@@ -771,7 +809,8 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         if approve and p.get("suspended_reason"):
             raise ComplianceError("account_suspended", "the player is suspended; reinstate them before approving, or reject")   # FM-040
         if approve:
-            self.payouts.assert_hold_over(r["hold_until"])
+            self.players.assert_open()
+            self.payouts.assert_hold_over(self.payouts.later(r["hold_until"], self.payouts.hold_until(r["player_id"])))
             self.payouts.fill_destination("sweeps_redemptions", "redemption_id", r)
         if approve and self.players.open_cases(r["player_id"]) and not aml_override:
             # a case opened AFTER the request (status pending_review) is re-checked at decision time, like cash withdrawals (FM2-012)
@@ -804,6 +843,7 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
         r = self.get_redemption(rid)
         if r["status"] != "approved":
             raise ComplianceError("not_pending", f"redemption is {r['status']}")
+        self.players.assert_open()
         p = self.players.get(r["player_id"])
         usd, _ = self.payout_amount(r)
         # 'paying' is committed before the PSP is called, exactly like cash withdrawals: a crash never re-pays.
@@ -881,8 +921,8 @@ CREATE TABLE IF NOT EXISTS sweeps_amoe (
     def summary(self) -> dict:
         one = lambda sql, *a: self.conn.execute(sql, a).fetchone()[0] or 0
         return {
-            "purchases_usd": one("SELECT SUM(price-refunded) FROM sweeps_purchases WHERE status='completed'"),
-            "purchases_n": one("SELECT COUNT(*) FROM sweeps_purchases WHERE status='completed'"),
+            "purchases_usd": one("SELECT SUM(price-refunded) FROM sweeps_purchases WHERE status NOT IN ('pending','failed')"),
+            "purchases_n": one("SELECT COUNT(*) FROM sweeps_purchases WHERE status NOT IN ('pending','failed') AND refunded<price"),
             "redeemed_usd": one("SELECT SUM(COALESCE(usd_amount, amount)) FROM sweeps_redemptions WHERE status='paid'"),
             "redemptions_open": one("SELECT COUNT(*) FROM sweeps_redemptions WHERE status IN ('pending_review','held')"),
             "redemptions_open_usd": one("SELECT SUM(amount) FROM sweeps_redemptions WHERE status IN ('pending_review','held')"),

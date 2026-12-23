@@ -14,18 +14,22 @@ REM Try the packages themselves: an interrupted first install is noticed here an
 "%PY%" -c "import fastapi, uvicorn, pydantic, httpx, importlib.util as u, sys; sys.exit(u.find_spec('pyspark') is None)" >nul 2>nul
 if not errorlevel 1 goto :ready
 echo Installing requirements...
-"%PY%" -m pip install -q -r requirements.txt
+REM The tested versions first; if one of them does not exist for this Python, the newest suitable ones.
+"%PY%" -m pip install -q -r requirements.lock.txt
+if errorlevel 1 "%PY%" -m pip install -q -r requirements.txt
 if errorlevel 1 goto :fail
 :ready
 set "CASINO_ENV=dev"
-set "CASINO_DATA_DIR=%CD%\demo-data"
+if "%CASINO_DATA_DIR%"=="" set "CASINO_DATA_DIR=%CD%\demo-data"
 if "%CASINO_PORT%"=="" set "CASINO_PORT=8000"
-netstat -ano | findstr /R /C:":%CASINO_PORT% .*LISTENING" >nul
-if not errorlevel 1 goto :port_busy
+REM Python tries the port itself: the words in the output of netstat depend on the language of Windows.
+"%PY%" -c "import socket,sys; sys.exit(socket.socket().connect_ex(('127.0.0.1',int('%CASINO_PORT%')))==0)"
+if errorlevel 1 goto :port_busy
 start "" http://127.0.0.1:%CASINO_PORT%/
 echo.
 echo WINDFALL Casino demo is running at http://127.0.0.1:%CASINO_PORT%/   (press Ctrl+C to stop)
-"%PY%" -m uvicorn casino.api:app --port %CASINO_PORT%
+"%PY%" -m uvicorn casino.api:app --host 127.0.0.1 --port %CASINO_PORT% --no-proxy-headers
+if errorlevel 1 pause
 goto :eof
 :port_busy
 echo Port %CASINO_PORT% is already used by another program. Close it, or run:  set CASINO_PORT=8001 ^& run.bat

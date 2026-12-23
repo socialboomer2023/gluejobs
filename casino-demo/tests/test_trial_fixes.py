@@ -296,6 +296,7 @@ def test_restore_gives_new_outcomes_and_returns_open_stakes(tmp_path):
         assert P.coins.balance(pid, "GC") == gc                    # the open round's stake came back
         assert c.get("/api/me", headers=h).status_code == 401      # old sign-ins do not come back to life with the old database
         h = {"Authorization": "Bearer " + c.post("/api/login", json={"username": "alice1", "password": "correct-horse-1"}).json()["token"]}
+        P.recovery.reopen("t", "checked")                          # play stays closed after a restore until an admin has looked (round 4)
         assert numbers(c, h) != seen
         assert P.wallet.verify_chain() == [] and P.staff.verify_audit()
         assert P.conn.execute("SELECT COUNT(*) FROM audit_log WHERE action='database_restored'").fetchone()[0] == 1
@@ -455,7 +456,7 @@ def test_one_staff_member_failing_does_not_lock_the_office(mfa):
 
 
 def test_prod_refuses_a_proxy_header_without_trusting_the_proxy():
-    c = Config(env="prod", allow_mock_psp=True, allow_mock_kyc=True, geo_header="CF-IPCountry")
+    c = Config(env="prod", allow_mock_psp=True, allow_mock_kyc=True, geo_header="CF-IPCountry", geo_region_header="CF-Region-Code")
     assert any("CASINO_TRUST_PROXY" in x for x in c.startup_problems(1))
     c.trust_proxy = True
     assert c.startup_problems(1) == []

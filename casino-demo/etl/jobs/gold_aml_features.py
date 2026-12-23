@@ -40,9 +40,15 @@ def run(spark: SparkSession, lake_root: str, config_path: str) -> None:
         .agg(F.sum("amount").alias("deposits_total"), F.count("*").alias("deposit_count"),
              F.max("amount").alias("max_single_deposit"), F.max("deposits_in_24h").alias("max_deposits_in_24h"),
              F.sum(F.col("near_threshold").cast("int")).alias("near_threshold_deposits"),
-             F.max(F.col("amount") >= F.col("large_threshold")).alias("had_large_deposit"))
+             F.max(F.col("amount") >= F.col("large_threshold")).alias("had_large_deposit"),
+             # when the finding was last fed: staff see it again only after something new (audit EV4-010)
+             F.max(F.when(F.col("deposits_in_24h") >= RAPID_DEPOSITS_24H, F.col("requested_ts"))).alias("rapid_last"),
+             F.max(F.when(F.col("near_threshold"), F.col("requested_ts"))).alias("structuring_last"),
+             F.max(F.when(F.col("amount") >= F.col("large_threshold"), F.col("requested_ts"))).alias("large_last"),
+             F.max("requested_ts").alias("deposit_last"))
     )
     wdr_feats = wdrs.groupBy("player_id").agg(
+        F.max("requested_ts").alias("withdrawal_last"),
         F.sum(F.when(F.col("status") == "paid", F.col("amount")).otherwise(0)).alias("withdrawals_paid"),
         F.sum(F.when(F.col("status").isin("held", "rejected"), 1).otherwise(0)).alias("withdrawals_held_or_rejected"))
     # Wagering is compared with money paid in. A Sweeps Coin is worth a dollar and counts; Gold Coins have no value and would hide
@@ -65,6 +71,10 @@ def run(spark: SparkSession, lake_root: str, config_path: str) -> None:
                     (F.col("withdrawals_held_or_rejected") + F.col("withdrawals_paid") > 0))
         .withColumn("flag_large_deposit", F.col("had_large_deposit"))
     )
+    stamp = lambda c: F.date_format(c, "yyyy-MM-dd'T'HH:mm:ss.SSSSSS")
+    feats = (feats.withColumn("rapid_deposits_at", stamp("rapid_last")).withColumn("structuring_at", stamp("structuring_last"))
+             .withColumn("large_deposit_at", stamp("large_last")).withColumn("low_wagering_at", stamp(F.greatest("deposit_last", "withdrawal_last")))
+             .drop("rapid_last", "structuring_last", "large_last", "deposit_last", "withdrawal_last"))
     flags = ["flag_rapid_deposits", "flag_structuring", "flag_low_wagering", "flag_large_deposit"]
     feats = feats.withColumn("aml_risk_score", sum(F.col(f).cast("int") for f in flags)) \
                  .withColumn("aml_alert", F.col("aml_risk_score") >= 1)

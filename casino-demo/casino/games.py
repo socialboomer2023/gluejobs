@@ -31,7 +31,7 @@ import hmac
 import json
 import secrets
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from .coins import COINS, CoinBook
 from . import returns
@@ -39,7 +39,7 @@ from . import rng as rng_mod
 from .compliance import ComplianceError, PlayerService
 from .infra import Clock, EventBus
 from .slots import SLOT_GAMES, ClassicBlitz, jackpot_seed, stream, validate_slot_params
-from .money import scale
+from .money import scale, units
 from .table_games import (MULTI_GAMES, PLANES, KOI, SHOOTERS, _shooter, play_baccarat, play_fish, play_peg_drop,
                           play_roulette)
 from .wallet import IdempotencyConflict, LedgerError, Wallet
@@ -353,13 +353,15 @@ class GameService:
                 self.wallet.conn.execute("CREATE TABLE rtp_epoch (last_nominal INTEGER NOT NULL)")
                 self.wallet.conn.execute("INSERT INTO rtp_epoch SELECT COALESCE(MAX(rowid),0) FROM game_rounds")
                 for gid, designed in returns.DESIGNED_BP.items():
-                    self.wallet.conn.execute("UPDATE game_settings SET rtp_bp=CAST(ROUND(rtp_bp*?/9600.0) AS INTEGER) WHERE game_id=?", (designed, gid))
+                    self.wallet.conn.execute("UPDATE game_settings SET rtp_bp=MAX(?, CAST(ROUND(rtp_bp*?/9600.0) AS INTEGER)) WHERE game_id=?",
+                                             (RTP_MIN_BP, designed, gid))            # never below the allowed minimum (audit EV4-021)
         ocols = {r[1] for r in self.wallet.conn.execute("PRAGMA table_info(open_rounds)").fetchall()}
         if "coin" not in ocols:
             self.wallet.conn.execute("ALTER TABLE open_rounds ADD COLUMN coin TEXT DEFAULT 'cash'")
         if "seed_id" not in ocols:      # until now a seed could not change while a round was open, so it is the active one
-            self.wallet.conn.execute("ALTER TABLE open_rounds ADD COLUMN seed_id INTEGER")
-            self.wallet.conn.execute("UPDATE open_rounds SET seed_id=(SELECT MAX(seed_id) FROM server_seeds WHERE revealed_at IS NULL)")
+            with self.wallet.atomic():        # both or neither: a round without its seed number would have its seed published (audit TS4-019)
+                self.wallet.conn.execute("ALTER TABLE open_rounds ADD COLUMN seed_id INTEGER")
+                self.wallet.conn.execute("UPDATE open_rounds SET seed_id=(SELECT MAX(seed_id) FROM server_seeds WHERE revealed_at IS NULL)")
 
     def _book_old_pools(self) -> None:
         """Jackpot pools from before they were part of the ledger are taken over once (audit FM3-036)."""
@@ -403,6 +405,7 @@ class GameService:
         with self.wallet.atomic():
             if restored:
                 for row in self.wallet.conn.execute("SELECT * FROM open_rounds").fetchall():
+                    self._uncount_play(row)
                     self._settle(self.players.get(row["player_id"]), row["game_id"], row["round_id"], row["stake"], row["stake"],
                                  json.loads(row["params"]), {"cancelled": True, "note": "database restored; stake returned"},
                                  row["client_seed"], row["nonce"], row["coin"] or "cash")
@@ -417,7 +420,7 @@ class GameService:
         """Publish replaced seeds once no open round depends on them."""
         self.wallet.conn.execute(
             "UPDATE server_seeds SET revealed_at=? WHERE revealed_at IS NULL AND seed_id<>? AND seed_id NOT IN "
-            "(SELECT seed_id FROM open_rounds WHERE seed_id IS NOT NULL)", (self.clock.now().isoformat(), self.seed_id))
+            "(SELECT seed_id FROM open_rounds WHERE seed_id IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM open_rounds WHERE seed_id IS NULL)", (self.clock.now().isoformat(), self.seed_id))
 
     def _upgrade_seed_grammar(self) -> None:
         """A seed that was active under the old, ambiguous RNG message format (audit FM2-001) is retired: reveal it (so every
@@ -458,13 +461,16 @@ class GameService:
                     outcome = {**outcome, "expired": True, "note": "not finished in time; ended at its current value"}
                 else:
                     payout, outcome = row["stake"], {"expired": True, "refunded": True, "note": "no move was made in time; stake returned"}
-                    if coin == "SC":
-                        self.wallet.conn.execute("UPDATE coin_state SET sc_wagered = MAX(0, sc_wagered - ?) WHERE player_id=?",
-                                                 (row["stake"], row["player_id"]))
+                    self._uncount_play(row)
                 self._settle(p, row["game_id"], row["round_id"], row["stake"], payout, json.loads(row["params"]), outcome,
                              row["client_seed"], row["nonce"], coin)
                 n += 1
         return n
+
+    def _uncount_play(self, row) -> None:
+        """A stake that is simply returned was not play: it does not count toward the play-through."""
+        if row["coin"] == "SC":
+            self.wallet.conn.execute("UPDATE coin_state SET sc_wagered = MAX(0, sc_wagered - ?) WHERE player_id=?", (row["stake"], row["player_id"]))
 
     def rotate_seed(self) -> dict:
         """Reveal the current server seed (players can now recompute every round made with it) and start a new one.
@@ -734,9 +740,16 @@ class GameService:
         if "double" not in (public.get("actions") or ()):
             return public
         extra = public["hands"][public["active"]]["stake"] if public.get("hands") else public["stake"]
-        if stake + extra <= self.jur[p["jurisdiction"]]["max_stake"]:
-            return public
-        return {**public, "actions": [a for a in public["actions"] if a != "double"], "double_blocked": "max_stake"}
+        why = "max_stake" if stake + extra > self.jur[p["jurisdiction"]]["max_stake"] else None if self._may_stake(p) else "account"
+        return {**public, "actions": [a for a in public["actions"] if a != "double"], "double_blocked": why} if why else public
+
+    def _may_stake(self, p: dict) -> bool:
+        """Finishing a round is always allowed; putting more money into it is not, once the player is excluded or suspended (audit TS4-009)."""
+        return not p.get("suspended_reason") and not self.players.is_excluded(p)
+
+    def max_win(self, p: dict) -> int:
+        cfg = self.jur[p["jurisdiction"]]
+        return cfg.get("max_win", cfg["max_stake"] * MAX_WIN_STAKES)
 
     def _cap_payout(self, cfg: dict, payout: int, outcome: dict) -> int:
         """Per-round maximum win (jurisdiction `max_win`, default 200x the maximum stake). Rare games could otherwise promise
@@ -832,7 +845,13 @@ class GameService:
             coin = row["coin"] or "cash"
             self.wallet.conn.execute("INSERT INTO round_requests VALUES (?, '', 1, ?) ON CONFLICT(round_id) DO UPDATE SET seq=seq+1, last_move=excluded.last_move",
                                      (round_id, move))
+            if not done and "cashout" in (public.get("actions") or ()) and units(stake * public["multiplier"]) >= self.max_win(p):
+                # the round is worth the most it can pay: going on could only lose, so it is paid now (audit TS4-010)
+                state, public, done, payout, _ = g.act(state, "cashout", {})
+                public = {**public, "max_win_reached": True}
             if extra:
+                if not self._may_stake(p):
+                    raise ComplianceError("self_excluded" if self.players.is_excluded(p) else "account_suspended", "you can finish this round, but not add to the stake")
                 if stake + extra > self.jur[p["jurisdiction"]]["max_stake"]:
                     raise ComplianceError("stake_out_of_range")
                 self.players.assert_loss_limit(p, coin, extra)
@@ -864,6 +883,22 @@ class GameService:
             out[gid] = {"pool": row["pool"] if row else seed, "last_won": row["last_won"] if row else None,
                         "last_won_at": row["last_won_at"] if row else None}
         return out
+
+    SESSION_GAP_MIN = 30
+
+    def play_session(self, player_id: str) -> dict:
+        """Since when, and with what result per coin, the player has been playing without a break of half an hour (last 12 hours)."""
+        now = self.clock.now()
+        times = self.wallet.conn.execute("SELECT created_at, COALESCE(coin,'cash') coin, payout-stake net FROM game_rounds WHERE player_id=? AND created_at>=? "
+                                         "ORDER BY created_at DESC LIMIT 20000", (player_id, (now - timedelta(hours=12)).isoformat())).fetchall()
+        since, net = now, {}
+        for r in times:
+            at = datetime.fromisoformat(r["created_at"])
+            if (since - at).total_seconds() > self.SESSION_GAP_MIN * 60:
+                break
+            since = at
+            net[r["coin"]] = net.get(r["coin"], 0) + r["net"]
+        return {"since": since.isoformat() if net else None, "minutes": round((now - since).total_seconds() / 60), "net": net}
 
     def history(self, player_id: str, limit: int = 20) -> list[dict]:
         rows = self.wallet.conn.execute(

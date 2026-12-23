@@ -319,3 +319,25 @@ Tests: `tests/test_shortterm_games.py`, `tests/test_shortterm_staff.py`, and new
 - **Jackpot pool (FM2-024):** the Grand pool is an account of the main ledger; an existing pool is booked once at the first start. Known and unchanged: Gold of the Titans returns more at small stakes, because the Grand is paid in full from a stake of 10.00. Above a pool of about 10,318.00 the best return passes 100%; the back office then shows a note. Changing that is a decision about the game.
 - **Older tests changed because the rule changed (none deleted):** small prizes in tests switch the minimum off, free-entry approvals carry a note, reinstating carries a reason, one-admin starts say so, viewers see "held" instead of the reason, paytables follow the real return.
 - Not run here: the Windows launchers and the Python browser tools (both were edited).
+
+---
+# Fixes after audit round 4
+Still against the MOCK payment, identity and location vendors. Not a statement of legal compliance and not clearance for real money.
+Tests: `tests/test_round4_restore.py`, `tests/test_round4_rules.py`, and new checks in `tools/browser_preproduction.js`, `tools/e2e_audit.py` and `tools/sweeps_pipeline_check.py`.
+
+- **FM4-001 / reports:** jackpot entries in the ledger no longer stop the pipeline.
+- **FM4-002, 050, 052 / restore (recovery.py):** the replaced database is compared with the backup; protections are put back, payments since then are listed, and the casino stays closed until an admin has settled and checked them. The restore mark is signed. Cancelled rounds do not count as play-through.
+- **FM4-003, 011, 048, 056 / who is who:** names in every script and one spelling of birth dates; impossible names and dates are refused; similar names open a case instead of a refusal.
+- **FM4-004, 028 / play-through:** counted per grant of coins, with the factor of that grant.
+- **FM4-005, 010, 041 / money-laundering rules:** split requests and earlier play no longer avoid the low-play rule; nightly findings can open a new case; rules skipped by a crash are caught up.
+- **FM4-006, 016, 020, 022 / second person:** needed for payouts of players with a recent, open or reported case, however the amount is split; large cash payouts wait for review; take-backs have a daily total.
+- **FM4-007, 008, 012, 019, 043, 044 / provider messages (disputes.py):** early or unfitting messages are kept, tried again and shown to staff; cash disputes, refunds and late charges are booked; debts can be settled.
+- **FM4-013, 023, 025, 042 / payouts:** not to a card that returned the money, cash goes back to its source first, small remainders of closed accounts can be collected, later card purchases count for the waiting period.
+- **FM4-014, 047, 055, 057 / tampering:** staff accounts and payout accounts are signed, missing last rows are noticed, a staff action and its log entry stand or fall together, the database refuses nonsense values.
+- **FM4-015, 017, 051, 064 / amounts on the page:** nothing above the win limit is shown, the Grand is shown for the chosen stake, Mines and Hi-Lo cash out at the limit, the rules say that the return is lower where the limit applies, and the page says that the spin has already decided the jackpot pick.
+- **FM4-018, 036, 063, 066, 067 / player page:** the break message stops autoplay, automatic fire and keys, and a reload does not restart the hour; no birth date is filled in; typed search text is not run; closing an account needs the password.
+- **FM4-009, 046, 053 / start:** production needs a trusted source for the state; forwarded addresses are ignored unless set up; `run.bat` does not open the trial's data.
+- **FM4-021, 024, 030, 031, 035, 039, 040, 058, 065, 068 / operations:** staff-log checks on time, a crash at start does not block the next one, honest "reconciled", nothing hidden in the pipeline page, private data folder, failed staff sign-ins logged, events and withdrawals on the right day, support does not see that a case was reported, the last admin cannot be switched off.
+- **FM4-026, 027, 029, 032, 033, 037, 038, 045, 049 / accounts and games:** no free-entry coins for excluded players, referral rewards follow refunds, tax list per person, complete own-data file, deletion really deletes, no double for excluded players, safe upgrades.
+- **Older tests changed because the rule changed (none deleted):** production settings carry a state header, closing an account sends the password, a restore is opened by an admin first.
+- **Not fixed, on purpose or because others are needed:** real vendors and certified maths (FM4-062), one process with one SQLite file (FM4-061), Windows never tried (FM4-054; launchers edited as text), the return setting stays in the play answers because players need it to check a round (FM4-059), the shortest and longest exclusion period (FM4-060). The last two are the owner's decision.

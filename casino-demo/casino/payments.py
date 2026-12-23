@@ -42,6 +42,17 @@ CREATE TABLE IF NOT EXISTS payment_attempts (
     ref_id      TEXT,
     created_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS cash_debts (      -- money a player has had but was not entitled to: kept back from withdrawals
+    debt_id     TEXT PRIMARY KEY,
+    player_id   TEXT NOT NULL,
+    amount      INTEGER NOT NULL,
+    settled     INTEGER NOT NULL DEFAULT 0,
+    currency    TEXT NOT NULL,
+    ref_id      TEXT UNIQUE,
+    reason      TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cash_debts ON cash_debts (player_id);
 CREATE TABLE IF NOT EXISTS psp_cancelled (
     merchant_ref TEXT NOT NULL,
     direction    TEXT NOT NULL,
@@ -162,8 +173,9 @@ class PaymentService:
         conn.executescript(SCHEMA)
         if "hold_reason" not in {r[1] for r in conn.execute("PRAGMA table_info(payments)").fetchall()}:   # databases from before FM-041
             conn.execute("ALTER TABLE payments ADD COLUMN hold_reason TEXT")
+        self.disputes = None                                             # set by Platform
         self.payouts = None                                              # set by Platform: payout account and waiting period
-        for col in ("decided_by", "decided_at", "paying_at", "hold_until", "dest_kind", "dest_ref"):     # who approved/rejected a held withdrawal (audit FM2-013)
+        for col in ("decided_by", "decided_at", "paying_at", "hold_until", "dest_kind", "dest_ref", "source_ref"):     # who approved/rejected a held withdrawal (audit FM2-013)
             if col not in {r[1] for r in conn.execute("PRAGMA table_info(payments)").fetchall()}:
                 conn.execute(f"ALTER TABLE payments ADD COLUMN {col} TEXT")
 
@@ -192,6 +204,7 @@ class PaymentService:
             over_limit = deposited_today + amount > p["daily_deposit_limit"]
             if not over_limit:
                 self._insert(payment_id, p, "deposit", amount, "pending", None, idempotency_key, publish=False)
+                self.conn.execute("UPDATE payments SET source_ref=? WHERE payment_id=?", (token, payment_id))      # the way back to the card
         if over_limit:                      # outside the transaction, so the 'blocked' event is kept
             self._record_blocked(p, amount, "deposit", "deposit_limit", idempotency_key)
             raise ComplianceError("deposit_limit_exceeded")
@@ -219,10 +232,11 @@ class PaymentService:
             self._transition(payment_id, ("pending",), "completed")
             self.conn.execute("UPDATE payments SET psp_reference=? WHERE payment_id=?", (psp_ref, payment_id))
             self._publish(self._get(payment_id))
-
-        # Real-time AML rule: large single deposit opens a source-of-funds case.
-        if amount >= cfg["aml_large_deposit_threshold"]:
-            self.players.open_case(player_id, "large_deposit", f"amount={amount}", ref_id=payment_id)
+            # Real-time AML rule: large single deposit opens a source-of-funds case, in the same transaction (audit TS4-015).
+            if amount >= cfg["aml_large_deposit_threshold"]:
+                self.players.open_case(player_id, "large_deposit", f"amount={amount}", ref_id=payment_id)
+        if self.disputes:
+            self.disputes.retry_waiting()                # a message about this deposit may have come first
 
     # ---- withdrawals ----------------------------------------------------------
     def request_withdrawal(self, player_id: str, amount: int, country: str, idempotency_key: str) -> dict:
@@ -231,13 +245,17 @@ class PaymentService:
             return prior
         if amount <= 0:
             raise ComplianceError("invalid_amount")
+        self.players.assert_open()
         p = self.players.get(player_id)
         if p["kyc_status"] != "verified":
             raise ComplianceError("kyc_not_verified")
         self.players.check_geo(p, country)
         cfg = self.jur[p["jurisdiction"]]
+        debt = self.debt(player_id)
+        if debt and amount > self.wallet.player_balance(player_id) - debt:
+            raise ComplianceError("insufficient_redeemable", f"{debt / 100:,.2f} {p['currency']} are kept back for a disputed payment")
         payment_id = str(uuid.uuid4())
-        dest = self.payouts.usable(player_id) if self.payouts and self.payouts.config.require_payout_method else None
+        dest = self.payouts.cash_destination(player_id, amount) if self.payouts else None
         hold_until = self.payouts.hold_until(player_id, "payments") if self.payouts else None
 
         hold_reason = None
@@ -251,6 +269,8 @@ class PaymentService:
                 hold_reason = "low_wagering_before_withdrawal"
             elif hold_until:
                 hold_reason = "recent_card_payment"
+            elif self.review_from and (amount + self._paid_out(player_id, 24) >= self.review_from or not self._paid_out(player_id)):
+                hold_reason = "large_or_first_withdrawal"          # a stolen account or a game error is looked at before the money is gone (FM4-020)
 
         with self.wallet.atomic():
             # Move funds out of the playable balance first, so they cannot be wagered while in review.
@@ -265,19 +285,40 @@ class PaymentService:
             if hold_reason:                      # persist WHY it is held so a reviewer can see it (audit FM-041)
                 self.conn.execute("UPDATE payments SET hold_reason=? WHERE payment_id=?", (hold_reason, payment_id))
             self.conn.execute("UPDATE payments SET hold_until=?, dest_kind=?, dest_ref=? WHERE payment_id=?",
-                              (hold_until, "bank" if dest else None, dest["method_id"] if dest else None, payment_id))
+                              (hold_until, dest["kind"] if dest else None, dest["ref"] if dest else None, payment_id))
         if hold_reason == "low_wagering_before_withdrawal":
             self.players.open_case(player_id, hold_reason, f"funded={funded} wagered={wagered}", ref_id=payment_id)
         if not hold_reason:
             self._payout(payment_id)
         return self._get(payment_id)
 
+    review_from: int = 0             # set by Platform: cash payouts from this sum per 24 hours, and a player's first, wait for finance; 0 = off
+
+    def _paid_out(self, player_id: str, hours: int | None = None) -> int:
+        since = (self.clock.now() - timedelta(hours=hours)).isoformat() if hours else ""
+        return int(self.conn.execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE player_id=? AND direction='withdrawal' AND status IN "
+                                     "('approved','paying','paid') AND created_at>=?", (player_id, since)).fetchone()[0])
+
     def _low_wagering(self, p: dict) -> tuple[int, int, bool]:
         """Wagering requirement: everything that put money in the account (deposits AND staff credits) must be turned over
         `ratio` times before it can be cashed out."""
-        funded = self._sum(p["player_id"], "deposit", "completed") + self._credited(p["player_id"])
+        back = self.conn.execute("SELECT COALESCE(SUM(r.amount),0) FROM sweeps_reversals r JOIN payments d ON d.payment_id=r.target_id AND d.direction='deposit' "
+                                 "WHERE r.player_id=? AND r.status IN ('completed','open','lost')", (p["player_id"],)).fetchone()[0]
+        funded = self._sum(p["player_id"], "deposit", "completed") - back + self._credited(p["player_id"])
         wagered = self._wagered(p["player_id"])
-        return funded, wagered, bool(funded) and wagered < self.jur[p["jurisdiction"]]["aml_min_wager_ratio_before_withdrawal"] * funded
+        return funded, wagered, bool(funded) and self._unplayed(p) > 0
+
+    def _unplayed(self, p: dict) -> float:
+        """What still has to be played: each amount paid in needs its own play AFTER it arrived; earlier play does not count (audit EV4-002)."""
+        ratio, cash = self.jur[p["jurisdiction"]]["aml_min_wager_ratio_before_withdrawal"], f"player:{p['player_id']}:cash"
+        left, seen = 0.0, 0
+        for r in self.conn.execute(
+                "SELECT * FROM (SELECT t.txn_type kind, p.amount, p.seq, SUM(CASE WHEN t.txn_type='bet' THEN -p.amount ELSE 0 END) OVER (ORDER BY p.seq) played "
+                "FROM postings p JOIN transactions t USING (txn_id) WHERE p.account_id=?) WHERE kind IN "
+                "('deposit','admin_adjustment','deposit_refund','deposit_chargeback','deposit_chargeback_won') ORDER BY seq", (cash,)).fetchall():
+            left = max(0.0, max(0.0, left - (r["played"] - seen)) + ratio * r["amount"])
+            seen = r["played"]
+        return max(0.0, left - (self._wagered(p["player_id"]) - seen))
 
     def needs_override(self, w: dict) -> bool:
         """Paying this withdrawal is an admin's decision: a case is open, or the money has still not been played through,
@@ -294,8 +335,10 @@ class PaymentService:
         if approve and self.players.get(w["player_id"]).get("suspended_reason"):
             # re-check at decision time: a player suspended after the withdrawal was held must not be paid (audit FM-040)
             raise ComplianceError("account_suspended", "the player is suspended; reinstate them before approving, or reject")
+        if approve:
+            self.players.assert_open()
         if approve and self.payouts:
-            self.payouts.assert_hold_over(w["hold_until"])
+            self.payouts.assert_hold_over(self.payouts.later(w["hold_until"], self.payouts.hold_until(w["player_id"], "payments")))
             self.payouts.fill_destination("payments", "payment_id", w)
         if approve and self.needs_override(w) and not aml_override:
             raise ComplianceError("aml_case_open", "an open AML case holds this withdrawal; an admin must release it")
@@ -323,6 +366,7 @@ class PaymentService:
 
     def _payout(self, payment_id: str) -> None:
         w = self._get(payment_id)
+        self.players.assert_open()
         # 'paying' is committed BEFORE the PSP is called: if we crash after the PSP pays, the row shows it
         # was in flight and reconciliation resolves it; it is never silently re-paid (status check below).
         if w["status"] not in ("approved",):
@@ -424,6 +468,30 @@ class PaymentService:
                     self._transition(payment_id, ("paying",), "failed")
                     self._publish(self._get(payment_id))
         return self._get(payment_id)
+
+    # ---- money a player owes ------------------------------------------------------------
+    def add_debt(self, player_id: str, amount: int, currency: str, ref_id: str, reason: str) -> None:
+        self.conn.execute("INSERT OR IGNORE INTO cash_debts (debt_id, player_id, amount, currency, ref_id, reason, created_at) VALUES (?,?,?,?,?,?,?)",
+                          (str(uuid.uuid4()), player_id, amount, currency, ref_id, reason, self.clock.now().isoformat()))
+
+    def debt(self, player_id: str) -> int:
+        return int(self.conn.execute("SELECT COALESCE(SUM(amount-settled),0) FROM cash_debts WHERE player_id=?", (player_id,)).fetchone()[0])
+
+    def settle_debt(self, player_id: str) -> dict:
+        """Take what the player owes from the cash they have now."""
+        taken = 0
+        with self.wallet.atomic():
+            for r in self.conn.execute("SELECT * FROM cash_debts WHERE player_id=? AND amount>settled ORDER BY created_at, rowid", (player_id,)).fetchall():
+                n = min(r["amount"] - r["settled"], max(0, self.wallet.player_balance(player_id)))
+                if n <= 0:
+                    break
+                cash, loss = f"player:{player_id}:cash", f"house:payment_losses:{r['currency']}"
+                self.wallet.ensure_account(loss, "house", "payment_losses", r["currency"])
+                self.wallet.post(idempotency_key=f"cash-debt:{r['debt_id']}:{r['settled']}", txn_type="debt_settled", currency=r["currency"], ref_id=r["ref_id"],
+                                 player_id=player_id, jurisdiction=self.players.get(player_id)["jurisdiction"], legs=[(cash, -n), (loss, n)], no_overdraft=(cash,))
+                self.conn.execute("UPDATE cash_debts SET settled=settled+? WHERE debt_id=?", (n, r["debt_id"]))
+                taken += n
+        return {"player_id": player_id, "settled": taken, "debt": self.debt(player_id)}
 
     # ---- helpers ----------------------------------------------------------------
     def _insert(self, payment_id, p, direction, amount, status, psp_ref, key, publish=True):

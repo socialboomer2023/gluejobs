@@ -122,6 +122,55 @@ class StaffService:
             conn.execute("INSERT INTO audit_head VALUES (1, ?, ?, ?, ?)", (lid, h, lid, self._head_mac(lid, h, lid)))
 
         self._sign_old_approvals()
+        conn.executescript("CREATE TABLE IF NOT EXISTS staff_login_failures (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, address TEXT, at TEXT NOT NULL);")
+
+    # ---- signed staff accounts (audit TS4-008) ------------------------------------------------
+    USER_FIELDS = ("username", "salt", "pw_hash", "role", "active", "totp_secret", "created_at")
+
+    def _user_mac(self, r) -> str:
+        msg = "|".join(f"{len(str(r[f]))}:{r[f]}" for f in self.USER_FIELDS)
+        return hmac.new(self._key, ("staffuser|" + msg).encode(), hashlib.sha256).hexdigest()
+
+    def user_ok(self, r) -> bool:
+        return not self._key or hmac.compare_digest(r["mac"] or "", self._user_mac(r))
+
+    def sign(self, username: str) -> None:
+        """Every change of a staff account made by the application ends with this."""
+        r = self.conn.execute("SELECT * FROM staff_users WHERE username=?", (username.strip().lower(),)).fetchone()
+        if r and self._key:
+            self.conn.execute("UPDATE staff_users SET mac=? WHERE username=?", (self._user_mac(r), r["username"]))
+
+    def sign_all(self) -> None:
+        for r in self.conn.execute("SELECT username FROM staff_users").fetchall():
+            self.sign(r["username"])
+
+    def _assert_unchanged(self, r) -> None:
+        if not self.user_ok(r):
+            raise ComplianceError("staff_record_changed", "this staff account was changed outside the application: it is blocked. Investigate, then reset "
+                                  "its password with tools/create_staff.py")
+
+    def changed_accounts(self, conn) -> list[str]:
+        return [f"staff account {r['username']}" for r in conn.execute("SELECT * FROM staff_users").fetchall() if not self.user_ok(r)]
+
+    def reset_password(self, username: str, password: str) -> None:
+        """New password, account active, everywhere signed out."""
+        username, salt = username.strip().lower(), secrets.token_hex(16)
+        self.conn.execute("UPDATE staff_users SET salt=?, pw_hash=?, active=1 WHERE username=?", (salt, _hash(password, salt), username))
+        self.conn.execute("DELETE FROM staff_sessions WHERE username=?", (username,))
+        self.sign(username)
+
+    # ---- failed sign-ins (audit TS4-012) --------------------------------------------------------
+    def login_failed(self, username: str, address: str) -> None:
+        """Each one is kept for 30 days; the permanent staff log gets one line per account and quarter of an hour. A name that does not
+        exist is not written down: people type their password there by mistake."""
+        now, username = self.clock.now(), username.strip().lower()
+        known = self.conn.execute("SELECT 1 FROM staff_users WHERE username=?", (username,)).fetchone()
+        name, ago = username if known else "(unknown name)", lambda **k: (now - timedelta(**k)).isoformat()
+        recent = self.conn.execute("SELECT 1 FROM staff_login_failures WHERE username=? AND at>?", (name, ago(minutes=15))).fetchone()
+        self.conn.execute("DELETE FROM staff_login_failures WHERE at<?", (ago(days=30),))
+        self.conn.execute("INSERT INTO staff_login_failures (username, address, at) VALUES (?,?,?)", (name, address[:60], now.isoformat()))
+        if not recent:
+            self.audit("system", "staff_login_failed", {"username": name, "address": address[:60]})
 
     # ---- signed approval records (audit FM3-039) -------------------------------------------
     APPROVAL_FIELDS = ("approval_id", "kind", "payload", "summary", "requested_by", "requested_at", "status", "decided_by", "decided_at", "note")
@@ -177,10 +226,12 @@ class StaffService:
         salt = secrets.token_hex(16)
         self.conn.execute("INSERT INTO staff_users (username, salt, pw_hash, role, active, created_at) VALUES (?,?,?,?,1,?)",
                           (username, salt, _hash(password, salt), role, self.clock.now().isoformat()))
+        self.sign(username)
         self.audit("system", "staff_created", {"username": username, "role": role})
 
     def set_active(self, username: str, active: bool) -> None:
         self.conn.execute("UPDATE staff_users SET active=? WHERE username=?", (1 if active else 0, username.lower()))
+        self.sign(username)
         if not active:
             self.conn.execute("DELETE FROM staff_sessions WHERE username=?", (username.lower(),))
             for r in self.conn.execute("SELECT approval_id FROM approvals WHERE status='pending' AND requested_by=?", (username.lower(),)).fetchall():
@@ -196,8 +247,10 @@ class StaffService:
         return int(self.conn.execute("SELECT COUNT(*) FROM staff_users WHERE active=1").fetchone()[0])
 
     # ---- two-factor sign-in for staff (audit FM2-020) ---------------------------------------
-    def _mask(self, username: str, n: int) -> bytes:
-        return hmac.new(self._key or b"", f"totp|{username}".encode(), hashlib.sha256).digest()[:n]
+    def _mask(self, username: str, n: int, nonce: str = "") -> bytes:
+        """`nonce` is new for every secret. Without one (secrets from before) a replaced secret could be worked out from the old one
+        (audit TS4-021); such secrets still work until the next enrolment."""
+        return hmac.new(self._key or b"", (f"totp2|{username}|{nonce}" if nonce else f"totp|{username}").encode(), hashlib.sha256).digest()[:n]
 
     def enroll_mfa(self, username: str) -> dict:
         """Create (or replace) a staff member's authenticator secret. Shown ONCE: give it to them out of band."""
@@ -205,8 +258,10 @@ class StaffService:
         if not self.conn.execute("SELECT 1 FROM staff_users WHERE username=?", (username,)).fetchone():
             raise ComplianceError("not_found", "no such staff account")
         raw = secrets.token_bytes(20)
-        stored = bytes(a ^ b for a, b in zip(raw, self._mask(username, 20))).hex()
+        nonce = secrets.token_hex(16)
+        stored = nonce + ":" + bytes(a ^ b for a, b in zip(raw, self._mask(username, 20, nonce))).hex()
         self.conn.execute("UPDATE staff_users SET totp_secret=?, totp_last=0 WHERE username=?", (stored, username))
+        self.sign(username)
         self.conn.execute("DELETE FROM staff_sessions WHERE username=?", (username,))
         b32 = base64.b32encode(raw).decode()
         return {"secret": b32, "uri": f"otpauth://totp/WINDFALL:{username}?secret={b32}&issuer=WINDFALL&digits=6&period=30"}
@@ -214,6 +269,7 @@ class StaffService:
     def clear_mfa(self, username: str) -> None:
         """Undo an enrolment nobody confirmed, so the account is not left asking for codes no phone can produce."""
         self.conn.execute("UPDATE staff_users SET totp_secret=NULL, totp_last=0 WHERE username=?", (username.strip().lower(),))
+        self.sign(username)
 
     def confirm_mfa(self, username: str, otp: str) -> bool:
         row = self.conn.execute("SELECT * FROM staff_users WHERE username=?", (username.strip().lower(),)).fetchone()
@@ -224,7 +280,8 @@ class StaffService:
             "SELECT username FROM staff_users WHERE active=1 AND totp_secret IS NULL ORDER BY username").fetchall()]
 
     def _secret(self, row) -> str:
-        raw = bytes(a ^ b for a, b in zip(bytes.fromhex(row["totp_secret"]), self._mask(row["username"], 20)))
+        nonce, _, value = row["totp_secret"].rpartition(":")
+        raw = bytes(a ^ b for a, b in zip(bytes.fromhex(value), self._mask(row["username"], 20, nonce)))
         return base64.b32encode(raw).decode()
 
     def _check_otp(self, row, otp: str | None) -> bool:
@@ -259,6 +316,7 @@ class StaffService:
         ok = hmac.compare_digest(row["pw_hash"] if row else "x" * 64, digest or _hash(password, salt))
         if not row or not ok or not row["active"]:
             raise ComplianceError("bad_credentials", "wrong username or password")
+        self._assert_unchanged(row)
         if row["totp_secret"]:
             if not otp:
                 raise ComplianceError("mfa_required", "enter the 6-digit code from your authenticator app")
@@ -278,10 +336,11 @@ class StaffService:
         if not token or not token.startswith("stf_"):
             raise ComplianceError("staff_not_logged_in", "staff login required")
         row = self.conn.execute(
-            "SELECT s.username, s.expires_at, u.role, u.active FROM staff_sessions s JOIN staff_users u USING (username) "
+            "SELECT s.expires_at, u.* FROM staff_sessions s JOIN staff_users u USING (username) "
             "WHERE s.token_hash=?", (hash_token(token),)).fetchone()
         if not row or not row["active"] or datetime.fromisoformat(row["expires_at"]) < self.clock.now():
             raise ComplianceError("staff_not_logged_in", "session expired, please log in again")
+        self._assert_unchanged(row)
         return {"username": row["username"], "role": row["role"]}
 
     def logout(self, token: str) -> None:
@@ -356,6 +415,9 @@ class StaffService:
             if r["prev_hash"] != prev or r["hash"] != expect:
                 return False
             prev, last_id, last_hv = r["hash"], r["id"], r["hv"]
+        seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='audit_log'").fetchone()
+        if last_id != (seq[0] if seq else 0):                 # the newest entries were deleted and an older signed end put back (audit TS4-007)
+            return False
         if head and (head["last_id"] != last_id or (last_id and head["hash"] != prev)):
             return False
         return all(self._approval_ok(r) for r in conn.execute("SELECT * FROM approvals").fetchall())

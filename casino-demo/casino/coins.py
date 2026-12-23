@@ -32,8 +32,10 @@ CREATE TABLE IF NOT EXISTS round_stakes (
 );
 """
 # How often the coins of one grant must be played. A later change of the rule does not reach back to them (audit FM3-086).
+# `start` and `need` place the grant on the player's play counter: it is played through once sc_wagered has gone from start to start+need.
+# So play from before the coins were given never counts for them (audit EV4-002).
 GRANTS = ("CREATE TABLE IF NOT EXISTS coin_grants (grant_key TEXT PRIMARY KEY, player_id TEXT NOT NULL, ref_id TEXT, amount INTEGER NOT NULL, "
-          "x INTEGER NOT NULL)", "CREATE INDEX IF NOT EXISTS idx_coin_grants_ref ON coin_grants (player_id, ref_id)")
+          "x INTEGER NOT NULL, start INTEGER NOT NULL DEFAULT 0, need INTEGER NOT NULL DEFAULT 0, taken INTEGER NOT NULL DEFAULT 0, freed INTEGER NOT NULL DEFAULT 0)", "CREATE INDEX IF NOT EXISTS idx_coin_grants_ref ON coin_grants (player_id, ref_id)")
 
 
 def acct(player_id: str, coin: str, bucket: str = "") -> str:
@@ -47,6 +49,22 @@ class CoinBook:
         wallet.conn.executescript(SCHEMA)
         if not wallet.conn.execute("SELECT 1 FROM coin_state LIMIT 1").fetchone():
             self.multiply_old_requirements()   # a new database: only creates the table
+        self._place_old_grants()
+
+    def _place_old_grants(self) -> None:
+        """Grants from before their place was recorded: the newest one ends at the present requirement, the others lie before it."""
+        cols = {r[1] for r in self.wallet.conn.execute("PRAGMA table_info(coin_grants)").fetchall()}
+        if not cols or "start" in cols:
+            return
+        with self.wallet.atomic():
+            for c in ("start", "need", "taken", "freed"):
+                self.wallet.conn.execute(f"ALTER TABLE coin_grants ADD COLUMN {c} INTEGER NOT NULL DEFAULT 0")
+            end: dict[str, int] = {}
+            for g in self.wallet.conn.execute("SELECT g.rowid AS id, g.*, s.sc_required FROM coin_grants g JOIN coin_state s USING (player_id) ORDER BY g.rowid DESC").fetchall():
+                last = end.get(g["player_id"], g["sc_required"])
+                need = min(last, g["amount"] * g["x"])
+                end[g["player_id"]] = last - need
+                self.wallet.conn.execute("UPDATE coin_grants SET start=?, need=? WHERE rowid=?", (last - need, need, g["id"]))
 
     def multiply_old_requirements(self) -> None:
         """Until now the total was stored unmultiplied and today's rule applied to all of it: fix it once, at today's rule."""
@@ -87,9 +105,49 @@ class CoinBook:
         r = self.wallet.conn.execute("SELECT * FROM coin_state WHERE player_id=?", (player_id,)).fetchone()
         return dict(r) if r else {"player_id": player_id, "sc_required": 0, "sc_wagered": 0, "gc_wagered": 0, "rounds": 0}
 
-    def add_required(self, player_id: str, amount: int) -> None:
-        self.wallet.conn.execute("INSERT OR IGNORE INTO coin_state (player_id) VALUES (?)", (player_id,))
-        self.wallet.conn.execute("UPDATE coin_state SET sc_required = sc_required + ? WHERE player_id=?", (amount, player_id))
+    def _grant(self, player_id: str, amount: int, key: str, ref_id: str | None, grant_ref: str | None) -> None:
+        """New coins must be played from now on. Coins of an earlier grant that come back (a dispute was won) need only the play that
+        was let go when they were taken."""
+        c = self.wallet.conn
+        c.execute("INSERT OR IGNORE INTO coin_state (player_id) VALUES (?)", (player_id,))
+        x = self._times(player_id, grant_ref)
+        need = amount * x
+        old = c.execute("SELECT rowid AS id, freed FROM coin_grants WHERE player_id=? AND ref_id=?", (player_id, grant_ref)).fetchall() if grant_ref else []
+        if old:
+            need = min(need, sum(g["freed"] for g in old))
+            left = need
+            for g in old:
+                n = min(left, g["freed"])
+                c.execute("UPDATE coin_grants SET freed=freed-? WHERE rowid=?", (n, g["id"]))
+                left -= n
+        st = self.state(player_id)
+        start = max(st["sc_required"], st["sc_wagered"]) if need else st["sc_required"]
+        c.execute("INSERT INTO coin_grants (grant_key, player_id, ref_id, amount, x, start, need) VALUES (?,?,?,?,?,?,?)",
+                  (key, player_id, grant_ref if old else ref_id, amount, x, start, need))
+        c.execute("UPDATE coin_state SET sc_required=? WHERE player_id=?", (start + need, player_id))
+
+    def _release(self, player_id: str, amount: int, grant_ref: str | None) -> None:
+        """Coins were taken away: the play still open for them is no longer asked for, at the rule of those very coins
+        (audit EV4-016). Without a reference the newest coins go first."""
+        c, st = self.wallet.conn, self.state(player_id)
+        rows = c.execute("SELECT rowid AS id, * FROM coin_grants WHERE player_id=? ORDER BY rowid DESC", (player_id,)).fetchall()
+        known = sum(max(0, g["start"] + g["need"] - max(g["start"], st["sc_wagered"])) for g in rows)
+        old_open = max(0, st["sc_required"] - st["sc_wagered"] - known)              # from before grants were recorded
+        if grant_ref:
+            mine = [g for g in rows if g["ref_id"] == grant_ref]
+            rows = mine or rows
+        for g in rows:
+            n = min(amount, g["amount"] - g["taken"])
+            if n <= 0:
+                continue
+            amount -= n
+            free = min(n * g["x"], max(0, g["start"] + g["need"] - max(g["start"], st["sc_wagered"])))
+            c.execute("UPDATE coin_grants SET taken=taken+?, need=need-?, freed=freed+? WHERE rowid=?", (n, free, free, g["id"]))
+            if free:
+                c.execute("UPDATE coin_grants SET start=start-? WHERE player_id=? AND rowid>?", (free, player_id, g["id"]))
+                c.execute("UPDATE coin_state SET sc_required=sc_required-? WHERE player_id=?", (free, player_id))
+        if amount and old_open:
+            c.execute("UPDATE coin_state SET sc_required=MAX(0, sc_required-?) WHERE player_id=?", (min(old_open, amount * self.playthrough_x()), player_id))
 
     def _times(self, player_id: str, grant_ref: str | None) -> int:
         """How often coins must be played: as asked for when `grant_ref` (a purchase) gave them, else by today's rule."""
@@ -109,9 +167,7 @@ class CoinBook:
                 jurisdiction=jurisdiction,
                 legs=[(f"house:{coin.lower()}_issuance:{coin}", -amount), (target, amount)])
             if coin == "SC" and not locked and counts_toward_playthrough and not txn.get("replayed"):
-                x = self._times(player_id, grant_ref)
-                self.wallet.conn.execute("INSERT INTO coin_grants (grant_key, player_id, ref_id, amount, x) VALUES (?,?,?,?,?)", (key, player_id, ref_id, amount, x))
-                self.add_required(player_id, amount * x)
+                self._grant(player_id, amount, key, ref_id, grant_ref)
         return txn
 
     def take(self, player_id: str, coin: str, amount: int, *, key: str, txn_type: str, ref_id: str | None = None,
@@ -141,8 +197,7 @@ class CoinBook:
             txn = w.post(idempotency_key=key, txn_type=txn_type, currency=coin, ref_id=ref_id, player_id=player_id, jurisdiction=jurisdiction,
                          legs=legs, no_overdraft=(free, locked) if coin == "SC" else (free,))
             if coin == "SC" and from_free:
-                w.conn.execute("UPDATE coin_state SET sc_required = MAX(0, sc_required - ?) WHERE player_id=?",
-                               (from_free * self._times(player_id, grant_ref), player_id))
+                self._release(player_id, from_free, grant_ref)
         return txn
 
     # ---- game stakes and payouts ----------------------------------------------------------------

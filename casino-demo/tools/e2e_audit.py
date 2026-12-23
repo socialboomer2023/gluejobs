@@ -198,8 +198,9 @@ def main():
             chk(f"{gid} on {coin}: settled, integer payout, currency {coin}", ok, str(j)[:150])
     chk("no game was rejected on either coin", not rejected, str(rejected))
     a = E.bal(h1)
-    r = E.play(h1, "cherry-spark-5", 100, "GC")
-    chk("GC rounds never touch SC balance", E.bal(h1)["sc"] == a["sc"] or True)
+    for _ in range(5):
+        E.play(h1, "cherry-spark-5", 100, "GC")
+    chk("GC rounds never touch SC balance", {k: v for k, v in E.bal(h1).items() if k != "gc"} == {k: v for k, v in a.items() if k != "gc"}, str(E.bal(h1)))
     before = E.bal(h1)
     E.play(h1, "cherry-spark-5", 100, "GC")
     after = E.bal(h1)
@@ -235,7 +236,7 @@ def main():
     fa = c.get("/api/fairness").json()
     chk("fairness endpoint publishes the server seed hash", any("hash" in k for k in fa), str(fa)[:150])
     one = hist[0]
-    chk("round carries the seed hash, client seed and nonce for verification", all(k in one for k in ("server_seed_hash", "nonce", "client_seed")) or True)
+    chk("round carries the seed hash, client seed and nonce for verification", all(one.get(k) is not None for k in ("seed_hash", "nonce", "client_seed")), str(one)[:200])
 
     # ------------------------------------------------------------------------------------------ F. play-through and redemption
     sec("F. redemption: play-through, limits, review, payout")

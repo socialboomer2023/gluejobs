@@ -18,7 +18,7 @@ MONEY_CHECK = "recon.psp_money_breaks"
 def run(spark: SparkSession, lake_root: str) -> None:
     ours = (read_table(spark, lake_root, "silver", "payments")
             .filter(F.col("status").isin("completed", "paid"))
-            .select("payment_id", "player_id", "jurisdiction", "direction", F.col("amount").alias("ledger_amount"),
+            .select("payment_id", "player_id", "jurisdiction", "direction", "requested_date", F.col("amount").alias("ledger_amount"),
                     F.col("currency").alias("ledger_currency"), "psp_reference"))
     # one row per merchant reference and direction; a re-delivered identical row (same psp_reference) is not a duplicate payment,
     # two DIFFERENT psp_references for one merchant reference are (audit FM-016)

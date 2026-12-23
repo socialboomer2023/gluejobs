@@ -13,6 +13,9 @@ from pyspark.sql import functions as F
 from etl.common import get_spark, job_args, load_jurisdictions, read_table, write_table
 
 
+LAG_DAYS = 3
+
+
 def run(spark: SparkSession, lake_root: str, config_path: str) -> None:
     keys = ["jurisdiction", "report_date"]
     players = read_table(spark, lake_root, "silver", "players")
@@ -33,7 +36,7 @@ def run(spark: SparkSession, lake_root: str, config_path: str) -> None:
            .withColumn("gaming_tax", F.floor(F.greatest(F.col("ggr"), F.lit(0)) * F.col("gaming_tax_rate")).cast("long"))
            .drop("gaming_tax_rate", "jur_currency"))
     pay = read_table(spark, lake_root, "silver", "payments").groupBy(
-        "jurisdiction", F.col("requested_date").alias("report_date")).agg(
+        "jurisdiction", F.col("settled_date").alias("report_date")).agg(       # when money moved, not when it was asked for (FM4-020)
         F.sum(F.when((F.col("direction") == "deposit") & (F.col("status") == "completed"), F.col("amount"))
               .otherwise(0)).alias("deposits"),
         F.sum(F.when((F.col("direction") == "withdrawal") & (F.col("status") == "paid"), F.col("amount"))
@@ -50,7 +53,11 @@ def run(spark: SparkSession, lake_root: str, config_path: str) -> None:
     report = reg
     for df in (ggr, pay, excl, aml):
         report = report.join(df, keys, "full_outer")
-    serious = read_table(spark, lake_root, "gold", "recon_psp_breaks").filter("break_type <> 'missing_at_psp'").count()
+    # A payment the provider does not list yet may only be on its way. After LAG_DAYS (counted to the newest day in the data) it is an
+    # open question, and so is the report (audit EV4-018).
+    newest = read_table(spark, lake_root, "silver", "payments").agg(F.max("requested_date")).first()[0]
+    serious = read_table(spark, lake_root, "gold", "recon_psp_breaks").filter(
+        (F.col("break_type") != "missing_at_psp") | (F.col("requested_date") < F.date_sub(F.lit(newest).cast("date"), LAG_DAYS))).count()
     report = report.fillna(0).withColumn("reconciled", F.lit(serious == 0)).orderBy(*keys)
     write_table(report, lake_root, "gold", "regulatory_daily")
 

@@ -82,3 +82,23 @@ def test_batch_alerts_become_cases_once(tmp_path):
     for c in P.players.open_cases(pid):
         P.players.resolve_case(c["case_id"], "adm", "cleared")
     assert P.import_batch_alerts([alert]) == 0                          # the same finding was already judged
+
+
+def test_a_withdrawal_is_reported_on_the_day_it_was_paid(spark, tmp_path):
+    """Asked for on one day, paid two days later: the report must follow the money (FM4-020)."""
+    P = make(tmp_path, cash_review_from=1000)
+    a = P.register("Cash One", "1980-01-01", "AA", "JUR-A")["player_id"]
+    P.payments.deposit(a, 10_000, "tok_visa", "AA", "d")
+    P.games.play_game(a, "coin-flip", 10_000, {}, "AA")
+    P.bo_credit("ann", a, 5_000, "test money", "c")
+    P.games.play_game(a, "coin-flip", 5_000, {}, "AA")
+    P.bo_credit("ann", a, 5_000, "test money", "c2")
+    w = P.payments.request_withdrawal(a, 2_000, "AA", "w")
+    asked = P.clock.now().date()
+    assert w["status"] not in ("paid", "rejected")
+    P.clock.advance(days=2)
+    assert P.bo_review_withdrawal("fin", w["payment_id"], True, aml_override=True)["status"] == "paid"
+    P.psp.export_settlement_files(P.lake)
+    run_all(spark, str(P.lake), CONFIG, verbose=False, strict=False)
+    paid = {r["report_date"]: r["withdrawals_paid"] for r in rows(spark, P, "regulatory_daily") if r["jurisdiction"] == "JUR-A"}
+    assert paid.get(asked, 0) == 0 and paid[P.clock.now().date()] == 2_000

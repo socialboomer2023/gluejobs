@@ -173,6 +173,9 @@ def _verify_snapshot(conn, key: bytes | None) -> list[str]:
             ok = False                                                 # cached balance drifted from the postings
         if not ok:
             bad.append(acct)
+    n, last = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid),0) FROM postings").fetchone()
+    if n != last:                    # rows are only ever added: a gap means some were deleted, whatever the signed ends say (audit TS4-007)
+        bad.append(f"postings: {last - n} row(s) missing")
     return bad
 
 
@@ -207,6 +210,12 @@ class Wallet:
         if "uid" not in {r[1] for r in conn.execute("PRAGMA table_info(outbox)").fetchall()}:
             # row numbers start again after a restore, so an id made from them repeats and the pipeline drops the new event
             conn.execute("ALTER TABLE outbox ADD COLUMN uid TEXT")
+        if "created_at" not in {r[1] for r in conn.execute("PRAGMA table_info(outbox)").fetchall()}:
+            conn.execute("ALTER TABLE outbox ADD COLUMN created_at TEXT")
+        # Balances are a cache of the postings. A missing row (older database, lost table) is worked out again; it is no sign of tampering.
+        conn.execute("INSERT INTO account_balances SELECT a.account_id, COALESCE((SELECT SUM(p.amount) FROM postings p WHERE p.account_id=a.account_id),0) "
+                     "FROM accounts a WHERE a.account_id NOT IN (SELECT account_id FROM account_balances)")
+        self.end = self._new_end = None        # (row number, hash) of the last posting this process committed; the monitor looks for it
         if self._key:
             self._check_cutoff(adopt_legacy)
         self.flush_outbox()
@@ -255,8 +264,9 @@ class Wallet:
             try:
                 yield
                 self.conn.execute("COMMIT")
+                self.end = self._new_end or self.end
             except BaseException:
-                self._depth = 0
+                self._depth, self._new_end = 0, None
                 if self.conn.in_transaction:
                     self.conn.execute("ROLLBACK")
                 raise
@@ -266,7 +276,8 @@ class Wallet:
     def emit(self, topic: str, payload: dict) -> None:
         """Queue an event in the outbox. Inside atomic() it commits with the business data."""
         with self._lock:
-            self.conn.execute("INSERT INTO outbox (topic, payload, uid) VALUES (?,?,?)", (topic, json.dumps(payload), uuid.uuid4().hex))
+            self.conn.execute("INSERT INTO outbox (topic, payload, uid, created_at) VALUES (?,?,?,?)",
+                              (topic, json.dumps(payload), uuid.uuid4().hex, self.clock.now().isoformat()))
             if self._depth == 0:
                 self.flush_outbox()
 
@@ -274,10 +285,10 @@ class Wallet:
         with self._lock:
             if self._depth > 0:
                 return
-            rows = self.conn.execute("SELECT id, topic, payload, uid FROM outbox WHERE published=0 ORDER BY id").fetchall()
+            rows = self.conn.execute("SELECT id, topic, payload, uid, created_at FROM outbox WHERE published=0 ORDER BY id").fetchall()
             for r in rows:
                 try:
-                    self.bus.publish(r["topic"], json.loads(r["payload"]), event_id=f"ob-{r['uid'] or r['id']}")
+                    self.bus.publish(r["topic"], json.loads(r["payload"]), event_id=f"ob-{r['uid'] or r['id']}", at=r["created_at"])
                 except Exception as exc:        # the business data is already committed; retry on the next flush
                     print(f"WARNING: event relay failed ({exc}); {len(rows)} event(s) stay queued in the outbox", flush=True)
                     return
@@ -374,10 +385,11 @@ class Wallet:
                 prev_hash = last["hash"] if last else "GENESIS"
                 digest = self._digest(self._hv, prev_hash, txn_id, account_id, amount, seq,
                                       (txn_type, currency, ref_id, player_id, idempotency_key, now, jurisdiction))
-                self.conn.execute(
+                cur = self.conn.execute(
                     "INSERT INTO postings (posting_id, txn_id, account_id, amount, seq, prev_hash, hash, hv) VALUES (?,?,?,?,?,?,?,?)",
                     (str(uuid.uuid4()), txn_id, account_id, amount, seq, prev_hash, digest, self._hv),
                 )
+                self._new_end = (cur.lastrowid, digest)
                 if self._hv and self._end_is_signed(account_id, last):
                     self.conn.execute("INSERT OR REPLACE INTO chain_heads VALUES (?,?,?,?)",
                                       (account_id, seq, digest, self._head_mac(account_id, seq, digest)))

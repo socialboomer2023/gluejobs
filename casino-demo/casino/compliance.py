@@ -47,13 +47,42 @@ def _name_key(name: str) -> str:
     """Comparison form of a name: accents removed, case-folded, punctuation and repeated spaces dropped, so 'IVAN  Sanctioned',
     'Iván Sanctioned' or 'Ivan-Sanctioned' cannot slip past an exact-match list (audit FM2-031). Still a mock list: a real
     screening vendor (with fuzzy matching, aliases and transliteration) is required before real money."""
-    import re
     import unicodedata
-    base = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c))
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", base.casefold()).split())
+    out = []
+    for c in unicodedata.normalize("NFKD", (name or "").casefold()):
+        kind = unicodedata.category(c)[0]
+        if kind == "M" and unicodedata.combining(c) and not _MEANINGFUL_MARKS(ord(c)):
+            continue                                   # an accent
+        out.append(_LATIN_VARIANTS.get(c, c) if kind in "LNM" else " ")
+    return " ".join("".join(out).split())              # letters of every script count (audit FM4: Chinese, Cyrillic, Arabic ... names)
 
 
-_SANCTIONS_KEYS = {_name_key(n) for n in SANCTIONS_LIST} | {" ".join(sorted(_name_key(n).split())) for n in SANCTIONS_LIST}
+# In Indian, Thai, Lao and Japanese writing the marks are part of the word, not accents.
+_MEANINGFUL_MARKS = lambda n: 0x0900 <= n <= 0x0EFF or n in (0x3099, 0x309A)
+_LATIN_VARIANTS = {"\u00f8": "o", "\u0142": "l", "\u0111": "d", "\u00f0": "d", "\u00e6": "ae", "\u0153": "oe", "\u00fe": "th", "\u0131": "i"}
+
+
+def sanctions_keys(names) -> set[str]:
+    keys = {_name_key(n) for n in names}
+    return {k for k in keys | {" ".join(sorted(k.split())) for k in keys} if k}        # an unreadable entry must not match everybody
+
+
+_SANCTIONS_KEYS = sanctions_keys(SANCTIONS_LIST)
+
+
+def normal_dob(dob) -> str | None:
+    """YYYY-MM-DD, whatever ISO spelling (19900101, 1990-W01-1) the date was stored in; None if it is no date."""
+    try:
+        return date.fromisoformat(dob).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_dob(dob) -> date:
+    """Only YYYY-MM-DD is accepted from outside: another spelling of the same day used to pass as another person."""
+    if not isinstance(dob, str) or normal_dob(dob) != dob:
+        raise ComplianceError("invalid_params", "date of birth must be YYYY-MM-DD")
+    return date.fromisoformat(dob)
 
 
 class ComplianceError(Exception):
@@ -74,6 +103,7 @@ class PlayerService:
         # Compliance events (registration, limits, exclusion, suspension, AML cases) go through the wallet's outbox so that
         # inside a business transaction they commit with the data and are never published for work that rolled back (FM-046).
         self.emit = emit or bus.publish
+        self.open_checks: list = []  # refuse everything that moves value, e.g. while a restored database is being checked
         self.gates: list = []        # extra checks (e.g. the sweepstakes blocked-state list); each takes the player dict
         conn.executescript(SCHEMA)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(players)").fetchall()}
@@ -87,6 +117,27 @@ class PlayerService:
                 conn.execute(f"ALTER TABLE aml_cases ADD COLUMN {col} TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_players_dob ON players (dob)")
         self.one_account_per_person = False      # set by Platform from Config
+        self._normalise_dobs()
+
+    def _normalise_dobs(self) -> None:
+        """Dates stored in another spelling by earlier versions hid an account from the same-person checks. After correcting one, the
+        exclusions of that person's accounts are brought into line."""
+        from .identity import accounts_of
+        rows = self.conn.execute("SELECT player_id, name, dob FROM players WHERE dob NOT GLOB "
+                                 "'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'").fetchall()
+        fixed = [(normal_dob(r["dob"]), r) for r in rows if normal_dob(r["dob"])]
+        for dob, r in fixed:
+            self.conn.execute("UPDATE players SET dob=? WHERE player_id=?", (dob, r["player_id"]))
+        for dob, r in fixed:
+            same = accounts_of(self.conn, r["name"], dob)
+            until = max((a["self_excluded_until"] or "" for a in same), default="")
+            for a in same:
+                if until > (a["self_excluded_until"] or ""):
+                    self.conn.execute("UPDATE players SET self_excluded_until=? WHERE player_id=?", (until, a["player_id"]))
+
+    def assert_open(self) -> None:
+        for check in self.open_checks:
+            check()
 
     # ---- registration + KYC -------------------------------------------------
     def register(self, name: str, dob: str, country: str, jurisdiction: str) -> dict:
@@ -95,8 +146,11 @@ class PlayerService:
         cfg = self.jur[jurisdiction]
         player_id = str(uuid.uuid4())
         now = self.clock.now()
-        self._assert_new_person(name, date.fromisoformat(dob).isoformat())
-        status, reason = self._kyc_check(name, date.fromisoformat(dob), cfg, now.date())
+        born = parse_dob(dob)
+        if not any(c.isalpha() for c in _name_key(name)):            # without a name nobody can be recognised or screened
+            raise ComplianceError("invalid_params", "please enter your full name")
+        near = self._assert_new_person(name, dob)
+        status, reason = self._kyc_check(name, born, cfg, now.date())
         self.conn.execute(
             "INSERT INTO players (player_id, name, dob, country, jurisdiction, currency, kyc_status, kyc_reason, "
             "daily_deposit_limit, pending_limit, pending_limit_at, self_excluded_until, created_at) "
@@ -112,16 +166,23 @@ class PlayerService:
         self.emit("player.kyc_result", {
             "player_id": player_id, "jurisdiction": jurisdiction, "status": status, "reason": reason,
         })
+        if near:                  # can play; prizes wait until staff have compared the two
+            self.open_case(player_id, "possible_same_person", "same date of birth and a very similar name as " + ", ".join(near[:5]))
         return self.get(player_id)
 
-    def _assert_new_person(self, name: str, dob: str) -> None:
+    def _assert_new_person(self, name: str, dob: str) -> list[str]:
         """An exclusion or a suspension belongs to the person, not to the account (audit FM3-005). The answer is the same in every
         case, so it cannot be used to find out whether somebody excluded themselves."""
-        from .identity import accounts_of
+        from .identity import accounts_of, same_name
+        near = []
         for a in accounts_of(self.conn, name, dob):
+            if self.one_account_per_person and not (self.is_excluded(a) or a["suspended_reason"] or same_name(name, a["name"], exact=True)):
+                near.append(a["player_id"])       # Joan and John Smith: another person, or a typing mistake? Staff decide (audit TS4-022)
+                continue
             if self.is_excluded(a) or a["suspended_reason"] or self.one_account_per_person:
                 raise ComplianceError("account_not_available", "we cannot open this account. If you already have one, sign in to it; "
                                       "otherwise contact support")
+        return near
 
     def is_excluded(self, p: dict) -> bool:
         return bool(p["self_excluded_until"]) and datetime.fromisoformat(p["self_excluded_until"]) > self.clock.now()
@@ -165,6 +226,7 @@ class PlayerService:
         self.check_geo(player, country)
         if finishing_round:
             return
+        self.assert_open()
         for gate in self.gates:
             gate(player)
         if self.is_excluded(player):

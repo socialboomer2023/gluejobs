@@ -8,11 +8,20 @@ const data = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-')), res = [], errs = [];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const ck = (n, ok, info = '') => { res.push(!!ok); console.log((ok ? 'PASS ' : 'FAIL ') + n + (ok ? '' : '   <-- ' + (typeof info === 'string' ? info : JSON.stringify(info)).slice(0, 400).replace(/\s+/g, ' '))); };
 async function serve(extra = {}) {
-  srv = spawn(PY, ['-m', 'uvicorn', 'casino.api:app', '--port', PORT, '--log-level', 'error'], { cwd: ROOT, stdio: 'inherit', env: { ...process.env, CASINO_ENV: 'prod', CASINO_DATA_DIR: data,
+  srv = spawn(PY, ['-m', 'uvicorn', 'casino.api:app', '--port', PORT, '--log-level', 'error', '--no-proxy-headers'], { cwd: ROOT, stdio: 'inherit', env: { ...process.env, CASINO_ENV: 'prod', CASINO_DATA_DIR: data,
     CASINO_ALLOW_MOCK_PSP: '1', CASINO_ALLOW_MOCK_KYC: '1', CASINO_ALLOW_NO_GEO: '1', CASINO_REQUIRE_STAFF_MFA: '0', ...extra } });
   for (let i = 0; i < 100; i++) { try { await fetch(URL_ + '/api/config'); return; } catch (e) { await sleep(200); } }
   throw new Error('server did not start');
 }
+// staff cannot take the last coins without a second person, so the test does it in the database while the server is off
+const emptySC = async () => { await stop(); execFileSync(PY, ['-c', `import sys; from pathlib import Path; from casino.platform import Config, Platform
+P=Platform(Path(sys.argv[1]), config=Config(two_person=False))
+for r in P.conn.execute("SELECT player_id FROM privacy_requests").fetchall():
+    b=P.coins.balances(r[0])
+    for q in P.conn.execute("SELECT redemption_id FROM sweeps_redemptions WHERE player_id=? AND status IN ('held','pending_review')",(r[0],)).fetchall(): P.sweeps.review_redemption('t', q[0], False)
+    n=P.coins.balances(r[0])['sc_redeemable']
+    if n: P.coins.take(r[0],'SC',n,key='t:'+r[0],txn_type='staff_debit')
+P.conn.close()`, data], { cwd: ROOT, env: { ...process.env, CASINO_ENV: 'dev' } }); await serve({ CASINO_TERMS_VERSION: 'draft-2' }); };
 const stop = () => new Promise(r => { srv.once('exit', r); srv.kill(); });
 (async () => {
   execFileSync(PY, ['-c', "import sys; from pathlib import Path; from casino.platform import Config, Platform; P=Platform(Path(sys.argv[1]), config=Config()); [P.staff.create_user(u,'a-long-staff-password','admin') for u in ('boss','boss2')]; P.staff.create_user('looker','a-long-staff-password','viewer'); P.conn.close()", data], { cwd: ROOT, env: { ...process.env, CASINO_ENV: 'dev' } });
@@ -21,7 +30,7 @@ const stop = () => new Promise(r => { srv.once('exit', r); srv.kill(); });
   const pg = await ctx.newPage(); pg.on('pageerror', e => errs.push(String(e)));
   const T = (p, s) => p.innerText(s), shot = (p, n) => SHOTS && p.screenshot({ path: path.join(SHOTS, n + '.png') });
   const post = (p, u, body, tok) => p.evaluate(([u, body, tok]) => fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(tok ? { Authorization: 'Bearer ' + tok } : {}) }, body: JSON.stringify(body) }).then(async r => [r.status, await r.json()]), [u, body, tok]);
-  await pg.goto(URL_); await sleep(1200); await pg.evaluate(() => openAuth('signup'));
+  await pg.goto(URL_); await sleep(1200); await pg.evaluate(() => openAuth('signup')); ck('no date of birth is filled in for the player', await pg.inputValue('#suDob') === '');
   for (const [k, v] of [['suUser', 'dana'], ['suPass', 'correct-horse-1'], ['suName', 'Dana Test'], ['suDob', '1990-01-01'], ['suEmail', 'test@example.com']]) await pg.fill('#' + k, v);
   await pg.selectOption('#suState', 'TX'); await shot(pg, 'signup'); await pg.click('#signupBtn'); await sleep(400);
   let t = await T(pg, '#authMsg'); ck('sign-up needs the rules box', /accept|confirm/i.test(t), t);
@@ -95,13 +104,42 @@ const stop = () => new Promise(r => { srv.once('exit', r); srv.kill(); });
   await lo.goto(URL_ + '/backoffice'); await sleep(800); await lo.fill('#lu', 'looker'); await lo.fill('#lp', 'a-long-staff-password'); await lo.click('#lgo'); await sleep(1200);
   for (const tab of await lo.evaluate(() => TABS.map(t => t[0]))) { if (!await lo.evaluate(t => !!document.querySelector(`#tabs [data-t=${t}]`), tab)) continue; await lo.evaluate(t => show(t), tab); await sleep(500); t = await T(lo, 'body'); ck(`viewer: tab '${tab}' opens without personal data`, !/undefined|NaN|\[object|Dana Test|test@example/.test(t), (t.match(/.{80}(undefined|NaN|\[object|Dana Test|test@example).{80}/s) || [''])[0]); }
   await lo.evaluate(() => show('players')); await sleep(500); await lo.evaluate(id => openPlayer(id), me.player_id); await sleep(900); t = await T(lo, 'body'); ck('viewer: player card without name, e-mail and transactions', /figures only/.test(t) && !/Dana Test|test@example|1990-01-01|undefined|browser test/.test(t), t); await shot(lo, 'bo-viewer'); await lctx.close();
+  // round 4: the break message really stops play; no screen shows more than is paid; typed text is not run
+  const rounds = () => pg.evaluate(async () => (await api('/api/history')).length ? (await api('/api/play-session')).net && (await api_('/api/history'))[0].round_id : null);
+  const due = () => pg.evaluate(() => { PLAYED.since = Date.now() - 2 * 3600e3; PLAYED.last = Date.now(); PLAYED.asked = null; });
+  await pg.evaluate(() => { COIN = 'GC'; openGame('coin-flip'); }); await sleep(1500); await pg.fill('#stake', '1.00'); await due(); await pg.evaluate(() => realityCheck()); await sleep(200);
+  ck('the break message opens', await pg.isVisible('#dlg'), ''); let was = await rounds();
+  await pg.evaluate(() => document.activeElement && document.activeElement.blur()); for (let i = 0; i < 3; i++) { await pg.keyboard.press('Space'); await sleep(400); } await pg.evaluate(() => playOnce());
+  ck('no key and no button plays behind it', await rounds() === was); await shot(pg, 'break'); await pg.click('#dlg .btn.ghost');
+  await pg.evaluate(() => openGame('cherry-spark-5')); await sleep(1500); await pg.fill('#stake', '1.00');
+  if (await pg.isVisible('.autoBtn')) { await pg.click('.autoBtn'); await due(); await pg.waitForSelector('#dlg', { timeout: 30000 }).catch(() => {}); const open = await pg.isVisible('#dlg'); await sleep(500); was = await rounds(); await sleep(4000); ck('autoplay stops at the break message', open && await rounds() === was); if (open) await pg.click('#dlg .btn.ghost'); } else ck('autoplay button found', false);
+  await pg.evaluate(() => openGame('reef-blaster')); await sleep(2000); const gun = () => pg.evaluate(() => [GAMEDEF[GAME].last || 0, GAMEDEF[GAME].auto]);
+  await pg.click('#shAuto'); await sleep(2500); const g0 = await gun(); await due(); await pg.evaluate(() => realityCheck()); await sleep(300); const ga = await gun(); await sleep(3000); const gb = await gun();
+  ck('automatic fire stops at the break message', g0[0] > 0 && g0[1] && await pg.isVisible('#dlg') && gb[0] === ga[0] && !gb[1], { g0, ga, gb }); await pg.click('#dlg .btn.ghost').catch(() => {});
+  const cap = await pg.evaluate(() => maxWin()), big = async (id, sel) => { await pg.evaluate(id => openGame(id), id); await sleep(1300); await pg.evaluate(() => { $('stake').value = '500.00'; $('stake').dispatchEvent(new Event('input')); if (GAMEDEF[GAME].update) GAMEDEF[GAME].update(); if (GAME === 'olympus-gold') GAMEDEF[GAME].ticker(); if (GAMEDEF[GAME].paytable) return GAMEDEF[GAME].paytable(); }); await sleep(500);
+    const v = (await pg.evaluate(() => $('view-play').innerText)).match(/\d[\d,]*\.\d\d(?!×)/g) || []; return Math.max(...v.map(x => Number(x.replace(/,/g, '')) * 100).filter(x => x !== shownMax)); };
+  const shownMax = await pg.evaluate(() => Math.round(ME.sweeps.balances.gc)); const over = [];
+  for (const id of ['video-poker', 'bingo-reels', 'vault-breaker', 'cherry-spark-5', 'olympus-gold']) { const m = await big(id); if (!(m > 0 && m <= cap)) { const gc = await pg.evaluate(() => [ME.sweeps.balances.gc, shownBalance]); if (!gc.includes(m)) over.push([id, m, gc]); } }
+  ck('no game screen promises more than the largest win', !over.length, { over, cap });
+  await pg.evaluate(() => { $('stake').value = '1.00'; GAMEDEF['olympus-gold'].ticker(); }); const g1 = await T(pg, '#jpGrand'); await pg.evaluate(() => { $('stake').value = '10.00'; GAMEDEF['olympus-gold'].ticker(); }); const g10 = await T(pg, '#jpGrand'); const num = x => Number(x.replace(/,/g, '')); ck('the Grand is shown for the chosen stake', Math.abs(num(g10) / num(g1) - 10) < .01, [g1, g10]); await shot(pg, 'grand');
+  await pg.evaluate(() => { go('lobby'); LOBBY.q = '<img src=x onerror="window.HACK=1">zz'; renderLobby(); }); await sleep(500); ck('typed search text is shown, not run', !(await pg.evaluate(() => window.HACK)));
+  await pg.reload(); await sleep(2500); ck('a reload does not restart the hour', await pg.evaluate(() => !!PLAYED.since && Date.now() - PLAYED.since > 5000)); if (await pg.isVisible('#dlg')) await pg.click('#dlg .btn.ghost');
   // a new version of the rules, then closing the account
   await stop(); await serve({ CASINO_TERMS_VERSION: 'draft-2' });
   await pg.goto(URL_); await sleep(2000); t = await pg.isVisible('#dlg') ? await T(pg, '#dlg') : ''; ck('changed rules are shown after signing in', /rules have changed/i.test(t), t); await shot(pg, 'terms');
   await pg.click('#dlg .btn.gold'); await sleep(900); ck('accepting them clears the block', !(await pg.evaluate(() => api('/api/me'))).terms_due);
-  await pg.evaluate(() => go('rg')); await pg.click('#closeAccBtn'); await pg.check('#clErase'); await pg.click('#dlg .btn.ghost'); await sleep(1500);
+  await pg.evaluate(() => go('rg')); await pg.click('#closeAccBtn'); await pg.check('#clErase'); await pg.fill('#clPass', 'wrong-password-1'); await pg.click('#dlg .btn.ghost'); await sleep(1500); ck('closing needs the right password', /not right/.test(await T(pg, '#dlg')) && await pg.evaluate(() => !!ME));
+  await pg.fill('#clPass', 'correct-horse-1'); await pg.click('#dlg .btn.ghost'); await sleep(1800);
   r = await post(pg, '/api/play', { game_id: 'coin-flip', stake: 100, coin: 'GC', params: { pick: 'heads' } }, tok); ck('a closed account is signed out and cannot play', !(await pg.evaluate(() => !!ME)) && [401, 403].includes(r[0]), r);
   await signin(); await bo.evaluate(() => show('privacy')); await sleep(800); t = await T(bo, 'body'); ck('the request reaches staff', /Close and delete data/.test(t) && /dana/.test(t), t); await shot(bo, 'bo-privacy');
-  answers = ['done, test']; await bo.click("button:text-is('Done')"); await sleep(900); ck('staff can record the decision', /done, test/.test(await T(bo, 'body')));
+  answers = ['done, test', 'last coins removed', 'done, test'];
+  await bo.click("button:text-is('Done')"); await sleep(900); ck('nothing is deleted while the player still has coins to collect', /still has Sweeps Coins/.test(await T(bo, '#prmsg')), await T(bo, 'body'));
+  await emptySC(); await bo.evaluate(() => show('privacy')); await sleep(600); answers = ['done, test']; await bo.click("button:text-is('Done')"); await sleep(1500); t = await T(bo, 'body');
+  ck('staff can record the decision, and the page says what was deleted', /done, test/.test(t) && /Deleted: sign-in name/.test(t) && !/dana/.test(t), t); await shot(bo, 'bo-erased');
+  // a restored backup: closed until an admin has checked it
+  await stop(); execFileSync(PY, ['tools/backup_db.py', '--data-dir', data, '--out', path.join(data, 'b')], { cwd: ROOT }); execFileSync(PY, ['tools/backup_db.py', '--data-dir', data, '--restore', path.join(data, 'b', fs.readdirSync(path.join(data, 'b'))[0])], { cwd: ROOT });
+  await serve({ CASINO_TERMS_VERSION: 'draft-2', CASINO_TWO_PERSON: '0', CASINO_ACCEPT_SINGLE_ADMIN: '1' }); await signin(); await sleep(900); t = await T(bo, 'body'); ck('after a restore the overview says that the casino is closed', /After the restore/i.test(t) && /casino closed/i.test(t) && !/undefined|\[object/.test(t), t); await shot(bo, 'bo-restore');
+  if (await bo.isEnabled('#rsSettle')) { await bo.click('#rsSettle'); await sleep(1500); }
+  await bo.fill('#rsNote', 'compared with the provider'); await bo.click('#rsOpen'); await sleep(1500); t = await T(bo, 'body'); ck('an admin opens it again', !/casino closed/i.test(t), t.slice(0, 600));
   ck('no JavaScript errors', !errs.length, errs); await b.close();
 })().catch(e => { ck('script finished', false, String(e)); }).finally(async () => { if (srv && srv.exitCode === null) await stop(); fs.rmSync(data, { recursive: true, force: true }); console.log(`${res.filter(Boolean).length}/${res.length} checks passed`); process.exit(res.every(Boolean) ? 0 : 1); });

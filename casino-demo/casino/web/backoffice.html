@@ -108,12 +108,34 @@ async function show(t) {
 }
 
 /* ---------- overview / health ---------- */
+/* After a restore everything stays closed until an admin has settled the payments and looked at the list (round 4). */
+function restoreCard(r) {
+  if (!r || !r.on_hold) return '';
+  const p = r.report || {}, li = (t, a, f = x => x) => (a && a.length) ? `<details ${a.length < 8 ? 'open' : ''}><summary>${t}: <b>${a.length}</b></summary><ul>${a.slice(0, 200).map(x => `<li>${esc(f(x))}</li>`).join('')}</ul></details>` : '';
+  const flat = x => typeof x === 'string' ? x : Object.entries(x).filter(([k, v]) => v !== null && v !== '').map(([k, v]) => k + ': ' + (k === 'amount' || k === 'price' ? money(v) : v)).join(' · ');
+  return `<div class="card" id="restore"><h2>After the restore <span class="pill critical">casino closed</span></h2>
+    <p>A backup of ${esc((r.backup_made || '?').slice(0, 16))} was put back on ${esc((r.restored_at || '').slice(0, 16))}. Play, purchases and payouts are closed until this check is done.
+    ${r.previous_readable ? '' : '<b class="bad">The replaced database could not be read: compare payments, exclusions and suspensions by hand with the list of the payment provider.</b>'}</p>
+    ${li('Payments made after the backup', p.payments, flat)}${li('Protections put back (exclusions, limits, suspensions, cases)', p.protections, flat)}${li('Staff accounts', p.staff, flat)}${li('To look at by hand', p.by_hand, flat)}
+    <p>1. Payments still open with the provider: <b class="${r.unsettled_payments ? 'bad' : 'ok'}">${r.unsettled_payments}</b></p>
+    ${can('admin') ? `<div class="row"><button class="btn" id="rsSettle" ${r.unsettled_payments ? '' : 'disabled'}>Ask the provider about all of them</button></div>
+    <p>2. Read the list above, then open the casino.</p><div class="row"><input id="rsNote" style="min-width:320px" placeholder="what did you check? (goes into the staff log)"><button class="btn ok" id="rsOpen" ${r.unsettled_payments ? 'disabled' : ''}>Open the casino again</button></div>` : '<p class="muted">An admin has to do this.</p>'}
+    <div id="rsmsg" class="msg"></div></div>`;
+}
+function wireRestore(again) {
+  const go = (id, f) => { if ($(id)) $(id).onclick = async () => { $(id).disabled = true; try { await f(); } catch (e) { msg('rsmsg', e.message, false); $(id).disabled = false; } }; };
+  go('rsSettle', async () => { const r = await api('/api/backoffice/recovery/settle', {}); await again(); msg('rsmsg', r.unsettled_payments ? `${r.unsettled_payments} payment(s) are still open: ` + r.failed.map(x => x.why).slice(0, 3).join('; ') : 'All payments are settled.', !r.unsettled_payments); });
+  go('rsOpen', async () => { const r = await api('/api/backoffice/recovery/open', { note: $('rsNote').value }); await again(); if (r.pending_approval) msg('rsmsg', 'Requested. A second admin must approve it under "Withdrawals & approvals".', true); });
+}
+
 async function overview(m) {
+  let restore = can('finance') ? await api('/api/backoffice/recovery').catch(() => null) : null;
   const draw = async () => {
+    if (restore && restore.on_hold && $('rsNote') && ($('rsNote').value || document.activeElement === $('rsNote'))) return;      // do not wipe what is being typed
     const h = await api('/api/backoffice/health' + (FRESH ? '?fresh=true' : '')), s = h.system, me = h.metrics, l = h.ledger;
     $('stamp').textContent = 'checked ' + (h.checked_at || '–');
     const crit = h.alerts.filter(a => a.severity === 'critical').length;
-    m.innerHTML = `
+    m.innerHTML = `${restoreCard(restore)}
     <div class="card"><h2>Alerts ${crit ? `<span class="pill critical">${crit} critical</span>` : '<span class="pill ok">all clear</span>'}</h2>
       ${h.alerts.length ? h.alerts.map(a => `<div class="alert ${esc(a.severity)}"><b>${esc(a.title)}</b><small>${esc(a.detail)}</small></div>`).join('') : '<p class="muted" style="margin:0">Nothing needs attention.</p>'}
       <p class="muted" style="margin:10px 0 0">${h.notifications_configured ? 'Critical and warning alerts are also sent to your webhook / email.' : '⚠ No alert delivery is set up: nobody is told when something breaks unless they look here. Set CASINO_ALERT_WEBHOOK (Slack) or the SMTP variables.'}</p></div>
@@ -132,6 +154,7 @@ async function overview(m) {
       <div class="stat"><span>Cached balance mismatches</span><b class="${l.cache_drift.length ? 'bad' : 'ok'}">${l.cache_drift.length}</b></div>
       <div class="stat"><span>Negative player balances</span><b class="${l.negative_balances.length ? 'bad' : 'ok'}">${l.negative_balances.length}</b></div>
       <div class="stat"><span>Audit log chain</span><b class="${h.audit_chain_ok ? 'ok' : 'bad'}">${h.audit_chain_ok ? 'intact' : 'BROKEN'}</b></div></div></div>`;
+    wireRestore(async () => { restore = await api('/api/backoffice/recovery'); if ($('rsNote')) $('rsNote').value = ''; await draw(); });
   };
   await draw(); TIMER = setInterval(() => draw().catch(() => {}), 15000);
 }
@@ -160,7 +183,7 @@ async function openPlayer(id) {
   const p = await api('/api/backoffice/players/' + encodeURIComponent(id)), c = p.currency;
   $('pdetail').innerHTML = `<div class="card"><h2>${esc(p.username || p.name)} ${p.suspended_reason ? '<span class="pill critical">suspended</span>' : ''}</h2>
     <div class="grid">${p.sweeps ? `<div class="stat"><span>Gold Coins</span><b>${money(p.sweeps.balances.gc)}</b></div><div class="stat"><span>Sweeps Coins (total · redeemable · bonus)</span><b>${money(p.sweeps.balances.sc)} · ${money(p.sweeps.balances.sc_redeemable)} · ${money(p.sweeps.balances.sc_locked)}</b></div>
-      <div class="stat"><span>Play-through</span><b class="${p.sweeps.playthrough.met ? 'ok' : 'warn'}">${p.sweeps.playthrough.met ? 'met' : 'needs ' + money(p.sweeps.playthrough.remaining) + ' SC'}</b></div><div class="stat"><span>State · VIP</span><b>${esc(p.sweeps.state)} · ${esc(p.sweeps.vip.name)}</b></div>` : `<div class="stat"><span>Balance</span><b>${money(p.balance, c)}</b></div><div class="stat"><span>Pending withdrawal</span><b>${money(p.pending_withdrawal, c)}</b></div>`}
+      <div class="stat"><span>Play-through</span><b class="${p.sweeps.playthrough.met ? 'ok' : 'warn'}">${p.sweeps.playthrough.met ? 'met' : 'needs ' + money(p.sweeps.playthrough.remaining) + ' SC'}</b></div><div class="stat"><span>State · VIP</span><b>${esc(p.sweeps.state)} · ${esc(p.sweeps.vip.name)}</b></div>` : `<div class="stat"><span>Balance</span><b>${money(p.balance, c)}</b></div><div class="stat"><span>Pending withdrawal</span><b>${money(p.pending_withdrawal, c)}</b></div>${p.cash_debt ? `<div class="stat"><span>Owed for disputed payments</span><b class="warn">${money(p.cash_debt, c)}</b>${can('finance') ? `<a class="lnk" onclick="settleDebt(${ja(p.player_id)})">[settle it from the balance]</a>` : ''}</div>` : ''}`}
     <div class="stat"><span>Deposited · withdrawn</span><b>${money(p.deposits)} · ${money(p.withdrawals)}</b></div>${p.play_by_coin.map(x => `<div class="stat"><span>${x.coin === 'cash' ? 'Cash' : esc(x.coin)}: rounds · staked · paid</span><b>${x.rounds} · ${money(x.stakes)} · ${money(x.payouts)}</b></div>`).join('')}
     <div class="stat"><span>KYC</span><b>${esc(p.kyc_status)}</b></div>${p.limited_view ? '' : `<div class="stat"><span>Daily deposit limit</span><b>${money(p.daily_deposit_limit)}</b></div>
     <div class="stat"><span>Self-excluded until</span><b>${esc(p.self_excluded_until || '–')}</b></div>`}<div class="stat"><span>Joined</span><b>${esc((p.created_at || '').slice(0, 10))}</b></div></div>
@@ -174,7 +197,7 @@ async function openPlayer(id) {
     ${(p.other_accounts || []).length ? `<div class="alert warning"><b>Probably the same person</b><small>${p.other_accounts.map(x => `<a class="lnk" onclick="openPlayer(${ja(x)})">${esc(x.slice(0, 8))}…</a>`).join(' ')}</small></div>` : ''}
     ${can('finance') ? `<div class="row" style="margin:12px 0">${p.sweeps ? '<div><label>Coin</label><select id="crc"><option>GC</option><option>SC</option></select></div>' : ''}<div><label>Credit amount (${p.sweeps ? 'coins' : esc(c)})</label><input id="cra" type="number" min="0.01" step="0.01" style="width:140px"></div><div><label>Reason</label><input id="crr" style="min-width:260px"></div><button class="btn" data-lock="credit" onclick="credit(${ja(p.username || p.player_id)})">Credit player</button><button class="btn bad" data-lock="debit" onclick="debit(${ja(p.username || p.player_id)})">Take back</button></div>
       <p class="muted" style="margin-top:0">Staff credits must be wagered like a deposit before they can be withdrawn. Large credits need a second admin to approve.</p>` : ''}
-    ${p.sweeps && !p.limited_view ? `<h2 style="margin-top:16px">Purchases</h2>${p.sweeps.debt ? `<p class="warn">Held back from prizes for disputed payments: ${money(p.sweeps.debt)} SC</p>` : ''}${tbl(p.sweeps.purchases, ['created_at', 'package_id', 'price', 'refunded', 'sc', 'status', 'purchase_id'], { price: v => '$' + money(v), refunded: v => v ? '$' + money(v) : '', sc: v => money(v), purchase_id: (v, r) => `<code>${esc(v.slice(0, 8))}</code>` + (can('finance') && r.status === 'completed' ? ` <a class="lnk" onclick="refund(${ja(v)}, ${r.price - r.refunded}, ${ja(p.player_id)})">[refund]</a>` : '') })}
+    ${p.sweeps && !p.limited_view ? `<h2 style="margin-top:16px">Purchases</h2>${p.sweeps.debt ? `<p class="warn">Owed for disputed payments: ${money(p.sweeps.debt)} SC. That much is held back from prizes. ${can('finance') ? `<a class="lnk" onclick="settleDebt(${ja(p.player_id)})">[settle it from the balance]</a>` : ''}</p>` : ''}${tbl(p.sweeps.purchases, ['created_at', 'package_id', 'price', 'refunded', 'sc', 'status', 'purchase_id'], { price: v => '$' + money(v), refunded: v => v ? '$' + money(v) : '', sc: v => money(v), purchase_id: (v, r) => `<code>${esc(v.slice(0, 8))}</code>` + (can('finance') && r.status === 'completed' ? ` <a class="lnk" onclick="refund(${ja(v)}, ${r.price - r.refunded}, ${ja(p.player_id)})">[refund]</a>` : '') })}
       ${p.sweeps.reversals.length ? `<h2 style="margin-top:16px">Refunds, disputes and returned payouts</h2>${tbl(p.sweeps.reversals, ['created_at', 'kind', 'amount', 'sc', 'sc_short', 'status', 'reason'], { amount: v => '$' + money(v), sc: v => money(v), sc_short: v => money(v) })}` : ''}
       <h2 style="margin-top:16px">Redemptions</h2>${tbl(p.sweeps.redemptions, ['created_at', 'amount', 'status', 'hold_reason', 'hold_until', 'dest_label', 'decided_by'], { amount: v => money(v) })}` : ''}
     <div id="pmsg" class="msg"></div>
@@ -217,7 +240,7 @@ async function refund(id, left, playerId, used = false, amt = null, reason = nul
 
 /* ---------- withdrawals & approvals ---------- */
 async function approvals(m) {
-  const [s, ap, st, cases] = await Promise.all([api('/api/backoffice/summary'), api('/api/backoffice/approvals'), api('/api/backoffice/stuck-payments'), api('/api/backoffice/aml-cases')]);
+  const [s, ap, st, cases, inbox] = await Promise.all([api('/api/backoffice/summary'), api('/api/backoffice/approvals'), api('/api/backoffice/stuck-payments'), api('/api/backoffice/aml-cases'), api('/api/backoffice/provider-messages')]);
   const stuck = [['payment', st.payments, 'payment_id', 'amount'], ['redemption', st.redemptions, 'redemption_id', 'amount'], ['purchase', st.purchases, 'purchase_id', 'price'], ['refund', st.refunds, 'reversal_id', 'amount']]
     .flatMap(([kind, rows, id, amt]) => rows.map(r => ({ kind, id: r[id], amount: r[amt], status: r.status, player_id: r.player_id, created_at: r.created_at })));
   const pend = ap.filter(a => a.status === 'pending');
@@ -225,6 +248,8 @@ async function approvals(m) {
       <button class="btn ok" onclick="review(${ja(w.payment_id)}, true)">Approve &amp; pay</button><button class="btn bad" onclick="review(${ja(w.payment_id)}, false)">Reject (return to balance)</button></div>`).join('') : '<p class="muted">none</p>'}<div id="wmsg" class="msg"></div></div>
     <div class="card"><h2>Payments without an answer from the provider ${stuck.length ? `<span class="pill warning">${stuck.length}</span>` : ''}</h2><p class="muted" style="margin-top:0">"Ask the provider" looks the payment up and finishes or cancels it. Nothing is given back unless the provider confirms that no money moved.</p>
       ${stuck.length ? stuck.map(r => `<div class="row" style="margin:8px 0;align-items:center"><span>${esc(r.kind)} <b>${money(r.amount)}</b> · ${esc(r.status)} · ${esc(r.created_at.slice(0, 16))} · <a class="lnk" onclick="openPlayer(${ja(r.player_id)})">player</a></span>${can('admin') ? `<button class="btn" onclick="unstick(${ja(r.kind)}, ${ja(r.id)})">Ask the provider</button>` : ''}</div>`).join('') : '<p class="muted">none</p>'}<div id="stmsg" class="msg"></div></div>
+    <div class="card" id="inbox"><h2>Messages from the provider that need a look ${inbox.length ? `<span class="pill warning">${inbox.length}</span>` : ''}</h2><p class="muted" style="margin-top:0">A dispute, refund or returned payout that does not fit any payment yet. They are tried again by themselves; close one only after you have dealt with it.</p>
+      ${inbox.length ? inbox.map(x => `<div class="row" style="margin:8px 0;align-items:center"><span><b>${esc(x.type)}</b> · ${x.amount == null ? 'no amount' : money(x.amount) + ' ' + esc(x.currency || '')} · our payment ${esc((x.merchant_ref || '–').slice(0, 13))} · their reference ${esc(x.reference || '–')} · ${esc((x.received_at || '').slice(0, 16))}<br><small class="muted">${esc(x.why || '')}</small></span><button class="btn" onclick="closeMessage(${ja(x.event_id)})">Close</button></div>`).join('') + '<div class="row"><button class="btn" onclick="retryMessages()">Try all again now</button></div>' : '<p class="muted">none</p>'}<div id="inmsg" class="msg"></div></div>
     <div class="card"><h2>Open compliance cases ${cases.length ? `<span class="pill warning">${cases.length}</span>` : ''}</h2><p class="muted" style="margin-top:0">Payouts to these players are held. Open the player to read everything and to decide.</p>
       ${tbl(cases, ['opened_at', 'username', 'rule', 'detail', 'status', 'player_id'], { opened_at: v => esc((v || '').slice(0, 16)), status: v => esc(v.replace(/_/g, ' ')), player_id: v => `<a class="lnk" onclick="openPlayer(${ja(v)})">open player</a>` })}
       <details style="margin-top:8px"><summary class="muted">all cases by rule, closed ones too</summary>${tbl(s.aml_cases)}</details></div>
@@ -233,8 +258,11 @@ async function approvals(m) {
         ${can('admin') ? (a.requested_by === ME.username ? '<small>You made this request; another admin must decide.</small>' : `<div class="row" style="margin-top:8px"><input id="note-${esc(a.approval_id)}" placeholder="note (optional)"><button class="btn ok" onclick="decide(${ja(a.approval_id)}, true)">Approve</button><button class="btn bad" onclick="decide(${ja(a.approval_id)}, false)">Reject</button></div>`) : ''}</div>`).join('') : '<p class="muted">none</p>'}<div id="amsg" class="msg"></div></div>
     <div class="card"><h2>History</h2>${tbl(ap.filter(a => a.status !== 'pending'), ['requested_at', 'summary', 'requested_by', 'status', 'decided_by', 'note'])}</div>`;
 }
+async function closeMessage(id) { const note = prompt('What did you do about it? (goes into the staff log)'); if (!note) return; try { await api('/api/backoffice/provider-messages/close', { event_id: id, note }); await show('approvals'); msg('inmsg', 'Closed.', true); } catch (e) { msg('inmsg', e.message, false); } }
+async function retryMessages() { try { const r = await api('/api/backoffice/provider-messages/retry', {}); await show('approvals'); msg('inmsg', `${r.done} applied, ${r.left} left.`, true); } catch (e) { msg('inmsg', e.message, false); } }
+async function settleDebt(id) { try { const r = await api(`/api/backoffice/players/${id}/settle-debt`, {}); await openPlayer(id); msg('pmsg', `${money(r.settled)} taken from the balance, ${money(r.debt)} still owed.`, true); } catch (e) { msg('pmsg', e.message, false); } }
 async function unstick(kind, id) { try { const r = await api('/api/backoffice/stuck-payments/resolve', { kind, id }); await show('approvals'); msg('stmsg', r.pending_approval ? "Requested. A second admin must approve it below." : 'Result: ' + r.status, true); } catch (e) { msg('stmsg', e.message, false); } }
-async function review(id, ok) { try { const r = await api(`/api/backoffice/withdrawals/${id}/review`, { approve: ok }); await show('approvals'); if (r.pending_approval) msg('wmsg', "Large payout with an open case: a second admin must approve it below.", true); } catch (e) { msg('wmsg', e.message, false); } }
+async function review(id, ok) { try { const r = await api(`/api/backoffice/withdrawals/${id}/review`, { approve: ok }); await show('approvals'); if (r.pending_approval) msg('wmsg', "This payout needs a second person: another admin must approve it below.", true); } catch (e) { msg('wmsg', e.message, false); } }
 async function decide(id, ok) { try { await api('/api/backoffice/approvals/' + id, { approve: ok, note: ($('note-' + id) || {}).value || '' }); await show('approvals'); } catch (e) { if (e.status === 409) await show('approvals'); msg('amsg', e.message, false); } }
 
 
@@ -254,7 +282,7 @@ async function prizes(m) {
       ${am.length ? am.map(a => `<div class="row" style="margin:8px 0;align-items:center"><span><b>${esc(a.code)}</b> · ${esc(a.username || a.player_id.slice(0, 8))} · ${money(a.sc)} SC · issued ${esc(a.created_at.slice(0, 10))}</span>
       ${can('finance') ? `<input type="date" id="rec-${esc(a.request_id)}" min="${esc(a.created_at.slice(0, 10))}" value="${new Date().toISOString().slice(0, 10)}" title="day the card arrived"><input id="note-${esc(a.request_id)}" placeholder="scan or mail-log number" title="where the card can be found" style="width:190px"><button class="btn ok" onclick="amoeReview(${ja(a.request_id)}, true)">Card received: credit</button><button class="btn bad" onclick="amoeReview(${ja(a.request_id)}, false)">Reject</button>` : '<span class="muted">finance role decides</span>'}</div>`).join('') : '<p class="muted">none</p>'}<div id="amsg2" class="msg"></div></div>`;
 }
-async function redemption(id, ok) { try { const r = await api(`/api/backoffice/redemptions/${id}/review`, { approve: ok }); await show('prizes'); if (r.pending_approval) msg('rmsg2', 'Large payout with an open case: a second admin must approve it under "Withdrawals & approvals".', true); } catch (e) { msg('rmsg2', e.message, false); } }
+async function redemption(id, ok) { try { const r = await api(`/api/backoffice/redemptions/${id}/review`, { approve: ok }); await show('prizes'); if (r.pending_approval) msg('rmsg2', 'This payout needs a second person: another admin must approve it under "Withdrawals & approvals".', true); } catch (e) { msg('rmsg2', e.message, false); } }
 async function amoeReview(id, ok) { try { const r = await api(`/api/backoffice/amoe/${id}/review`, { approve: ok, note: $('note-' + id).value, received_on: ok ? $('rec-' + id).value : null }); await show('prizes'); if (r.pending_approval) msg('amsg2', 'You have reached the daily total for one person: a second admin must approve this card under "Withdrawals & approvals".', true); } catch (e) { msg('amsg2', e.message, false); } }
 
 /* ---------- sweepstakes settings ---------- */
@@ -323,12 +351,12 @@ async function audit(m) {
 let TAXY = new Date().getUTCFullYear();
 async function privacy(m) {
   const [pr, tx] = await Promise.all([can('admin') ? api('/api/backoffice/privacy-requests') : null, api('/api/backoffice/tax-report?year=' + TAXY)]);
-  m.innerHTML = `${pr ? `<div class="card"><h2>Closed accounts and deletion requests</h2><p class="muted" style="margin-top:0">The player cannot play or buy any more. This page records your decision; it does not delete anything by itself, because ledger and compliance records must be kept for years. Counsel decides what is removed and when.</p>
+  m.innerHTML = `${pr ? `<div class="card"><h2>Closed accounts and deletion requests</h2><p class="muted" style="margin-top:0">The player cannot play or buy any more. "Done" on a deletion request deletes the sign-in, e-mail address and payout accounts at once. Name, date of birth, payments and compliance records stay for 5 years, then the name goes too. A lawyer must confirm that number. Event files and old backups are not changed.</p>
     ${pr.length ? pr.map(r => `<div class="row" style="margin:8px 0;align-items:center"><span><b>${r.kind === 'erase' ? 'Close and delete data' : 'Close'}</b> · <a class="lnk" onclick="openPlayer(${ja(r.player_id)})">${esc(r.username || r.player_id.slice(0, 8))}</a> · ${esc(r.created_at.slice(0, 16))} · ${esc(r.status)} ${esc(r.note || '')}</span>${r.status === 'open' ? `<button class="btn ok" onclick="privacyDone(${ja(r.request_id)}, 'done')">Done</button><button class="btn" onclick="privacyDone(${ja(r.request_id)}, 'cancelled')">Cancel (reopen account)</button>` : ''}</div>`).join('') : '<p class="muted">none</p>'}<div id="prmsg" class="msg"></div></div>` : ''}
     <div class="card"><h2>Prizes per person</h2><div class="row"><div><label>Year</label><input id="taxy" type="number" value="${TAXY}" style="width:110px"></div><button class="btn" onclick="TAXY = Number($('taxy').value); show('privacy')">Show</button></div>
-    <p class="muted">Marked from $${money(tx.threshold_usd)} (setting "tax"). Your tax adviser decides what must be reported and withheld.</p>${tbl(tx.rows, ['name', 'dob', 'state', 'payouts', 'prizes_usd', 'over_threshold'], { prizes_usd: v => '$' + money(v), over_threshold: v => v ? '<span class="pill warning">report</span>' : '' })}</div>`;
+    <p class="muted">Marked from $${money(tx.threshold_usd)} (setting "tax"). Your tax adviser decides what must be reported and withheld.</p>${tbl(tx.rows, ['name', 'dob', 'state', 'accounts', 'payouts', 'prizes_usd', 'over_threshold'], { prizes_usd: v => '$' + money(v), over_threshold: v => v ? '<span class="pill warning">report</span>' : '' })}</div>`;
 }
-async function privacyDone(id, outcome) { const note = prompt('Note for the audit log (required)'); if (!note) return; try { await api('/api/backoffice/privacy-requests/' + id, { outcome, note }); await show('privacy'); } catch (e) { msg('prmsg', e.message, false); } }
+async function privacyDone(id, outcome) { const note = prompt('Note for the audit log (required)'); if (!note) return; try { await api('/api/backoffice/privacy-requests/' + id, { outcome, note }).then(async r => { await show('privacy'); if (r.erased) msg('prmsg', 'Deleted: ' + r.erased.join(', ') + '. Kept: ' + r.kept.join(', ') + '.', true); }); } catch (e) { msg('prmsg', e.message, false); } }
 
 /* ---------- pipeline ---------- */
 async function pipeline(m) {
@@ -336,7 +364,7 @@ async function pipeline(m) {
   $('run').onclick = async () => {
     if (!confirm('This pauses all players for up to a minute. Continue?')) return; $('run').disabled = true; $('pout').innerHTML = '<p class="muted">Running…</p>';
     try { const r = await api('/api/backoffice/run-pipeline', {}); const bad = r.dq.filter(d => !d.passed);
-      $('pout').innerHTML = `<p>Data-quality rules: <b class="ok">${r.dq.length - bad.length} passed</b>${bad.length ? `, <b class="bad">${bad.length} flagged</b>` : ''}</p>${bad.length ? tbl(bad) : ''}${r.regulatory_daily.some(x => !x.reconciled) ? '<div class="alert warning"><b>The report is not reconciled</b><small>Our records and the payment provider\'s differ (see below). Finance must explain the differences before the report is filed.</small></div>' : ''}${r.new_aml_cases ? `<p><b>${r.new_aml_cases}</b> new compliance case(s) were opened from this run.</p>` : ''}<h2>Regulator report</h2>${tbl(r.regulatory_daily)}<h2>GGR</h2>${tbl(r.ggr_daily)}<h2>AML alerts</h2>${tbl(r.aml_alerts)}<h2>Responsible gaming alerts</h2>${tbl(r.rg_alerts)}<h2>PSP reconciliation breaks</h2>${tbl(r.recon_breaks)}`;
+      $('pout').innerHTML = `<p>Data-quality rules: <b class="ok">${r.dq.length - bad.length} passed</b>${bad.length ? `, <b class="bad">${bad.length} flagged</b>` : ''}</p>${bad.length ? tbl(bad) : ''}${r.regulatory_daily.some(x => !x.reconciled) ? '<div class="alert warning"><b>The report is not reconciled</b><small>Our records and the payment provider\'s differ (see below). Finance must explain the differences before the report is filed.</small></div>' : ''}${r.new_aml_cases ? `<p><b>${r.new_aml_cases}</b> new compliance case(s) were opened from this run.</p>` : ''}<h2>Regulator report</h2>${tbl(r.regulatory_daily)}<h2>GGR</h2>${tbl(r.ggr_daily)}${Object.entries(r.shown_of || {}).filter(([k, n]) => n > 200).map(([k, n]) => `<div class="alert warning"><b>${esc(k)}: only the first 200 of ${n} rows are shown</b><small>The complete table is in the lake/gold folder.</small></div>`).join('')}<h2>AML alerts</h2>${tbl(r.aml_alerts)}<h2>Responsible gaming alerts</h2>${tbl(r.rg_alerts)}<h2>PSP reconciliation breaks</h2>${tbl(r.recon_breaks)}`;
     } catch (e) { $('pout').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
     $('run').disabled = false;
   };
