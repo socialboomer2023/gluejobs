@@ -1,0 +1,23 @@
+# PROGRESS
+started; sandbox copied; reading code
+- read all of casino/*.py, etl, launchers, tools/create_staff+backup. Hypotheses list in tests to come.
+- t1 identity/payments probes written+run (tests/t1): dob format bypass, late msgs etc. suite a/b running in bg (logs/suite_*.txt)
+- t2 tamper/play done (logs/t2.txt): ledger delete+old heads undetected, unsigned tables, audit tail, excluded double
+- t3 exact rtp ok, sims running (logs/t3_sim.txt); t4 http matrix/fuzz done (logs/t4.txt). next: t5 races/kill, ops/backup/migrate, browser, etl
+- t5 races/kills, t6 ops done; existing browser_preproduction 55/55; next own browser test t7 (UI all games), etl, migrations, then WRITE DELIVERABLES
+- suite A 353 pass, B 311 pass; t7 UI: all slots+tables held, finishing hilo/mines (test artefact: flags reset)
+- t8 (mfa,rng,migration kill), t9 xff, etl check done. NOW writing deliverables from ../gen_findings.py; then cash model t10
+- findings v1 written by gen_findings.py; next TEST_EXECUTION_RESULTS, COVERAGE_GAPS
+- all three deliverables written; remaining: final check + handback
+- DONE, only handback left
+- PHASE 4: validating EV4-001..027 -> TESTER_VALIDATION_REPORT.md; findings file FROZEN
+- v1 (services), v2 (etl) done; v7 (monitor real time) running; next v3 small ones, then write report
+- v7 rerun started (anchors as evidence); writing TESTER_VALIDATION_REPORT.md
+- report drafted; EV4-007 placeholders @@ wait for v8/v9 (v9 ends ~01:00); then results file, cleanup, handback
+- v9 killed by session shutdown, no result. v10 (8290 control, 8291 poll) started 00:56:05, 17 min
+- Phase 4 DONE: report and results final
+- PHASE 5 round 2 started: write debate/ROUND2_TESTER.md, scripts debate/tester_r2/
+- r2 tests done: restore, misc, browser; doing r2_sev + writing ROUND2_TESTER.md
+- PHASE 5 round 2 DONE: debate/ROUND2_TESTER.md
+- PHASE 5 round 4 (final) started: write debate/ROUND4_TESTER_FINAL.md, scripts debate/tester_r4/
+- PHASE 5 round 4 DONE: debate/ROUND4_TESTER_FINAL.md
