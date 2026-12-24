@@ -3,6 +3,8 @@ REM Opens a private, encrypted connection to the test casino on AWS. No keys or 
 setlocal
 set "PROFILE=windfall"
 if "%AWS_CASINO_REGION%"=="" set "AWS_CASINO_REGION=us-east-1"
+REM Windows may not know a program that was installed a moment ago: look in the usual folders as well.
+set "PATH=%PATH%;%ProgramFiles%\Amazon\AWSCLIV2;%ProgramFiles%\Amazon\SessionManagerPlugin\bin"
 where aws >nul 2>nul
 if errorlevel 1 goto :no_cli
 where session-manager-plugin >nul 2>nul
