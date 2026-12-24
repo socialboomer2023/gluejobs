@@ -1,0 +1,210 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  WINDFALL casino, stage 1: one private test server. No real money, no real prizes. Nothing is open to the internet;
+  the owner connects through AWS Systems Manager. Guide: aws/GUIDE_AWS.md
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.small, t3.medium, m7i-flex.large]
+    Description: Size of the server. t3.small is enough for a few testers.
+  DiskSize:
+    Type: Number
+    Default: 20
+    MinValue: 16
+    MaxValue: 100
+    Description: Disk in GB.
+  RepositoryUrl:
+    Type: String
+    Default: https://github.com/socialboomer2023/gluejobs.git
+    AllowedPattern: "https://[A-Za-z0-9./_-]+"
+    Description: Where the server gets the code. The repository must be public (or this setup needs a change).
+  Branch:
+    Type: String
+    Default: aws-implementation
+    AllowedPattern: "[A-Za-z0-9._/-]+"
+    Description: Branch that the server runs.
+  ExistingBackupBucket:
+    Type: String
+    Default: ""
+    AllowedPattern: "[a-z0-9.-]*"
+    Description: Leave empty. Only for a new server that takes over the backups of an earlier one - the name of the old bucket.
+  ZoneNumber:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 2
+    Description: Leave at 0. Change it only if AWS says that the server size is not available in this zone.
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+    Description: Do not change (Ubuntu 24.04, published by Canonical).
+
+Conditions:
+  NewBucket: !Equals [!Ref ExistingBackupBucket, ""]
+  IsT3: !Or [!Equals [!Ref InstanceType, t3.small], !Equals [!Ref InstanceType, t3.medium]]
+
+Resources:
+  Network:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/24
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: windfall}]
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Network, InternetGatewayId: !Ref Gateway}
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Network
+      CidrBlock: 10.20.0.0/26
+      AvailabilityZone: !Select [!Ref ZoneNumber, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: windfall}]
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Network}
+  RouteOut:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties: {RouteTableId: !Ref Routes, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Gateway}
+  SubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref Subnet, RouteTableId: !Ref Routes}
+
+  # No SecurityGroupIngress at all: nobody can open a connection to the server from outside.
+  Firewall:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: WINDFALL server - nothing in, web out
+      VpcId: !Ref Network
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: updates and AWS}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: Ubuntu packages}
+
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    Condition: NewBucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+      PublicAccessBlockConfiguration:
+        {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      VersioningConfiguration: {Status: Enabled}
+      LifecycleConfiguration:
+        Rules:
+          - Id: keep-35-days
+            Status: Enabled
+            Prefix: backups/
+            ExpirationInDays: 35
+            NoncurrentVersionExpiration: {NoncurrentDays: 7}
+  BackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: NewBucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref BackupBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OnlyEncryptedConnections
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt BackupBucket.Arn, !Sub "${BackupBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+
+  ServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: "sts:AssumeRole"}]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"]
+      Policies:
+        - PolicyName: backups-and-ledger-key
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:            # may add and read backups, never delete one
+              - Effect: Allow
+                Action: ["s3:PutObject", "s3:GetObject"]
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Name}/backups/*"
+                  - Name: !If [NewBucket, !Ref BackupBucket, !Ref ExistingBackupBucket]
+              - Effect: Allow
+                Action: "s3:ListBucket"
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Name}"
+                  - Name: !If [NewBucket, !Ref BackupBucket, !Ref ExistingBackupBucket]
+              - Effect: Allow
+                Action: ["ssm:PutParameter", "ssm:GetParameter"]
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/windfall/*"
+  ServerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref ServerRole]}
+
+  Ready:
+    Type: AWS::CloudFormation::WaitConditionHandle
+  Installed:
+    Type: AWS::CloudFormation::WaitCondition
+    DependsOn: Server
+    Properties: {Handle: !Ref Ready, Timeout: "1800", Count: 1}
+
+  Server:
+    Type: AWS::EC2::Instance
+    DependsOn: [RouteOut, SubnetRoutes]
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain          # a changed setting never destroys the server that holds the accounts
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref ServerProfile
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref Firewall]
+      CreditSpecification: !If [IsT3, {CPUCredits: standard}, !Ref "AWS::NoValue"]
+      MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: {VolumeSize: !Ref DiskSize, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+      Tags: [{Key: Name, Value: windfall-casino}]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            exec > /var/log/windfall-install.log 2>&1
+            signal() {  # tell CloudFormation how it went
+              python3 -c 'import json,sys; print(json.dumps({"Status":sys.argv[1],"Reason":sys.argv[2][-900:],"UniqueId":"install","Data":"ok"}))' "$1" "$2" > /tmp/signal.json
+              curl -s --retry 5 -X PUT -H 'Content-Type:' --data-binary @/tmp/signal.json '${Ready}'
+            }
+            run_install() (
+              set -euxo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              for i in 1 2 3 4 5; do apt-get update -q && break; sleep 10; done
+              apt-get install -y -q git
+              mkdir -p /opt/windfall
+              git clone -q --branch '${Branch}' '${RepositoryUrl}' /opt/windfall/code
+              BACKUP_BUCKET='${Bucket}' AWS_REGION='${AWS::Region}' bash /opt/windfall/code/aws/server/install.sh
+            )
+            run_install
+            if [ $? -eq 0 ]; then signal SUCCESS "installed"; else signal FAILURE "$(tail -n 12 /var/log/windfall-install.log)"; fi
+          - Bucket: !If [NewBucket, !Ref BackupBucket, !Ref ExistingBackupBucket]
+
+Outputs:
+  InstanceId:
+    Description: The server
+    Value: !Ref Server
+  BackupBucketName:
+    Description: Daily backups are kept here
+    Value: !If [NewBucket, !Ref BackupBucket, !Ref ExistingBackupBucket]
+  NextStep:
+    Description: What to do now
+    Value: "EC2 > Instances > windfall-casino > Connect > Session Manager > Connect, then type: sudo casino setup"

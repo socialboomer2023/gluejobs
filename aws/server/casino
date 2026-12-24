@@ -1,0 +1,147 @@
+#!/bin/bash
+# The one command for the owner on the server:   sudo casino help
+set -euo pipefail
+CODE=${WINDFALL_CODE:-/opt/windfall/code}
+DATA=/var/lib/windfall
+LOCAL=/var/backups/windfall
+PY=/opt/windfall/venv/bin/python
+
+usage() {
+  cat <<EOF
+sudo casino setup          first start: admin account, two-factor sign-in, start, first backup
+sudo casino status         is it running?
+sudo casino add-staff      add another staff account
+sudo casino logs           last messages of the casino
+sudo casino backup         make a backup now (also done every day)
+sudo casino backups        list the backups
+sudo casino restore NAME   put a backup back (NAME from the list)
+sudo casino update         install the newest version from GitHub
+sudo casino stop | start   stop or start the casino
+EOF
+}
+
+[ $# -ge 1 ] || { usage; exit 1; }
+case $1 in help|-h|--help) usage; exit 0;; esac
+[ "$(id -u)" = 0 ] || { echo "Please type sudo in front:  sudo casino $*"; exit 1; }
+cd "$CODE/casino-demo"
+
+app() {   # run one of the casino's own tools as the casino's user, with the casino's settings
+  (set -a; . /etc/windfall/casino.env; set +a; exec setpriv --reuid=windfall --regid=windfall --init-groups "$PY" "$@")
+}
+cloud() { (set -a; . /etc/windfall/cloud.env; set +a; exec /opt/windfall/cloudvenv/bin/python -B "$CODE/aws/server/cloud_store.py" "$@"); }
+
+wait_up() {
+  for _ in $(seq 60); do
+    if curl -fs -o /dev/null http://127.0.0.1:8000/healthz; then echo "The casino is running."; return 0; fi
+    sleep 1
+  done
+  echo "The casino did not start. Its last messages:"
+  journalctl -u windfall -n 30 --no-pager -o cat
+  return 1
+}
+has_admin() { app tools/create_staff.py --list >/dev/null 2>&1; }
+
+add_staff() {
+  local name role
+  read -rp "User name (3+ characters): " name
+  read -rp "Role (viewer, support, finance or admin): " role
+  app tools/create_staff.py --username "$name" --role "$role"
+  app tools/create_staff.py --enroll-missing
+}
+
+backup() {
+  [ -f $DATA/casino.db ] || { echo "Nothing to back up yet."; return 0; }
+  local f out=$DATA/backup-out
+  cloud save-key $DATA/ledger.key
+  rm -rf "$out"
+  app tools/backup_db.py --out "$out" 2>/dev/null
+  f=$(ls "$out"/casino-*.db)
+  mv "$f" $LOCAL/ && rm -rf "$out"
+  f=$LOCAL/$(basename "$f")
+  if [ -f $DATA/anchors.jsonl ]; then cloud upload "$f" $DATA/anchors.jsonl; else cloud upload "$f"; fi
+  ls -1t $LOCAL/casino-*.db | tail -n +4 | xargs -r rm --      # the newest three stay on the server
+}
+
+restore() {
+  local name=${1:-} answer was=no
+  [ -n "$name" ] || { echo "Which backup? Choose a name from this list:"; cloud list; return 1; }
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT        # it holds a copy of the key: remove it however this ends
+  cloud fetch "$name" "$tmp/backup.db" "$tmp/ledger.key"
+  if [ -f $DATA/ledger.key ] && ! cmp -s <(tr -d '[:space:]' < $DATA/ledger.key) <(tr -d '[:space:]' < "$tmp/ledger.key"); then
+    echo "This backup belongs to another casino (its ledger key is different). Nothing was changed."; return 1
+  fi
+  echo "This replaces the accounts and balances on this server by the backup $name."
+  read -rp "Type YES to go on: " answer
+  [ "$answer" = YES ] || { echo "Cancelled."; return 1; }
+  [ -f $DATA/casino.db ] && { echo "First a backup of the present state:"; backup; }
+  systemctl is-active -q windfall && was=yes
+  systemctl stop windfall
+  [ -f $DATA/ledger.key ] || install -o windfall -g windfall -m 600 "$tmp/ledger.key" $DATA/ledger.key
+  install -o windfall -g windfall -m 600 "$tmp/backup.db" $DATA/incoming.db
+  if ! app tools/backup_db.py --restore $DATA/incoming.db; then
+    rm -f $DATA/incoming.db
+    [ $was = yes ] && systemctl start windfall
+    echo "The backup was not restored, see above."; return 1
+  fi
+  rm -f $DATA/incoming.db
+  systemctl enable -q --now windfall windfall-backup.timer
+  wait_up
+  echo "Now sign in to the back office: Overview > After the restore. The casino stays closed until you have done that check."
+}
+
+setup() {
+  if [ ! -f $DATA/casino.db ]; then
+    echo "Welcome. This prepares a closed test casino: no real money and no real prizes."
+  fi
+  if ! has_admin; then
+    # Show the reason if this is something else than a missing admin account.
+    app tools/create_staff.py --list || [ $? -eq 1 ] || return 1
+    local name
+    read -rp "Choose a user name for the admin (3+ characters): " name
+    app tools/create_staff.py --username "$name" --role admin
+  fi
+  app tools/create_staff.py --enroll-missing || { echo "Two-factor sign-in is not finished. Type again:  sudo casino setup"; return 1; }
+  systemctl enable -q --now windfall
+  wait_up
+  systemctl enable -q --now windfall-backup.timer
+  backup
+  echo
+  echo "Done. On your computer start connect.bat, then open http://127.0.0.1:8001/ (players) or http://127.0.0.1:8001/backoffice (staff)."
+}
+
+update() {
+  local old new
+  old=$(git -C "$CODE" rev-parse HEAD)
+  git -C "$CODE" pull -q --ff-only
+  new=$(git -C "$CODE" rev-parse HEAD)
+  [ "$old" != "$new" ] || { echo "Already the newest version."; return 0; }
+  echo "New version: ${old:0:7} -> ${new:0:7}"
+  exec "$CODE/aws/server/casino" finish-update "$old"           # go on with the new version of this file
+}
+finish_update() {
+  backup
+  /opt/windfall/venv/bin/python -m pip install -q --no-cache-dir -r requirements.lock.txt
+  /opt/windfall/cloudvenv/bin/python -m pip install -q --no-cache-dir -r ../aws/server/requirements.txt
+  install -m 644 ../aws/server/systemd/*.service ../aws/server/systemd/*.timer /etc/systemd/system/
+  systemctl daemon-reload
+  [ -f $DATA/casino.db ] || { echo "Updated. Next: sudo casino setup"; return 0; }
+  systemctl restart windfall
+  wait_up || { echo "The update did not start. The backup made just before it is in the list: sudo casino backups. Old version: $1"; return 1; }
+}
+
+case $1 in
+  setup) setup;;
+  status) systemctl is-active -q windfall || { echo "The casino is not running."; exit 1; }
+          wait_up
+          git -C "$CODE" log -1 --format='Version: %h of %ad' --date=short; systemctl list-timers windfall-backup.timer --no-pager | sed -n 1,2p;;
+  add-staff) add_staff;;
+  logs) journalctl -u windfall -n "${2:-60}" --no-pager -o cat;;
+  backup) backup;;
+  backups) cloud list;;
+  restore) restore "${2:-}";;
+  update) update;;
+  finish-update) finish_update "${2:-}";;
+  stop) systemctl stop windfall; echo "Stopped.";;
+  start) systemctl start windfall; wait_up;;
+  *) usage; exit 1;;
+esac

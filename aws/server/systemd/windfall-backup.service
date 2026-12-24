@@ -1,0 +1,6 @@
+[Unit]
+Description=WINDFALL daily backup to S3
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/casino backup

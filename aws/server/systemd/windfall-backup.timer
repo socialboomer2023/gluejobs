@@ -1,0 +1,11 @@
+[Unit]
+Description=WINDFALL daily backup
+
+[Timer]
+OnCalendar=*-*-* 07:00:00 UTC
+# A server that was switched off at that time makes the backup at the next start.
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,26 @@
+[Unit]
+Description=WINDFALL casino (closed test)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=windfall
+Group=windfall
+WorkingDirectory=/opt/windfall/code/casino-demo
+EnvironmentFile=/etc/windfall/casino.env
+# Exactly one process, reachable only from this machine.
+ExecStart=/opt/windfall/venv/bin/python -m uvicorn casino.api:app --host 127.0.0.1 --port 8000 --no-proxy-headers
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+# The casino itself has no access to AWS: it cannot reach the address that hands out the server's AWS rights.
+IPAddressDeny=169.254.169.254
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/windfall
+
+[Install]
+WantedBy=multi-user.target
