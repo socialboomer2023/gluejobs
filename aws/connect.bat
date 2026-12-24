@@ -4,7 +4,8 @@ setlocal
 set "PROFILE=windfall"
 if "%AWS_CASINO_REGION%"=="" set "AWS_CASINO_REGION=us-east-1"
 REM Windows may not know a program that was installed a moment ago: look in the usual folders as well.
-set "PATH=%PATH%;%ProgramFiles%\Amazon\AWSCLIV2;%ProgramFiles%\Amazon\SessionManagerPlugin\bin"
+REM Version 2 of the AWS tool comes first, an old version 1 has no "login".
+set "PATH=%ProgramFiles%\Amazon\AWSCLIV2;%PATH%;%ProgramFiles%\Amazon\SessionManagerPlugin\bin"
 where aws >nul 2>nul
 if errorlevel 1 goto :no_cli
 where session-manager-plugin >nul 2>nul
