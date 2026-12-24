@@ -14,7 +14,17 @@ a private AWS connection. Do the steps in order. If something looks different fr
 On the AWS Free plan this comes out of your credit. On any other plan it is charged to your card. When the server is switched off
 (step 9), only about $2 a month remains.
 
-## Step 1. Secure the account
+## Which kind of account do you have?
+
+AWS has two kinds. Open **IAM > Users > (any user) > Security credentials**. If there is no box **Console sign-in**, you have the **new AWS
+experience**: there is no root user, you sign in with your own AWS Builder ID, and IAM users cannot get a password.
+
+| | New AWS experience | Classic account (called "advanced" by AWS) |
+|---|---|---|
+| Step 1 | Turn on MFA for your AWS Builder ID: https://profile.aws.amazon.com/ > **Security** | Turn on MFA for root, see below |
+| Step 3 | **Skip it.** Use your normal sign-in everywhere | Create your own user |
+
+## Step 1. Secure the account (classic account)
 
 1. Sign in at https://console.aws.amazon.com/ as **root** (the e-mail address you signed up with).
 2. Click your account name (top right) > **Security credentials** > **Assign MFA device**, and follow the steps with your phone.
@@ -27,7 +37,7 @@ On the AWS Free plan this comes out of your credit. On any other plan it is char
 
 This sends a message. It does not stop the costs.
 
-## Step 3. Your own user (so that you do not work as root)
+## Step 3. Your own user (classic account only)
 
 1. Search for **IAM** and open it > **Users** > **Create user**.
 2. User name: `windfall-owner`. Tick **Provide user access to the AWS Management Console**. If AWS asks, choose **I want to create an IAM user**.
@@ -92,7 +102,7 @@ git clone --branch aws-implementation https://github.com/socialboomer2023/gluejo
 ## Step 7. Play
 
 1. Double-click `Documents\gluejobs-aws\aws\connect.bat`.
-2. The first time, your browser opens: sign in as `windfall-owner`, then go back to the black window.
+2. The first time, your browser opens: sign in the way you always do on the AWS website, then go back to the black window.
 3. When it says **Waiting for connections**, open http://127.0.0.1:8001/ (players) or http://127.0.0.1:8001/backoffice (staff).
 
 Leave the window open while you play. The connection closes when nothing happens for a while; start `connect.bat` again. The casino keeps
@@ -148,5 +158,5 @@ Double-click `aws\stop_server.bat` when nobody is testing. Accounts and balances
 | `tests/test_aws.py` | Checks without an AWS account |
 
 Tested in a Linux container with Ubuntu 24.04 and a simulated S3 and Parameter Store: installation, setup, staff, backup, restore on the same and on
-an empty server, update, all casino tests on Python 3.12, reports with 1.7 GB of memory. **Not tested:** the template in a real AWS account, systemd itself,
+an empty server, update, all casino tests on Python 3.12, reports with 1.7 GB of memory. **Not tested:** the template in a real AWS account (of either kind), systemd itself,
 the port forwarding, and the two `.bat` files on Windows.

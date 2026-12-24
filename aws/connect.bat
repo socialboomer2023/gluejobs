@@ -10,7 +10,7 @@ if errorlevel 1 goto :no_plugin
 call aws configure set region %AWS_CASINO_REGION% --profile %PROFILE%
 call aws sts get-caller-identity --profile %PROFILE% >nul 2>nul
 if not errorlevel 1 goto :signed_in
-echo Your browser opens now. Sign in to AWS with your own user (not root), then come back here.
+echo Your browser opens now. Sign in to AWS the way you always do, then come back here.
 call aws login --profile %PROFILE%
 if errorlevel 1 goto :no_login
 :signed_in
