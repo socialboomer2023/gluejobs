@@ -1091,10 +1091,11 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
         """Runs the full PySpark pipeline over everything played so far (needs Java; see README).
         It blocks all players while it runs, so do it when nobody is playing."""
         s = staff_for(authorization, "admin")
-        from etl.common import get_spark
+        from etl.common import get_spark, read_table
         from etl.run_pipeline import run_all
 
         P.staff.audit(s["username"], "run_pipeline", {})
+        (P.lake / "landing").mkdir(parents=True, exist_ok=True)         # a casino without any event yet
         P.psp.export_settlement_files(P.lake)
         spark = get_spark("casino-ui-pipeline")
         spark.sparkContext.setLogLevel("ERROR")
@@ -1104,10 +1105,10 @@ def create_app(platform: Platform, legacy_api: bool = False) -> FastAPI:
 
         def read(t: str, where: str = "true") -> list[dict]:
             """The first 200 rows that matter; `shown_of` says how many there are, so that nothing is hidden quietly (audit EV4-019)."""
-            df = spark.read.parquet(str(P.lake / "gold" / t)).filter(where)
+            df = read_table(spark, str(P.lake), "gold", t).filter(where)          # copes with a report without rows
             full[t] = df.count()
             return [r.asDict() for r in df.limit(200).collect()]
-        alerts = [r.asDict() for r in spark.read.parquet(str(P.lake / "gold" / "aml_features")).filter("aml_alert").collect()]
+        alerts = [r.asDict() for r in read_table(spark, str(P.lake), "gold", "aml_features").filter("aml_alert").collect()]
         new_cases = P.import_batch_alerts(alerts)
         out = {"dq": dq, "problems": [d for d in dq if not d["passed"]], "new_aml_cases": new_cases, "regulatory_daily": read("regulatory_daily"), "ggr_daily": read("ggr_daily"),
                 "player_balances": read("player_balances"),

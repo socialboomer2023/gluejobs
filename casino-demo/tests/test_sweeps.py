@@ -150,11 +150,11 @@ def test_redemption_needs_1x_play_then_pays_out_after_review(platform):
         play(P, pid, "SC", 2_00)
     bal = P.coins.balances(pid)["sc_redeemable"]
     assert bal > 0
+    P.sweeps.set_setting("redemption", {"min_sc": 0})          # with bad luck less than the minimum is left: that must not decide this test
     with pytest.raises(ComplianceError) as e:
         P.sweeps.redeem(pid, bal + 1, "US", "r1")
     assert e.value.code == "insufficient_redeemable"
     amt = min(bal, 5_00)
-    P.sweeps.set_setting("redemption", {"min_sc": 0})          # what is left can be under the minimum
     r = P.sweeps.redeem(pid, amt, "US", "r2")
     assert r["status"] == "pending_review"
     assert P.sweeps.redeem(pid, amt, "US", "r2")["redemption_id"] == r["redemption_id"]       # replay is a no-op

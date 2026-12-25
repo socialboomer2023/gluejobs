@@ -377,7 +377,7 @@ With `CASINO_ENV=prod` the site runs as a **sweepstakes casino** (turn off with 
 - **Blocked states:** AZ, OR and states that ban sweepstakes (CA CT ID IN LA ME MI MT NJ NV NY OK TN WA at the time of writing, 19 Dec 2026). The state is self-declared (no geolocation vendor yet), so this is not hard enforcement. Laws change; have counsel confirm and replace the draft rules text.
 - **Settings:** every number (packages, VIP, rewards, limits, blocked states) is editable in the back office; the risky ones need a second admin.
 - **Placeholders to confirm:** package prices and free SC, VIP thresholds and rewards, wheel and streak prizes are modelled on industry practice, not on a verified copy of any operator.
-- **Not covered yet:** coin expiry; the Spark reconciliation covers cash mode only (sweeps purchases and redemptions are in their own tables and events); real payment, KYC and geolocation are still mocks.
+- **Not covered yet:** coin expiry; real payment, KYC and geolocation are still mocks.
 - Use a fresh `demo-data` folder: accounts made in the old cash model are not sweepstakes players.
 - Browser test of the production rules (own server, temporary data): `node tools/browser_preproduction.js`.
 - Browser test: `python tools/browser_sweeps.py --staff-user A --staff-pass P` against a running server.

@@ -16,6 +16,23 @@ This is meant to be the single source of truth for continuing the project in a n
 
 No password, key, token or private e-mail address appears in this document.
 
+## Update of 25 December 2026
+
+Read this first. The rest of the document describes 23 December and is still right, except for the points below.
+
+- **Two branches.** `claude/charming-darwin-ooa1ud` is the owner's backup and source of truth: change it only when the owner asks.
+  `aws-implementation` was made from it for all AWS work. Fixes of the casino itself go to both when the owner says so.
+- **AWS stage 1 is live** (only in `aws-implementation`, folder `aws/`, guide `aws/GUIDE_AWS.md`): one `t3.small` server in **us-east-2 (Ohio)**,
+  CloudFormation stack `windfall`, no open ports, daily backups to S3, ledger key in the Parameter Store. The owner created it, set up the admin
+  account and played through `aws/connect.bat` on 24 December. They switch the server off with `stop_server.bat` or on the AWS website.
+- **The AWS account** is of the "new AWS experience" kind: sign-in with an AWS Builder ID, no root user, IAM users cannot get a password.
+  The owner also has an older AWS account, which is not used for the casino.
+- **Fixed on 25 December:** the *Run pipeline* button in an almost empty casino, one test that failed by chance, and the two texts of
+  section 12.3. Details at the end of `casino-demo/AUDIT_FIXES.md`. The number of tests is now **755**.
+- **Windows:** `run_trial.bat` (21 December), `run.bat` and `connect.bat` (24 December) worked on the owner's laptop.
+- **Offered, not decided:** switching the AWS server off every night; an HTTPS address for invited testers (CloudFront); after that a plan with
+  prices for PostgreSQL, a test site and monitoring.
+
 ## Table of contents
 
 1. [Project and conversation context](#1-project-and-conversation-context)
@@ -909,7 +926,7 @@ Real vendors, AWS, database change, CI, password reset and e-mail, outside tests
 | 3 | Copy `ledger.key` to a safe second place | Owner | 1 |
 | 4 | Create a second admin with `create_staff.bat` | Owner | 1 |
 | 5 | Answer the decisions in [8.4](#84-pending-decisions-of-the-owner) and confirm [8.3](#83-values-chosen-by-the-developer-to-be-confirmed) | Owner, lawyer | – |
-| 6 | Correct two outdated texts, see [12.3](#123-known-mistakes-in-the-documents) | Claude | – |
+| 6 | Correct two outdated texts, see [12.3](#123-known-mistakes-in-the-documents). **Done on 25 December** | Claude | – |
 | 7 | Make the repository private | Owner | before the casino is online |
 | 8 | Choose the vendors and get test accounts | Owner | 5 |
 | 9 | Share AWS account structure (no keys in chat) | Owner | – |
@@ -1003,7 +1020,7 @@ git log -1 --oneline FETCH_HEAD
 
 Follow [3.4](#34-install-and-run-on-linux-or-mac) for the environment and [3.6](#36-tests-and-checks) for all checks.
 
-**Expected:** 751 tests in 20 files pass; 291 of 291 (sometimes 289 of 289); PIPELINE CHECK PASS; 68 of 68.
+**Expected:** 755 tests in 20 files pass (751 before 25 December); 291 of 291 (sometimes 289 of 289); PIPELINE CHECK PASS; 68 of 68.
 
 **If something fails before you changed anything:** compare `pip list` with `requirements.lock.txt`; check `java -version`; make sure each run has its own `--basetemp`; look at `CASINO_…` variables left in your shell (`env | grep CASINO`).
 
@@ -1039,7 +1056,7 @@ git pull
 
 ## Step 6. Clear up the small open points
 
-Correct the two texts in [12.3](#123-known-mistakes-in-the-documents). Run `tests/test_trial_fixes.py` afterwards, because it checks some texts and launchers. Commit with `git add casino-demo`.
+**Done on 25 December, skip this step.** Correct the two texts in [12.3](#123-known-mistakes-in-the-documents). Run `tests/test_trial_fixes.py` afterwards, because it checks some texts and launchers. Commit with `git add casino-demo`.
 
 ## Step 7. Ask the owner for the decisions
 
@@ -1114,6 +1131,8 @@ Target states and licence, company and mailing address, chosen vendors, AWS acco
 
 ## 12.3 Known mistakes in the documents
 
+**Both corrected on 25 December.**
+
 | Where | Problem |
 |---|---|
 | `GUIDE.md`, section 5, "Deleting personal data" | Still says nothing is deleted. Since round 4, "Done" deletes sign-in, e-mail and payout accounts, and the name after 5 years |
@@ -1137,7 +1156,7 @@ You are taking over an existing project, the WINDFALL casino platform. The attac
 handover document is the single source of truth for everything that happened before.
 
 FIRST, before changing anything:
-1. Read the complete handover document, including sections 7, 8, 10, 11 and 12. Do not skim.
+1. Read the complete handover document, first "Update of 25 December 2026", then all of it, including sections 7, 8, 10, 11 and 12. Do not skim.
 2. Make sure you have the right code. The product is in the folder casino-demo on the branch
    claude/charming-darwin-ooa1ud of https://github.com/socialboomer2023/gluejobs.
    The default branch main does NOT contain it. If your session has its own branch,
@@ -1146,7 +1165,7 @@ FIRST, before changing anything:
    repository is right about the code; tell me the difference.
 4. Read casino-demo/GUIDE.md, casino-demo/README.md and the end of casino-demo/AUDIT_FIXES.md.
 5. Set up the environment and run all checks of section 3.6 to get a baseline. Run independent
-   parts in parallel, each with its own temporary folder. Expected: 751 tests in 20 files,
+   parts in parallel, each with its own temporary folder. Expected: 755 tests in 20 files,
    291/291 (or 289/289), PIPELINE CHECK PASS, 68/68. Report real numbers, also if something fails.
 
 THEN tell me briefly, in plain words: what the project is, where it stands, the exact point
@@ -1178,7 +1197,7 @@ HOW TO WORK:
   write down what was not done.
 
 If I give no other task, continue with section 10.3 in order: help me with the Windows start
-(step 4 of section 11), then correct the two texts in section 12.3.
+(step 4 of section 11), then ask me about the open points in "Update of 25 December 2026".
 ```
 
 ---
