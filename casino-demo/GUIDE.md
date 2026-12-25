@@ -134,7 +134,7 @@ So the player is buying fun tokens, and the prize tokens come as a free extra. T
 | Location | Player **picks** their state; no real location check |
 | One account per person | Compares name and birth date only; a false name gets past it until a real identity vendor is connected |
 | Refunds, card disputes, returned payouts | Built and tested against the **simulated** provider only |
-| Deleting personal data | The request is recorded; nothing is deleted automatically |
+| Deleting personal data | Staff press **Done** on the request: sign-in, e-mail and payout accounts are deleted at once, the name after 5 years (**lawyer must confirm** the period) |
 | Prize payouts | **Simulated** |
 | Rules text, blocked-state list | **Draft: lawyer must confirm** |
 | Free-entry mailing address | **Placeholder: you must set it** |

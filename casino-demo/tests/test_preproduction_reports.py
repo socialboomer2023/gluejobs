@@ -102,3 +102,30 @@ def test_a_withdrawal_is_reported_on_the_day_it_was_paid(spark, tmp_path):
     run_all(spark, str(P.lake), CONFIG, verbose=False, strict=False)
     paid = {r["report_date"]: r["withdrawals_paid"] for r in rows(spark, P, "regulatory_daily") if r["jurisdiction"] == "JUR-A"}
     assert paid.get(asked, 0) == 0 and paid[P.clock.now().date()] == 2_000
+
+
+@pytest.mark.parametrize("activity", ["nothing at all", "an account only", "one Gold Coin round"])
+def test_the_pipeline_button_works_in_an_almost_empty_casino(spark, tmp_path, activity):
+    """Seen on the first AWS server: the button answered with error 500 as long as one of the reports had no rows."""
+    from conftest import staff_headers
+    from fastapi.testclient import TestClient
+
+    from casino.api import create_app
+    P = make(tmp_path)
+    if activity != "nothing at all":
+        pid = P.register("Only Player", "1980-01-01", "US", "US-SWEEPS", "TX")["player_id"]
+        if activity == "one Gold Coin round":
+            P.sweeps.purchase(pid, "p199", "tok_visa", "US", "b") if P.coins.balances(pid)["gc"] < 100 else None
+            P.games.play_game(pid, "coin-flip", 100, {"pick": "heads"}, "US", coin="GC")
+    c = TestClient(create_app(P), raise_server_exceptions=False)
+    r = c.post("/api/backoffice/run-pipeline", headers=staff_headers(P))
+    assert r.status_code == 200, r.text[:300]
+    out = r.json()
+    assert out["problems"] == [] and out["rg_alerts"] == [] and out["shown_of"]["rg_features"] == 0
+    assert (out["ggr_daily"] != []) == (activity == "one Gold Coin round")
+
+
+def test_a_wrong_data_folder_is_an_error_and_not_an_empty_report(spark, tmp_path):
+    with pytest.raises(FileNotFoundError, match="right data folder"):
+        run_all(spark, str(tmp_path / "typo"), CONFIG, verbose=False)
+    assert not (tmp_path / "typo").exists()

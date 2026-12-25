@@ -90,3 +90,9 @@ Lag investigation done: cause = FM-058 throttle 240/min (now 600) + UI behaviour
 - R4 FIX PROGRESS 2: F04-F06,F09,F10,F13,F14,F15,F16,F18-F20,F22-F30,F32,F36-F41,F44,F46-F48,F58 coded, UNTESTED. Next: web pages (F17,F33,F34,F45,F50-F61), new FM4 items, tests, docs, commit.
 - R4 FIXES DONE: all code-fixable FM4 findings fixed, all test files pass (last run per file, after the backend was finished), e2e 291/291, pipeline PASS, browser 68/68, upgrade from 2c395c0 OK. Committed casino-demo only. Not fixed: 059,060 (owner), 061,062 (others), 054 only as text (Windows never run). OPEN: ask the user whether audit_workspace_v4 and these notes may go to the PUBLIC repo.
 - R4 PUBLISHED: user approved ('Publish audit reports'). Only the written reports, notes and checksums were pushed; sandbox copies, src snapshot, scripts and test data stay local (ignored via .git/info/exclude).
+
+=== AFTER ROUND 4 ===
+- Handover document WINDFALL_HANDOVER.md written and published (user: 'Publish handover'). Its "Update of 25 December 2026" is the newest state.
+- Branch aws-implementation created on the user's request. The user keeps claude/charming-darwin-ooa1ud as backup and source of truth: push there only when asked.
+- AWS stage 1 built (aws/ in aws-implementation) and running in the user's account, us-east-2. Never ask for keys or passwords.
+- 25 Dec, user: 'fix the bug you identified ... update both the branches and update notes': Run pipeline button in an empty casino, chance-dependent test, two outdated texts. 755 tests.

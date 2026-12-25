@@ -34,8 +34,9 @@ def run(spark: SparkSession, lake_root: str) -> None:
     unbalanced = postings.groupBy("txn_id").agg(F.sum("amount").alias("s")).filter("s != 0").count()
     DQ.check("silver.wallet_postings", "every transaction sums to zero", unbalanced == 0, f"unbalanced={unbalanced}")
     DQ.check("silver.wallet_postings", "no zero-amount legs", postings.filter("amount = 0").count() == 0)
-    DQ.check("silver.wallet_postings", "ledger trial balance is zero",
-             postings.agg(F.sum("amount")).first()[0] == 0)
+    total = postings.agg(F.sum("amount")).first()[0]
+    # The sum of no rows is NULL: fine for a ledger without entries, never for one that has some.
+    DQ.check("silver.wallet_postings", "ledger trial balance is zero", total == 0 or (total is None and postings.isEmpty()))
 
     write_table(postings, lake_root, "silver", "wallet_postings", partition_by=["event_date"])
     postings.unpersist()

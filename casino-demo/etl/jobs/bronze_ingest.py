@@ -17,6 +17,8 @@ ENVELOPE = "event_id string, topic string, event_ts string, payload string"
 
 def run(spark: SparkSession, lake_root: str) -> None:
     landing = Path(lake_root) / "landing"
+    if not landing.is_dir():                      # a mistyped folder must not end in empty reports that look fine
+        raise FileNotFoundError(f"No event files at {landing}: is this the right data folder?")
     if any(landing.rglob("*.jsonl")):
         raw = (spark.read.option("recursiveFileLookup", True).option("pathGlobFilter", "*.jsonl")
                .text(str(landing)))  # one JSON event per line
@@ -31,6 +33,10 @@ def run(spark: SparkSession, lake_root: str) -> None:
         )
         DQ.check("bronze.events", "event_id is not null", events.filter("event_id IS NULL").count() == 0)
         write_table(events, lake_root, "bronze", "events", partition_by=["topic", "event_date"])
+    elif not (Path(lake_root) / "bronze" / "events").exists():         # a casino in which nothing has happened yet
+        write_table(spark.createDataFrame([], "event_id string, topic string, event_ts timestamp, payload_json string, source_file string, "
+                                              "event_date date, ingest_ts timestamp"),
+                    lake_root, "bronze", "events", partition_by=["topic", "event_date"])
 
     psp_dir = landing / "psp_settlement"
     if not psp_dir.exists():

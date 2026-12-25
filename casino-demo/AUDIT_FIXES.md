@@ -341,3 +341,17 @@ Tests: `tests/test_round4_restore.py`, `tests/test_round4_rules.py`, and new che
 - **FM4-026, 027, 029, 032, 033, 037, 038, 045, 049 / accounts and games:** no free-entry coins for excluded players, referral rewards follow refunds, tax list per person, complete own-data file, deletion really deletes, no double for excluded players, safe upgrades.
 - **Older tests changed because the rule changed (none deleted):** production settings carry a state header, closing an account sends the password, a restore is opened by an admin first.
 - **Not fixed, on purpose or because others are needed:** real vendors and certified maths (FM4-062), one process with one SQLite file (FM4-061), Windows never tried (FM4-054; launchers edited as text), the return setting stays in the play answers because players need it to check a round (FM4-059), the shortest and longest exclusion period (FM4-060). The last two are the owner's decision.
+
+---
+# Two small faults found while setting up AWS (25 December)
+Found by the developer on the first AWS test server, not by an audit. Tests: `tests/test_preproduction_reports.py`, `tests/test_sweeps.py`.
+
+- **Run pipeline answered with error 500 in an almost empty casino.** Three causes, each hidden behind the one before: the back office read
+  the report files its own way and stumbled over a report without rows (it now uses `read_table`, like the jobs); a casino without any event
+  had no event table; the sum of an empty ledger is NULL and counted as "not balanced". A ledger that has entries is checked as strictly as
+  before. A mistyped data folder still ends in an error, now with a clear text, and no longer creates that folder.
+- **One test failed now and then by chance:** `test_redemption_needs_1x_play_then_pays_out_after_review` expected "not enough coins", but with
+  bad luck in its random rounds less than the minimum of 10 SC was left. The test now switches the minimum off first. The casino was right.
+- **Texts corrected:** GUIDE.md on deleting personal data, README.md on the sweepstakes reconciliation (it exists, see `tools/sweeps_pipeline_check.py`).
+- **Windows, new facts:** `run_trial.bat` started on the owner's laptop on 21 December and `run.bat` on 24 December. `backup.bat`, `restore.bat`,
+  the present `run_trial.bat` and the pipeline on Windows are still untried.
