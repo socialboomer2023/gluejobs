@@ -108,7 +108,9 @@ git clone --branch aws-implementation https://github.com/socialboomer2023/gluejo
 Leave the window open while you play. The connection closes when nothing happens for a while; start `connect.bat` again. The casino keeps
 running. The casino on your laptop uses port 8000, this one uses 8001: look at the address to see which one you are in.
 
-For another region than N. Virginia, type `set AWS_CASINO_REGION=us-east-2` (your region) first and start `connect.bat` from the same window.
+For another region than N. Virginia, type `setx AWS_CASINO_REGION us-east-2` (your region) once in a Command Prompt, then start `connect.bat`.
+If the sign-in page lists several accounts, choose the one that holds the casino (in the new AWS experience: your **project**, not a root login).
+If `login` is unknown, the AWS tool is too old: install it again from step 6 (2.32 or newer).
 
 ## Step 8. Everyday commands
 
@@ -142,7 +144,6 @@ Double-click `aws\stop_server.bat` when nobody is testing. Accounts and balances
 - **On the Free plan AWS closes the account** after 6 months or when the credit is used up. Download a backup from S3 and the key before that.
 - If you make the GitHub repository private, new servers and `sudo casino update` stop working until the setup is changed. Tell Claude first.
 - Do not use **Update stack** in CloudFormation without asking: some changes create a new, empty server.
-- **Run pipeline** in the back office needs at least one purchase in the casino, otherwise it shows an error.
 - Payments, identity and location are still simulated, as on the laptop. Inviting testers over the internet is a later step (CloudFront).
 
 ## For developers
@@ -158,5 +159,6 @@ Double-click `aws\stop_server.bat` when nobody is testing. Accounts and balances
 | `tests/test_aws.py` | Checks without an AWS account |
 
 Tested in a Linux container with Ubuntu 24.04 and a simulated S3 and Parameter Store: installation, setup, staff, backup, restore on the same and on
-an empty server, update, all casino tests on Python 3.12, reports with 1.7 GB of memory. **Not tested:** the template in a real AWS account (of either kind), systemd itself,
-the port forwarding, and the two `.bat` files on Windows.
+an empty server, update, all casino tests on Python 3.12, reports with 1.7 GB of memory. In real use since 24 December in the
+owner's account (new AWS experience, Ohio): template, `setup`, port forwarding and `connect.bat` work. **Not tried there yet:** `restore`, `update`,
+the reports, and the nightly timer.
