@@ -22,5 +22,9 @@ const ACCOUNT_RES = [
 
 export const isValidAccountId = (id: string): boolean => ACCOUNT_RES.some((re) => re.test(id));
 
-/** Player and pot accounts may never go negative; house and external accounts are counterparties and may. */
-export const accountAllowsNegative = (id: string): boolean => !(id.startsWith('player:') || id.startsWith('pot:'));
+/**
+ * Only house and external counterparty accounts may go negative. Fails closed: anything that is not a
+ * valid account id (or is a player/pot account) returns false.
+ */
+export const accountAllowsNegative = (id: string): boolean =>
+  isValidAccountId(id) && (id.startsWith('house:') || id.startsWith('external:'));

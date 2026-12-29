@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { isCurrencyCode } from '@gp/money';
+import { isValidAccountId } from './accounts';
 
 export interface PostingInput {
   accountId: string;
@@ -48,16 +50,56 @@ export interface LedgerClient {
 
 // ---- JSON wire format: bigint amounts travel as decimal strings ----
 
-const amountString = z.string().regex(/^-?\d+$/);
+const CANONICAL_INT = /^(0|-?[1-9]\d*)$/;
+const INT64_MAX = 9_223_372_036_854_775_807n;
 
-export const PostEntryBody = z.object({
-  client: z.string().min(1).max(64),
-  idempotencyKey: z.string().min(1).max(200),
-  kind: z.string().min(1).max(64),
-  ref: z.string().max(200).nullish(),
-  currency: z.string(),
-  postings: z.array(z.object({ accountId: z.string(), amount: amountString })).min(2).max(50),
-});
+/** Canonical decimal integer within the Postgres bigint range: no leading zeros, no '+', no '-0'. */
+export const AmountString = z
+  .string()
+  .max(20)
+  .regex(CANONICAL_INT, 'amount must be a canonical decimal integer')
+  .refine((v) => {
+    if (!CANONICAL_INT.test(v)) return true; // already reported by the regex check
+    const n = BigInt(v);
+    return n <= INT64_MAX && n >= -INT64_MAX;
+  }, 'amount out of 64-bit range');
+
+export const PostEntryBody = z
+  .object({
+    client: z.string().min(1).max(64),
+    idempotencyKey: z.string().min(1).max(200),
+    kind: z.string().min(1).max(64),
+    ref: z.string().max(200).nullish(),
+    currency: z.string(),
+    postings: z.array(z.object({ accountId: z.string(), amount: AmountString })).min(2).max(50),
+  })
+  .superRefine((body, ctx) => {
+    if (!isCurrencyCode(body.currency)) {
+      ctx.addIssue({ code: 'custom', path: ['currency'], message: 'invalid currency code' });
+    }
+    const seen = new Set<string>();
+    let sum = 0n;
+    let sumValid = true;
+    body.postings.forEach((p, i) => {
+      if (!isValidAccountId(p.accountId)) {
+        ctx.addIssue({ code: 'custom', path: ['postings', i, 'accountId'], message: 'invalid account id' });
+      }
+      if (seen.has(p.accountId)) {
+        ctx.addIssue({ code: 'custom', path: ['postings', i, 'accountId'], message: 'duplicate account in postings' });
+      }
+      seen.add(p.accountId);
+      if (CANONICAL_INT.test(p.amount) && p.amount.length <= 20) {
+        const n = BigInt(p.amount);
+        if (n === 0n) ctx.addIssue({ code: 'custom', path: ['postings', i, 'amount'], message: 'amount must be non-zero' });
+        sum += n;
+      } else {
+        sumValid = false;
+      }
+    });
+    if (sumValid && sum !== 0n) {
+      ctx.addIssue({ code: 'custom', path: ['postings'], message: 'postings must sum to zero' });
+    }
+  });
 
 export interface LedgerEntryJson {
   id: string;
