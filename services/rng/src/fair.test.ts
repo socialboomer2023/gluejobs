@@ -1,7 +1,41 @@
+/**
+ * Pinned known-answer vectors (PINNED below) were produced by the independent Python reference implementation in
+ * services/rng/test-vectors/fair_reference.py (standard library only), NOT by this code base. Regenerate with
+ * `python3 -I services/rng/test-vectors/fair_reference.py`.
+ */
 import { describe, expect, it } from 'vitest';
-import { CLIENT_SEED_RE, evaluateSpec, fairByteSource, open, seal, sha256Hex, verifyFairDraw } from './fair';
+import type { DrawSpec } from '@gp/contracts';
+import { CLIENT_SEED_RE, FAIR_PROTOCOL_VERSION, evaluateSpec, fairByteSource, open, seal, sha256Hex, verifyFairDraw } from './fair';
 
 const seed = Buffer.alloc(32, 9);
+const refSeed = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
+const hex = (u: Uint8Array) => Buffer.from(u).toString('hex');
+
+const PINNED = [
+  { name: 'int', clientSeed: 'player-seed', roundId: 'round_1', purpose: 'spin', drawSeq: 0, spec: { kind: 'int', purpose: 'spin', min: 0, max: 36 } as DrawSpec,
+    first64: '1c29ea0f6de155a0d62696f772f208e6a9dcb94cb3723db1e693dbdca130712355f2aae9bbac5475f598b0b89cd9d52bfd2d95ccc7a6104ae350520bf5e0712d', result: 28 },
+  { name: 'shuffle', clientSeed: 'cs:with:colons', roundId: 'r:1', purpose: 'deck', drawSeq: 3, spec: { kind: 'shuffle', purpose: 'deck', n: 10 } as DrawSpec,
+    first64: '3e5a6b54416531a9200b753c65c1d3540970f18265f772523f55eaee4c374ef42f8fd0823890f66fecabb6286460c7158cb307f747f4674d6cf1d4279ef6a24f', result: [2, 9, 7, 3, 0, 6, 8, 5, 1, 4] },
+  { name: 'weighted', clientSeed: 'abc', roundId: 'round-9', purpose: 'loot', drawSeq: 7, spec: { kind: 'weighted', purpose: 'loot', weights: [5, 3, 1, 1] } as DrawSpec,
+    first64: 'aab8959c0e49b2433797bce076e76962807dfb2d135a597040a60e9f625e58ed774a682179e89cd4c2507a96d35c8d636b58b591cfc331c5f73c953398c60289', result: 2 },
+  { name: 'bytes', clientSeed: 'abc', roundId: 'round-9', purpose: 'raw', drawSeq: 1_000_000, spec: { kind: 'bytes', purpose: 'raw', n: 16 } as DrawSpec,
+    first64: '959d50be0a224df1498abc1dd7446595576329cccd6f54eaef5bc511fbffa7200d6dde44592ff279d449067122e1898122ad0ff9d3f3fca97ed7acde9dcd718c', result: '959d50be0a224df1498abc1dd7446595' },
+];
+const REF_COMMITMENT = '630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd';
+
+describe('pinned known-answer vectors (Python reference)', () => {
+  it('uses the documented protocol version', () => {
+    expect(FAIR_PROTOCOL_VERSION).toBe('gp-rng-fair-v1');
+    expect(sha256Hex(refSeed)).toBe(REF_COMMITMENT);
+  });
+  for (const v of PINNED) {
+    it(`${v.name}: stream prefix and evaluated value match the reference`, () => {
+      expect(hex(fairByteSource(refSeed, v.clientSeed, v.roundId, v.purpose, v.drawSeq)(64))).toBe(v.first64);
+      expect(evaluateSpec(v.spec, fairByteSource(refSeed, v.clientSeed, v.roundId, v.purpose, v.drawSeq))).toEqual(v.result);
+      expect(verifyFairDraw({ serverSeedHex: refSeed.toString('hex'), commitment: REF_COMMITMENT, clientSeed: v.clientSeed, roundId: v.roundId, drawSeq: v.drawSeq, spec: v.spec, claimed: v.result })).toBe(true);
+    });
+  }
+});
 
 describe('fair draws', () => {
   it('derive the same values from the same inputs and different values when any input changes', () => {
@@ -26,11 +60,15 @@ describe('fair draws', () => {
     expect(verifyFairDraw({ ...args, drawSeq: 4 })).toBe(false);
   });
 
-  it('covers every draw kind', () => {
-    const read = () => fairByteSource(seed, 'c', 'r', 'p', 0);
-    expect(typeof evaluateSpec({ kind: 'int', purpose: 'p', min: 1, max: 6 }, read())).toBe('number');
-    expect(evaluateSpec({ kind: 'weighted', purpose: 'p', weights: [1, 1] }, read())).toBeLessThan(2);
-    expect(evaluateSpec({ kind: 'bytes', purpose: 'p', n: 4 }, read())).toMatch(/^[0-9a-f]{8}$/);
+  it('covers every draw kind with pinned values', () => {
+    const [i, , w, b] = PINNED;
+    const int = evaluateSpec(i!.spec, fairByteSource(refSeed, i!.clientSeed, i!.roundId, i!.purpose, i!.drawSeq));
+    expect(int).toBeGreaterThanOrEqual(0);
+    expect(int).toBeLessThanOrEqual(36);
+    expect(int).toBe(28);
+    const wi = evaluateSpec(w!.spec, fairByteSource(refSeed, w!.clientSeed, w!.roundId, w!.purpose, w!.drawSeq));
+    expect(wi).toBe(2);
+    expect(evaluateSpec(b!.spec, fairByteSource(refSeed, b!.clientSeed, b!.roundId, b!.purpose, b!.drawSeq))).toBe('959d50be0a224df1498abc1dd7446595');
   });
 
   it('accepts safe client seeds only', () => {
@@ -38,6 +76,122 @@ describe('fair draws', () => {
     expect(CLIENT_SEED_RE.test('has space')).toBe(false);
     expect(CLIENT_SEED_RE.test('')).toBe(false);
     expect(CLIENT_SEED_RE.test('x'.repeat(129))).toBe(false);
+  });
+
+  it('throws on an unknown draw kind', () => {
+    expect(() => evaluateSpec({ kind: 'nope', purpose: 'p' } as unknown as DrawSpec, fairByteSource(seed, 'c', 'r', 'p', 0))).toThrow(TypeError);
+    expect(() => evaluateSpec({ kind: 'nope', purpose: 'p' } as unknown as DrawSpec, fairByteSource(seed, 'c', 'r', 'p', 0))).toThrow('unknown draw kind');
+  });
+});
+
+describe('injective encoding', () => {
+  const stream = (c: string, r: string, p: string, d: number) => hex(fairByteSource(seed, c, r, p, d)(64));
+  it("clientSeed/roundId boundary: ('a:b','c') differs from ('a','b:c')", () => {
+    expect(stream('a:b', 'c', 'p', 0)).not.toBe(stream('a', 'b:c', 'p', 0));
+  });
+  it('roundId/purpose boundary: ("a","b:c","d") differs from ("a","b","c:d")', () => {
+    expect(stream('a', 'b:c', 'd', 0)).not.toBe(stream('a', 'b', 'c:d', 0));
+  });
+  it('purpose/drawSeq boundary: purpose "p:1" seq 2 differs from purpose "p" seq 12 and "p:12"', () => {
+    expect(stream('a', 'r', 'p:1', 2)).not.toBe(stream('a', 'r', 'p', 12));
+    expect(stream('a', 'r', 'p:1', 2)).not.toBe(stream('a', 'r', 'p:12', 0));
+    expect(stream('a', 'r', 'p', 1)).not.toBe(stream('a', 'r', 'p', 11));
+  });
+  it('a draw computed under one split fails verification under the other', () => {
+    const spec = { kind: 'bytes', purpose: 'c', n: 16 } as const;
+    const spec2 = { kind: 'bytes', purpose: 'b:c', n: 16 } as const;
+    const claimed = evaluateSpec(spec, fairByteSource(seed, 'a:b', 'x', 'c', 0));
+    const base = { serverSeedHex: seed.toString('hex'), commitment: sha256Hex(seed), drawSeq: 0 };
+    expect(verifyFairDraw({ ...base, clientSeed: 'a:b', roundId: 'x', spec, claimed })).toBe(true);
+    expect(verifyFairDraw({ ...base, clientSeed: 'a', roundId: 'b:x', spec, claimed })).toBe(false);
+    const claimed2 = evaluateSpec(spec2, fairByteSource(seed, 'a', 'x', 'b:c', 0));
+    expect(verifyFairDraw({ ...base, clientSeed: 'a', roundId: 'x', spec: spec2, claimed: claimed2 })).toBe(true);
+    expect(verifyFairDraw({ ...base, clientSeed: 'a', roundId: 'x:b', spec, claimed: claimed2 })).toBe(false);
+  });
+});
+
+describe('fairByteSource input validation', () => {
+  const ok = (s: Uint8Array = seed, c = 'c', r = 'r', p = 'p', d = 0) => () => fairByteSource(s, c, r, p, d);
+  it('accepts boundary values', () => {
+    expect(ok(seed, 'x'.repeat(128), 'r'.repeat(100), 'p', 1_000_000)).not.toThrow();
+    expect(ok(seed, 'c', 'r', 'p', 0)).not.toThrow();
+  });
+  it('rejects a bad server seed', () => {
+    expect(ok(Buffer.alloc(31))).toThrow(RangeError);
+    expect(ok(Buffer.alloc(33))).toThrow(RangeError);
+    expect(ok('x'.repeat(32) as unknown as Uint8Array)).toThrow(TypeError);
+  });
+  it('rejects bad client seeds, round ids and purposes', () => {
+    expect(ok(seed, '')).toThrow(RangeError);
+    expect(ok(seed, 'has space')).toThrow(RangeError);
+    expect(ok(seed, 'x'.repeat(129))).toThrow(RangeError);
+    expect(ok(seed, 'c', '')).toThrow(RangeError);
+    expect(ok(seed, 'c', 'r'.repeat(101))).toThrow(RangeError);
+    expect(ok(seed, 'c', 'a\ud800b')).toThrow(RangeError);
+    expect(ok(seed, 'c', 'r', 'bad purpose')).toThrow(RangeError);
+    expect(ok(seed, 1 as unknown as string)).toThrow(TypeError);
+    expect(ok(seed, 'c', null as unknown as string)).toThrow(TypeError);
+  });
+  it('rejects a bad draw sequence', () => {
+    for (const d of [-1, 1.5, NaN, Infinity, 1_000_001, 2 ** 53]) expect(ok(seed, 'c', 'r', 'p', d)).toThrow(RangeError);
+    expect(ok(seed, 'c', 'r', 'p', '1' as unknown as number)).toThrow(RangeError);
+  });
+});
+
+describe('verifyFairDraw input validation (never throws)', () => {
+  const spec = { kind: 'int', purpose: 'spin', min: 0, max: 36 } as const;
+  const claimed = evaluateSpec(spec, fairByteSource(seed, 'cs', 'r1', 'spin', 2));
+  const args = { serverSeedHex: seed.toString('hex'), commitment: sha256Hex(seed), clientSeed: 'cs', roundId: 'r1', drawSeq: 2, spec, claimed };
+  it('baseline passes and upper-case seed hex is accepted', () => {
+    expect(verifyFairDraw(args)).toBe(true);
+    expect(verifyFairDraw({ ...args, serverSeedHex: args.serverSeedHex.toUpperCase() })).toBe(true);
+  });
+  it('rejects malformed server seed hex', () => {
+    const h = args.serverSeedHex;
+    for (const bad of ['', h.slice(1), h.slice(2), h + '00', h + 'zz', h.slice(0, 62) + 'zz', h + '\n', ' ' + h, 'g'.repeat(64)]) {
+      expect(verifyFairDraw({ ...args, serverSeedHex: bad })).toBe(false);
+    }
+  });
+  it('rejects malformed commitments', () => {
+    const c = args.commitment;
+    for (const bad of ['', c.slice(1), c + '0', c + '\n', 'z'.repeat(64), c.toUpperCase() + 'x']) expect(verifyFairDraw({ ...args, commitment: bad })).toBe(false);
+  });
+  it('rejects bad clientSeed, roundId, purpose and drawSeq without throwing', () => {
+    expect(verifyFairDraw({ ...args, clientSeed: 'has space' })).toBe(false);
+    expect(verifyFairDraw({ ...args, clientSeed: '' })).toBe(false);
+    expect(verifyFairDraw({ ...args, roundId: 'bad id' })).toBe(false);
+    expect(verifyFairDraw({ ...args, spec: { ...spec, purpose: 'bad purpose' } })).toBe(false);
+    for (const d of [-1, 1.5, NaN, 1_000_001]) expect(verifyFairDraw({ ...args, drawSeq: d })).toBe(false);
+  });
+  it('returns false for non-string / garbage inputs and invalid specs', () => {
+    expect(verifyFairDraw({ ...args, serverSeedHex: undefined as unknown as string })).toBe(false);
+    expect(verifyFairDraw({ ...args, commitment: null as unknown as string })).toBe(false);
+    expect(verifyFairDraw({ ...args, spec: { kind: 'int', purpose: 'spin', min: 5, max: 1 } })).toBe(false);
+    expect(verifyFairDraw({ ...args, spec: { kind: 'nope', purpose: 'spin' } as unknown as DrawSpec })).toBe(false);
+    expect(verifyFairDraw({ ...args, spec: null as unknown as DrawSpec })).toBe(false);
+  });
+});
+
+describe('read granularity and performance', () => {
+  it('returns the same bytes regardless of how the stream is read', () => {
+    const whole = fairByteSource(seed, 'c', 'r', 'p', 0)(1024);
+    const src = fairByteSource(seed, 'c', 'r', 'p', 0);
+    const parts: Buffer[] = [];
+    let got = 0;
+    for (const n of [1, 7, 31, 32, 33, 64, 100]) { while (got + n <= 1024 && parts.length < 1000) { parts.push(Buffer.from(src(n))); got += n; if (n > 7) break; } }
+    while (got < 1024) { const n = Math.min(5, 1024 - got); parts.push(Buffer.from(src(n))); got += n; }
+    expect(hex(Buffer.concat(parts))).toBe(hex(whole));
+  });
+  it('a 1024-byte bytes draw and a 10000-element shuffle are fast and granularity-independent', () => {
+    const t0 = Date.now();
+    const b = evaluateSpec({ kind: 'bytes', purpose: 'p', n: 1024 }, fairByteSource(seed, 'c', 'r', 'p', 0)) as string;
+    const sh = evaluateSpec({ kind: 'shuffle', purpose: 'p', n: 10000 }, fairByteSource(seed, 'c', 'r', 'p', 1)) as number[];
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(b).toBe(hex(fairByteSource(seed, 'c', 'r', 'p', 0)(1024)));
+    const one = fairByteSource(seed, 'c', 'r', 'p', 1);
+    const byOne = (n: number) => { const out = new Uint8Array(n); for (let i = 0; i < n; i++) out[i] = one(1)[0]!; return out; };
+    expect(evaluateSpec({ kind: 'shuffle', purpose: 'p', n: 10000 }, byOne)).toEqual(sh);
+    expect([...sh].sort((x, y) => x - y)).toEqual(Array.from({ length: 10000 }, (_, i) => i));
   });
 });
 
@@ -56,5 +210,15 @@ describe('seal', () => {
   it('rejects a key of the wrong size and never reuses an iv', () => {
     expect(() => seal(Buffer.alloc(16), seed, 'a')).toThrow(/32 bytes/);
     expect(seal(key, seed, 'a').equals(seal(key, seed, 'a'))).toBe(false);
+  });
+  it('rejects too-short ciphertext with a clear error', () => {
+    expect(() => open(key, Buffer.alloc(27), 'a')).toThrow('sealed value too short');
+    expect(() => open(key, Buffer.alloc(0), 'a')).toThrow('sealed value too short');
+  });
+  it('rejects non-Uint8Array plaintext and sealed inputs', () => {
+    expect(() => seal(key, 'text' as unknown as Uint8Array, 'a')).toThrow(TypeError);
+    expect(() => seal(key, null as unknown as Uint8Array, 'a')).toThrow(TypeError);
+    expect(() => open(key, 'text' as unknown as Uint8Array, 'a')).toThrow(TypeError);
+    expect(() => open(key, undefined as unknown as Uint8Array, 'a')).toThrow(TypeError);
   });
 });

@@ -1,0 +1,115 @@
+# Provably fair draws — protocol `gp-rng-fair-v1`
+
+This document is the public specification of how provably-fair draws are derived. It contains everything needed to recompute a draw independently once the server seed is revealed.
+
+**Scope.** Only draws made in *fair mode* are player-verifiable. Draws made in the standard (non-fair) mode are **not** player-verifiable; they are covered by the platform's audit log instead.
+
+## 1. Lifecycle
+
+1. **Commit.** Before the round starts, the server generates a random 32-byte server seed and publishes the commitment `SHA-256(server seed)` (64 lowercase hex characters). The player supplies (or is assigned) a client seed.
+2. **Play.** Every fair draw in the round is derived from the server seed, the client seed, the round id, the draw's `purpose` and a per-round draw sequence number `drawSeq`.
+3. **Close.** The round is closed; no further draws are made with this seed.
+4. **Reveal.** Only after the round is closed, the server seed is revealed (64 hex characters). A player checks that `SHA-256(revealed seed)` equals the commitment published in step 1, then recomputes each draw.
+
+## 2. Inputs and constraints
+
+| Field | Constraint |
+|---|---|
+| server seed | exactly 32 bytes (64 hex characters when revealed) |
+| client seed | `^[A-Za-z0-9_.:=+/-]{1,128}$` |
+| roundId | `^[A-Za-z0-9_.:-]{1,100}$` |
+| purpose | `^[A-Za-z0-9_.:-]{1,100}$` |
+| drawSeq | integer, 0 to 1,000,000 inclusive |
+
+Inputs outside these constraints are rejected; the verifier returns "not verified".
+
+## 3. Byte stream
+
+The draw uses an infinite byte stream made of 32-byte blocks. Block `i` (`i` = 0, 1, 2, …) is
+
+```
+block_i = HMAC-SHA256(key = server seed (32 raw bytes),
+                      msg = UTF-8( JSON array [ "gp-rng-fair-v1", clientSeed, roundId, purpose, drawSeq, i ] ))
+```
+
+The JSON array is written compactly (no whitespace): strings in double quotes, `drawSeq` and `i` as decimal integers. Because every permitted character is ASCII and none needs JSON escaping, the message is plain ASCII. A JSON array of strings and integers is injective, so fields containing `:` or digits cannot be confused with neighbouring fields. The protocol version string provides domain separation and versioning.
+
+The stream is `block_0 || block_1 || …`. Draws consume bytes from the front of the stream in order; the result does not depend on how reads are chunked.
+
+### Worked example
+
+Server seed = bytes `00 01 02 … 1f` (hex `000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f`), commitment `630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd`.
+clientSeed `player-seed`, roundId `round_1`, purpose `spin`, drawSeq `0`.
+
+Message for block 0: `["gp-rng-fair-v1","player-seed","round_1","spin",0,0]`
+
+First 64 bytes of the stream (hex):
+`1c29ea0f6de155a0d62696f772f208e6a9dcb94cb3723db1e693dbdca130712355f2aae9bbac5475f598b0b89cd9d52bfd2d95ccc7a6104ae350520bf5e0712d`
+
+Draw `int` with min 0, max 36 gives **28**.
+
+More vectors and an independent reference implementation: `services/rng/test-vectors/fair_reference.py`.
+
+## 4. Deriving values
+
+**Uniform integer below `bound` (mask-and-reject).** If `bound` is 1 the result is 0 and no bytes are consumed. Otherwise: `bits = bit_length(bound - 1)`, `nBytes = ceil(bits / 8)`, `mask = 2^bits - 1`. Repeat: read `nBytes` bytes, interpret them as a big-endian unsigned integer, AND with `mask`; if the value is `< bound` return it, otherwise discard it and read again. This has no modulo bias.
+
+**`int` (min, max inclusive).** `min + uniform_below(max - min + 1)`.
+
+**`shuffle` (n).** Start with `a = [0, 1, …, n-1]`. For `i` from `n-1` down to `1`: `j = uniform_below(i + 1)`; swap `a[i]` and `a[j]`. The result is `a`.
+
+**`weighted` (positive integer weights).** `r = uniform_below(sum(weights))`. For each index `k` in order: if `r < weights[k]` return `k`, else `r -= weights[k]`. Integer arithmetic only.
+
+**`bytes` (n).** The next `n` bytes of the stream, hex-encoded in lowercase.
+
+## 5. Verifying a draw (Python 3, standard library)
+
+```python
+import hashlib, hmac, json
+
+def stream(seed, client_seed, round_id, purpose, draw_seq):
+    buf, i = b'', 0
+    def read(n):
+        nonlocal buf, i
+        while len(buf) < n:
+            msg = json.dumps(["gp-rng-fair-v1", client_seed, round_id, purpose, draw_seq, i],
+                             separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+            buf += hmac.new(seed, msg, hashlib.sha256).digest()
+            i += 1
+        out, buf = buf[:n], buf[n:]
+        return out
+    return read
+
+def uniform_below(bound, read):
+    if bound == 1:
+        return 0
+    bits = (bound - 1).bit_length()
+    nb, mask = (bits + 7) // 8, (1 << bits) - 1
+    while True:
+        x = int.from_bytes(read(nb), 'big') & mask
+        if x < bound:
+            return x
+
+def shuffle(n, read):
+    a = list(range(n))
+    for i in range(n - 1, 0, -1):
+        j = uniform_below(i + 1, read)
+        a[i], a[j] = a[j], a[i]
+    return a
+
+seed_hex = "<revealed server seed>"
+commitment = "<commitment published before the round>"
+seed = bytes.fromhex(seed_hex)
+assert len(seed) == 32 and hashlib.sha256(seed).hexdigest() == commitment
+
+read = stream(seed, "<client seed>", "<round id>", "<purpose>", 0)
+print(shuffle(10, read))                    # or: lo + uniform_below(hi - lo + 1, read)
+```
+
+## 6. Security notes
+
+- The commitment is `SHA-256(server seed)` over the 32 raw bytes. Publishing it before play binds the server to the seed without revealing it.
+- The server seed is sealed at rest (AES-256-GCM, bound to the round id as associated data) and is released only after the round is closed, so it cannot be used to predict draws in an open round.
+- The client seed is chosen by or shown to the player before play, so the server cannot select a favourable stream after seeing it. Players should use a client seed of their own.
+- Each round uses its own server seed; a revealed seed is never reused for later rounds.
+- Standard (non-fair) mode draws are **not** player-verifiable. They are recorded in the audit log and reviewed through that mechanism.
