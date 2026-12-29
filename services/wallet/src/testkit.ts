@@ -11,6 +11,8 @@ import { allowAllRules, type RulesClient } from './rules';
 /** Wraps a ledger client and can simulate "the ledger applied the write but the response was lost". */
 export class FlakyLedger implements LedgerClient {
   loseNextPostResponse = false;
+  /** Idempotency keys whose `find` throws LEDGER_UNAVAILABLE. */
+  failFindFor = new Set<string>();
   constructor(private readonly inner: LedgerClient) {}
   async post(req: PostEntryRequest): Promise<PostResult> {
     const result = await this.inner.post(req);
@@ -20,7 +22,10 @@ export class FlakyLedger implements LedgerClient {
     }
     return result;
   }
-  find = (c: string, k: string) => this.inner.find(c, k);
+  async find(c: string, k: string) {
+    if (this.failFindFor.has(k)) throw new PlatformError(ErrorCode.LEDGER_UNAVAILABLE, 'simulated find failure');
+    return this.inner.find(c, k);
+  }
   balance = (cur: string, a: string) => this.inner.balance(cur, a);
   balances = (cur: string, p: string) => this.inner.balances(cur, p);
 }

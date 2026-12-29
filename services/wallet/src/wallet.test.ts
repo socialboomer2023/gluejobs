@@ -1,12 +1,15 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { audit } from '@gp/ledger';
 import { ErrorCode } from '@gp/contracts';
+import { Wallet } from './wallet';
+import { allowAllRules } from './rules';
 import { reconcileReserved } from './reconcile';
 import { startHarness, type Harness } from './testkit';
 
 let h: Harness;
 beforeAll(async () => { h = await startHarness(); });
 afterAll(async () => { await h.stop(); });
+afterEach(() => { h.clock.now = new Date(); h.ledger.loseNextPostResponse = false; h.ledger.failFindFor.clear(); });
 
 let n = 0;
 const ids = () => { n++; return { player: `p${n}`, bet: `bet${n}`, round: `round${n}` }; };
@@ -146,6 +149,146 @@ describe('failure handling', () => {
     expect((await h.wallet.getReservation(i.bet))!.state).toBe('PENDING');
     expect((await h.wallet.reserve(req)).state).toBe('RESERVED');
     expect(await h.wallet.balance(i.player, 'USD')).toEqual({ cash: 900n, reserved: 100n });
+  });
+});
+
+const reservedMatches = async (player: string) => {
+  const r = await h.walletDb.pool.query("select coalesce(sum(amount),0)::text as t from reservations where player_id = $1 and currency = 'USD' and state = 'RESERVED'", [player]);
+  expect((await h.wallet.balance(player, 'USD')).reserved).toBe(BigInt(r.rows[0].t));
+};
+const auditClean = async () => expect(await audit(h.ledgerDb.pool, 'USD')).toMatchObject({ chainOk: true, headMatches: true, currencyNetZero: true, balanceMismatches: [] });
+const twoBets = async (a1 = 100n, a2 = 50n) => {
+  const i = await funded();
+  const other = `${i.bet}-other`;
+  await h.wallet.reserve({ betId: i.bet, roundId: i.round, playerId: i.player, currency: 'USD', amount: a1, ttlMs: 1000 });
+  await h.wallet.reserve({ betId: other, roundId: i.round, playerId: i.player, currency: 'USD', amount: a2, ttlMs: 3_600_000 });
+  return { ...i, other };
+};
+
+describe('single closing key per bet', () => {
+  it('a: settle applied but response lost, then refund moves no money and adopts SETTLED', async () => {
+    const i = await twoBets();
+    h.ledger.loseNextPostResponse = true;
+    await expect(h.wallet.settleBet(i.bet, 300n)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    await expect(h.wallet.refundBet(i.bet)).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE, detail: { betId: i.bet, state: 'SETTLED' } });
+    const row = (await h.wallet.getReservation(i.bet))!;
+    expect(row.state).toBe('SETTLED');
+    expect(row.payout).toBe(300n);
+    expect(await h.wallet.balance(i.player, 'USD')).toEqual({ cash: 1150n, reserved: 50n });
+    await reservedMatches(i.player);
+    expect((await h.wallet.settleBet(i.other, 0n)).state).toBe('SETTLED');
+    expect(await h.wallet.balance(i.player, 'USD')).toEqual({ cash: 1150n, reserved: 0n });
+    await reservedMatches(i.player);
+    await auditClean();
+  });
+
+  it('b: refund applied but response lost, then settle is INVALID_STATE and the row ends REFUNDED', async () => {
+    const i = await twoBets();
+    h.ledger.loseNextPostResponse = true;
+    await expect(h.wallet.refundBet(i.bet)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    await expect(h.wallet.settleBet(i.bet, 50n)).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE, detail: { betId: i.bet, state: 'REFUNDED' } });
+    expect((await h.wallet.getReservation(i.bet))!.state).toBe('REFUNDED');
+    expect(await h.wallet.balance(i.player, 'USD')).toEqual({ cash: 950n, reserved: 50n });
+    await reservedMatches(i.player);
+    await auditClean();
+  });
+
+  it('c: settle applied but response lost, then the reaper adopts SETTLED and posts nothing more', async () => {
+    const i = await twoBets();
+    h.ledger.loseNextPostResponse = true;
+    await expect(h.wallet.settleBet(i.bet, 200n)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    h.clock.now = new Date(Date.now() + 5000);
+    expect((await h.wallet.expireStale()).map((r) => r.betId)).not.toContain(i.bet);
+    const row = (await h.wallet.getReservation(i.bet))!;
+    expect(row.state).toBe('SETTLED');
+    expect(row.payout).toBe(200n);
+    expect(await h.wallet.balance(i.player, 'USD')).toEqual({ cash: 1050n, reserved: 50n });
+    await reservedMatches(i.player);
+    await auditClean();
+  });
+
+  it('d: settle(100) applied, response lost, retry with 200 is IDEMPOTENCY_CONFLICT and 100 stands', async () => {
+    const i = await twoBets();
+    h.ledger.loseNextPostResponse = true;
+    await expect(h.wallet.settleBet(i.bet, 100n)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    await expect(h.wallet.settleBet(i.bet, 200n)).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
+    const row = (await h.wallet.getReservation(i.bet))!;
+    expect(row.state).toBe('SETTLED');
+    expect(row.payout).toBe(100n);
+    expect(await h.wallet.balance(i.player, 'USD')).toEqual({ cash: 950n, reserved: 50n });
+    await reservedMatches(i.player);
+    await auditClean();
+  });
+
+  it('e: expire applied but response lost, then refund is INVALID_STATE; funds return once', async () => {
+    const i = await twoBets();
+    h.clock.now = new Date(Date.now() + 5000);
+    h.ledger.loseNextPostResponse = true;
+    expect(await h.wallet.expireStale()).toEqual([]); // lost response: reported via onError, row stays RESERVED
+    expect((await h.wallet.getReservation(i.bet))!.state).toBe('RESERVED');
+    await expect(h.wallet.refundBet(i.bet)).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE, detail: { betId: i.bet, state: 'EXPIRED' } });
+    expect((await h.wallet.getReservation(i.bet))!.state).toBe('EXPIRED');
+    expect(await h.wallet.balance(i.player, 'USD')).toEqual({ cash: 950n, reserved: 50n });
+    await reservedMatches(i.player);
+    await auditClean();
+  });
+});
+
+describe('reaper isolation and TTL', () => {
+  it('a poison row does not stop the pass, is reported once, and expires after recovery', async () => {
+    const errors: string[] = [];
+    const local = new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRules, now: () => h.clock.now, onError: (b) => errors.push(b) });
+    const a = await funded(); const p = await funded(); const b = await funded();
+    for (const x of [a, b]) await local.reserve({ betId: x.bet, roundId: x.round, playerId: x.player, currency: 'USD', amount: 10n, ttlMs: 1000 });
+    await h.walletDb.pool.query(
+      "insert into reservations (bet_id, round_id, player_id, currency, amount, state, expires_at) values ($1,$2,$3,'USD',10,'PENDING', now() + interval '1 second')",
+      [p.bet, p.round, p.player],
+    );
+    h.clock.now = new Date(Date.now() + 5000);
+    h.ledger.failFindFor.add(`reserve:${p.bet}`);
+    const out = await local.expireStale();
+    expect(out.map((r) => r.betId).sort()).toEqual([a.bet, b.bet].sort());
+    expect(errors).toEqual([p.bet]);
+    expect((await local.getReservation(p.bet))!.state).toBe('PENDING');
+    h.ledger.failFindFor.clear();
+    expect((await local.expireStale()).map((r) => r.betId)).toEqual([p.bet]);
+  });
+
+  it('rejects a reserve retry for an EXPIRED bet, while other terminal states still return the row', async () => {
+    const i = await funded();
+    const req = { betId: i.bet, roundId: i.round, playerId: i.player, currency: 'USD', amount: 10n, ttlMs: 1000 };
+    await h.wallet.reserve(req);
+    h.clock.now = new Date(Date.now() + 5000);
+    await h.wallet.expireStale();
+    await expect(h.wallet.reserve(req)).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE, detail: { state: 'EXPIRED' } });
+    const s = await funded();
+    const sreq = { betId: s.bet, roundId: s.round, playerId: s.player, currency: 'USD', amount: 10n };
+    await h.wallet.reserve(sreq);
+    await h.wallet.settleBet(s.bet, 0n);
+    expect((await h.wallet.reserve(sreq)).state).toBe('SETTLED');
+  });
+});
+
+describe('input validation', () => {
+  const base = () => { const i = ids(); return { betId: i.bet, roundId: i.round, playerId: i.player, currency: 'USD', amount: 1n }; };
+  const bad = { code: ErrorCode.VALIDATION };
+  it('rejects malformed ids and keys', async () => {
+    for (const v of ['', 'a b', 'x'.repeat(101), 'é']) {
+      await expect(h.wallet.reserve({ ...base(), betId: v })).rejects.toMatchObject(bad);
+      await expect(h.wallet.reserve({ ...base(), roundId: v })).rejects.toMatchObject(bad);
+      await expect(h.wallet.deposit({ playerId: 'pv', currency: 'USD', amount: 1n, idempotencyKey: v })).rejects.toMatchObject(bad);
+    }
+  });
+  it('rejects bad ttl values', async () => {
+    for (const ttlMs of [0, -1, 1.5, NaN, Infinity, 30 * 24 * 3600 * 1000 + 1]) {
+      await expect(h.wallet.reserve({ ...base(), ttlMs })).rejects.toMatchObject(bad);
+    }
+  });
+  it('rejects amounts and payouts beyond int64', async () => {
+    const big = 9_223_372_036_854_775_808n;
+    await expect(h.wallet.reserve({ ...base(), amount: big })).rejects.toMatchObject(bad);
+    await expect(h.wallet.deposit({ playerId: 'pv', currency: 'USD', amount: big, idempotencyKey: 'big' })).rejects.toMatchObject(bad);
+    await expect(h.wallet.settleBet('whatever', big)).rejects.toMatchObject(bad);
   });
 });
 

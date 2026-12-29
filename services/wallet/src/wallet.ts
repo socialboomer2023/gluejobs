@@ -26,7 +26,12 @@ export interface ReserveRequest {
   playerId: string;
   currency: string;
   amount: bigint;
-  /** How long an unsettled reservation lives before the reaper refunds it. */
+  /**
+   * How long an unsettled reservation lives before the reaper refunds it. The round engine must settle or refund the
+   * bet before this elapses: an expired reservation is refunded to cash and can no longer be settled (INVALID_STATE
+   * with `detail.state = 'EXPIRED'`). Set it above the maximum round duration and react to the
+   * `wallet.reservation.expired` outbox event. Finite positive integer, at most 30 days.
+   */
   ttlMs?: number;
 }
 
@@ -36,7 +41,18 @@ export interface WalletDeps {
   rules: RulesClient;
   now?: () => Date;
   defaultTtlMs?: number;
+  /** Called for each reservation the reaper failed to process; defaults to console.error (betId and message only). */
+  onError?: (betId: string, err: unknown) => void;
 }
+
+const ID_RE = /^[A-Za-z0-9_.:-]{1,100}$/;
+const INT64_MAX = 9_223_372_036_854_775_807n;
+const MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+type CloseOp = { kind: 'settle'; payout: bigint } | { kind: 'refund' } | { kind: 'expire' };
+type CloseOutcome = { reservation: Reservation } | { adopted: Reservation; error: PlatformError };
+
+const STATE_FOR_KIND = { settle: 'SETTLED', refund: 'REFUNDED', expire: 'EXPIRED' } as const;
 
 const LEDGER_CLIENT = 'wallet';
 
@@ -55,6 +71,7 @@ export class Wallet {
   private readonly rules: RulesClient;
   private readonly now: () => Date;
   private readonly defaultTtlMs: number;
+  private readonly onError: (betId: string, err: unknown) => void;
 
   constructor(deps: WalletDeps) {
     this.pool = deps.pool;
@@ -62,6 +79,17 @@ export class Wallet {
     this.rules = deps.rules;
     this.now = deps.now ?? (() => new Date());
     this.defaultTtlMs = deps.defaultTtlMs ?? 6 * 60 * 60 * 1000;
+    this.onError = deps.onError ?? ((betId, err) => console.error(`wallet reaper failed for bet ${betId}: ${err instanceof Error ? err.message : String(err)}`));
+  }
+
+  private checkId(value: string, what: string): void {
+    if (typeof value !== 'string' || !ID_RE.test(value)) fail(ErrorCode.VALIDATION, `${what} must be 1-100 chars of [A-Za-z0-9_.:-]`);
+  }
+
+  private checkAmount(value: bigint, what: string, allowZero = false): void {
+    if (typeof value !== 'bigint') fail(ErrorCode.VALIDATION, `${what} must be an integer`);
+    if (value < 0n || (value === 0n && !allowZero)) fail(ErrorCode.VALIDATION, allowZero ? `${what} must not be negative` : `${what} must be positive`);
+    if (value > INT64_MAX) fail(ErrorCode.VALIDATION, `${what} exceeds the supported range`);
   }
 
   private async currency(code: string): Promise<{ kind: CurrencyKind }> {
@@ -77,7 +105,8 @@ export class Wallet {
 
   async deposit(req: { playerId: string; currency: string; amount: bigint; idempotencyKey: string }): Promise<{ replayed: boolean }> {
     this.checkPlayer(req.playerId);
-    if (req.amount <= 0n) fail(ErrorCode.VALIDATION, 'amount must be positive');
+    this.checkId(req.idempotencyKey, 'idempotencyKey');
+    this.checkAmount(req.amount, 'amount');
     await this.currency(req.currency);
     const { replayed } = await this.ledger.post({
       client: LEDGER_CLIENT, idempotencyKey: `deposit:${req.idempotencyKey}`, kind: 'deposit', currency: req.currency,
@@ -104,8 +133,12 @@ export class Wallet {
 
   async reserve(req: ReserveRequest): Promise<Reservation> {
     this.checkPlayer(req.playerId);
-    if (!req.betId || !req.roundId) fail(ErrorCode.VALIDATION, 'betId and roundId are required');
-    if (req.amount <= 0n) fail(ErrorCode.VALIDATION, 'amount must be positive');
+    this.checkId(req.betId, 'betId');
+    this.checkId(req.roundId, 'roundId');
+    this.checkAmount(req.amount, 'amount');
+    if (req.ttlMs !== undefined && (!Number.isSafeInteger(req.ttlMs) || req.ttlMs <= 0 || req.ttlMs > MAX_TTL_MS)) {
+      fail(ErrorCode.VALIDATION, 'ttlMs must be a positive integer of at most 30 days');
+    }
     const currency = await this.currency(req.currency);
 
     let existing = await this.getReservation(req.betId);
@@ -127,6 +160,7 @@ export class Wallet {
 
     const outcome = await this.locked(req.betId, async (c, r) => {
       if (r.state === 'REJECTED') return { rejected: new PlatformError(ErrorCode.INSUFFICIENT_FUNDS, 'bet was rejected for insufficient funds', { betId: r.betId }) };
+      if (r.state === 'EXPIRED') return { rejected: new PlatformError(ErrorCode.INVALID_STATE, 'reservation expired', { betId: r.betId, state: r.state }) };
       if (r.state !== 'PENDING') return { reservation: r };
       try {
         await this.ledger.post({
@@ -149,23 +183,16 @@ export class Wallet {
   // ---- settle ----
 
   async settleBet(betId: string, payout: bigint): Promise<Reservation> {
-    if (payout < 0n) fail(ErrorCode.VALIDATION, 'payout must not be negative');
-    return this.locked(betId, async (c, r) => {
+    this.checkAmount(payout, 'payout', true);
+    const outcome = await this.locked<CloseOutcome>(betId, async (c, r) => {
       if (r.state === 'SETTLED') {
         if (r.payout !== payout) fail(ErrorCode.IDEMPOTENCY_CONFLICT, 'bet already settled with a different payout', { betId });
-        return r;
+        return { reservation: r };
       }
-      if (r.state !== 'RESERVED') return fail(ErrorCode.INVALID_STATE, `cannot settle a ${r.state} bet`, { betId });
-      const postings: PostingInput[] = [
-        { accountId: playerAccount(r.playerId, 'reserved'), amount: -r.amount },
-        { accountId: HOUSE_WAGERS, amount: r.amount },
-      ];
-      if (payout > 0n) {
-        postings.push({ accountId: HOUSE_PAYOUTS, amount: -payout }, { accountId: playerAccount(r.playerId, 'cash'), amount: payout });
-      }
-      await this.ledger.post({ client: LEDGER_CLIENT, idempotencyKey: `settle:${betId}`, kind: 'settle', ref: r.roundId, currency: r.currency, postings });
-      return this.transition(c, r, 'SETTLED', { payout });
+      if (r.state !== 'RESERVED') return fail(ErrorCode.INVALID_STATE, `cannot settle a ${r.state} bet`, { betId, state: r.state });
+      return this.close(c, r, { kind: 'settle', payout });
     });
+    return this.resolve(outcome);
   }
 
   /** Settles every listed bet. Safe to re-run after a partial failure: settled bets replay. */
@@ -182,12 +209,12 @@ export class Wallet {
   // ---- refund / expire ----
 
   async refundBet(betId: string): Promise<Reservation> {
-    return this.locked(betId, async (c, r) => {
-      if (r.state === 'REFUNDED') return r;
-      if (r.state !== 'RESERVED') return fail(ErrorCode.INVALID_STATE, `cannot refund a ${r.state} bet`, { betId });
-      await this.returnReserved(r, 'refund');
-      return this.transition(c, r, 'REFUNDED');
+    const outcome = await this.locked<CloseOutcome>(betId, async (c, r) => {
+      if (r.state === 'REFUNDED') return { reservation: r };
+      if (r.state !== 'RESERVED') return fail(ErrorCode.INVALID_STATE, `cannot refund a ${r.state} bet`, { betId, state: r.state });
+      return this.close(c, r, { kind: 'refund' });
     });
+    return this.resolve(outcome);
   }
 
   async refundRound(roundId: string): Promise<Reservation[]> {
@@ -197,29 +224,76 @@ export class Wallet {
     return out;
   }
 
-  private returnReserved(r: Reservation, kind: 'refund' | 'expire') {
-    return this.ledger.post({
-      client: LEDGER_CLIENT, idempotencyKey: `${kind}:${r.betId}`, kind, ref: r.roundId, currency: r.currency,
-      postings: [{ accountId: playerAccount(r.playerId, 'reserved'), amount: -r.amount }, { accountId: playerAccount(r.playerId, 'cash'), amount: r.amount }],
-    });
+  /** Throws the post-commit error of an adopted outcome, or returns the reservation. */
+  private resolve(o: CloseOutcome): Reservation {
+    if ('error' in o) throw o.error;
+    return o.reservation;
   }
 
-  /** The reaper: refunds reservations whose rounds never settled, and clears reservations that never finished posting. */
+  /**
+   * The single closing path for settle, refund and expire. Every close posts under ONE ledger key (`close:<betId>`), so
+   * the ledger itself guarantees at most one terminal money movement per bet. If the ledger already holds a different
+   * close (a previous attempt whose wallet commit was lost), the wallet adopts the ledger's truth and the caller gets
+   * the error after the adoption has committed. Must run inside `locked`.
+   */
+  private async close(c: PoolClient, r: Reservation, op: CloseOp): Promise<CloseOutcome> {
+    const key = `close:${r.betId}`;
+    const reserved = playerAccount(r.playerId, 'reserved');
+    const cash = playerAccount(r.playerId, 'cash');
+    let postings: PostingInput[];
+    if (op.kind === 'settle') {
+      postings = [{ accountId: reserved, amount: -r.amount }, { accountId: HOUSE_WAGERS, amount: r.amount }];
+      if (op.payout > 0n) postings.push({ accountId: HOUSE_PAYOUTS, amount: -op.payout }, { accountId: cash, amount: op.payout });
+    } else {
+      postings = [{ accountId: reserved, amount: -r.amount }, { accountId: cash, amount: r.amount }];
+    }
+    try {
+      await this.ledger.post({ client: LEDGER_CLIENT, idempotencyKey: key, kind: op.kind, ref: r.roundId, currency: r.currency, postings });
+    } catch (e) {
+      if (!(e instanceof PlatformError) || e.code !== ErrorCode.IDEMPOTENCY_CONFLICT) throw e;
+      const entry = await this.ledger.find(LEDGER_CLIENT, key);
+      if (!entry) return fail(ErrorCode.LEDGER_UNAVAILABLE, 'ledger reported a conflicting close that cannot be found', { betId: r.betId });
+      const kind = entry.kind as keyof typeof STATE_FOR_KIND;
+      const to = STATE_FOR_KIND[kind];
+      if (!to) return fail(ErrorCode.LEDGER_UNAVAILABLE, `ledger holds an unexpected close kind ${entry.kind}`, { betId: r.betId });
+      const paid = entry.postings.filter((p) => p.accountId === cash && p.amount > 0n).reduce((a, p) => a + p.amount, 0n);
+      const adopted = await this.transition(c, r, to, kind === 'settle' ? { payout: paid } : {});
+      const error = op.kind === 'settle' && kind === 'settle'
+        ? new PlatformError(ErrorCode.IDEMPOTENCY_CONFLICT, 'bet already settled with a different payout', { betId: r.betId })
+        : new PlatformError(ErrorCode.INVALID_STATE, `bet was already closed as ${to}`, { betId: r.betId, state: to });
+      return { adopted, error };
+    }
+    const to = STATE_FOR_KIND[op.kind];
+    return { reservation: await this.transition(c, r, to, op.kind === 'settle' ? { payout: op.payout } : {}) };
+  }
+
+  /**
+   * The reaper: refunds reservations whose rounds never settled, and clears reservations that never finished posting.
+   * A reservation must be settled or refunded by the round engine before its TTL; once expired it is refunded to cash and
+   * can no longer be settled (INVALID_STATE, `detail.state = 'EXPIRED'`), so engines must set ttlMs above the maximum round
+   * duration and react to the `wallet.reservation.expired` outbox event. One bad row never aborts the pass: failures are
+   * reported through `onError` and the rest continue. Returns the reservations this pass expired.
+   */
   async expireStale(limit = 100): Promise<Reservation[]> {
     const due = await this.pool.query(
-      "select bet_id from reservations where state in ('PENDING','RESERVED') and expires_at < $1 order by expires_at limit $2",
+      "select bet_id from reservations where state in ('PENDING','RESERVED') and expires_at < $1 order by expires_at, bet_id limit $2",
       [this.now(), limit],
     );
     const expired: Reservation[] = [];
     for (const row of due.rows) {
-      const result = await this.locked(row.bet_id, async (c, r) => {
-        if (r.state !== 'PENDING' && r.state !== 'RESERVED') return null;
-        if (r.expiresAt >= this.now()) return null;
-        const posted = r.state === 'RESERVED' || (await this.ledger.find(LEDGER_CLIENT, `reserve:${r.betId}`)) !== null;
-        if (posted) await this.returnReserved(r, 'expire');
-        return this.transition(c, r, 'EXPIRED');
-      });
-      if (result) expired.push(result);
+      try {
+        const result = await this.locked<Reservation | null>(row.bet_id, async (c, r) => {
+          if (r.state !== 'PENDING' && r.state !== 'RESERVED') return null;
+          if (r.expiresAt >= this.now()) return null;
+          const posted = r.state === 'RESERVED' || (await this.ledger.find(LEDGER_CLIENT, `reserve:${r.betId}`)) !== null;
+          if (!posted) return this.transition(c, r, 'EXPIRED');
+          const o = await this.close(c, r, { kind: 'expire' });
+          return 'reservation' in o ? o.reservation : null; // adopted another close: committed, nothing expired
+        });
+        if (result) expired.push(result);
+      } catch (e) {
+        this.onError(row.bet_id, e);
+      }
     }
     return expired;
   }
