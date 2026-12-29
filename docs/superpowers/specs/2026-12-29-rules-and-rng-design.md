@@ -187,6 +187,8 @@ Recorded with their reasons in `docs/superpowers/plans/2026-12-29-rules-service.
 - Checks are refused while the consumer of player events is behind for more than a minute, and for a player with an event in the dead letters.
 - A new or rebuilt installation refuses checks until its counters have been compared with the ledger.
 - Replayed allowances are re-checked (5.2, corrected after review: the first version returned every stored verdict unchanged, which let recorded permissions pass limits and self-exclusions).
+- The most specific scope wins, which can loosen what a jurisdiction prescribes. `floor` in global and jurisdiction configurations is applied after the merge and cannot be loosened by narrower scopes.
+- The net loss of a period is `max(0, stakes - returned stakes - payouts)`.
 - A pending raise is a row of `pending_limit_changes`; `limit_changes` is the append-only history.
 - Play time continues across sessions unless there was a real break.
 - `scope_key` of a currency can name a jurisdiction (`DE:EUR`). Fields that must not be loosened by narrower scopes can only be set in wide ones.

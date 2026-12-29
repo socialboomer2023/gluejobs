@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { Pool, PoolClient } from '@gp/db';
 import { fingerprint } from '@gp/idempotency';
 import { isCurrencyCode } from '@gp/money';
-import { AmountString, CURRENCY_KINDS, ErrorCode, GAME_ID_RE, PLAYER_ID_RE, PlatformError, validationDetail } from '@gp/contracts';
+import { AmountString, CURRENCY_KINDS, ErrorCode, GAME_ID_RE, LIMIT_KINDS, PERIOD_KINDS, PLAYER_ID_RE, PlatformError, validationDetail } from '@gp/contracts';
 import { isOffset } from './periods';
 
 export type Db = Pick<Pool | PoolClient, 'query'>;
@@ -12,8 +12,9 @@ export type Scope = (typeof SCOPES)[number];
 
 // ---- rules ----
 
+const bound = AmountString.refine((s) => !s.startsWith('-'), 'must not be negative');
 /** An amount in minor units; null: no limit, also where a more general scope sets one. */
-const amount = AmountString.refine((s) => !s.startsWith('-'), 'must not be negative').nullable();
+const amount = bound.nullable();
 const duration = z.number().int().positive().max(366 * 86_400_000);
 const periods = z.object({ day: amount, week: amount, month: amount }).partial().strict();
 const level = z.number().int().min(0).max(5);
@@ -40,6 +41,38 @@ const session = z
   })
   .strict();
 
+/**
+ * What a licence demands at least. Applied after all scopes have been merged, so that no scope can loosen it, and only global and
+ * jurisdiction configurations can have one. Of several floors the strictest value of each field counts. A field that is absent
+ * demands nothing.
+ */
+const floorPeriods = z.object({ day: bound, week: bound, month: bound }).partial().strict();
+const floor = z
+  .object({
+    /** The bet limit is at most this. */
+    betMax: bound,
+    /** The operator's limits are at most these. */
+    limits: z.object({ deposit: floorPeriods, wager: floorPeriods, loss: floorPeriods }).partial().strict(),
+    /** The levels asked for are at least these. */
+    kycMinLevel: z.object({ bet: level, deposit: level }).partial().strict(),
+    /** Bets and deposits in other kinds of currency are refused. Naming a kind here does not allow it. */
+    currencyKinds: z.array(z.enum(CURRENCY_KINDS)).refine((a) => new Set(a).size === a.length, 'names a kind twice'),
+    session: z
+      .object({
+        maxDurationMs: duration, // at most
+        realityCheckIntervalMs: duration, // at most
+        minBreakMs: duration, // at least
+      })
+      .partial()
+      .strict()
+      .refine((s) => s.maxDurationMs === undefined || s.minBreakMs !== undefined, 'maxDurationMs needs minBreakMs: without it, a tiny break would reset the play time'),
+    /** Raises wait at least this long. */
+    limitRaiseCoolingOffMs: duration,
+  })
+  .partial()
+  .strict();
+export type Floor = z.infer<typeof floor>;
+
 const fields = {
   /** Whether players of the jurisdiction may play at all. */
   jurisdictionAllowed: z.boolean(),
@@ -55,6 +88,12 @@ const fields = {
   betMax: amount,
   /** The operator's own limits. Also the most that a player can choose. */
   limits: z.object({ deposit: periods, wager: periods, loss: periods }).partial().strict(),
+  /**
+   * The net loss of a period is its stakes, less returned stakes and payouts. True: it counts as zero when the player is ahead, so
+   * that one bet can never risk more than the limit. False: what was won in the period can be risked on top of the limit.
+   */
+  lossFloorAtZero: z.boolean(),
+  floor,
   session,
 };
 
@@ -73,11 +112,15 @@ const wide = {
   ...perCurrency, session: session.partial().optional(),
   jurisdictionAllowed: fields.jurisdictionAllowed.optional(), utcOffsetMinutes: fields.utcOffsetMinutes.optional(),
   authorizationTtlMs: fields.authorizationTtlMs.optional(), limitRaiseCoolingOffMs: fields.limitRaiseCoolingOffMs.optional(),
+  lossFloorAtZero: fields.lossFloorAtZero.optional(), floor: floor.optional(),
 };
 
 /**
- * What each scope may set. A field that must not be loosened by a narrower scope exists only in the wide ones. The global scope
- * must decide everything that depends on a licence: there is no default for it in the code.
+ * What each scope may set. Where several can, the most specific one wins, also when it is looser than the others: bet limits, KYC
+ * levels, period limits, currency policy and session times of a jurisdiction can all be loosened by a currency, game or player
+ * scope. What must hold for everybody belongs in `floor`. The fields that only global and jurisdiction scopes have cannot be
+ * changed by narrower ones at all. The global scope must decide everything that depends on a licence: there is no default for it
+ * in the code.
  */
 const SCHEMAS: Record<Scope, z.ZodTypeAny> = {
   global: z.object({ ...wide, jurisdictionAllowed: fields.jurisdictionAllowed, kycMinLevel: fields.kycMinLevel, currencyKinds: fields.currencyKinds, session }).strict(),
@@ -110,6 +153,9 @@ const EffectiveSchema = z
     betMin: fields.betMin.default(null),
     betMax: fields.betMax.default(null),
     limits: fields.limits.default({}),
+    lossFloorAtZero: fields.lossFloorAtZero.default(true),
+    /** The combined floor, for information: the other fields respect it already. */
+    floor: floor.default({}),
   })
   .strict();
 export type EffectiveRules = z.infer<typeof EffectiveSchema>;
@@ -123,11 +169,74 @@ function overlay(under: Record<string, unknown>, over: Record<string, unknown>):
 
 const noConfiguration = () => new PlatformError(ErrorCode.RULES_UNAVAILABLE, 'no complete configuration is in force', { cause: 'no_configuration', retryable: true });
 
-/** Merges layers given from general to specific: each single field comes from the last layer that sets it, `null` included. */
-export function mergeRules(layers: readonly Rules[]): EffectiveRules {
-  const merged = EffectiveSchema.safeParse(layers.reduce<Record<string, unknown>>((acc, l) => overlay(acc, l), {}));
-  if (!merged.success) throw noConfiguration();
-  return merged.data;
+type Bound = string | number;
+/** The smaller and the larger of two values, of which either can be missing. */
+const lowest = <T extends Bound>(a: T | null | undefined, b: T | null | undefined): T | undefined => (a == null ? b ?? undefined : b == null || BigInt(a) <= BigInt(b) ? a : b);
+const highest = <T extends Bound>(a: T | null | undefined, b: T | null | undefined): T | undefined => (a == null ? b ?? undefined : b == null || BigInt(a) >= BigInt(b) ? a : b);
+
+/** Without absent fields and empty objects. */
+const compact = (o: Record<string, unknown>): Record<string, unknown> =>
+  Object.fromEntries(Object.entries(o).map(([k, v]) => [k, isObject(v) ? compact(v) : v]).filter(([, v]) => v !== undefined && !(isObject(v) && Object.keys(v).length === 0)));
+
+/** The strictest value of each field. */
+export function combineFloors(a: Floor, b: Floor): Floor {
+  return compact({
+    betMax: lowest(a.betMax, b.betMax),
+    limits: Object.fromEntries(LIMIT_KINDS.map((k) => [k, Object.fromEntries(PERIOD_KINDS.map((p) => [p, lowest(a.limits?.[k]?.[p], b.limits?.[k]?.[p])]))])),
+    kycMinLevel: { bet: highest(a.kycMinLevel?.bet, b.kycMinLevel?.bet), deposit: highest(a.kycMinLevel?.deposit, b.kycMinLevel?.deposit) },
+    currencyKinds: a.currencyKinds && b.currencyKinds ? a.currencyKinds.filter((k) => b.currencyKinds!.includes(k)) : a.currencyKinds ?? b.currencyKinds,
+    session: {
+      maxDurationMs: lowest(a.session?.maxDurationMs, b.session?.maxDurationMs), realityCheckIntervalMs: lowest(a.session?.realityCheckIntervalMs, b.session?.realityCheckIntervalMs),
+      minBreakMs: highest(a.session?.minBreakMs, b.session?.minBreakMs),
+    },
+    limitRaiseCoolingOffMs: highest(a.limitRaiseCoolingOffMs, b.limitRaiseCoolingOffMs),
+  }) as Floor;
+}
+
+/** The fields, such as `limits.loss.day`, in which `floor` demands less than `wider`. */
+function looserFields(floor: Floor, wider: Floor): string[] {
+  const walk = (mine: Record<string, unknown>, both: Record<string, unknown>, path: string): string[] => Object.entries(mine).flatMap(([k, v]) =>
+    isObject(v) ? walk(v, (both[k] ?? {}) as Record<string, unknown>, `${path}${k}.`) : JSON.stringify(v) === JSON.stringify(both[k]) ? [] : [path + k]);
+  return walk(compact(floor), combineFloors(floor, wider), '');
+}
+
+/** `wide`: the same rules without currency, game and player scopes. An exemption from a floor must come from there. */
+function applyFloor(r: EffectiveRules, f: Floor, wide: EffectiveRules): EffectiveRules {
+  const limits = structuredClone(r.limits);
+  for (const k of LIMIT_KINDS) for (const p of PERIOD_KINDS) if (f.limits?.[k]?.[p] !== undefined) (limits[k] ??= {})[p] = lowest(limits[k]?.[p], f.limits[k][p])!;
+  const currencyKinds = Object.fromEntries(CURRENCY_KINDS.map((k) => {
+    const policy = r.currencyKinds[k];
+    const open = f.currencyKinds?.includes(k) ?? true;
+    return [k, {
+      betAllowed: policy.betAllowed && open, depositAllowed: policy.depositAllowed && open,
+      exemptFromKyc: policy.exemptFromKyc === true && (f.kycMinLevel === undefined || wide.currencyKinds[k].exemptFromKyc === true),
+      exemptFromOperatorLimits: policy.exemptFromOperatorLimits === true && (f.limits === undefined || wide.currencyKinds[k].exemptFromOperatorLimits === true),
+    }];
+  })) as EffectiveRules['currencyKinds'];
+  return {
+    ...r, limits, currencyKinds, floor: f,
+    betMax: lowest(r.betMax, f.betMax) ?? null,
+    kycMinLevel: { bet: highest(r.kycMinLevel.bet, f.kycMinLevel?.bet)!, deposit: highest(r.kycMinLevel.deposit, f.kycMinLevel?.deposit)! },
+    session: {
+      ...r.session,
+      maxDurationMs: lowest(r.session.maxDurationMs, f.session?.maxDurationMs) ?? null, realityCheckIntervalMs: lowest(r.session.realityCheckIntervalMs, f.session?.realityCheckIntervalMs) ?? null,
+      minBreakMs: highest(r.session.minBreakMs, f.session?.minBreakMs)!,
+    },
+    limitRaiseCoolingOffMs: highest(r.limitRaiseCoolingOffMs, f.limitRaiseCoolingOffMs)!,
+  };
+}
+
+/**
+ * Merges layers given from general to specific: each single field comes from the last layer that sets it, `null` included. Then the
+ * floors of all layers are applied. `wide` is how many layers at the start are global or jurisdiction configurations.
+ */
+export function mergeRules(layers: readonly Rules[], wide = 1): EffectiveRules {
+  const merge = (some: readonly Rules[]) => {
+    const merged = EffectiveSchema.safeParse(some.reduce<Record<string, unknown>>((acc, { floor: _, ...l }) => overlay(acc, l), {}));
+    if (!merged.success) throw noConfiguration();
+    return merged.data;
+  };
+  return applyFloor(merge(layers), layers.reduce<Floor>((f, l) => combineFloors(f, l.floor ?? {}), {}), merge(layers.slice(0, wide)));
 }
 
 // ---- scopes ----
@@ -210,6 +319,7 @@ export class ConfigStore {
     if (from < now) throw invalid('effectiveFrom must not be in the past');
     const latest = Number((await this.pool.query('select coalesce(max(version), 0) as v from rule_configs where scope = $1 and scope_key = $2', [scope, scopeKey])).rows[0].v);
     if (version > latest + 1) throw new PlatformError(ErrorCode.INVALID_STATE, 'versions must follow each other', { latestVersion: latest });
+    await this.checkFloor(scope, scopeKey, latest, rules, from);
     const inserted = await this.pool.query(
       'insert into rule_configs (scope, scope_key, version, rules, request_hash, effective_from, created_by) values ($1,$2,$3,$4,$5,$6,$7) on conflict do nothing',
       [scope, scopeKey, version, JSON.stringify(rules), hash, from, createdBy],
@@ -218,8 +328,33 @@ export class ConfigStore {
     return { scope, scopeKey, version, effectiveFrom: from.toISOString(), replayed: false };
   }
 
+  /**
+   * A floor can be loosened only by a new version of its own scope that says so: one that forgets it is refused. And a jurisdiction
+   * cannot be given a floor that is looser than that of a wider scope: the wider one would count, and the text would mislead.
+   */
+  private async checkFloor(scope: Scope, scopeKey: string, latest: number, { floor: own }: Rules, from: Date): Promise<void> {
+    if (scope !== 'global' && scope !== 'jurisdiction') return;
+    if (own === undefined) {
+      const { rows: [previous] } = await this.pool.query('select rules from rule_configs where scope = $1 and scope_key = $2 and version = $3', [scope, scopeKey, latest]);
+      if (Object.keys(compact(previous?.rules.floor ?? {})).length > 0) throw invalid('the latest version has a floor: repeat it, change it, or remove it with an empty one');
+      return;
+    }
+    if (scope === 'global') return;
+    const wider: ScopeKey[] = [{ scope: 'global', key: '*' }, ...(scopeKey.length > 2 ? [{ scope, key: scopeKey.slice(0, 2) }] : [])];
+    const above = (await this.inForce(this.pool, wider, from)).reduce<Floor>((f, r) => combineFloors(f, this.read(r).floor ?? {}), {});
+    const looser = looserFields(own, above);
+    if (looser.length > 0) throw invalid('the floor is looser than that of a wider scope', { looser });
+  }
+
   /** The rules in force at `at`. `db` is the connection of the caller, so that no second one is needed. */
   async resolve(db: Db, keys: readonly ScopeKey[], at: Date): Promise<ResolvedConfig> {
+    const rows = await this.inForce(db, keys, at);
+    const wide = rows.filter((r) => r.scope === 'global' || r.scope === 'jurisdiction').length;
+    return { rules: mergeRules(rows.map((r) => this.read(r)), wide), version: rows.map((r) => `${r.scope}:${r.scope_key}@${r.version}`).join('|') };
+  }
+
+  /** The row of each scope that is in force at `at`, in the order of `keys`. */
+  private async inForce(db: Db, keys: readonly ScopeKey[], at: Date): Promise<any[]> {
     const { rows } = await db.query(
       `select c.id, c.scope, c.scope_key, c.version, c.rules
        from unnest($1::text[], $2::text[]) with ordinality as k (scope, key, place)
@@ -229,7 +364,7 @@ export class ConfigStore {
        ) c order by k.place`,
       [keys.map((k) => k.scope), keys.map((k) => k.key), at],
     );
-    return { rules: mergeRules(rows.map((r) => this.read(r))), version: rows.map((r) => `${r.scope}:${r.scope_key}@${r.version}`).join('|') };
+    return rows;
   }
 
   /** Validates again on the way out: rows can be written past the service, and a broken one must close the gate, not open it. */

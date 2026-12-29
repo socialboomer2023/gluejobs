@@ -90,7 +90,9 @@ Evaluated in this order; the first that fails is reported: `player_status`, `sel
 - Per player, currency and period: day, ISO week (from Monday), calendar month. There is no limit across currencies.
 - The limit in force is the smaller of the player's own and the operator's (`limits` in the configuration). Exactly the limit is allowed.
 - Counted are ledger entries of the period plus open authorizations plus the new amount.
-- **Wager:** stakes that were not returned. **Loss:** the same minus payouts, so winnings give room again. **Deposit:** deposits; withdrawals do not lower it.
+- **Wager:** stakes that were not returned. **Deposit:** deposits; withdrawals do not lower it.
+- **Loss:** the net loss of the period, `max(0, stakes - returned stakes - payouts)`, over the whole day, week or month and each for itself. Winnings give room only up to the start of the period: they offset losses of the same period, and a player who is ahead counts as having lost nothing. With a limit of 10, a player who has won 1 000 today can stake 10 at a time, not 1 010 at once. Note what this does not do: bet by bet, such a player can lose the 1 000 again, until the day stands at a loss of 10. The limit is about the result of the period, not about the way down from its best moment; use a wager limit for that.
+- `lossFloorAtZero: false` (global or jurisdiction) switches the floor at zero off: then what was won in the period can be risked in one bet on top of the limit. The default is true. `inputs.used.loss` in `decisions` holds the sum before the floor and can be negative.
 - A returned stake is taken off the period in which it was staked. Winnings count when they are paid.
 - A player whose bets fail for lack of funds can meet a limit for up to `authorizationTtlMs` too early: those amounts count until the ledger confirms that they were never posted.
 
@@ -130,12 +132,36 @@ Between the change at the player service and its enforcement here lies the way t
 
 Scopes from general to specific: `global` (`*`), `jurisdiction` (`US`, then `US-NJ`), `currency` (`EUR`, then `DE:EUR`), `game`, `player`. Each field comes from the most specific scope that sets it. `null` removes a limit that a more general scope has set.
 
-- **The most specific value wins, not the strictest.** A `betMax` for the currency `EUR` replaces one for the jurisdiction `DE`. Put an amount that a regulator prescribes into `DE:EUR`, and check that no game or player configuration raises it.
-- Which scope can set what: `jurisdictionAllowed`, `utcOffsetMinutes`, `authorizationTtlMs`, `limitRaiseCoolingOffMs` only `global` and `jurisdiction`; `session` also `player`; `limits` and `currencyKinds` not `game`.
+- **The most specific value wins, not the strictest.** A `betMax` for the currency `EUR` replaces one for the jurisdiction `DE`, and a game or a player can replace both. What a regulator prescribes therefore belongs in the [floor](#regulatory-floor).
+- Which scope can set what: `floor`, `lossFloorAtZero`, `jurisdictionAllowed`, `utcOffsetMinutes`, `authorizationTtlMs`, `limitRaiseCoolingOffMs` only `global` and `jurisdiction`; `session` also `player`; `limits` and `currencyKinds` not `game`.
 - Amounts are minor units of whatever currency is checked. Amounts in `global` or `jurisdiction` apply to every currency alike.
 - `version` is the latest version of that scope plus one. Sending the same request again is safe. `INVALID_STATE` names the latest version.
 - `effectiveFrom` must not be in the past; without it the version applies now. Of several versions the one that began last applies.
 - Offsets are fixed. For daylight saving, write a version for each change of the clocks, effective at the change. Periods are recomputed from 15-minute counters, so nothing needs a rebuild.
+
+### Regulatory floor
+
+`floor` in a global or jurisdiction configuration holds what the licence demands. It is applied after all scopes have been merged, so no currency, game or player configuration can loosen it. With several floors (global, `US`, `US-NJ`) the strictest value of each field counts.
+
+```json
+{ "scope": "jurisdiction", "scopeKey": "DE", "version": 4, "createdBy": "ops-17",
+  "rules": { "utcOffsetMinutes": 60, "floor": {
+    "kycMinLevel": { "bet": 2, "deposit": 2 }, "limits": { "deposit": { "month": "100000" }, "loss": { "day": "5000" } }, "betMax": "10000",
+    "currencyKinds": ["real"], "session": { "maxDurationMs": 7200000, "minBreakMs": 900000, "realityCheckIntervalMs": 3600000 }, "limitRaiseCoolingOffMs": 86400000 } } }
+```
+
+| Field | Effect |
+|---|---|
+| `betMax`, `limits.<kind>.<period>`, `session.maxDurationMs`, `session.realityCheckIntervalMs` | the value in force is at most this, also where a scope says `null` |
+| `kycMinLevel.bet`, `kycMinLevel.deposit`, `session.minBreakMs`, `limitRaiseCoolingOffMs` | at least this |
+| `currencyKinds` | other kinds are refused for bets and deposits. Listing a kind does not allow it |
+
+- **Set `limitRaiseCoolingOffMs` in the global floor.** Without it a configuration may set any time, one millisecond included.
+- `session.maxDurationMs` needs `session.minBreakMs`: otherwise a narrower scope could make every pause a break.
+- The exemptions `exemptFromKyc` and `exemptFromOperatorLimits` apply to a floor only when a global or jurisdiction configuration grants them (play money). A currency or player configuration cannot exempt anybody from a floor. An exemption lifts the floor's KYC levels or period limits for that kind of currency; `betMax`, `currencyKinds` and `session` hold for every kind.
+- Amounts are minor units of whatever currency is played, as everywhere in global and jurisdiction configurations. If the currencies of a jurisdiction differ much in value, the floor must be set for the least valuable one, and exact limits in `DE:EUR`.
+- Changing a floor takes a new version of its own scope. A version that leaves `floor` out although the latest one has it is refused: repeat it, or remove it with `"floor": {}`. A jurisdiction's floor that is looser than one of a wider scope in force at `effectiveFrom` is refused, with the fields in `looser`; loosen the wider one first.
+- The version of each decision names the row that the floor came from. `GET /v1/configs/effective` shows the combined floor and the values after it.
 
 **Rolling out:** write the version with an `effectiveFrom` some time ahead, check `GET /v1/configs/effective?playerId=&jurisdiction=&currency=` after that instant, and watch decisions by rule. **Undoing:** write a new version with the old content. Rows cannot be changed or deleted. A future version cannot be withdrawn; write another one effective at the same instant, the higher version wins.
 

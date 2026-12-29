@@ -148,6 +148,38 @@ describe('limits under concurrency', () => {
   });
 });
 
+describe('the floor of a jurisdiction', () => {
+  it('holds for a player of DE, whatever game and player configurations say', async () => {
+    await configs.create({ scope: 'jurisdiction', scopeKey: 'DE', version: 1, createdBy: 'ops', rules: { floor: { kycMinLevel: { bet: 2, deposit: 2 }, limits: { deposit: { month: '1000' }, loss: { day: '50' } } } } });
+    await configs.create({ scope: 'game', scopeKey: 'loose-game', version: 1, createdBy: 'ops', rules: { kycMinLevel: { bet: 0, deposit: 0 }, betMax: null } });
+    await configure({ kycMinLevel: { bet: 0, deposit: 0 }, limits: { deposit: { month: null }, loss: { day: '9999' } }, currencyKinds: { real: { exemptFromKyc: true, exemptFromOperatorLimits: true } } });
+    await seedPlayer(db.pool, player, { jurisdiction: 'DE', kycLevel: 1 });
+    expect((await checks.checkBet(bet('a', { game: 'loose-game', amount: 1n }))).rule).toBe('kyc_level');
+    expect((await checks.checkDeposit(deposit('a', { amount: 1n }))).rule).toBe('kyc_level');
+    await seedPlayer(db.pool, player, { jurisdiction: 'DE', kycLevel: 2 });
+    expect((await checks.checkBet(bet('b', { game: 'loose-game', amount: 51n }))).rule).toBe('loss_limit');
+    expect((await checks.checkBet(bet('c', { game: 'loose-game', amount: 50n }))).configVersion).toBe(`global:*@1|jurisdiction:DE@1|game:loose-game@1|player:${player}@1`);
+    expect((await checks.checkBet(bet('d', { amount: 1n }))).rule).toBe('loss_limit');
+    expect([await checks.checkDeposit(deposit('b', { amount: 1001n })), await checks.checkDeposit(deposit('c', { amount: 1000n }))]).toMatchObject([{ rule: 'deposit_limit' }, { verdict: 'allow' }]);
+  });
+});
+
+it('a player who has won 1000 today and has a loss limit of 10: ten at a time, and never more than ten below the start of the day', async () => {
+  await configure({ limits: { loss: { day: '10' } } });
+  const book = (staked: number, paid: number) => db.pool.query(`insert into player_counters (player_id, currency, bucket_start, staked, paid_out) values ($1, 'USD', date_bin('15 minutes', $2::timestamptz, 'epoch'), $3, $4) on conflict (player_id, currency, bucket_start) do update set staked = player_counters.staked + excluded.staked, paid_out = player_counters.paid_out + excluded.paid_out`, [player, now, staked, paid]);
+  await book(5, 1005);
+  expect((await checks.checkBet(bet('a', { amount: 11n }))).rule).toBe('loss_limit');
+  expect((await checks.checkBet(bet('b', { amount: 10n }))).verdict).toBe('allow');
+  expect((await checks.checkBet(bet('c', { amount: 1n }))).rule).toBe('loss_limit'); // b is open
+  expect((await db.pool.query('select inputs from decisions where subject_id = $1', [`${player}-c`])).rows[0].inputs.used.loss.day).toBe('-1000'); // the audit trail has the real sum
+  await counted('b', 10n);
+  await book(990, 0); // all that was won is lost again
+  expect((await checks.checkBet(bet('d', { amount: 11n }))).rule).toBe('loss_limit');
+  expect((await checks.checkBet(bet('e', { amount: 10n }))).verdict).toBe('allow');
+  await counted('e', 10n);
+  expect((await checks.checkBet(bet('f', { amount: 1n }))).rule).toBe('loss_limit');
+});
+
 describe('periods', () => {
   it('counters of the running day, week and month count; older ones do not; the offset of the jurisdiction moves the boundary', async () => {
     const start = now;

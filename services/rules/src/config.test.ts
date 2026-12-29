@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
-import { ErrorCode } from '@gp/contracts';
-import { ConfigStore, mergeRules, parseRules, scopeKeysFor, type NewConfig, type Scope } from './config';
+import { ErrorCode, LIMIT_KINDS, PERIOD_KINDS } from '@gp/contracts';
+import { ConfigStore, mergeRules, parseRules, scopeKeysFor, type Floor, type NewConfig, type Rules, type Scope } from './config';
 import { rulesMigrations } from './migrations';
 import { GLOBAL_RULES } from './testing';
 
@@ -37,6 +37,8 @@ describe('schemas', () => {
       [{ limits: { loss: { day: '5' } } }, ['jurisdiction', 'currency', 'player']],
       [{ currencyKinds: { real: { depositAllowed: false } } }, ['jurisdiction', 'currency', 'player']],
       [{ kycMinLevel: { bet: 3 } }, ['jurisdiction', 'currency', 'game', 'player']],
+      [{ lossFloorAtZero: false }, ['jurisdiction']],
+      [{ floor: { betMax: '5' } }, ['jurisdiction']],
       [{ betMin: '1', betMax: null }, ['jurisdiction', 'currency', 'game', 'player']],
     ];
     for (const [rules, allowed] of fields) {
@@ -73,12 +75,79 @@ describe('merge', () => {
   it('fills in the two operational defaults and leaves its input alone', () => {
     const before = structuredClone(GLOBAL_RULES);
     const merged = mergeRules([GLOBAL_RULES, { limits: { loss: { day: '1' } } }]);
-    expect(merged).toMatchObject({ authorizationTtlMs: 300_000, limitRaiseCoolingOffMs: 86_400_000, utcOffsetMinutes: 0 });
+    expect(merged).toMatchObject({ authorizationTtlMs: 300_000, limitRaiseCoolingOffMs: 86_400_000, utcOffsetMinutes: 0, lossFloorAtZero: true });
     expect(GLOBAL_RULES).toEqual(before);
   });
   it('refuses to work without a complete global layer', () => {
     expect(() => mergeRules([{ betMax: '5' }])).toThrow(expect.objectContaining({ code: ErrorCode.RULES_UNAVAILABLE }));
     expect(() => mergeRules([])).toThrow(expect.objectContaining({ code: ErrorCode.RULES_UNAVAILABLE }));
+  });
+});
+
+describe('the regulatory floor', () => {
+  const HOUR = 3_600_000;
+  /** global, then one jurisdiction, then anything narrower. */
+  const effective = (floor: Floor, narrow: Rules, jurisdiction: Rules = {}) => mergeRules([GLOBAL_RULES, { ...jurisdiction, floor }, narrow], 2);
+  const loose: Rules = {
+    betMax: null, kycMinLevel: { bet: 0, deposit: 0 }, currencyKinds: { real: { betAllowed: true, depositAllowed: true, exemptFromKyc: true, exemptFromOperatorLimits: true } },
+    limits: { deposit: { day: null, week: null, month: '999999' }, wager: { day: null, week: null, month: null }, loss: { day: '777', week: null, month: null } },
+    session: { maxDurationMs: null, realityCheckIntervalMs: null, minBreakMs: 1, idleTimeoutMs: 1 },
+  };
+
+  it('betMax: the smaller one, whatever a narrower scope says', () => {
+    expect(effective({ betMax: '100' }, loose).betMax).toBe('100');
+    expect(effective({ betMax: '100' }, { betMax: '5000' }).betMax).toBe('100');
+    expect(effective({ betMax: '100' }, { betMax: '99' }).betMax).toBe('99');
+    expect(effective({ betMax: '9' }, { betMax: '10' }).betMax).toBe('9'); // numbers, not text
+  });
+  it.each(LIMIT_KINDS.flatMap((k) => PERIOD_KINDS.map((p) => [k, p] as const)))('limits: %s per %s', (kind, period) => {
+    const floor: Floor = { limits: { [kind]: { [period]: '100' } } };
+    const limit = (narrow: Rules) => effective(floor, narrow).limits[kind]?.[period];
+    expect([limit(loose), limit({}), limit({ limits: { [kind]: { [period]: '101' } } }), limit({ limits: { [kind]: { [period]: '99' } } })]).toEqual(['100', '100', '100', '99']);
+    const others = effective(floor, loose).limits;
+    for (const k of LIMIT_KINDS) for (const p of PERIOD_KINDS) if (k !== kind || p !== period) expect(others[k]?.[p]).toBe(loose.limits![k]![p]);
+  });
+  it('kycMinLevel: the higher one, for bets and deposits', () => {
+    expect(effective({ kycMinLevel: { bet: 2, deposit: 3 } }, loose).kycMinLevel).toEqual({ bet: 2, deposit: 3 });
+    expect(effective({ kycMinLevel: { bet: 2 } }, { kycMinLevel: { bet: 4, deposit: 1 } }).kycMinLevel).toEqual({ bet: 4, deposit: 1 });
+  });
+  it('an exemption cannot come from a scope narrower than a jurisdiction', () => {
+    const exempt = (floor: Floor, narrow: Rules, jurisdiction?: Rules) => { const { exemptFromKyc: k = false, exemptFromOperatorLimits: l = false } = effective(floor, narrow, jurisdiction).currencyKinds.real; return [k, l]; };
+    const floor: Floor = { kycMinLevel: { bet: 2 }, limits: { loss: { day: '5' } } };
+    expect(exempt(floor, loose)).toEqual([false, false]);
+    expect(exempt(floor, {}, loose)).toEqual([true, true]);
+    expect(exempt({ kycMinLevel: { bet: 2 } }, loose)).toEqual([false, true]); // nothing about limits in this floor
+    expect(exempt({ limits: { loss: { day: '5' } } }, loose)).toEqual([true, false]);
+    expect(exempt(floor, { currencyKinds: { real: { exemptFromKyc: false } } }, loose)).toEqual([false, true]);
+  });
+  it('currencyKinds: kinds that are not listed are closed; listing one does not open it', () => {
+    const kinds = effective({ currencyKinds: ['virtual', 'sweeps'] }, loose, { currencyKinds: { sweeps: { depositAllowed: false } } }).currencyKinds;
+    expect(kinds.real).toMatchObject({ betAllowed: false, depositAllowed: false });
+    expect(kinds.sweeps).toMatchObject({ betAllowed: true, depositAllowed: false });
+    expect(kinds.virtual).toMatchObject({ betAllowed: true, depositAllowed: true });
+  });
+  it('session: shortest limit and reality check, longest break', () => {
+    const floor: Floor = { session: { maxDurationMs: 2 * HOUR, realityCheckIntervalMs: HOUR, minBreakMs: HOUR / 2 } };
+    expect(effective(floor, loose).session).toEqual({ maxDurationMs: 2 * HOUR, realityCheckIntervalMs: HOUR, minBreakMs: HOUR / 2, idleTimeoutMs: 1 });
+    expect(effective(floor, { session: { maxDurationMs: HOUR, realityCheckIntervalMs: 5, minBreakMs: HOUR } }).session).toMatchObject({ maxDurationMs: HOUR, realityCheckIntervalMs: 5, minBreakMs: HOUR });
+  });
+  it('limitRaiseCoolingOffMs: the longer one; one millisecond is not enough', () => {
+    const floor: Floor = { limitRaiseCoolingOffMs: 24 * HOUR };
+    expect(effective(floor, {}, { limitRaiseCoolingOffMs: 1 }).limitRaiseCoolingOffMs).toBe(24 * HOUR);
+    expect(effective(floor, {}, { limitRaiseCoolingOffMs: 72 * HOUR }).limitRaiseCoolingOffMs).toBe(72 * HOUR);
+  });
+  it('several floors: the strictest of each field, in either order', () => {
+    const a: Floor = { betMax: '100', limits: { loss: { day: '9' }, deposit: { month: '50' } }, kycMinLevel: { bet: 1, deposit: 3 }, currencyKinds: ['real', 'virtual'], session: { maxDurationMs: 5, minBreakMs: 5 }, limitRaiseCoolingOffMs: 7 };
+    const b: Floor = { betMax: '20', limits: { loss: { day: '10', week: '3' } }, kycMinLevel: { bet: 2 }, currencyKinds: ['sweeps', 'virtual'], session: { maxDurationMs: 6, realityCheckIntervalMs: 4, minBreakMs: 6 }, limitRaiseCoolingOffMs: 8 };
+    const strictest: Floor = { betMax: '20', limits: { loss: { day: '9', week: '3' }, deposit: { month: '50' } }, kycMinLevel: { bet: 2, deposit: 3 }, currencyKinds: ['virtual'], session: { maxDurationMs: 5, realityCheckIntervalMs: 4, minBreakMs: 6 }, limitRaiseCoolingOffMs: 8 };
+    for (const [x, y] of [[a, b], [b, a]]) expect(mergeRules([{ ...GLOBAL_RULES, floor: x! }, { floor: y! }], 2).floor).toEqual(strictest);
+  });
+  it('is absent by default, and is empty then', () => { expect(mergeRules([GLOBAL_RULES, loose]).floor).toEqual({}); expect(mergeRules([GLOBAL_RULES, loose]).betMax).toBeNull(); });
+  it('refuses null, unknown fields and repeated kinds', () => {
+    for (const floor of [{ betMax: null }, { betMax: 5 }, { betMax: '-1' }, { limits: { loss: { day: null } } }, { limits: { loss: { year: '5' } } }, { kycMinLevel: { bet: 6 } }, { currencyKinds: ['gold'] }, { currencyKinds: ['real', 'real'] },
+      { session: { maxDurationMs: null } }, { session: { idleTimeoutMs: 5 } }, { session: { maxDurationMs: 5 } }, { limitRaiseCoolingOffMs: 0 }, { betMin: '5' }, null]) {
+      expect(() => parseRules('jurisdiction', { floor }), JSON.stringify(floor)).toThrow(expect.objectContaining({ code: ErrorCode.VALIDATION }));
+    }
   });
 });
 
@@ -142,6 +211,40 @@ describe('ConfigStore', () => {
     expect(await store.create(config({ effectiveFrom: after(5) }))).toEqual({ ...first, replayed: true });
     await expect(store.create(config({ rules: { betMax: '9' }, effectiveFrom: after(5) }))).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
     await expect(store.create(config({ version: 3 }))).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE, detail: { latestVersion: 1 } });
+  });
+
+  it('a floor in force cannot be loosened by any narrower scope, and its version is pinned', async () => {
+    await store.create(config({ scope: 'jurisdiction', scopeKey: 'DE', rules: { floor: { kycMinLevel: { bet: 2, deposit: 2 }, limits: { deposit: { month: '1000' }, loss: { day: '50' } } } } }));
+    const nothing = { deposit: { month: null }, loss: { day: null } };
+    await store.create(config({ scope: 'currency', scopeKey: 'DE:EUR', rules: { limits: nothing, kycMinLevel: { bet: 0 } } }));
+    await store.create(config({ scope: 'game', scopeKey: 'roulette', rules: { kycMinLevel: { bet: 0, deposit: 0 } } }));
+    await store.create(config({ rules: { limits: { deposit: { month: '99999' }, loss: { day: '99999' } }, kycMinLevel: { bet: 0, deposit: 0 }, currencyKinds: { real: { exemptFromKyc: true, exemptFromOperatorLimits: true } } } }));
+    const { rules, version } = await store.resolve(db.pool, scopeKeysFor({ jurisdiction: 'DE', currency: 'EUR', game: 'roulette', playerId: player }), now);
+    expect(rules).toMatchObject({ kycMinLevel: { bet: 2, deposit: 2 }, limits: { deposit: { month: '1000' }, loss: { day: '50' } }, currencyKinds: { real: { exemptFromKyc: false, exemptFromOperatorLimits: false } } });
+    expect(version).toContain('jurisdiction:DE@1');
+  });
+
+  it('a jurisdiction cannot be given a floor looser than that of a wider scope: it would look looser than it is', async () => {
+    const floor = { betMax: '100', kycMinLevel: { bet: 2 }, currencyKinds: ['real', 'virtual'], session: { minBreakMs: 1000 }, limits: { loss: { day: '5' } } };
+    await store.create(config({ scope: 'jurisdiction', scopeKey: 'CA', rules: { floor } }));
+    const part = (rules: unknown, o: Partial<NewConfig> = {}) => store.create(config({ scope: 'jurisdiction', scopeKey: 'CA-ON', rules: { floor: rules }, ...o }));
+    for (const [loose, field] of [[{ betMax: '101' }, 'betMax'], [{ kycMinLevel: { bet: 1 } }, 'kycMinLevel.bet'], [{ currencyKinds: ['real', 'sweeps'] }, 'currencyKinds'], [{ session: { minBreakMs: 999 } }, 'session.minBreakMs'], [{ limits: { loss: { day: '6' } } }, 'limits.loss.day']] as const) {
+      await expect(part(loose), field).rejects.toMatchObject({ code: ErrorCode.VALIDATION, detail: { looser: [field] } });
+    }
+    await part({ betMax: '100', kycMinLevel: { bet: 3, deposit: 1 }, currencyKinds: ['virtual'], limits: { loss: { day: '4', week: '9' } } });
+    // A wider floor that begins later does not count yet.
+    await store.create(config({ scope: 'jurisdiction', scopeKey: 'CA', version: 2, rules: { floor: { ...floor, betMax: '50' } }, effectiveFrom: after(1000) }));
+    await part({ betMax: '70' }, { version: 2 });
+    await expect(part({ betMax: '70' }, { version: 3, effectiveFrom: after(1000) })).rejects.toMatchObject({ detail: { looser: ['betMax'] } });
+  });
+
+  it('a floor does not disappear because a new version forgets it: it can be loosened or removed only by saying so', async () => {
+    const at = (version: number, rules: unknown) => store.create(config({ scope: 'jurisdiction', scopeKey: 'SE', version, rules }));
+    await at(1, { floor: { betMax: '100' } });
+    await expect(at(2, { betMax: '5' })).rejects.toMatchObject({ code: ErrorCode.VALIDATION, message: expect.stringMatching(/floor/) });
+    await at(2, { floor: { betMax: '200' } });
+    await at(3, { floor: {} });
+    await at(4, { betMax: '5' });
   });
 
   it('of two concurrent writers of one version exactly one succeeds', async () => {

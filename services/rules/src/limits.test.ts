@@ -170,6 +170,18 @@ describe('the operator maximum', () => {
   });
 });
 
+it('the floor of a jurisdiction sets the shortest wait and the highest limit', async () => {
+  await configs.create({ scope: 'jurisdiction', scopeKey: 'FR', version: 1, createdBy: 'ops', rules: { limitRaiseCoolingOffMs: 1, floor: { limitRaiseCoolingOffMs: 48 * HOUR, limits: { loss: { day: '300' } } } } });
+  await configs.create({ scope: 'player', scopeKey: player, version: 1, createdBy: 'ops', rules: { limits: { loss: { day: null } } } });
+  await seedPlayer(db.pool, player, { jurisdiction: 'FR' });
+  await expect(set(301n)).rejects.toMatchObject({ code: ErrorCode.RULE_VIOLATION, detail: { rule: 'operator_maximum', maximum: '300' } });
+  await set(100n); await set(200n);
+  later(48 * HOUR - 1);
+  expect(await applyDue()).toBe(0);
+  later(1);
+  expect(await applyDue()).toBe(1);
+});
+
 it('repeating a request changes nothing and leaves no trace', async () => {
   await set(100n);
   expect(await set(100n)).toMatchObject({ outcome: 'unchanged', amount: '100' });

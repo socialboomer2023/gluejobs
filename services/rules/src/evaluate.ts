@@ -35,10 +35,16 @@ export function limitInForce(f: Pick<Facts, 'rules' | 'playerLimits' | 'currency
   return own < operator ? own : operator;
 }
 
+/** What counts against a limit. A player who is ahead has lost nothing: earlier winnings must not add to what one bet can risk. */
+const countedUse = (f: Facts, kind: LimitKind, period: PeriodKind): bigint => {
+  const used = f.used[kind][period];
+  return kind === 'loss' && f.rules.lossFloorAtZero && used < 0n ? 0n : used;
+};
+
 const periodLimit = (kind: LimitKind): Rule<Facts> => (f) => {
   for (const period of PERIOD_KINDS) {
     const limit = limitInForce(f, kind, period);
-    if (limit !== null && f.used[kind][period] + f.open + f.amount > limit) return `${kind} limit for the ${period} reached`;
+    if (limit !== null && countedUse(f, kind, period) + f.open + f.amount > limit) return `${kind} limit for the ${period} reached`;
   }
   return null;
 };

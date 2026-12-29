@@ -102,10 +102,29 @@ describe('each rule', () => {
     });
   });
 
-  it('winnings lower the net loss and leave room for more', () => {
-    const own: LimitTable = { loss: { day: 100n } };
-    expect(bet({ playerLimits: own, used: { deposit: zero, wager: zero, loss: { ...zero, day: -500n } }, amount: 600n })).toBe('allow');
-    expect(bet({ playerLimits: own, used: { deposit: zero, wager: zero, loss: { ...zero, day: -500n } }, amount: 601n })).toBe('loss_limit');
+  describe('net loss of a period: stakes - returned stakes - payouts, not below zero', () => {
+    const own: LimitTable = { loss: { day: 10n } };
+    const lost = (day: bigint) => ({ deposit: zero, wager: zero, loss: { ...zero, day } });
+    it('a player who has won 1000 can still not lose more than the limit at once', () => {
+      expect(bet({ playerLimits: own, used: lost(-1000n), amount: 10n })).toBe('allow');
+      expect(bet({ playerLimits: own, used: lost(-1000n), amount: 11n })).toBe('loss_limit');
+      expect(bet({ playerLimits: own, used: lost(-1000n), open: 5n, amount: 6n })).toBe('loss_limit');
+      expect(bet({ playerLimits: own, used: lost(4n), amount: 6n })).toBe('allow');
+      expect(bet({ playerLimits: own, used: lost(4n), amount: 7n })).toBe('loss_limit');
+    });
+    it('each period has its own floor', () => {
+      const used = { deposit: zero, wager: zero, loss: { day: -500n, week: 95n, month: -1n } };
+      expect(bet({ playerLimits: { loss: { day: 100n, week: 100n } }, used, amount: 5n })).toBe('allow');
+      expect(bet({ playerLimits: { loss: { day: 100n, week: 100n } }, used, amount: 6n })).toBe('loss_limit');
+    });
+    it('with lossFloorAtZero: false, winnings of the period can be lost again in one bet', () => {
+      const rules: Rules = { lossFloorAtZero: false };
+      expect(bet({ rules, playerLimits: own, used: lost(-1000n), amount: 1010n })).toBe('allow');
+      expect(bet({ rules, playerLimits: own, used: lost(-1000n), amount: 1011n })).toBe('loss_limit');
+    });
+    it('only losses have a floor: nothing else can be negative', () => {
+      expect(bet({ playerLimits: { wager: { day: 10n } }, used: { deposit: zero, wager: { ...zero, day: 10n }, loss: { ...zero, day: -1000n } }, amount: 1n })).toBe('wager_limit');
+    });
   });
 });
 
