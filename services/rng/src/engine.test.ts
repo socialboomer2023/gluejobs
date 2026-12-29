@@ -338,6 +338,30 @@ describe('RngEngine when a reseed cannot be recorded', () => {
     await Promise.all(Array.from({ length: 20 }, () => engine.int(0, 9)));
   });
 
+  it('one failed attempt answers for every operation that arrived before it ended', async () => {
+    const { engine, events, fault } = await setup('shared');
+    await engine.int(0, 9);
+    fault.error = offline();
+    const early = engine.arrive(); // e.g. a draw that is still waiting for a database lock
+    const queued = await Promise.allSettled(Array.from({ length: 10 }, () => engine.int(0, 9)));
+    for (const o of queued) expect(o).toMatchObject({ status: 'rejected', reason: expect.any(EngineUnavailableError) });
+    expect(events).toHaveLength(2); // init, and one attempt instead of ten
+    await expectUnavailable(engine.evaluate({ kind: 'int', purpose: 'p', min: 0, max: 9 }, undefined, early));
+    expect(events).toHaveLength(2);
+    // It does not wait for a newer attempt either: it may hold a lock that others need.
+    const order: string[] = [];
+    const newer = expectUnavailable(engine.int(0, 9)).then(() => order.push('newer')); // a later one tries again
+    await expectUnavailable(engine.evaluate({ kind: 'int', purpose: 'p', min: 0, max: 9 }, undefined, early)).then(() => order.push('early'));
+    await newer;
+    expect(order).toEqual(['early', 'newer']);
+    expect(events).toHaveLength(3);
+    expect(engine.reseedPending).toBe(true);
+    fault.error = undefined;
+    await engine.recordPendingReseed();
+    expect(engine.reseedPending).toBe(false);
+    await engine.evaluate({ kind: 'int', purpose: 'p', min: 0, max: 9 }, undefined, early); // nothing is pending any more
+  });
+
   it('fails permanently when the pending event is finally refused for a reason that a retry cannot cure', async () => {
     const { engine, events, fault } = await setup('refused');
     await engine.int(0, 9);

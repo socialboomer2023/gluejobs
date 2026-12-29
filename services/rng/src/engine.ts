@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { hostname } from 'node:os';
 import { HmacDrbg, MAX_BYTES_PER_REQUEST } from './drbg';
 import type { DrawSpec, DrawValue } from '@gp/contracts';
 import { evaluateSpec } from './fair';
@@ -7,7 +8,7 @@ import { bytesOf, drawInt, shuffle, uniformBelow, weightedIndex, type ByteSource
 import type { SeedSource } from './seed';
 
 export interface ReseedEvent {
-  /** Random 128-bit id (hex) of this event. The same event may be reported more than once; it is stored once. */
+  /** 128-bit id (hex) of this event, see newEventId. The same event may be reported more than once; it is stored once. */
   eventId: string;
   reason: 'init' | 'schedule' | 'manual';
   /** SHA-256 of the seed material: proves which seed was used without revealing it. */
@@ -58,12 +59,29 @@ export class EngineUnavailableError extends Error {
   }
 }
 
-/** Thrown by `onReseed` when the seed was already used by another event (a cloned machine, a broken entropy source). */
+/**
+ * Thrown by `onReseed` when the seed was already used by another event, or when the event's id already belongs to another event
+ * (a cloned machine, a broken entropy source).
+ */
 export class SeedReusedError extends Error {
-  constructor() {
-    super('seed rejected: already used by an earlier (re)seed');
+  constructor(message = 'seed rejected: already used by an earlier (re)seed') {
+    super(message);
     this.name = 'SeedReusedError';
   }
+}
+
+const PROCESS_STARTED = process.hrtime.bigint();
+let eventsCreated = 0;
+
+/**
+ * Id of a reseed event: the first 128 bits of SHA-256(16 random bytes || [pid, host name, monotonic start time, counter]).
+ * The random bytes alone are not enough: machines restored from one snapshot can produce the same ones. With the rest, two
+ * such machines collide only while they also share the process itself. Those are stopped when the event is recorded: by the
+ * unique commitment if they share the seed, and by comparing the stored event if they do not.
+ */
+function newEventId(): string {
+  const process_ = JSON.stringify([process.pid, hostname(), String(PROCESS_STARTED), ++eventsCreated]);
+  return createHash('sha256').update(randomBytes(16)).update(process_).digest('hex').slice(0, 32);
 }
 
 const toError = (e: unknown): Error => (e instanceof Error ? e : new Error(String(e)));
@@ -95,6 +113,8 @@ function checkSeed(seed: unknown): asserts seed is Uint8Array {
  * One failure is not permanent: when `onReseed` fails with a retryable infrastructure error, the event stays pending. Every
  * operation then first reports the same event again, and rejects with EngineUnavailableError until that succeeds. So a short
  * database outage does not stop the generator for good, and still nothing is ever drawn from a seed that is not recorded.
+ * One failed attempt answers for every operation that arrived before it ended (see arrive), so a queue of operations waits
+ * for one attempt, not for one each.
  */
 export class RngEngine {
   private drbg!: HmacDrbg;
@@ -106,6 +126,9 @@ export class RngEngine {
   private current!: ReseedEvent;
   /** `current` while it has not been recorded. */
   private pendingRecord: ReseedEvent | undefined;
+  private arrivals = 0;
+  /** The last attempt to record that failed as retryable, and the last operation that had arrived when it did. */
+  private refused: { upTo: number; cause: unknown } | undefined;
 
   private constructor(private readonly opts: Required<Pick<EngineOptions, 'seedSource' | 'reseedEveryOps'>> & EngineOptions) {}
 
@@ -139,7 +162,7 @@ export class RngEngine {
       try {
         const commitment = createHash('sha256').update(material).digest('hex');
         if (commitment === this.lastCommitment) throw new Error('seed rejected: identical to the previous seed');
-        const event: ReseedEvent = Object.freeze({ eventId: randomBytes(16).toString('hex'), reason, commitment, createdAt: (this.opts.now ?? (() => new Date()))() });
+        const event: ReseedEvent = Object.freeze({ eventId: newEventId(), reason, commitment, createdAt: (this.opts.now ?? (() => new Date()))() });
         this.pendingRecord = event; // set before the DRBG changes, so there is no moment at which the new state is usable
         if (this.drbg === undefined) {
           this.drbg = new HmacDrbg(material, Buffer.from(this.opts.personalization ?? 'gp-rng'));
@@ -164,20 +187,52 @@ export class RngEngine {
     try {
       await this.opts.onReseed?.(this.pendingRecord);
     } catch (e) {
-      if (isRetryableInfrastructureError(e)) throw new EngineUnavailableError({ cause: e });
+      if (isRetryableInfrastructureError(e)) {
+        this.refused = { upTo: this.arrivals, cause: e };
+        throw new EngineUnavailableError({ cause: e });
+      }
       throw this.fail(e, e instanceof SeedReusedError ? 'seed_reuse' : 'reseed_hook');
     }
     this.pendingRecord = undefined;
   }
 
-  /** What every operation does first. */
-  private async ready(): Promise<void> {
+  /** Rejects an operation whose answer is already known: the engine has failed, or an attempt it was waiting for did. */
+  private refuse(arrived: number): void {
     if (this.failed) throw this.failed;
-    await this.recordPending();
+    if (this.pendingRecord && this.refused && arrived <= this.refused.upTo) throw new EngineUnavailableError({ cause: this.refused.cause });
+  }
+
+  /**
+   * Marks the arrival of an operation. A caller that must wait for something else first (a database lock) takes the mark before
+   * that and passes it to `evaluate`; for all other operations the call itself is the arrival.
+   */
+  arrive(): number { return ++this.arrivals; }
+
+  /** Whether the latest reseed is not recorded yet, so that the next operation has to try that first. */
+  get reseedPending(): boolean { return this.pendingRecord !== undefined; }
+
+  /** Records the latest reseed if that is still to be done, without drawing anything. Rejects like any other operation. */
+  recordPendingReseed(arrived = this.arrive()): Promise<void> {
+    return this.enqueue(arrived, async () => undefined);
+  }
+
+  /**
+   * Runs `op` after all earlier operations, once the latest reseed is recorded. An operation that can only be refused does not
+   * queue behind a newer attempt: its caller may hold a database lock that other instances are waiting for.
+   */
+  private async enqueue<T>(arrived: number, op: () => Promise<T>): Promise<T> {
+    this.refuse(arrived);
+    const result = this.tail.then(async () => {
+      this.refuse(arrived);
+      await this.recordPending();
+      return op();
+    });
+    this.tail = result.catch(() => undefined);
+    return result;
   }
 
   private readonly read: ByteSource = (n) => {
-    if (this.pendingRecord) throw new Error('refusing to draw from a seed that is not recorded'); // unreachable: see ready()
+    if (this.pendingRecord) throw new Error('refusing to draw from a seed that is not recorded'); // unreachable: see enqueue()
     if (n <= MAX_BYTES_PER_REQUEST) return this.drbg.generate(n);
     const parts: Buffer[] = [];
     for (let left = n; left > 0; left -= MAX_BYTES_PER_REQUEST) parts.push(this.drbg.generate(Math.min(left, MAX_BYTES_PER_REQUEST)));
@@ -188,25 +243,20 @@ export class RngEngine {
    * Runs one draw operation exclusively, reseeding first when the schedule says so. An operation counts against the reseed
    * budget only once it has completed; one rejected by argument validation consumes nothing and does not advance the schedule.
    */
-  private run<T>(op: (read: ByteSource) => T): Promise<T> {
-    const result = this.tail.then(async () => {
-      await this.ready();
+  private run<T>(op: (read: ByteSource) => T, arrived = this.arrive()): Promise<T> {
+    return this.enqueue(arrived, async () => {
       if (this.opsSinceReseed >= this.opts.reseedEveryOps) await this.seed('schedule');
       const value = op(this.read);
       this.opsSinceReseed += 1;
       return value;
     });
-    this.tail = result.catch(() => undefined);
-    return result;
   }
 
-  async reseed(): Promise<void> {
-    const result = this.tail.then(async () => {
-      await this.ready();
+  reseed(): Promise<void> {
+    const arrived = this.arrive();
+    return this.enqueue(arrived, async () => {
       await this.seed('manual');
     });
-    this.tail = result.catch(() => undefined);
-    await result;
   }
 
   below(bound: number): Promise<number> { return this.run((r) => uniformBelow(bound, r)); }
@@ -221,13 +271,13 @@ export class RngEngine {
   }
   /**
    * Evaluates any draw spec; the same mapping the fair-draw verifier uses. `drawnUnder` receives the reseed event of the seed
-   * that produced the value.
+   * that produced the value. `arrived`: see arrive.
    */
-  evaluate(spec: DrawSpec, drawnUnder?: (event: ReseedEvent) => void): Promise<DrawValue> {
+  evaluate(spec: DrawSpec, drawnUnder?: (event: ReseedEvent) => void, arrived?: number): Promise<DrawValue> {
     return this.run((r) => {
       const value = evaluateSpec(spec, r);
       drawnUnder?.(this.current);
       return value;
-    });
+    }, arrived);
   }
 }

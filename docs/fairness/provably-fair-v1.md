@@ -141,9 +141,9 @@ hash = SHA-256( UTF-8( JSON array [ prevHash, drawId, roundId, purpose, drawSeq,
 
 The array is written compactly, as in section 3. `prevHash` is the `hash` of the entry before it, and 64 zeros for the first. Because the commitment and the client seed are part of the hash, changing them on the round after a draw was made is detected by the audit.
 
-Every (re)seed of the standard-mode generator is logged in a second chain, as the SHA-256 commitment of the seed: `hash = SHA-256(JSON [prevHash, eventId, reason, commitment, createdAt])`. `eventId` is a random 128-bit id, one per reseed; `createdAt` is when the seed was applied. After a database outage an event can be stored later than that, so `createdAt` is not always increasing along the chain.
+Every (re)seed of the standard-mode generator is logged in a second chain, as the SHA-256 commitment of the seed: `hash = SHA-256(JSON [prevHash, eventId, reason, commitment, createdAt])`. `eventId` is a 128-bit id, one per reseed, derived by SHA-256 from random bytes and the identity of the process; `createdAt` is when the seed was applied. After a database outage an event can be stored later than that, so `createdAt` is not always increasing along the chain.
 
-A reseed is recorded before the first value is drawn from the new seed. While it cannot be recorded, the generator refuses to draw. Because every standard draw names its reseed, the audit reports any draw whose reseed is not in the log. The end of this chain is stored too (`reseed_head`), so removing its newest entries is detected.
+A reseed is recorded before the first value is drawn from the new seed. While it cannot be recorded, the generator refuses to draw. Because every standard draw names its reseed, the audit reports any draw whose reseed is not in the log, or is dated more than 5 seconds after the draw. The end of this chain is stored too (`reseed_head`), so removing its newest entries is detected.
 
 ### Gaps in `seq` are normal
 

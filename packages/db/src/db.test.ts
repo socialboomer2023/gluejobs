@@ -61,6 +61,10 @@ describe('createPool timeouts', () => {
     await withPool(createPool(adminUrl, () => undefined), async (p) => expect(await settings(p)).toEqual({ statement: '10s', lock: '5s' }));
   });
 
+  it('keeps connections alive, so that a vanished peer is noticed', async () => {
+    await withPool(createPool(adminUrl), async (p) => expect(p.options).toMatchObject({ keepAlive: true, keepAliveInitialDelayMillis: 30_000 }));
+  });
+
   it('accepts overrides', async () => {
     await withPool(createPool(adminUrl, { statementTimeoutMs: 200, lockTimeoutMs: 100, connectionTimeoutMs: 300 }), async (p) => {
       expect(await settings(p)).toEqual({ statement: '200ms', lock: '100ms' });

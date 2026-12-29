@@ -39,12 +39,17 @@ const timeoutMs = (value: number | undefined, fallback: number, name: string): n
  * transaction: the wallet's `pendingGraceMs` must exceed the ledger's statement timeout, and its `recheckWindowMs` must
  * exceed the longest a whole ledger post can take (connection wait plus every statement of the transaction). Raise those
  * two whenever the ledger's timeouts are raised.
+ *
+ * TCP keepalive finds connections whose other end has vanished without closing them. It does not find a server that still
+ * acknowledges packets but never answers: that needs pg's `query_timeout`, which is not set here.
  */
 export const createPool = (url: string, onErrorOrOptions: ((err: Error) => void) | PoolOptions = {}): pg.Pool => {
   const opts: PoolOptions = typeof onErrorOrOptions === 'function' ? { onError: onErrorOrOptions } : onErrorOrOptions;
   const pool = new pg.Pool({
     connectionString: url,
     max: 10,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 30_000,
     // pg sends these as connection startup parameters, so they hold from the first statement on.
     statement_timeout: timeoutMs(opts.statementTimeoutMs, DEFAULT_STATEMENT_TIMEOUT_MS, 'statementTimeoutMs'),
     lock_timeout: timeoutMs(opts.lockTimeoutMs, DEFAULT_LOCK_TIMEOUT_MS, 'lockTimeoutMs'),

@@ -73,7 +73,7 @@ export interface DrawServiceOptions {
   sealKey: Uint8Array;
   now?: () => Date;
   /** Pools that belong to this service; `shutdown()` ends them. */
-  ownedPools?: Pool[];
+  ownedPools?: { end(): Promise<void> }[];
   /** Rows the audit reads at a time. Default AUDIT_PAGE_SIZE. */
   auditPageSize?: number;
 }
@@ -93,7 +93,7 @@ export interface AuditReport {
   fairMismatches: { roundId: string; seq: number | null; problem: string }[];
   /** Rounds not revealed yet whose sealed seed could not be revealed honestly, and round records that make no sense. */
   roundProblems: { roundId: string; problem: string }[];
-  /** Standard draws whose seed was never recorded. The generator refuses to make such draws. */
+  /** Standard draws whose seed was never recorded, or only applied after the draw. The generator refuses to make such draws. */
   seedProblems: { seq: number; problem: string }[];
   /** The reseed log is intact: every entry matches its hash, every link holds, and the head matches the end. */
   reseedChainOk: boolean;
@@ -102,6 +102,16 @@ export interface AuditReport {
 }
 
 export const AUDIT_PAGE_SIZE = 500;
+
+/** How much later than a draw its reseed may be dated: both times come from one machine, whose clock can be set back in between. */
+export const RESEED_ORDER_TOLERANCE_MS = 5000;
+
+/**
+ * The database ends a transaction of this service that has been idle for this long: a client that hangs must not keep the
+ * chain head for ever. The longest legitimate pause is a draw waiting for the generator, which is bounded by
+ * RESEED_DEADLINE_MS (at worst for one reseed ahead of it and then its own).
+ */
+const IDLE_IN_TRANSACTION_TIMEOUT_MS = 15_000;
 
 const rowToResult = (r: any): DrawResult => ({
   drawId: r.draw_id, roundId: r.round_id, drawSeq: r.draw_seq, purpose: r.purpose, mode: r.mode, value: r.value, seq: Number(r.seq),
@@ -154,7 +164,7 @@ export class DrawService {
   private readonly sealKey: Uint8Array;
   private readonly now: () => Date;
   private readonly auditPageSize: number;
-  private ownedPools: Pool[];
+  private ownedPools: { end(): Promise<void> }[];
 
   constructor(opts: DrawServiceOptions) {
     if (opts.sealKey.length !== 32) throw new Error('sealKey must be 32 bytes');
@@ -167,14 +177,35 @@ export class DrawService {
     this.ownedPools = opts.ownedPools ?? [];
   }
 
-  /** Ends the pools this service created (never the ones it was given). Call it once no operation is running. Idempotent. */
+  /**
+   * Ends the pools this service created (never the ones it was given), within about 2 s even if their connections no longer
+   * answer. Call it once no operation is running. Idempotent.
+   */
   async shutdown(): Promise<void> {
     const pools = this.ownedPools;
     this.ownedPools = [];
     await Promise.all(pools.map((p) => p.end()));
   }
 
+  /** A transaction that takes locks: withTx, plus the limit on idling in it. Set per transaction, as the pool belongs to the caller. */
+  private tx<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
+    return withTx(this.pool, async (c) => {
+      await c.query("select set_config('idle_in_transaction_session_timeout', $1, true)", [String(IDLE_IN_TRANSACTION_TIMEOUT_MS)]);
+      return fn(c);
+    });
+  }
+
   // ---- draws ----
+
+  /** The logged draw with this key, or undefined. The same key with a different request is a conflict. */
+  private async loggedDraw(c: Pool | PoolClient, req: DrawRequest, requestHash: string): Promise<DrawResult | undefined> {
+    const row = (await c.query('select * from draw_log where round_id = $1 and purpose = $2 and draw_seq = $3', [req.roundId, req.spec.purpose, req.drawSeq])).rows[0];
+    if (!row) return undefined;
+    if (row.request_hash !== requestHash) {
+      throw new PlatformError(ErrorCode.IDEMPOTENCY_CONFLICT, 'draw key reused with a different request', { roundId: req.roundId, purpose: req.spec.purpose, drawSeq: req.drawSeq });
+    }
+    return rowToResult(row);
+  }
 
   /** Idempotent per (roundId, purpose, drawSeq): a retry returns the stored value and never draws again. */
   draw(raw: DrawRequest): Promise<DrawResult> {
@@ -186,15 +217,18 @@ export class DrawService {
     const mode = req.mode ?? 'standard';
     const requestHash = drawRequestHash(req.roundId, req.drawSeq, req.spec, mode);
 
-    return withTx(this.pool, async (c) => {
+    const arrived = this.engine.arrive();
+    if (mode === 'standard' && this.engine.reseedPending) {
+      // Record the reseed before taking the chain head, so that an outage of this instance does not hold up the others.
+      const logged = await this.loggedDraw(this.pool, req, requestHash); // a replay needs no generator and does not wait for it
+      if (logged) return logged;
+      await this.engine.recordPendingReseed(arrived);
+    }
+
+    return this.tx(async (c) => {
       const head = (await c.query('select last_hash from chain_head where id = 1 for update')).rows[0];
-      const existing = await c.query('select * from draw_log where round_id = $1 and purpose = $2 and draw_seq = $3', [req.roundId, req.spec.purpose, req.drawSeq]);
-      if (existing.rowCount) {
-        if (existing.rows[0].request_hash !== requestHash) {
-          throw new PlatformError(ErrorCode.IDEMPOTENCY_CONFLICT, 'draw key reused with a different request', { roundId: req.roundId, purpose: req.spec.purpose, drawSeq: req.drawSeq });
-        }
-        return rowToResult(existing.rows[0]);
-      }
+      const logged = await this.loggedDraw(c, req, requestHash);
+      if (logged) return logged;
 
       let value: DrawValue;
       let roundCommitment: string | null = null;
@@ -210,7 +244,7 @@ export class DrawService {
           clientSeed = round.client_seed as string;
           value = evaluateSpec(req.spec, fairByteSource(seed, clientSeed, req.roundId, req.spec.purpose, req.drawSeq));
         } else {
-          value = await this.engine.evaluate(req.spec, (e) => { reseedEventId = e.eventId; });
+          value = await this.engine.evaluate(req.spec, (e) => { reseedEventId = e.eventId; }, arrived);
         }
       } catch (e) {
         if (e instanceof RangeError) throw validation(e.message);
@@ -255,7 +289,7 @@ export class DrawService {
     if (!CLIENT_SEED_RE.test(clientSeed)) throw validation('invalid client seed');
     for (let attempt = 0; ; attempt++) {
       try {
-        return await withTx(this.pool, async (c) => {
+        return await this.tx(async (c) => {
           const existing = await c.query('select client_seed, commitment from rounds where round_id = $1 for update', [roundId]);
           if (existing.rowCount) {
             if (existing.rows[0].client_seed !== clientSeed) throw new PlatformError(ErrorCode.IDEMPOTENCY_CONFLICT, 'round already committed with a different client seed', { roundId });
@@ -283,7 +317,7 @@ export class DrawService {
   }
 
   private async closeTx(roundId: string): Promise<{ state: 'CLOSED' | 'REVEALED' }> {
-    return withTx(this.pool, async (c) => {
+    return this.tx(async (c) => {
       const r = (await c.query('select state from rounds where round_id = $1 for update', [roundId])).rows[0];
       if (!r) throw new PlatformError(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
       if (r.state === 'COMMITTED') await c.query("update rounds set state = 'CLOSED', closed_at = $2 where round_id = $1", [roundId, this.now()]);
@@ -297,7 +331,7 @@ export class DrawService {
   }
 
   private async revealTx(roundId: string): Promise<{ serverSeed: string; commitment: string; clientSeed: string }> {
-    return withTx(this.pool, async (c) => {
+    return this.tx(async (c) => {
       const r = (await c.query('select * from rounds where round_id = $1 for update', [roundId])).rows[0];
       if (!r) throw new PlatformError(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
       if (r.state === 'REVEALED') {
@@ -394,14 +428,16 @@ export class DrawService {
         for (const r of (await c.query('select round_id, state, commitment, client_seed, revealed_seed from rounds where round_id = any($1)', [ids])).rows) rounds.set(r.round_id, r);
       }
       const events = [...new Set(page.filter((r) => r.reseed_event_id !== null).map((r) => r.reseed_event_id))];
-      const recorded = new Set((await c.query('select event_id from reseed_log where event_id = any($1)', [events])).rows.map((r) => r.event_id));
+      const recorded = new Map<string, number>((await c.query('select event_id, created_at from reseed_log where event_id = any($1)', [events])).rows.map((r) => [r.event_id, Number(r.created_at)]));
       for (const row of page) {
         const brokenReason = drawEntryProblem(row, prev);
         if (brokenReason !== null) return { entries, chainOk: false, headMatches: false, brokenAtSeq: Number(row.seq), brokenReason, fairMismatches, seedProblems };
         if (row.mode === 'fair') {
           for (const problem of fairDrawProblems(row, rounds.get(row.round_id))) fairMismatches.push({ roundId: row.round_id, seq: Number(row.seq), problem });
-        } else if (!recorded.has(row.reseed_event_id)) {
-          seedProblems.push({ seq: Number(row.seq), problem: 'drawn under a reseed that is not in the reseed log' });
+        } else {
+          const reseededAt = recorded.get(row.reseed_event_id);
+          if (reseededAt === undefined) seedProblems.push({ seq: Number(row.seq), problem: 'drawn under a reseed that is not in the reseed log' });
+          else if (reseededAt > Number(row.created_at) + RESEED_ORDER_TOLERANCE_MS) seedProblems.push({ seq: Number(row.seq), problem: 'drawn before its reseed' });
         }
         prev = row.hash;
         lastSeq = Number(row.seq);
@@ -477,11 +513,34 @@ function fairDrawProblems(row: any, round: any): string[] {
 /** Serialises appends to reseed_log across all service instances, so its hash chain stays linear. (migrate() uses 727274.) */
 const RESEED_LOCK_KEY = 727275;
 
-const RESEED_RETRY_DELAYS_MS = [50, 100, 200];
-/** No new attempt after this long: the draw being served holds the chain head, and every other draw waits for it. */
-const RESEED_RETRY_BUDGET_MS = 1000;
-/** Longest wait for a reseed connection, for the same reason. */
+/*
+ * Time limits. A reseed is recorded while a draw holds the chain head, so every other draw of every instance waits for it.
+ *
+ * - RESEED_DEADLINE_MS ends the recording of an event, whatever it is doing: connecting, waiting, or listening to a connection
+ *   that has gone silent. The connection is then destroyed.
+ * - Below that, the smaller limits end the usual cases earlier and with a more precise error. Of two locks taken one after the
+ *   other, each may be waited for 1 s; with the wait for a connection (2 s) that is still no more than the deadline. A statement
+ *   gets 2 s on the server and an answer is awaited for 3 s, so a server that is merely slow reports its own timeout first.
+ * - If the network fails in the middle of the transaction, the server never learns that we have gone. It ends the session, and
+ *   frees the locks on the reseed log, when the transaction has been idle for as long as the deadline.
+ */
+const RESEED_DEADLINE_MS = 4000;
 const RESEED_CONNECT_TIMEOUT_MS = 2000;
+const RESEED_LOCK_TIMEOUT_MS = 1000;
+const RESEED_STATEMENT_TIMEOUT_MS = 2000;
+const RESEED_QUERY_TIMEOUT_MS = 3000;
+
+const RESEED_RETRY_DELAYS_MS = [50, 100, 200];
+/** After an infrastructure error, no new attempt once this much time has passed. */
+const RESEED_RETRY_BUDGET_MS = 1000;
+
+/** How long `shutdown()` waits for connections to close properly before it destroys them. */
+const SHUTDOWN_GRACE_MS = 2000;
+
+/** Closes the socket at once. `end()` and `release()` only say goodbye, which a silent connection never answers. */
+const destroySocket = (client: PoolClient): void => {
+  (client as unknown as { connection?: { stream?: { destroy(): void } } }).connection?.stream?.destroy();
+};
 
 /**
  * A small pool with the same settings as `pool`, used only to store reseed commitments. A reseed happens inside a draw, which
@@ -490,30 +549,55 @@ const RESEED_CONNECT_TIMEOUT_MS = 2000;
  *
  * One connection stays open for good (`min` 1, no idle timeout, TCP keepalive), so a reseed after a quiet period does not
  * depend on the server having a free connection slot at that moment.
+ *
+ * `end` closes the pool within SHUTDOWN_GRACE_MS, even when a connection no longer answers.
  */
-function createReseedPool(pool: Pool): Pool {
+function createReseedPool(pool: Pool): { pool: Pool; end: () => Promise<void> } {
   const PoolClass = pool.constructor as new (options: Pool['options']) => Pool;
   // pg makes `password` non-enumerable, so the spread does not carry it.
   const sibling = new PoolClass({
-    ...pool.options, password: pool.options.password, max: 2, min: 1, idleTimeoutMillis: 0, keepAlive: true,
+    ...pool.options, password: pool.options.password, max: 2, min: 1, idleTimeoutMillis: 0, keepAlive: true, keepAliveInitialDelayMillis: 30_000,
     connectionTimeoutMillis: Math.min(pool.options.connectionTimeoutMillis || RESEED_CONNECT_TIMEOUT_MS, RESEED_CONNECT_TIMEOUT_MS), // 0 = wait forever
+    lock_timeout: RESEED_LOCK_TIMEOUT_MS, statement_timeout: RESEED_STATEMENT_TIMEOUT_MS, query_timeout: RESEED_QUERY_TIMEOUT_MS,
+    idle_in_transaction_session_timeout: RESEED_DEADLINE_MS,
   });
   // An idle connection killed by the server must not crash the process: hand it to whoever handles it for the main pool.
   sibling.on('error', (err, client) => {
     if (pool.listenerCount('error') > 0) pool.emit('error', err, client);
     else console.error('rng reseed pool idle client error:', err.message);
   });
-  return sibling;
+  const open = new Set<PoolClient>(); // connections whose socket still exists; `pool.end()` alone does not wait for them
+  sibling.on('connect', (client) => {
+    open.add(client);
+    client.once('end', () => { open.delete(client); });
+  });
+  const end = async (): Promise<void> => {
+    const closed = Promise.all([sibling.end(), ...[...open].map((client) => new Promise<void>((ok) => { client.once('end', () => ok()); }))]);
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([closed, new Promise<void>((ok) => { timer = setTimeout(ok, SHUTDOWN_GRACE_MS); })]);
+    clearTimeout(timer);
+    for (const client of open) destroySocket(client);
+  };
+  return { pool: sibling, end };
 }
 
 /**
- * Appends one reseed event. Safe to repeat: when an earlier attempt was stored although its answer was lost, the row with this
- * event id is already there. The same commitment under another event id means a seed is being reused, which must stop the
- * generator; the unique constraint on `commitment` makes sure that of two simultaneous events only one is stored.
+ * Appends one reseed event. Safe to repeat: when an earlier attempt was stored although its answer was lost, the same event is
+ * already there. If the row with this event id is a different event, or the commitment is stored under another event id, two
+ * generators share their state (cloned machines) or a seed is being reused: that must stop the generator. The unique
+ * constraints make sure that of two simultaneous events only one is stored.
+ *
+ * When `signal` aborts, the connection is destroyed, which ends every wait in here. Not withTx: it has no access to the
+ * connection during BEGIN, and it would wait for the answer to a ROLLBACK on a connection that no longer answers.
  */
-async function insertReseed(pool: Pool, event: ReseedEvent): Promise<void> {
-  try {
-    await withTx(pool, async (c) => {
+async function insertReseed(pool: Pool, event: ReseedEvent, signal: AbortSignal): Promise<void> {
+  await withClient(pool, async (c, discard) => {
+    const cut = (reason: unknown): void => { discard(reason); destroySocket(c); };
+    const onAbort = (): void => cut(signal.reason);
+    signal.throwIfAborted();
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      await c.query('BEGIN');
       await c.query('select pg_advisory_xact_lock($1)', [RESEED_LOCK_KEY]);
       // The link comes from the stored head, not from the last row: if the newest rows were deleted, the chain stays visibly broken.
       const head = (await c.query('select last_hash from reseed_head where id = 1 for update')).rows[0];
@@ -524,41 +608,71 @@ async function insertReseed(pool: Pool, event: ReseedEvent): Promise<void> {
         'insert into reseed_log (event_id, reason, commitment, prev_hash, hash, created_at) values ($1, $2, $3, $4, $5, $6) on conflict (event_id) do nothing returning id',
         [event.eventId, event.reason, event.commitment, prevHash, hash, event.createdAt],
       );
-      if (ins.rowCount) await c.query('update reseed_head set last_hash = $1, last_id = $2 where id = 1', [hash, ins.rows[0].id]);
-    });
-  } catch (e) {
-    const { code, constraint } = e as { code?: unknown; constraint?: unknown };
-    if (code === '23505' && constraint === 'reseed_log_commitment_key') throw new SeedReusedError();
-    throw e;
+      if (ins.rowCount) {
+        await c.query('update reseed_head set last_hash = $1, last_id = $2 where id = 1', [hash, ins.rows[0].id]);
+      } else {
+        const stored = (await c.query('select reason, commitment, created_at from reseed_log where event_id = $1', [event.eventId])).rows[0];
+        const same = stored && stored.reason === event.reason && stored.commitment === event.commitment && Number(stored.created_at) === event.createdAt.getTime();
+        if (!same) throw new SeedReusedError('seed rejected: its reseed event id is already used by another (re)seed');
+      }
+      await c.query('COMMIT');
+    } catch (e) {
+      if (retryableCause(e) === 'QUERY_TIMEOUT') cut(e);
+      else await c.query('ROLLBACK').catch(discard);
+      const { code, constraint } = e as { code?: unknown; constraint?: unknown };
+      if (code === '23505' && constraint === 'reseed_log_commitment_key') throw new SeedReusedError();
+      throw e;
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  });
+}
+
+/** Up to four attempts; after an infrastructure error only within the budget, and only when the event is reported for the first time. */
+async function recordReseed(pool: Pool, event: ReseedEvent, again: boolean, signal: AbortSignal): Promise<void> {
+  const started = performance.now();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await insertReseed(pool, event, signal);
+    } catch (e) {
+      const delay = RESEED_RETRY_DELAYS_MS[attempt];
+      if (signal.aborted || delay === undefined || e instanceof SeedReusedError) throw e;
+      if (isRetryableInfrastructureError(e) && (again || performance.now() - started > RESEED_RETRY_BUDGET_MS)) throw e;
+      await new Promise((ok) => { setTimeout(ok, delay); });
+    }
   }
 }
 
 /**
- * The engine's `onReseed`. The first report of an event is attempted up to four times. When the engine reports it again after a
- * retryable failure, one more such failure is enough to give up: the engine keeps the event and the caller's next draw retries.
+ * The engine's `onReseed`. When the engine reports an event again after a retryable failure, one more such failure is enough to
+ * give up: the engine keeps the event and the caller's next draw retries. Always settles within RESEED_DEADLINE_MS; an attempt
+ * that is abandoned then may still have been stored, which the next one recognises by the event id.
  */
 function reseedRecorder(pool: Pool): (event: ReseedEvent) => Promise<void> {
   let reported: string | undefined;
   return async (event) => {
     const again = reported === event.eventId;
     reported = event.eventId;
-    const started = performance.now();
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await insertReseed(pool, event);
-      } catch (e) {
-        const delay = RESEED_RETRY_DELAYS_MS[attempt];
-        if (delay === undefined || e instanceof SeedReusedError) throw e;
-        if (isRetryableInfrastructureError(e) && (again || performance.now() - started > RESEED_RETRY_BUDGET_MS)) throw e;
-        await new Promise((ok) => { setTimeout(ok, delay); });
-      }
+    const deadline = new AbortController();
+    const expired = new Promise<never>((_, reject) => { deadline.signal.addEventListener('abort', () => reject(deadline.signal.reason), { once: true }); });
+    const timer = setTimeout(() => {
+      deadline.abort(Object.assign(new Error('the reseed could not be recorded in time'), { code: 'ETIMEDOUT' })); // retryable
+    }, RESEED_DEADLINE_MS);
+    try {
+      await Promise.race([recordReseed(pool, event, again, deadline.signal), expired]);
+    } finally {
+      clearTimeout(timer);
     }
   };
 }
 
 export interface CreateDrawServiceOptions {
   pool: Pool;
-  /** Stores reseed commitments. Must not be `pool` (see createReseedPool). Default: a pool of 2 with the settings of `pool`, one connection always open. */
+  /**
+   * Stores reseed commitments. Must not be `pool` (see createReseedPool). Default: a pool of 2 connecting like `pool`, with
+   * short timeouts and one connection always open. A pool given here keeps its own timeouts, and needs a connection
+   * timeout: the overall deadline ends the wait of the draw, but cannot take back a connection attempt.
+   */
   reseedPool?: Pool;
   seedSource: SeedSource;
   sealKey: Uint8Array;
@@ -571,8 +685,9 @@ export interface CreateDrawServiceOptions {
 export async function createDrawService(opts: CreateDrawServiceOptions): Promise<DrawService> {
   if (opts.reseedPool === opts.pool) throw new Error('reseedPool must not be the draw pool: reseeds would deadlock behind waiting draws');
   const now = opts.now ?? (() => new Date());
-  const reseedPool = opts.reseedPool ?? createReseedPool(opts.pool);
-  const ownedPools = opts.reseedPool ? [] : [reseedPool];
+  const own = opts.reseedPool ? undefined : createReseedPool(opts.pool);
+  const reseedPool = opts.reseedPool ?? own!.pool;
+  const ownedPools = own ? [own] : [];
   try {
     const engine = await RngEngine.create({
       seedSource: opts.seedSource,
