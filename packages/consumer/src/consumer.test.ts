@@ -41,7 +41,7 @@ const start = async (handler: Handler, over: Partial<ConsumeOptions> = {}) => {
   const retries: RetryInfo[] = [];
   const letters: DeadLetterInfo[] = [];
   const consumer = await consume({
-    pool: db.pool, broker, group: 'g', topics: ['player'], handlers: { 'player.status_changed@1': handler }, ignore: ['player.created@1'],
+    pool: db.pool, broker, group: 'g', topics: ['player'], handlers: { 'player.status_changed@1': handler }, ignore: ['player.created@1', 'player.kyc_level_set@1'],
     backoff: { baseMs: 1, maxMs: 5 }, hooks: { onRetry: (r) => { retries.push(r); }, onDeadLetter: (l) => { letters.push(l); } }, ...over,
   });
   started.push(consumer);
@@ -391,13 +391,13 @@ describe('consume', () => {
     const base = { pool: db.pool, broker, group: 'g', topics: ['player'] };
     const h = { 'player.status_changed@1': record };
     const cases: [Partial<ConsumeOptions>, RegExp][] = [
-      [{ handlers: h }, /no handler for player.created@1/],
-      [{ handlers: { ...h, 'ledger.entry.posted@1': async () => undefined }, ignore: ['player.created@1'] }, /ledger.entry.posted@1 is not an event of the subscribed topics/],
-      [{ handlers: h, ignore: ['player.created@1', 'player.status_changed@1'] }, /both/],
-      [{ handlers: h, ignore: ['player.created@2' as never] }, /player.created@2/],
+      [{ handlers: h }, /no handler for player.created@1, player.kyc_level_set@1/],
+      [{ handlers: { ...h, 'ledger.entry.posted@1': async () => undefined }, ignore: ['player.created@1', 'player.kyc_level_set@1'] }, /ledger.entry.posted@1 is not an event of the subscribed topics/],
+      [{ handlers: h, ignore: ['player.created@1', 'player.kyc_level_set@1', 'player.status_changed@1'] }, /both/],
+      [{ handlers: h, ignore: ['player.kyc_level_set@1', 'player.created@2' as never] }, /player.created@2/],
       [{ handlers: h, topics: ['player.status_changed'] }, /no registered event/],
-      [{ handlers: h, ignore: ['player.created@1'], maxAttempts: 0 }, /maxAttempts/],
-      [{ handlers: h, ignore: ['player.created@1'], handlerTimeoutMs: 0 }, /handlerTimeoutMs/],
+      [{ handlers: h, ignore: ['player.created@1', 'player.kyc_level_set@1'], maxAttempts: 0 }, /maxAttempts/],
+      [{ handlers: h, ignore: ['player.created@1', 'player.kyc_level_set@1'], handlerTimeoutMs: 0 }, /handlerTimeoutMs/],
     ];
     for (const [over, message] of cases) await expect(consume({ ...base, handlers: {}, ...over })).rejects.toThrow(message);
   });

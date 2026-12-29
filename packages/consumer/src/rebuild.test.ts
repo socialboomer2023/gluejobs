@@ -30,7 +30,7 @@ afterEach(async () => {
 
 type Handler = EventHandler<'player.status_changed@1'>;
 const count: Handler = async (e, tx) => { await tx.query('insert into counters as c values ($1, 1) on conflict (player) do update set n = c.n + 1', [e.key]); };
-const start = (handler: Handler = count) => consume({ pool: db.pool, broker, group: 'g', topics: ['player'], handlers: { 'player.status_changed@1': handler }, ignore: ['player.created@1'] });
+const start = (handler: Handler = count) => consume({ pool: db.pool, broker, group: 'g', topics: ['player'], handlers: { 'player.status_changed@1': handler }, ignore: ['player.created@1', 'player.kyc_level_set@1'] });
 const lag = () => broker.lag('g', ['player']);
 /** Runs the consumer until it has caught up, and stops it. */
 const run = async (handler?: Handler) => {

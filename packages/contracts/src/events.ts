@@ -3,6 +3,7 @@ import { isCurrencyCode } from '@gp/money';
 import { PLAYER_ID_RE, isValidAccountId } from './accounts';
 import { AmountString, isLedgerText } from './ledger';
 import { PLAYER_STATUSES } from './player';
+import { LIMIT_CHANGES, LIMIT_KINDS, MAX_CONFIG_VERSION_LENGTH, PERIOD_KINDS } from './rules';
 import { isIsoInstant } from './time';
 
 /**
@@ -100,6 +101,8 @@ const ReservationExpiredV1 = z
 
 const playerUuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 const PlayerCreatedV1 = z.object({ playerId: playerUuid, jurisdiction: z.string().regex(/^[A-Z]{2}(-[A-Z0-9]{1,3})?$/) }).strict();
+/** Follows `player.created` when the player was registered above level 0. */
+const PlayerKycLevelSetV1 = z.object({ playerId: playerUuid, level: z.number().int().min(0).max(5) }).strict();
 const PlayerStatusChangedV1 = z
   .object({
     playerId: playerUuid,
@@ -109,6 +112,23 @@ const PlayerStatusChangedV1 = z
     reason: z.string().min(1).max(300),
     actor: z.string().min(1).max(100),
     selfExcludedUntil: isoInstant.nullable(),
+  })
+  .strict();
+
+const LimitChangedV1 = z
+  .object({
+    playerId,
+    currency,
+    limit: z.enum(LIMIT_KINDS),
+    period: z.enum(PERIOD_KINDS),
+    /** Only `lowered` and `raise_applied` change the limit in force. */
+    change: z.enum(LIMIT_CHANGES),
+    /** The player's own limit before; null: none. */
+    from: nonNegativeAmount.nullable(),
+    to: nonNegativeAmount.nullable(),
+    /** When `to` takes effect, or would have, for a cancelled raise. */
+    effectiveAt: isoInstant,
+    configVersion: z.string().min(1).max(MAX_CONFIG_VERSION_LENGTH),
   })
   .strict();
 
@@ -139,7 +159,9 @@ export const EVENTS = {
   'wallet.reservation.expired@1': walletEvent(ReservationExpiredV1),
   'wallet.reservation.rejected@1': walletEvent(reservationV1('REJECTED')),
   'player.created@1': define({ topic: 'player', producer: 'player', payload: PlayerCreatedV1, key: (p) => p.playerId }),
+  'player.kyc_level_set@1': define({ topic: 'player', producer: 'player', payload: PlayerKycLevelSetV1, key: (p) => p.playerId }),
   'player.status_changed@1': define({ topic: 'player', producer: 'player', payload: PlayerStatusChangedV1, key: (p) => p.playerId }),
+  'rules.limit_changed@1': define({ topic: 'rules.limit', producer: 'rules', payload: LimitChangedV1, key: (p) => p.playerId }),
 } as const;
 
 export type EventName = keyof typeof EVENTS;

@@ -20,6 +20,8 @@ const payloads: Record<EventName, Record<string, any>> = {
   'wallet.reservation.expired@1': { ...bet, payout: null, state: 'EXPIRED', stakeReturned: true },
   'wallet.reservation.rejected@1': { ...bet, payout: null, state: 'REJECTED' },
   'player.created@1': { playerId: PLAYER, jurisdiction: 'US-NJ' },
+  'player.kyc_level_set@1': { playerId: PLAYER, level: 2 },
+  'rules.limit_changed@1': { playerId: 'p1', currency: 'USD', limit: 'loss', period: 'day', change: 'raise_requested', from: '500', to: null, effectiveAt: at, configVersion: 'global@1' },
   'player.status_changed@1': { playerId: PLAYER, from: 'active', to: 'self_excluded', reason: 'asked', actor: 'player', selfExcludedUntil: at },
 };
 const envelope = (name: EventName, payload: Record<string, any> = payloads[name]): Record<string, any> => {
@@ -39,8 +41,8 @@ describe('isIsoInstant', () => {
 
 describe('event registry', () => {
   it('has one topic per aggregate, so that the events of one bet or player share a partition', () => {
-    expect(EVENT_TOPICS.sort()).toEqual(['ledger.entry', 'player', 'wallet.reservation']);
-    expect(eventsOnTopic('player')).toEqual(['player.created@1', 'player.status_changed@1']);
+    expect(EVENT_TOPICS.sort()).toEqual(['ledger.entry', 'player', 'rules.limit', 'wallet.reservation']);
+    expect(eventsOnTopic('player')).toEqual(['player.created@1', 'player.kyc_level_set@1', 'player.status_changed@1']);
     expect(eventDefinition('player.created', 1)?.producer).toBe('player');
     expect(eventDefinition('player.created', 2)).toBeUndefined();
     expect(eventDefinition('constructor', 1)).toBeUndefined();
@@ -133,6 +135,15 @@ describe('parseEvent', () => {
     const e = { ...envelope('ledger.entry.posted@1', p), key: ENTRY };
     expect(reason(e)).toBe('ok');
     expect(reason({ ...e, key: 'a' })).toBe('invalid_payload');
+  });
+
+  it('refuses limit changes and KYC levels that make no sense', () => {
+    const limit = payloads['rules.limit_changed@1'];
+    for (const bad of [{ to: '-1' }, { to: '1.5' }, { to: 5 }, { limit: 'win' }, { period: 'year' }, { change: 'raised' }, { effectiveAt: 'soon' }, { configVersion: '' }]) {
+      expect(reason(envelope('rules.limit_changed@1', { ...limit, ...bad })), JSON.stringify(bad)).toBe('invalid_payload');
+    }
+    expect(reason(envelope('rules.limit_changed@1', { ...limit, from: null, to: '0' }))).toBe('ok');
+    for (const level of [-1, 6, 1.5, '2', null]) expect(reason(envelope('player.kyc_level_set@1', { playerId: PLAYER, level })), String(level)).toBe('invalid_payload');
   });
 
   it('refuses reservations whose state or payout does not fit the type', () => {

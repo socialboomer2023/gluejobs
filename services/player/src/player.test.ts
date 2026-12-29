@@ -332,6 +332,15 @@ describe('player events', () => {
     expect(valid).toBe(expected);
   });
 
+  it('registering a player above KYC level 0 also announces the level, after the registration', async () => {
+    const p = await players.create({ jurisdiction: 'MT', kycLevel: 3 });
+    const { rows } = await db.pool.query('select topic, partition_key, payload from outbox where msg_key = $1 order by id', [p.id]);
+    expect(rows).toEqual([
+      { topic: 'player.created', partition_key: p.id, payload: { playerId: p.id, jurisdiction: 'MT' } },
+      { topic: 'player.kyc_level_set', partition_key: p.id, payload: { playerId: p.id, level: 3 } },
+    ]);
+  });
+
   it('keeps one key per player, however the caller writes the id', async () => {
     const p = await players.create({ jurisdiction: 'MT' });
     await players.setStatus(p.id.toUpperCase(), 'blocked', 'fraud review', 'agent-1');
@@ -348,6 +357,6 @@ describe('player events', () => {
         if (r.ok) names.add(r.name);
       },
     }));
-    expect([...names].sort()).toEqual(['player.created@1', 'player.status_changed@1']);
+    expect([...names].sort()).toEqual(['player.created@1', 'player.kyc_level_set@1', 'player.status_changed@1']);
   });
 });

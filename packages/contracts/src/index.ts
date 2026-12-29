@@ -2,6 +2,7 @@ export * from './errors';
 export * from './accounts';
 export * from './ledger';
 export * from './player';
+export * from './rules';
 export * from './rng';
 export * from './time';
 export * from './events';
