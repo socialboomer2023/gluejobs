@@ -1,5 +1,18 @@
 # RNG Service Implementation Plan
 
+> **STATUS: EXECUTED. The repository is authoritative.** This plan was executed with subagents (one implementer and independent reviewers per task, then fix waves), followed by deeper independent validation. The code blocks below are the *starting point*; review rounds changed much of it. Most important changes, with the review finding that caused each:
+> - **Task 1 (contracts):** schemas are strict, refined (weight sum ≤ MAX_SAFE_INTEGER, int range width, unknown keys rejected) and never throw on malformed input.
+> - **Task 3 (DRBG):** `reseedInterval` validated; semantics documented (interval N allows N−1 generate calls); all 30 official NIST CAVP HMAC_DRBG vectors are a permanent test.
+> - **Task 4 (sampling):** bounded rejection loop (128 consecutive rejections throws), byte-source contract checks, caps on shuffle/weights, exhaustive enumeration proofs as permanent tests.
+> - **Task 5 (fair):** the HMAC message is now an injective, versioned JSON array (`gp-rng-fair-v1`); the plan's `${clientSeed}:${roundId}:...` string collided. Strict verifier input validation; protocol document `docs/fairness/provably-fair-v1.md`.
+> - **Task 6 (engine):** entropy-source health checks (exactly 48 bytes, no constant/low-diversity/repeated seeds), `testOnly` seed guard, typed `EngineFailureError`, seed buffer zeroed.
+> - **Task 7 (stats):** exact chi-square quantiles, expected-count guards, stronger `Math.random` scanner; NIST SP 800-22 battery and an external validation script were added (see `docs/validation/rng-validation-report.md`).
+> - **Task 8 (DrawService):** dedicated reseed pool and a recoverable `pendingRecord` state (the plan's single pool deadlocked under load and bricked the generator); `for share` on the round row (the plan allowed fair draws after close); immutable `rounds` and hash-bound commitments; typed RNG_UNAVAILABLE errors; chained `reseed_log` with a stored head; random per-event ids with equality checks; bounded reseed connection with client-side timeouts.
+> - **Task 9 (HTTP):** strict bodies on every route, typed router errors via `http-kit`, empty JSON bodies allowed on close/reveal, `Retry-After` on retryable 503, no HEAD routes.
+> - **Task 10 (client):** values and mode validated against the requested spec, response and message size caps.
+>
+> Final state: 28 test files, 952 tests in the default suite (about 20 s), plus the opt-in `npm run test:slow` battery. See `docs/runbooks/rng-operations.md` and the "Known limits" in the validation report for what remains.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build the RNG service: an HMAC-DRBG random number generator with unbiased sampling, an idempotent hash-chained draw log, optional provably-fair rounds, an HTTP API, a fail-closed client, and the `ResultProvider` interface games will use.
@@ -2357,7 +2370,7 @@ git commit -m "feat(rng-client): fail-closed HTTP client and result providers"
 - [ ] **Step 1: Run the whole suite**
 
 Run: `npm test`
-Expected: PASS — 23 test files, 297 tests (the 221 from the first plan plus 76 new). The RNG statistical tests take about 7 seconds.
+Expected: PASS — all test files green (when the plan was written: 23 files, 297 tests; after review hardening the repo has more than 900 tests: use the repo's own count).
 
 - [ ] **Step 2: Typecheck**
 
@@ -2394,4 +2407,4 @@ git commit -m "docs: document the rng service"
 
 **Placeholder scan:** every step carries complete code or an exact command. No TBD or "similar to" references.
 
-**Type consistency:** `DrawSpec`, `DrawRequest`, `DrawResult`, `DrawValue`, `ResultProvider` (Task 1) are used with the same names and shapes in Tasks 5, 8, 9 and 10; `evaluateSpec` (Task 5) is the single mapping used by the engine, the draw service, the fair verifier and the audit; `RngEngine.evaluate` (Task 6) is what `DrawService` calls for standard draws. The code in this plan was run against PostgreSQL 16 before it was written down: 297 tests pass and `tsc --noEmit` is clean. As with the first plan, expect the review loop to harden it further; the repository is authoritative once tasks are executed.
+**Type consistency:** `DrawSpec`, `DrawRequest`, `DrawResult`, `DrawValue`, `ResultProvider` (Task 1) are used with the same names and shapes in Tasks 5, 8, 9 and 10; `evaluateSpec` (Task 5) is the single mapping used by the engine, the draw service, the fair verifier and the audit; `RngEngine.evaluate` (Task 6) is what `DrawService` calls for standard draws. The code blocks in this plan were run against PostgreSQL 16 before they were written down (297 tests at the time). After execution and review the repository has grown well beyond them: see the status banner at the top. As with the first plan, expect the review loop to harden it further; the repository is authoritative once tasks are executed.

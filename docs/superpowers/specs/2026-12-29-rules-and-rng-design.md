@@ -140,3 +140,16 @@ A reusable harness runs chi-square uniformity, runs (serial correlation) and shu
 ## 10. Deferred until provided
 
 Jurisdiction rule values and reporting formats, certification body requirements, KMS and cloud broker choice, actor authentication and authorisation for configuration and limit endpoints.
+
+## 11. Refinements made while implementing the RNG service
+
+Recorded in `docs/superpowers/plans/2026-12-29-rng-service.md` (status banner) and verified in `docs/validation/rng-validation-report.md`:
+
+- The fair-draw message is an injective, versioned encoding (`gp-rng-fair-v1`); the public protocol is `docs/fairness/provably-fair-v1.md`.
+- The engine health-checks every seed and fails closed; a retryable failure to record a reseed commitment puts the generator into a `pendingRecord` state (no output until the same event is recorded) instead of failing for good; permanent failures (seed source, health check, seed reuse) still latch.
+- Reseed commitments go through a dedicated pool, are hash-chained with a stored head, and carry a random event id; draws reference the reseed event they were drawn under.
+- `rounds` is immutable in the database (frozen columns, forward-only state transitions); fair draws take the round row `for share`, so none can be logged after close or reveal; round commitment and client seed are bound into the draw hash.
+- Every infrastructure failure maps to `RNG_UNAVAILABLE` with `detail.retryable`; HTTP answers 503 with `Retry-After` when retryable.
+- The client validates every returned value and mode against the requested spec.
+- Validation evidence: official NIST CAVP HMAC_DRBG vectors, exhaustive uniformity proofs for the sampler, a NIST SP 800-22 battery (8 of the 15 tests) validated against published examples, and runs of `dieharder`, `ent` and `rngtest` on engine output. This is engineering evidence, not certification.
+- Not implemented (deferred): publication of commitments and head hashes to an external append-only store, KMS-backed seed sources, third-party certification, the other 7 SP 800-22 tests, SP 800-90B assessment of the operating-system entropy source.
