@@ -10,3 +10,23 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+  # Kafka API for local development. Applications use KAFKA_BROKERS=localhost:9092. Single node, no replication: not a
+  # model for production, see infra/kafka/README.md.
+  kafka:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=512M
+      - --kafka-addr=internal://0.0.0.0:29092,external://0.0.0.0:9092
+      - --advertise-kafka-addr=internal://kafka:29092,external://localhost:9092
+      - --set=redpanda.auto_create_topics_enabled=false
+    ports:
+      - "9092:9092"
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health --exit-when-healthy"]
+      interval: 3s
+      timeout: 10s
+      retries: 20
