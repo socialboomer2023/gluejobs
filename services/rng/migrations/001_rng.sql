@@ -6,29 +6,38 @@ begin
   raise exception 'rng records are append-only (% on %)', tg_op, tg_table_name using errcode = '55000';
 end $$;
 
--- One row per (re)seed of the generator: a commitment (hash) of the seed, never the seed.
+-- `seq` and `id` below come from sequences, and a rolled-back transaction keeps the number it took: gaps are normal. Whether
+-- an entry is missing is decided by the hash chain (every entry names the hash of the one before it), never by the numbers.
+
+-- One row per (re)seed of the generator: a commitment (hash) of the seed, never the seed. Hash-chained in id order.
 create table reseed_log (
-  id         bigserial primary key,
+  id         bigserial primary key check (id > 0),
   reason     text        not null check (reason in ('init', 'schedule', 'manual')),
   commitment text        not null unique check (commitment ~ '^[0-9a-f]{64}$'), -- unique: no seed is ever used twice
+  prev_hash  text        not null,
+  hash       text        not null,
   created_at timestamptz not null
 );
 
 -- Every draw ever made, hash-chained. Standard draws are idempotent per (round, purpose, draw_seq).
 create table draw_log (
-  seq          bigserial primary key,
-  draw_id      uuid        not null unique,
-  round_id     text        not null,
-  purpose      text        not null,
-  draw_seq     integer     not null check (draw_seq >= 0),
-  mode         text        not null check (mode in ('standard', 'fair')),
-  request_hash text        not null,
-  request      jsonb       not null,
-  value        jsonb       not null,
-  prev_hash    text        not null,
-  hash         text        not null,
-  created_at   timestamptz not null,
-  unique (round_id, purpose, draw_seq)
+  seq              bigserial primary key check (seq > 0),
+  draw_id          uuid        not null unique,
+  round_id         text        not null,
+  purpose          text        not null,
+  draw_seq         integer     not null check (draw_seq >= 0),
+  mode             text        not null check (mode in ('standard', 'fair')),
+  request_hash     text        not null,
+  request          jsonb       not null,
+  value            jsonb       not null,
+  round_commitment text, -- fair draws only: the round's commitment and client seed at the time of the draw
+  client_seed      text,
+  prev_hash        text        not null,
+  hash             text        not null,
+  created_at       timestamptz not null,
+  unique (round_id, purpose, draw_seq),
+  check ((round_commitment is not null) = (mode = 'fair')),
+  check ((client_seed is not null) = (mode = 'fair'))
 );
 create index draw_log_round_idx on draw_log (round_id, seq);
 

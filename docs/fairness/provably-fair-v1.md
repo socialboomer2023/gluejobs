@@ -2,7 +2,7 @@
 
 This document is the public specification of how provably-fair draws are derived. It contains everything needed to recompute a draw independently once the server seed is revealed.
 
-**Status.** The verification algorithm itself (sections 2–5: inputs, byte stream encoding, value derivation, verification) is final for protocol version `gp-rng-fair-v1`. The draw service that commits, seals, reveals and records client seeds is **not implemented yet** (a later task builds it); statements about service behaviour in sections 1 and 6 are *service requirements* — what the service MUST do — not a description of existing behaviour.
+**Status.** The verification algorithm (sections 2–5: inputs, byte stream encoding, value derivation, verification) is final for protocol version `gp-rng-fair-v1`. The draw service (`services/rng`) implements the lifecycle of section 1 and the log of section 7; sections 1 and 6 state what it is required to do.
 
 **Scope.** Only draws made in *fair mode* are player-verifiable. Draws made in the standard (non-fair) mode are **not** player-verifiable; they are covered by the platform's audit log instead.
 
@@ -112,10 +112,32 @@ print(shuffle(10, read))                    # or: lo + uniform_below(hi - lo + 1
 
 ## 6. Security notes (service requirements)
 
-The draw service, once built, MUST satisfy the following. These are requirements on the service, not statements about current behaviour.
+The draw service MUST satisfy the following.
 
 - The commitment MUST be `SHA-256(server seed)` over the 32 raw bytes, published before play, so the server is bound to the seed without revealing it.
 - The server seed MUST be sealed at rest (AES-256-GCM, bound to the round id as associated data) and released only after the round is closed, so it cannot be used to predict draws in an open round.
 - The client seed MUST be chosen by or shown to the player before play, so the server cannot select a favourable stream after seeing it. Players should use a client seed of their own.
 - Each round MUST use its own server seed; a revealed seed MUST never be reused for later rounds.
 - Standard (non-fair) mode draws are **not** player-verifiable. They MUST be recorded in the audit log and reviewed through that mechanism.
+
+## 7. What the server logs
+
+Every draw, standard or fair, is appended to a hash-chained log that the database refuses to update, delete or truncate. The log never contains a server seed, a player id or a bet. One entry holds:
+
+| Field | Meaning |
+|---|---|
+| `drawId`, `roundId`, `purpose`, `drawSeq`, `mode` | identity of the draw; `mode` is `standard` or `fair` |
+| `requestHash` | SHA-256 of the canonical JSON (sorted keys, no whitespace) of `{drawSeq, mode, roundId, spec}`; the request `spec` itself is stored next to it |
+| `value` | the drawn value |
+| `roundCommitment`, `clientSeed` | fair draws: the round's published commitment and client seed, copied when the draw was made; standard draws: `null` |
+| `createdAt` | UTC time, ISO 8601 with milliseconds |
+| `prevHash`, `hash` | the chain |
+
+```
+hash = SHA-256( UTF-8( JSON array [ prevHash, drawId, roundId, purpose, drawSeq, mode, requestHash, value,
+                                    roundCommitment, clientSeed, createdAt ] ))
+```
+
+The array is written compactly, as in section 3. `prevHash` is the `hash` of the entry before it, and 64 zeros for the first. Because the commitment and the client seed are part of the hash, changing them on the round after a draw was made is detected by the audit.
+
+Every (re)seed of the standard-mode generator is logged in a second chain, as the SHA-256 commitment of the seed: `hash = SHA-256(JSON [prevHash, reason, commitment, createdAt])`.

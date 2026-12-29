@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { fingerprint } from '@gp/idempotency';
 import { createPool, createTestDatabase, type Pool, type TestDatabase } from '@gp/db';
 import { ErrorCode, PlatformError, type DrawSpec } from '@gp/contracts';
-import { createDrawService, type DrawService } from './draws';
+import { AUDIT_PAGE_SIZE, computeHash, createDrawService, GENESIS_HASH, type CreateDrawServiceOptions, type DrawService } from './draws';
 import type { RngEngine } from './engine';
 import { seal, sha256Hex, verifyFairDraw } from './fair';
 import { rngMigrations } from './migrations';
@@ -589,5 +590,222 @@ describe('typed, fail-closed errors', () => {
     try {
       expect(await svc.draw({ roundId: round(), drawSeq: 0, spec: wheel }).catch((e: unknown) => e)).toBe(bug);
     } finally { engine.evaluate = evaluate; }
+  });
+});
+
+describe('audit', () => {
+  /** A clean log with standard draws (seq 1-2), an open (3-4), a closed (5) and a revealed (6-7) fair round; triggers disabled. */
+  const withLog = async (label: string, body: (s: DrawService, pool: Pool) => Promise<void>, opts: Partial<CreateDrawServiceOptions> = {}) => withDb(label, async (t) => {
+    const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource(label), sealKey, reseedEveryOps: 1, ...opts });
+    try {
+      const fair = (roundId: string, drawSeq: number) => s.draw({ roundId, drawSeq, spec: wheel, mode: 'fair' });
+      for (const r of ['open', 'closed', 'revealed']) await s.commit(r, `seed-${r}`);
+      await s.draw({ roundId: 'std', drawSeq: 0, spec: wheel });
+      await s.draw({ roundId: 'std', drawSeq: 1, spec: wheel });
+      await fair('open', 0); await fair('open', 1);
+      await fair('closed', 0);
+      await fair('revealed', 0); await fair('revealed', 1);
+      await s.close('closed');
+      await s.close('revealed'); await s.reveal('revealed');
+      expect(await s.audit()).toEqual({
+        ok: true, entries: 7, chainOk: true, headMatches: true, brokenAtSeq: null, fairMismatches: [], roundProblems: [], reseedChainOk: true, reseedBrokenAtId: null,
+      });
+      for (const table of ['draw_log', 'rounds', 'reseed_log']) await t.pool.query(`alter table ${table} disable trigger user`);
+      await body(s, t.pool);
+    } finally { await s.shutdown(); }
+  });
+
+  it('logs the commitment and client seed with every fair draw and binds both into the hash', async () => {
+    await withLog('rng_material', async (s, pool) => {
+      const rows = (await pool.query('select d.*, r.commitment from draw_log d left join rounds r using (round_id) order by seq')).rows;
+      let prevHash = GENESIS_HASH;
+      for (const r of rows) {
+        const fair = r.mode === 'fair';
+        expect([r.round_commitment, r.client_seed]).toEqual(fair ? [r.commitment, `seed-${r.round_id}`] : [null, null]);
+        expect(r.request_hash).toBe(fingerprint({ roundId: r.round_id, drawSeq: r.draw_seq, spec: r.request, mode: r.mode }));
+        const material = [prevHash, r.draw_id, r.round_id, r.purpose, r.draw_seq, r.mode, r.request_hash, r.value, r.round_commitment, r.client_seed, r.created_at.toISOString()];
+        expect(r.hash).toBe(sha256Hex(JSON.stringify(material)));
+        expect(r.hash).toBe(computeHash({
+          prevHash, drawId: r.draw_id, roundId: r.round_id, purpose: r.purpose, drawSeq: r.draw_seq, mode: r.mode, requestHash: r.request_hash,
+          value: r.value, roundCommitment: r.round_commitment, clientSeed: r.client_seed, createdAt: r.created_at,
+        }));
+        prevHash = r.hash;
+      }
+      for (const change of ["round_commitment = repeat('a', 64)", "client_seed = 'x'"]) {
+        const before = (await pool.query('select round_commitment, client_seed from draw_log where seq = 3')).rows[0];
+        await pool.query(`update draw_log set ${change} where seq = 3`);
+        expect(await s.audit()).toMatchObject({ ok: false, chainOk: false, brokenAtSeq: 3 });
+        await pool.query('update draw_log set round_commitment = $1, client_seed = $2 where seq = 3', [before.round_commitment, before.client_seed]);
+      }
+      await expect(pool.query("update draw_log set client_seed = 'x' where seq = 1")).rejects.toMatchObject({ code: '23514' });
+      expect((await s.audit()).ok).toBe(true);
+    });
+  });
+
+  it('detects an edited request on standard, unrevealed fair and revealed fair draws, even if the value still fits', async () => {
+    await withLog('rng_request', async (s, pool) => {
+      for (const [seq, change] of [[1, { max: 37 }], [3, { max: 37 }], [6, { max: 37 }], [2, { purpose: 'other' }], [7, { min: -1 }]] as const) {
+        await pool.query('update draw_log set request = request || $2::jsonb where seq = $1', [seq, JSON.stringify(change)]);
+        const report = await s.audit();
+        expect(report).toMatchObject({ ok: false, chainOk: false, brokenAtSeq: seq });
+        expect(report.brokenReason).toMatch('purpose' in change ? /purpose/ : /request/);
+        await pool.query('update draw_log set request = $2::jsonb where seq = $1', [seq, JSON.stringify(wheel)]);
+      }
+      expect((await s.audit()).ok).toBe(true);
+    });
+  });
+
+  it('reports malformed rows instead of throwing', async () => {
+    await withLog('rng_malformed', async (s, pool) => {
+      const huge = { kind: 'shuffle', purpose: 'wheel', n: 4_000_000_000 };
+      for (const seq of [1, 3, 6]) {
+        for (const request of [{ kind: 'nope' }, null, [], 'text', huge, { ...wheel, extra: { $bigint: '1' } }]) {
+          await pool.query('update draw_log set request = $2::jsonb where seq = $1', [seq, JSON.stringify(request)]);
+          expect(await s.audit(), JSON.stringify(request)).toMatchObject({ ok: false, chainOk: false, brokenAtSeq: seq, brokenReason: expect.stringMatching(/malformed/) });
+        }
+        await pool.query('update draw_log set request = $2::jsonb where seq = $1', [seq, JSON.stringify(wheel)]);
+      }
+      expect((await s.audit()).ok).toBe(true);
+      await pool.query("update draw_log set created_at = 'infinity' where seq = 4");
+      expect(await s.audit()).toMatchObject({ ok: false, chainOk: false, brokenAtSeq: 4 });
+      await pool.query("update reseed_log set created_at = 'infinity' where id = 2");
+      await pool.query("update rounds set sealed_seed = '' where round_id = 'open'");
+      expect(await s.audit()).toMatchObject({ ok: false, reseedChainOk: false, reseedBrokenAtId: 2, roundProblems: [{ roundId: 'open' }] });
+    });
+  });
+
+  it('detects a commitment or client seed edited after fair draws, and a deleted round', async () => {
+    await withLog('rng_rounds', async (s, pool) => {
+      for (const [id, seqs] of [['open', [3, 4]], ['closed', [5]], ['revealed', [6, 7]]] as const) {
+        const original = (await pool.query('select * from rounds where round_id = $1', [id])).rows[0];
+        const forRows = (problem: RegExp) => seqs.map((seq) => ({ roundId: id, seq, problem: expect.stringMatching(problem) }));
+
+        await pool.query("update rounds set client_seed = 'forged' where round_id = $1", [id]);
+        expect(await s.audit()).toMatchObject({ ok: false, chainOk: true, fairMismatches: forRows(/client seed/), roundProblems: [] });
+        await pool.query('update rounds set client_seed = $2, commitment = $3 where round_id = $1', [id, original.client_seed, 'a'.repeat(64)]);
+        const edited = await s.audit();
+        expect(edited).toMatchObject({ ok: false, chainOk: true });
+        expect(edited.fairMismatches.filter((m) => m.seq !== null)).toEqual(forRows(/commitment/));
+        expect(edited.roundProblems.map((p) => p.roundId)).toEqual(id === 'revealed' ? [] : [id]);
+
+        await pool.query('delete from rounds where round_id = $1', [id]);
+        expect(await s.audit()).toMatchObject({ ok: false, chainOk: true, fairMismatches: forRows(/missing/), roundProblems: [] });
+        await pool.query(
+          'insert into rounds select * from jsonb_populate_record(null::rounds, $1::jsonb)',
+          [JSON.stringify({ ...original, sealed_seed: `\\x${original.sealed_seed.toString('hex')}` })],
+        );
+        expect((await s.audit()).ok).toBe(true);
+      }
+    });
+  });
+
+  it('detects swapped or replaced sealed seeds before any reveal', async () => {
+    await withLog('rng_sealed', async (s, pool) => {
+      await pool.query(`update rounds r set sealed_seed = o.sealed_seed from rounds o
+        where (r.round_id, o.round_id) in (('open', 'closed'), ('closed', 'open'))`);
+      const swapped = await s.audit();
+      expect(swapped).toMatchObject({ ok: false, chainOk: true, fairMismatches: [] });
+      expect(swapped.roundProblems).toEqual([
+        { roundId: 'closed', problem: 'sealed seed cannot be opened' },
+        { roundId: 'open', problem: 'sealed seed cannot be opened' },
+      ]);
+      await pool.query("update rounds set sealed_seed = $1 where round_id = 'open'", [seal(sealKey, Buffer.alloc(32, 7), 'open')]);
+      expect((await s.audit()).roundProblems).toContainEqual({ roundId: 'open', problem: 'sealed seed does not match its commitment' });
+    });
+  });
+
+  it('detects tampering with the reseed log', async () => {
+    await withLog('rng_reseedlog', async (s, pool) => {
+      const rows = (await pool.query('select * from reseed_log order by id')).rows;
+      expect(rows.length).toBeGreaterThan(3);
+      let prev = GENESIS_HASH;
+      for (const r of rows) {
+        expect(r.prev_hash).toBe(prev);
+        expect(r.hash).toBe(sha256Hex(JSON.stringify([prev, r.reason, r.commitment, r.created_at.toISOString()])));
+        prev = r.hash;
+      }
+      const id = Number(rows[2].id);
+      const broken = (at: number) => ({ ok: false, chainOk: true, reseedChainOk: false, reseedBrokenAtId: at });
+      for (const change of ["commitment = repeat('a', 64)", "reason = 'manual'", "created_at = created_at + interval '1 second'", "hash = repeat('b', 64)", "prev_hash = repeat('b', 64)"]) {
+        await pool.query(`update reseed_log set ${change} where id = $1`, [id]);
+        expect(await s.audit(), change).toMatchObject(broken(id));
+        await pool.query('update reseed_log set reason = $2, commitment = $3, created_at = $4, prev_hash = $5, hash = $6 where id = $1',
+          [id, rows[2].reason, rows[2].commitment, rows[2].created_at, rows[2].prev_hash, rows[2].hash]);
+      }
+      expect((await s.audit()).ok).toBe(true);
+      await pool.query('delete from reseed_log where id = $1', [id]);
+      expect(await s.audit()).toMatchObject(broken(Number(rows[3].id)));
+    });
+  });
+
+  it('keeps the reseed chain linear when several generators reseed at once', async () => {
+    await withDb('rng_multi', async (t) => {
+      const services = await Promise.all(Array.from({ length: 4 }, (_, i) => createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource(`multi-${i}`), sealKey, reseedEveryOps: 1 })));
+      await Promise.all(services.flatMap((s, i) => Array.from({ length: 5 }, (_, k) => s.commit(`m-${i}-${k}`, 'cs'))));
+      expect(await reseedCount(t.pool)).toBe(4 * 5); // one init each, then one before every operation but the first
+      expect((await services[0]!.audit()).ok).toBe(true);
+      await Promise.all(services.map((s) => s.shutdown()));
+    });
+  });
+
+  it('checks every row across page boundaries', async () => {
+    await withDb('rng_pages', async (t) => {
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('pages'), sealKey, auditPageSize: 5, reseedEveryOps: 1 });
+      const add = async (from: number, to: number) => {
+        for (let i = from; i <= to; i++) { await s.commit(`p-${i}`, 'cs'); await s.draw({ roundId: `p-${i}`, drawSeq: 0, spec: wheel, mode: 'fair' }); }
+      };
+      let have = 0;
+      for (const n of [0, 1, 4, 5, 6, 10, 11]) {
+        await add(have + 1, n);
+        have = n;
+        expect(await s.audit(), String(n)).toMatchObject({ ok: true, entries: n });
+      }
+      await t.pool.query('alter table draw_log disable trigger user; alter table rounds disable trigger user');
+      await t.pool.query("update rounds set client_seed = 'forged'");
+      expect((await s.audit()).fairMismatches.map((m) => m.seq)).toEqual(Array.from({ length: 11 }, (_, i) => i + 1));
+      await t.pool.query("update rounds set sealed_seed = '\\x00'");
+      expect((await s.audit()).roundProblems).toHaveLength(11);
+      for (const seq of [11, 10, 6, 5, 1]) {
+        await t.pool.query("update draw_log set value = '99' where seq = $1", [seq]);
+        expect(await s.audit()).toMatchObject({ ok: false, chainOk: false, brokenAtSeq: seq, entries: seq - 1 });
+      }
+      await s.shutdown();
+      for (const auditPageSize of [0, 1.5, -1]) {
+        await expect(createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource(`bad${auditPageSize}`), sealKey, auditPageSize })).rejects.toThrow(/auditPageSize/);
+      }
+    });
+  });
+
+  it('is clean at exactly one page, one page plus one and two pages of the default size', async () => {
+    expect(AUDIT_PAGE_SIZE).toBe(500);
+    await withDb('rng_page500', async (t) => {
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('page500'), sealKey });
+      let have = 0;
+      for (const n of [500, 501, 1000]) {
+        for (; have < n; have++) await s.draw({ roundId: 'big', drawSeq: have, spec: wheel });
+        expect(await s.audit()).toMatchObject({ ok: true, entries: n });
+      }
+      await s.shutdown();
+    });
+  }, 60_000);
+
+  it('returns clean reports while draws, rounds and reseeds are being written', async () => {
+    await withDb('rng_live', async (t) => {
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('live'), sealKey, reseedEveryOps: 3, auditPageSize: 4 });
+      const writes = Promise.all(Array.from({ length: 30 }, async (_, i) => {
+        if (i % 3 === 0) {
+          await s.commit(`l-${i}`, 'cs');
+          await s.draw({ roundId: `l-${i}`, drawSeq: 0, spec: wheel, mode: 'fair' });
+          await s.close(`l-${i}`);
+          await s.reveal(`l-${i}`);
+        } else await s.draw({ roundId: 'live', drawSeq: i, spec: wheel });
+      }));
+      const reports = await Promise.all(Array.from({ length: 20 }, (_, i) => sleep(i * 5).then(() => s.audit())));
+      await writes;
+      for (const r of reports) expect(r).toMatchObject({ ok: true, fairMismatches: [], roundProblems: [] });
+      expect(new Set(reports.map((r) => r.entries)).size).toBeGreaterThan(1); // the audits really overlapped the writes
+      expect(await s.audit()).toMatchObject({ ok: true, entries: 30 });
+      await s.shutdown();
+    });
   });
 });
