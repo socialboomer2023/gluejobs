@@ -8,3 +8,4 @@ export * from './stats';
 export * from './draws';
 export * from './migrations';
 export * from './testing';
+export * from './app';
