@@ -9,6 +9,7 @@ Services:
 - `ledger` (append-only hash-chained double-entry book of record, internal HTTP API)
 - `wallet` (seamless wallet: deposit, reserve, settle, refund, reaper, reconciliation; one `close:<betId>` ledger key per bet)
 - `player` (accounts, audited status changes, self-exclusion cool-off marker)
+- `rules` (permission for every bet and deposit: player status, self-exclusion, jurisdiction, KYC, limits, sessions; versioned configuration, append-only audit trail; internal HTTP API)
 - `rng` (random number generation: HMAC-DRBG, unbiased draws, hash-chained draw log, provably-fair rounds; internal HTTP API)
 
 Shared packages for events: `contracts` (versioned event schemas), `outbox`, `outbox-relay`, `broker` (Kafka and in-memory), `consumer`; see [Event transport](#event-transport).
@@ -17,7 +18,7 @@ Design: docs/superpowers/specs/2026-12-29-gaming-platform-design.md; plan: docs/
 
 ## Security status
 
-All service APIs (`ledger`, `wallet`, `player`, `rng`) are unauthenticated. They are for internal networks only: do not expose them to players or the internet until the gateway and authentication plan is delivered.
+All service APIs (`ledger`, `wallet`, `player`, `rules`, `rng`) are unauthenticated. They are for internal networks only: do not expose them to players or the internet until the gateway and authentication plan is delivered.
 
 ## Changes to shared packages made with the RNG service
 
@@ -31,14 +32,13 @@ These also apply to `ledger`, `wallet` and `player`:
 - A validation error lists at most 20 issues; `detail.truncated` and `detail.issueCount` say when there were more.
 - Pooled database connections use TCP keepalive.
 
-The body limit of 64 KiB and empty JSON bodies apply to `rng` only; the others keep Fastify's 1 MiB and refuse an empty JSON body.
+The body limit of 64 KiB and empty JSON bodies apply to `rng` and `rules` only; the others keep Fastify's 1 MiB and refuse an empty JSON body.
 
 ## Known follow-ups
 
 - Cancel path for `PENDING` bets (`refundRound` skips them).
-- Rules check when a bet is retried.
 - Player id case normalisation, and a wallet check that the player exists.
-- Service entry points, and schedulers for the reaper, reconciliation and audit. The relay and consumers are libraries that these entry points start.
+- Service entry points, and schedulers for the reaper, reconciliation (wallet and rules) and audit. The relay and consumers are libraries that these entry points start.
 - Transport: a scheduler for pruning `outbox` and `processed_events` (statements in the runbook); publishing in batches if one event per round trip becomes the limit.
 - `settleRound`: detect duplicate and omitted bets.
 - Reaper: verify the contents of the reserve entry it finds, not only that it exists.
@@ -54,6 +54,9 @@ The body limit of 64 KiB and empty JSON bodies apply to `rng` only; the others k
 - RNG: the service does not enforce contiguous `drawSeq` or a registered draw plan, so after the client seed is set an operator can evaluate other labels and show only the one it likes (`docs/fairness/provably-fair-v1.md`, section 6). Register the draw plan at commit time, or return the round's complete draw list at reveal and have the verifier check it.
 - RNG: record when the client seed was set (`client_seed_at`, done) and put round state changes in a hash chain (listed above), so the order commit → client seed is not only a recorded time.
 - RNG: the 7 remaining SP 800-22 tests; compare the published example values in the validation report, which are from memory, with the NIST PDF.
+- Rules: notice events that are stuck in the outbox of the player service, so that a self-exclusion cannot wait there unnoticed; until then the alert on the relay lag matters ([runbook](docs/runbooks/rules-operations.md#self-exclusion)).
+- Rules: archiving of `authorizations`, `decisions` and `applied_entries`; a hash chain over the audit trail.
+- Player: an operation to change the KYC level after registration, which must emit `player.kyc_level_set`.
 - Wallet `deposit`/`reserve`: a `CURRENCY_INACTIVE` answer to a retry after an earlier ambiguous `LEDGER_UNAVAILABLE` is not final (the first attempt may still land); retry with the same key/ids once the currency is active, or query the ledger entry.
 
 ## Running the tests
@@ -77,6 +80,14 @@ Services write events to an outbox in the same transaction as the state change. 
 - [Operations](docs/runbooks/transport-operations.md): event contracts, versioning, alerts, dead letters, replay, ordering limits
 - [Broker setup](infra/kafka/README.md)
 - [Decision: Kafka client](docs/decisions/0001-kafka-client.md)
+
+## Rules service
+
+`rules` decides whether a bet or a deposit is allowed. The wallet asks it before every new bet and deposit, through `packages/rules-client`, and refuses when there is no valid answer (`RULES_UNAVAILABLE`, 503). A verdict is stored per bet or deposit id and never changes. Limits per day, week and month are checked against counters built from ledger events plus the amounts still on their way, serialised per player and currency, so concurrent bets cannot exceed them together. Lowering a limit applies at once, raising one after a cooling-off period.
+
+- Design: section 5 of `docs/superpowers/specs/2026-12-29-rules-and-rng-design.md`; plan and failure analysis: `docs/superpowers/plans/2026-12-29-rules-service.md`
+- [Operations](docs/runbooks/rules-operations.md): first start, configuration, limits, self-exclusion, reconciliation, rebuild, incidents
+- A new installation refuses everything until it has a configuration and `rebuild-counters.ts open` has compared its counters with the ledger.
 
 ## RNG service
 

@@ -168,3 +168,18 @@ Recorded in `docs/superpowers/plans/2026-12-29-transport-prerequisites.md`; oper
 - Ledger events carry `playerId` and are keyed by it when exactly one player is involved, otherwise by the entry id. Wallet and player events are keyed by the player.
 - The activity endpoint also returns refunds, deposits and counts by kind. The index on `(currency, created_at)` was needed and added.
 - Consumers dead-letter faulty events but never because of an outage: then the partition waits.
+
+## 13. Refinements made while implementing the rules service
+
+Recorded with their reasons in `docs/superpowers/plans/2026-12-29-rules-service.md`; operations in `docs/runbooks/rules-operations.md`. These refine sections 3 and 5:
+
+- Deposits are checked like bets (`POST /v1/checks/deposit`), before the wallet posts them.
+- Counters are kept in 15-minute buckets instead of one row per period, so that they do not depend on the jurisdiction's offset or on the order between topics.
+- A returned stake is taken off the period of the stake. For the comparison with the ledger, refunds are counted by their own time as well.
+- An authorization expires only when the ledger confirms after the time-out that nothing was posted. A stopped relay or consumer can therefore not release stakes that are not counted yet.
+- Checks are refused while the consumer of player events is behind for more than a minute, and for a player with an event in the dead letters.
+- A new or rebuilt installation refuses checks until its counters have been compared with the ledger.
+- A pending raise is a row of `pending_limit_changes`; `limit_changes` is the append-only history.
+- Play time continues across sessions unless there was a real break.
+- `scope_key` of a currency can name a jurisdiction (`DE:EUR`). Fields that must not be loosened by narrower scopes can only be set in wide ones.
+- The KYC level reaches the service by a new event, `player.kyc_level_set`.

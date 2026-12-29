@@ -32,7 +32,8 @@ Packages: `packages/contracts/src/events.ts` (schemas), `packages/outbox`, `pack
 |---|---|---|---|
 | `ledger.entry` | `ledger.entry.posted` | the player, if the entry touches exactly one; else the entry id | ledger |
 | `wallet.reservation` | `wallet.reservation.reserved`, `.settled`, `.refunded`, `.expired`, `.rejected` (`.pending` is registered but not emitted) | the player | wallet |
-| `player` | `player.created`, `player.status_changed` | the player | player |
+| `player` | `player.created`, `player.kyc_level_set`, `player.status_changed` | the player | player |
+| `rules.limit` | `rules.limit_changed` | the player | rules |
 
 One topic per aggregate, because order exists only within a topic: `reserved` and `settled` of one bet must not be able to overtake each other.
 
@@ -166,6 +167,8 @@ update dead_letters set resolved_at = now() where id = 17;
 
 ## Replaying a topic
 
+For the counters of the rules service, use its own command, which also closes the service and opens it again: [rules-operations.md](rules-operations.md#rebuilding-the-counters).
+
 ### Rebuild a consumer from the start
 
 For instance after a bug in its counters. **The danger:** a consumer whose counters were cleared but whose offsets did not move has nothing to read. It shows lag 0 and no error, its counters are zero, and limits computed from them allow bets they must refuse. `kafka-consumer-groups.sh --reset-offsets` does exactly nothing unless `--execute` is given, and what it prints without it looks like success.
@@ -235,10 +238,10 @@ Both need the events to exist still, in the topic or in the outbox. For the ledg
 
 ## Broker outage
 
-- Bets, settlements and deposits go on. Events collect in the outbox tables.
+- Settlements go on, and so do bets and deposits for the first minute. Events collect in the outbox tables.
 - Relays and consumers retry with backoff (up to 30 s and 15 s) and recover by themselves. A restart is not needed.
 - Afterwards, expect a few duplicates. They show up as `onDuplicate`.
-- Services that depend on fresh events see their lag grow and must decide for themselves when to refuse work.
+- Services that depend on fresh events see their lag grow and must decide for themselves when to refuse work. The rules service refuses every bet and deposit after 60 s ([why](rules-operations.md#incidents)).
 - Watch the disk of the service databases during a long outage: the outbox grows with every event.
 
 ## Housekeeping

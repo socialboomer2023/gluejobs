@@ -1,0 +1,202 @@
+# Rules service: operations
+
+Decides whether a bet or a deposit is allowed, keeps the counters behind the limits, and records every decision. When it cannot decide, nothing is allowed.
+
+```
+wallet ── POST /v1/checks/bet ──> rules ──> verdict + audit row + open authorization   (one transaction)
+                                    ^
+ledger.entry ── rules-counters ─────┤  counters; releases the authorization
+player ──────── rules-eligibility ──┘  status, self-exclusion, jurisdiction, KYC level
+```
+
+Code: `services/rules`, client `packages/rules-client`. Design and failure analysis: [plan](../superpowers/plans/2026-12-29-rules-service.md). Events in general: [transport-operations.md](transport-operations.md).
+
+## Running it
+
+There is no entry point yet. Whoever writes it composes:
+
+```ts
+const pool = createTransportPool(url);                       // a pool without a query timeout is refused
+await migrate(pool, [outboxMigrations, consumerMigrations, rulesMigrations]);
+const broker = new KafkaBroker({ ...kafkaConfigFromEnv(process.env, 'rules'), sasl });
+const runtime = new RulesRuntime({ pool, broker, ledger: new HttpLedgerClient(ledgerUrl), onDecision, onFailure, onDrift, onLag, consumerHooks, closeAfterStop: [() => broker.close(), () => pool.end()] });
+const app = buildRulesApp(runtime.service, { logger });
+await runtime.start();
+await app.listen({ port });
+// on SIGTERM: await app.close(); await runtime.stop();
+```
+
+- Run a relay with `producer: 'rules'` for `rules.limit_changed`, and create the topic `rules.limit`.
+- Run several instances. They share all state through the database.
+- Termination grace period: 60 s (the handler in hand up to 30 s, a query up to 15 s).
+- The clocks of rules and ledger instances must be synchronised: periods come from the ledger's clock for counted entries and from this service's clock for checks.
+- Internal networks only. The API is unauthenticated until the gateway plan: whoever reaches it can write configurations.
+- The database role should not own the tables, and should have neither `TRIGGER` nor `TRUNCATE`: an owner can switch the append-only triggers off.
+
+### First start
+
+A new installation refuses everything, on purpose: its counters are empty. In this order:
+
+1. Start the relays of ledger and player, and this service.
+2. Write the global configuration (below). It must be complete.
+3. Wait until both consumers have lag 0.
+4. `npx tsx services/rules/scripts/rebuild-counters.ts open --currency USD --currency EUR` with every currency in use. It compares every known player with the ledger over the last 33 days and opens the service if all agree.
+
+For step 4 the ledger topic must reach back 33 days, or to the first entry. If it does not, publish the outbox of the ledger again ([Fill a gap](transport-operations.md#fill-a-gap-in-the-topic)).
+
+## What callers see
+
+| Answer | Meaning | What the wallet does |
+|---|---|---|
+| 200 `allow` | Allowed; `realityCheckDue` if the player must be shown a message | goes on |
+| 200 `deny` with `rule` | Refused by that rule | 403 `RULE_VIOLATION` with `rule` and `configVersion` |
+| 503 `RULES_UNAVAILABLE` | Not decided | the same error; no money moves |
+| 409 `IDEMPOTENCY_CONFLICT` | The id was used for something else | the same error |
+
+A verdict is final for its id and is returned to every retry, also when limits, configuration or the status of the player have changed since. The wallet asks until it has recorded the bet, or until a deposit is in the ledger, and never afterwards. If it crashes in between, the retry gets the same verdict. **Consequence:** a bet that was allowed but never placed can still be placed later under its id, also after a self-exclusion. Do not keep bet ids for later use. A refused deposit needs a new idempotency key for the next attempt.
+
+`cause` in the detail of `RULES_UNAVAILABLE`:
+
+| `cause` | Reason | What to do |
+|---|---|---|
+| `not_serving` | New installation or rebuild | [open](#rebuilding-the-counters) |
+| `stale_player_data` | The consumer of player events has not caught up for 60 s (`maxEventLagMs`), or the broker does not answer | Restore broker or consumer; recovers by itself |
+| `player_unknown` | `player.created` has not arrived. Normal for a moment after registration | If it lasts: relay of the player service, dead letters |
+| `player_data_incomplete` | An event of this player is in the dead letters; it may be a self-exclusion | Replay or resolve it, group `rules-eligibility` |
+| `no_configuration` | No complete global configuration is in force | Write one |
+| `invalid_configuration` | A row was written past the service and is invalid. `retryable: false` | Write a new version |
+| a database code, `QUERY_TIMEOUT`, `TRANSACTION_ABORTED` | Database busy or away | Database |
+| `internal` | A defect. `retryable: false` | Logs (`causeMessage`) |
+
+## Rules
+
+Evaluated in this order; the first that fails is reported: `player_status`, `self_exclusion`, `jurisdiction_allowed`, `kyc_level`, `currency_kind_policy`, `bet_min`, `bet_max`, `session_limit`, `wager_limit`, `loss_limit`. For deposits: the first five, then `deposit_limit`.
+
+### Limits
+
+- Per player, currency and period: day, ISO week (from Monday), calendar month. There is no limit across currencies.
+- The limit in force is the smaller of the player's own and the operator's (`limits` in the configuration). Exactly the limit is allowed.
+- Counted are ledger entries of the period plus open authorizations plus the new amount.
+- **Wager:** stakes that were not returned. **Loss:** the same minus payouts, so winnings give room again. **Deposit:** deposits; withdrawals do not lower it.
+- A returned stake is taken off the period in which it was staked. Winnings count when they are paid.
+- A player whose bets fail for lack of funds can meet a limit for up to `authorizationTtlMs` too early: those amounts count until the ledger confirms that they were never posted.
+
+### Changing a player's limit
+
+- Lower, or a first limit: at once. It also withdraws a raise that is waiting.
+- Raise or removal: after `limitRaiseCoolingOffMs` of the player's jurisdiction, 24 hours by default. The time is fixed when the request is made. Asking again for the same amount does not restart it; another amount does.
+- Never above the operator's limit.
+- Raises are applied every 30 s by a loop. If the loop stands still, the old, lower limit stays in force.
+- No interface shortens the period, for support staff either. Do not do it in the database: `limit_changes` would no longer explain the limit.
+- Each step is a row in `limit_changes` and an event `rules.limit_changed`. `reason` must not contain personal data.
+
+### Self-exclusion
+
+The player service owns it: minimum period, extension, no early end. This service only follows its events and refuses while the status is `self_excluded` **or** the marker `selfExcludedUntil` lies in the future, whatever the status. After the marker has passed, the status still refuses until the player service has set it to `active`.
+
+Between the change at the player service and its enforcement here lies the way through outbox, relay, broker and consumer, normally well below a second. What can go wrong on it:
+
+- Broker or consumer stuck: after 60 s every check is refused (`stale_player_data`).
+- The event is in the dead letters: this player is refused.
+- **The relay of the player service is stuck: this service cannot notice it, and the exclusion is not enforced.** Alert on `relay.lag().oldestAgeMs` of the player service above 30 s, and treat it as an incident: stop the rules service if it cannot be repaired at once.
+
+### Sessions
+
+- One session per player, for all devices and currencies. It starts with `POST /v1/sessions` or with the first allowed bet, and ends by request or after `idleTimeoutMs` without an allowed bet.
+- `session_limit` refuses once `maxDurationMs` of play time is reached. Play time starts anew only after `minBreakMs` without an allowed bet; ending and starting a session does not shorten that.
+- `realityCheckDue` comes with every allowed bet, and in `GET /v1/players/:playerId/session`, until `POST /v1/sessions/:id/reality-check`. This service does not refuse bets because of a missing acknowledgement: the client must show the message.
+
+## Configuration
+
+`POST /v1/configs`:
+
+```json
+{ "scope": "jurisdiction", "scopeKey": "DE", "version": 3, "effectiveFrom": "2027-01-01T00:00:00.000Z", "createdBy": "ops-17",
+  "rules": { "jurisdictionAllowed": true, "utcOffsetMinutes": 60, "limits": { "deposit": { "month": "100000" } } } }
+```
+
+Scopes from general to specific: `global` (`*`), `jurisdiction` (`US`, then `US-NJ`), `currency` (`EUR`, then `DE:EUR`), `game`, `player`. Each field comes from the most specific scope that sets it. `null` removes a limit that a more general scope has set.
+
+- **The most specific value wins, not the strictest.** A `betMax` for the currency `EUR` replaces one for the jurisdiction `DE`. Put an amount that a regulator prescribes into `DE:EUR`, and check that no game or player configuration raises it.
+- Which scope can set what: `jurisdictionAllowed`, `utcOffsetMinutes`, `authorizationTtlMs`, `limitRaiseCoolingOffMs` only `global` and `jurisdiction`; `session` also `player`; `limits` and `currencyKinds` not `game`.
+- Amounts are minor units of whatever currency is checked. Amounts in `global` or `jurisdiction` apply to every currency alike.
+- `version` is the latest version of that scope plus one. Sending the same request again is safe. `INVALID_STATE` names the latest version.
+- `effectiveFrom` must not be in the past; without it the version applies now. Of several versions the one that began last applies.
+- Offsets are fixed. For daylight saving, write a version for each change of the clocks, effective at the change. Periods are recomputed from 15-minute counters, so nothing needs a rebuild.
+
+**Rolling out:** write the version with an `effectiveFrom` some time ahead, check `GET /v1/configs/effective?playerId=&jurisdiction=&currency=` after that instant, and watch decisions by rule. **Undoing:** write a new version with the old content. Rows cannot be changed or deleted. A future version cannot be withdrawn; write another one effective at the same instant, the higher version wins.
+
+## Watching
+
+| Signal | Meaning | Suggested alert |
+|---|---|---|
+| `GET /ready` 503 | This instance refuses checks; `reasons` | at once. Do not restart it for that: it refuses on purpose. Use `/health` for restarts |
+| `onDecision` by verdict and rule | Decisions | a rule that suddenly refuses many more |
+| `onFailure` | Every failure that is not the caller's fault | `retryable: false` at once; others by rate |
+| `onLag` for `rules-counters` | Counters behind. Limits are too strict meanwhile, never too loose | growing for 5 minutes |
+| `onLag` for `rules-eligibility` | Player data behind | above 0 for 30 s |
+| `onDeadLetter` | An event was not applied | every one |
+| `onDrift`, rows in `reconciliation_findings` | Counters differ from the ledger | every one |
+| Relay lag of the player service | Self-exclusions on their way | above 30 s |
+| Open authorizations older than an hour | Ledger events are not counted | any |
+
+```sql
+select count(*), min(created_at) from authorizations where verdict = 'allow' and released_at is null and created_at < now() - interval '1 hour';
+-- why was this bet refused?
+select * from decisions where kind = 'bet' and subject_id = '<bet id>';
+-- which rules applied? config_version lists scope:key@version
+select rules, effective_from, created_by from rule_configs where scope = 'jurisdiction' and scope_key = 'DE' and version = 3;
+```
+
+The thresholds are starting points, not measured values.
+
+## Reconciliation
+
+The ledger is right by definition. `reconcilePlayer` compares the counters of one player with it, and `reconcileAll` those of every player seen; windows begin and end on a multiple of 15 minutes. Run `reconcileAll` at least once a day over the previous day; there is no scheduler yet.
+
+A difference is looked at five times over four seconds, and does not count while the consumer has lag. Then it is stored in `reconciliation_findings` and reported. Nothing is ever corrected by itself.
+
+On a finding:
+
+1. Is the relay of the ledger behind (`relay.lag()`)? Then wait and repeat.
+2. Are there open dead letters of `rules-counters`? Fix the cause, replay, repeat.
+3. Otherwise counters were lost or changed by hand: rebuild.
+
+Counters below the ledger let players exceed limits. If many players are affected, rebuild at once: that closes the service.
+
+## Rebuilding the counters
+
+**From step 2 until step 5 has passed, no bet and no deposit is accepted.** Announce it. Settlements and refunds go on.
+
+1. Dry run: `npx tsx services/rules/scripts/rebuild-counters.ts rebuild`. Needs `RULES_DATABASE_URL`, `LEDGER_URL` and `KAFKA_BROKERS`.
+2. Stop every instance of the service. The consumer group must be empty.
+3. `... rebuild --execute`. It closes the service, resets the offsets, checks that the broker will deliver the events again, copies `player_counters` and `applied_entries`, and clears them together with the marks. If it fails, the counters are unchanged and the service stays closed.
+4. Start the service, and wait until the lag of `rules-counters` is 0. `/ready` says `not_serving`.
+5. `... open --currency ...`. It refuses while there is lag, an open dead letter, or a single difference to the ledger. If it does not open, find the cause; **do not set `service_state.serving` by hand.**
+6. Drop the copies (`..._before_rebuild_...`).
+
+Verdicts, authorizations, limits and the audit trail are not touched. Player data has its own consumer group and stays in force.
+
+## Incidents
+
+**The service is down, or refuses.** The wallet answers bets and deposits with 503 `RULES_UNAVAILABLE`, with `Retry-After` when a retry can help. Players see that play is temporarily not possible; a client should say so and must not present it as a limit. Bets in play are settled and refunded as usual. There is no switch to go on without rules, and the wallet refuses to start in production with the stub that allows everything.
+
+**The broker is down.** The first 60 s nothing changes. Then every check is refused, because self-exclusions could be on their way. Afterwards everything recovers by itself. Raising `maxEventLagMs` keeps bets going longer and enforces self-exclusions later: a decision for compliance, not for operations.
+
+**The ledger is down.** Bets fail at the ledger. Open authorizations stay open, so limits are too strict until it is back.
+
+**A wrong configuration is in force.** Write a new version. Decisions made meanwhile name the version they rested on:
+
+```sql
+select verdict, rule, count(*) from decisions where config_version like '%jurisdiction:DE@3%' group by 1, 2;
+```
+
+**A limit was exceeded.** Look at `decisions` (`inputs` has the counters, the open amount and the limits seen), then `reconciliation_findings`. The known way is a late reserve: a bet whose authorization expired because the ledger had no entry after `authorizationTtlMs`, and which was posted afterwards. The excess is that one stake; the period counts it.
+
+## Known limits
+
+- Self-exclusions stuck in the outbox of the player service are not noticed here (see above).
+- The player service has no operation to change a KYC level after registration. When it gets one, it must emit `player.kyc_level_set`.
+- `authorizations`, `decisions`, `applied_entries` and `processed_events` grow with every bet. Only `processed_events` can be pruned, as described in the transport runbook. Rows of the others are needed for retries, refunds and audits; archiving is not solved.
+- Limits per currency only; fixed offsets only.
+- Append-only is enforced by triggers. There is no hash chain: whoever owns the tables can change history without a trace here.
