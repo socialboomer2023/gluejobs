@@ -42,12 +42,27 @@ export const httpStatusFor = (code: ErrorCode): number => STATUS[code];
 /** Most validation issues that an error reports. */
 export const MAX_REPORTED_ISSUES = 20;
 
+const MAX_ISSUE_MESSAGE = 200;
+const MAX_PATH_TEXT = 100;
+const MAX_REPORTED_KEYS = 20;
+
+/** One issue with its attacker-controlled parts bounded: message, path entries and the key list of an unrecognized-keys issue. */
+function boundedIssue(issue: unknown): unknown {
+  if (typeof issue !== 'object' || issue === null) return issue;
+  const out: Record<string, unknown> = { ...(issue as Record<string, unknown>) };
+  if (typeof out.message === 'string') out.message = out.message.slice(0, MAX_ISSUE_MESSAGE);
+  if (Array.isArray(out.path)) out.path = out.path.map((p) => (typeof p === 'string' ? p.slice(0, MAX_PATH_TEXT) : p));
+  if (Array.isArray(out.keys)) out.keys = out.keys.slice(0, MAX_REPORTED_KEYS).map((k) => (typeof k === 'string' ? k.slice(0, MAX_PATH_TEXT) : k));
+  return out;
+}
+
 /**
  * The `detail` of a VALIDATION error made from a ZodError. One request can cause as many issues as it has elements, so only the
  * first MAX_REPORTED_ISSUES are kept; `truncated` and `issueCount` (the full number) are present only when some were dropped.
+ * Each issue is bounded too: its message to 200 characters, its path entries to 100, and the keys of an unrecognized-keys issue to 20.
  */
 export function validationDetail(error: { issues: readonly unknown[] }): Record<string, unknown> {
   const { issues } = error;
-  if (issues.length <= MAX_REPORTED_ISSUES) return { issues };
-  return { issues: issues.slice(0, MAX_REPORTED_ISSUES), truncated: true, issueCount: issues.length };
+  if (issues.length <= MAX_REPORTED_ISSUES) return { issues: issues.map(boundedIssue) };
+  return { issues: issues.slice(0, MAX_REPORTED_ISSUES).map(boundedIssue), truncated: true, issueCount: issues.length };
 }

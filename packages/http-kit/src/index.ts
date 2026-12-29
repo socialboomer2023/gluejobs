@@ -23,28 +23,55 @@ export interface CreateAppOptions {
 export const MAX_PARAM_LENGTH = 200;
 
 const clientStatus = (err: unknown): number | null => {
-  const s = (err as { statusCode?: unknown } | null)?.statusCode;
-  return typeof s === 'number' && Number.isInteger(s) && s >= 400 && s < 500 ? s : null;
+  try {
+    const s = (err as { statusCode?: unknown } | null)?.statusCode;
+    return typeof s === 'number' && Number.isInteger(s) && s >= 400 && s < 500 ? s : null;
+  } catch {
+    return null; // a hostile object: not a client error
+  }
 };
 
 const MAX_LOGGED_TEXT = 2000;
 const clip = (v: unknown): string => String(v).slice(0, MAX_LOGGED_TEXT);
+/** Text for the log from any value; never throws. */
+const text = (v: unknown, fallback: string): string => {
+  try {
+    return clip(typeof v === 'string' ? v : String(v));
+  } catch {
+    return fallback;
+  }
+};
 
 /**
  * The only parts of an unexpected error that are logged. Never the object itself: database errors carry `detail` (with "Failing row
  * contains (...)"), `where`, `parameters`, `cause` and similar fields that can hold sealed or revealed seeds. The stack holds the
- * message at most, which is clipped too.
+ * message at most, which is clipped too. Never throws: whatever cannot be read becomes a constant.
  */
 function sanitizeError(err: unknown): { name: string; code?: string; message: string; stack?: string } {
-  if (!(err instanceof Error)) return { name: 'NonError', message: '(a value that is not an Error was thrown)' };
-  const code = (err as { code?: unknown }).code;
-  return {
-    name: clip(err.name),
-    ...(typeof code === 'string' ? { code: clip(code) } : {}),
-    message: clip(err.message),
-    ...(typeof err.stack === 'string' ? { stack: clip(err.stack) } : {}),
-  };
+  try {
+    if (!(err instanceof Error)) return { name: 'NonError', message: '(a value that is not an Error was thrown)' };
+    const code = (err as { code?: unknown }).code;
+    const stack = err.stack;
+    return {
+      name: text(err.name, 'Error'),
+      ...(typeof code === 'string' ? { code: clip(code) } : {}),
+      message: text(err.message, 'unexpected error'),
+      ...(typeof stack === 'string' ? { stack: clip(stack) } : {}),
+    };
+  } catch {
+    return { name: 'Error', message: 'unexpected error' };
+  }
 }
+
+/** The message of the cause of an error, clipped; undefined when there is none or it cannot be read. */
+const causeMessageOf = (err: Error): string | undefined => {
+  try {
+    const cause = err.cause;
+    return cause instanceof Error ? text(cause.message, 'unreadable cause message') : undefined;
+  } catch {
+    return undefined;
+  }
+};
 
 /** A Fastify app whose errors always come back as { error: { code, message, detail } }. */
 export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
@@ -75,7 +102,7 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
       const status = httpStatusFor(err.code);
       if (status >= 500) {
         // The response hides the cause; the log must not. Only its message: the object itself could carry secrets or buffers.
-        app.log.error({ code: err.code, detail: err.detail, causeMessage: err.cause instanceof Error ? err.cause.message : undefined }, err.message);
+        app.log.error({ code: err.code, detail: err.detail, causeMessage: causeMessageOf(err) }, err.message);
       }
       // A retryable outage tells well-behaved clients when to come back.
       if (status === 503 && (err.detail as { retryable?: unknown } | undefined)?.retryable === true) reply.header('Retry-After', '1');

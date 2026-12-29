@@ -226,6 +226,22 @@ describe('oversized weights', () => {
 });
 
 describe('validationDetail', () => {
+  it('clips messages to 200 characters, path entries to 100 and the key list of unrecognized-keys issues to 20', () => {
+    const keys = Array.from({ length: 5000 }, (_, i) => `key${i}`);
+    const out = validationDetail({ issues: [{ code: 'unrecognized_keys', keys, path: ['a'.repeat(500), 3], message: 'm'.repeat(5000) }] }) as { issues: { keys: string[]; path: unknown[]; message: string }[] };
+    expect(out.issues[0].keys).toEqual(keys.slice(0, 20));
+    expect(out.issues[0].path).toEqual(['a'.repeat(100), 3]);
+    expect(out.issues[0].message).toHaveLength(200);
+    expect(JSON.stringify(out).length).toBeLessThan(2000);
+  });
+
+  it('a 65 KB body of unknown keys gives a response under 20 KB', () => {
+    const body = Object.fromEntries(Array.from({ length: 6000 }, (_, i) => [`k${i}_${'x'.repeat(5)}`, 1]));
+    const parsed = DrawRequestSchema.safeParse(body);
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) expect(JSON.stringify(validationDetail(parsed.error)).length).toBeLessThan(20_000);
+  });
+
   it('keeps up to 20 issues and reports how many there were beyond that', () => {
     const issues = Array.from({ length: 21 }, (_, i) => ({ i }));
     expect(validationDetail({ issues: issues.slice(0, 20) })).toEqual({ issues: issues.slice(0, 20) });

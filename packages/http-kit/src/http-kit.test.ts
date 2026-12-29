@@ -109,6 +109,34 @@ describe('createApp typed errors', () => {
     expect(all).not.toContain('not worth a line');
   });
 
+  it('clips the logged cause message of a PlatformError with a 5xx status to 2000 characters', async () => {
+    const lines: string[] = [];
+    const app = createApp({ logger: { level: 'trace', stream: { write: (l: string) => { lines.push(l); } } } });
+    app.get('/long', async () => { throw Object.assign(new PlatformError(ErrorCode.INTERNAL, 'failed', {}), { cause: new Error('x'.repeat(5000)) }); });
+    expect((await app.inject({ method: 'GET', url: '/long' })).statusCode).toBe(500);
+    const logged = lines.map((l) => JSON.parse(l)).find((l) => l.level >= 50);
+    expect(logged.causeMessage).toHaveLength(2000);
+  });
+
+  it('never fails while logging an unexpected error: hostile names, codes and messages still give the generic 500', async () => {
+    const lines: string[] = [];
+    const app = createApp({ logger: { level: 'trace', stream: { write: (l: string) => { lines.push(l); } } } });
+    const boom = { toString() { throw new Error('boom'); } };
+    const hostile = [
+      Object.assign(new Error('m'), { name: boom }),
+      Object.assign(new Error('m'), { code: boom }),
+      Object.assign(new Error('m'), { message: boom }),
+      new Proxy(new Error('m'), { get() { throw new Error('trap'); }, getPrototypeOf() { return Error.prototype; } }),
+    ];
+    hostile.forEach((e, i) => app.get(`/h${i}`, async () => { throw e; }));
+    for (let i = 0; i < hostile.length; i++) {
+      const res = await app.inject({ method: 'GET', url: `/h${i}` });
+      expect(res.statusCode, String(i)).toBe(500);
+      expect(res.json()).toEqual({ error: { code: 'INTERNAL', message: 'internal error', detail: {} } });
+    }
+    expect(lines.map((l) => JSON.parse(l)).filter((l) => l.msg === 'unexpected error')).toHaveLength(hostile.length);
+  });
+
   it('returns at most 20 validation issues and says how many there were', async () => {
     const app = createApp();
     app.post('/numbers', async (req) => { z.array(z.number()).parse(req.body); });

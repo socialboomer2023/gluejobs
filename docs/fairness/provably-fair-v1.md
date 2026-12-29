@@ -199,6 +199,8 @@ The chains have no secret key, so they prove nothing against somebody who can wr
 4. A round without fair draws that was deleted or replaced. Rounds can also be fabricated as a whole, with fair draws that fit; such a round verifies, but no player received its commitment beforehand.
 5. Entries in the reseed log for seeds that were never used.
 
+**The order commit → client seed.** The round records when its client seed was set (`client_seed_at`, from the service clock; the database freezes it once set and refuses a round inserted with a client seed). The audit reports a fair draw dated more than 5 seconds before that time. The time is recorded, not hash-chained: it shows the order only as far as the database is trusted, and an owner of the database can change it together with the draws. Hash-chaining of round state changes is not implemented.
+
 It does detect edited, deleted, reordered or cut-off entries, a commitment or client seed changed after a fair draw, and, once the seed is revealed, a fair draw whose value was forged.
 
 The control today is restricted access to the database ([operations](../runbooks/rng-operations.md), "What a database writer can and cannot do"). A keyed MAC per entry, with a key held outside the database, and the publication of round commitments and head hashes to an external append-only store are planned and **not implemented yet**.

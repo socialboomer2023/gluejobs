@@ -298,7 +298,7 @@ describe('provably fair rounds', () => {
       await openRound(s, 'r', 'cs');
       await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel, mode: 'fair' });
       await t.pool.query('alter table rounds disable trigger user');
-      await t.pool.query('update rounds set client_seed = null');
+      await t.pool.query('update rounds set client_seed = null, client_seed_at = null');
       await t.pool.query('alter table rounds enable trigger user');
       await expect(s.setClientSeed('r', 'chosen-later')).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE });
       const missing = { ok: false, chainOk: true, fairMismatches: [{ roundId: 'r', seq: 1, problem: 'round has no client seed although a fair draw was logged' }] };
@@ -306,6 +306,40 @@ describe('provably fair rounds', () => {
       await s.close('r');
       expect((await s.reveal('r')).clientSeed).toBeNull();
       expect(await s.audit()).toMatchObject(missing);
+    });
+  });
+
+  describe('client_seed_at', () => {
+    it('is set with the client seed from the service clock, and nothing can change either afterwards', async () => {
+      await withDb('rng_seedat', async (t) => {
+        const times = [new Date('2026-01-01T00:00:00.000Z'), new Date('2026-01-01T00:00:10.000Z')];
+        let i = 0;
+        const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('seedat'), sealKey, now: () => times[Math.min(i++, 1)] });
+        await s.commit('r'); // created_at = times[0]
+        expect((await t.pool.query('select client_seed_at from rounds')).rows[0].client_seed_at).toBeNull();
+        await s.setClientSeed('r', 'cs');
+        expect((await t.pool.query('select client_seed, client_seed_at from rounds')).rows[0]).toEqual({ client_seed: 'cs', client_seed_at: times[1] });
+        await s.setClientSeed('r', 'cs'); // same value again: no change
+        expect((await t.pool.query('select client_seed_at from rounds')).rows[0].client_seed_at).toEqual(times[1]);
+        await expect(t.pool.query("update rounds set client_seed_at = '2026-01-01T00:00:01Z'")).rejects.toThrow(/immutable|set once/);
+        await expect(t.pool.query("update rounds set client_seed_at = null")).rejects.toThrow();
+        await expect(t.pool.query("update rounds set client_seed = 'other', client_seed_at = '2026-01-01T00:00:20Z'")).rejects.toThrow(/set once/);
+        await s.shutdown();
+      });
+    });
+
+    it('rejects a client seed without its time, a time without a seed, and inserts that carry either', async () => {
+      await withDb('rng_seedat_guard', async (t) => {
+        const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('seedat2'), sealKey });
+        await s.commit('r');
+        await expect(t.pool.query("update rounds set client_seed = 'x'")).rejects.toThrow();
+        await expect(t.pool.query('update rounds set client_seed_at = now()')).rejects.toThrow();
+        const insert = (cols: string, vals: string) => t.pool.query(`insert into rounds (round_id, state, commitment, sealed_seed, created_at, ${cols}) values ('ins', 'COMMITTED', repeat('a', 64), '\\x00', now(), ${vals})`);
+        await expect(insert('client_seed, client_seed_at', "'cs', now()")).rejects.toThrow(/inserted|client seed/i);
+        await expect(insert('client_seed', "'cs'")).rejects.toThrow();
+        await expect(insert('client_seed_at', 'now()')).rejects.toThrow();
+        await s.shutdown();
+      });
     });
   });
 
@@ -1167,7 +1201,7 @@ describe('rounds are immutable commitments', () => {
   });
 
   it('lets the client seed go from null to a value once, while the round is COMMITTED, and changes nothing else with it', async () => {
-    const setSeed = (value: string, also = '') => `update rounds set client_seed = ${value}${also} where round_id = $1`;
+    const setSeed = (value: string, also = '') => `update rounds set client_seed = ${value}, client_seed_at = ${value === 'null' ? 'null' : 'now()'}${also} where round_id = $1`;
     const r = round();
     await svc.commit(r);
     for (const also of [", commitment = repeat('a', 64)", ", sealed_seed = '\\x00'", ", created_at = created_at + interval '1 second'", ', closed_at = now()', ", state = 'CLOSED', closed_at = now()"]) await refused(setSeed("'a'", also), [r]);
@@ -1217,8 +1251,8 @@ describe('rounds are immutable commitments', () => {
 
   it('refuses inconsistent timestamps even when inserted directly', async () => {
     const insert = (state: string, closed: string, seed: string, revealed: string) => db.pool.query(
-      `insert into rounds (round_id, state, commitment, client_seed, sealed_seed, created_at, closed_at, revealed_seed, revealed_at)
-       values ($1, $2, repeat('a', 64), 'cs', '\\x00', now(), ${closed}, ${seed}, ${revealed})`, [round(), state]);
+      `insert into rounds (round_id, state, commitment, sealed_seed, created_at, closed_at, revealed_seed, revealed_at)
+       values ($1, $2, repeat('a', 64), '\\x00', now(), ${closed}, ${seed}, ${revealed})`, [round(), state]);
     const bad: [string, string, string, string][] = [
       ['COMMITTED', 'now()', 'null', 'null'], ['CLOSED', 'null', 'null', 'null'], ['CLOSED', 'now()', 'null', 'now()'],
       ['REVEALED', 'null', "repeat('a', 64)", 'now()'], ['REVEALED', 'now()', "repeat('a', 64)", 'null'],
@@ -1714,6 +1748,44 @@ describe('audit', () => {
         }
         await forgeConsistently(pool, seq, wheel, 5);
       }
+    });
+  });
+
+  it('a replay re-validates the stored value: a forged out-of-range value is INTERNAL, without echoing it, and the audit reports it', async () => {
+    await withLog('rng_replay_check', async (s, pool) => {
+      const lines: unknown[] = [];
+      const causes: unknown[] = [];
+      for (const seq of [1, 3]) { // standard, fair
+        const row = (await pool.query('select round_id, draw_seq, mode from draw_log where seq = $1', [seq])).rows[0];
+        const again = () => s.draw({ roundId: row.round_id, drawSeq: row.draw_seq, spec: wheel, mode: row.mode });
+        const before = await again(); // a normal replay returns the stored draw
+        expect(before.value).toEqual(expect.any(Number));
+        await forgeConsistently(pool, seq, wheel, 123456789);
+        const err = await again().then(() => null, (e) => e);
+        expect(err).toMatchObject({ code: ErrorCode.INTERNAL, message: 'stored draw failed its integrity check', detail: {} });
+        expect(JSON.stringify(err)).not.toContain('123456789');
+        lines.push(err); causes.push((err as { cause?: unknown }).cause);
+        expect(await s.audit()).toMatchObject({ ok: false, brokenAtSeq: seq, brokenReason: 'value does not fit its request' });
+        await forgeConsistently(pool, seq, wheel, before.value);
+        expect(await again()).toEqual(before);
+      }
+      expect(causes.every((c) => c instanceof Error && !String(c.message).includes('123456789'))).toBe(true);
+      expect(lines).toHaveLength(2);
+    });
+  });
+
+  it('the audit reports a fair draw dated more than 5 s before its round got a client seed', async () => {
+    await withLog('rng_seedat_audit', async (s, pool) => {
+      const stamp = async (id: string) => (await pool.query('select client_seed_at from rounds where round_id = $1', [id])).rows[0].client_seed_at as Date;
+      const at = await stamp('open');
+      expect(at).toBeInstanceOf(Date);
+      // the draws of 'open' are seq 3 and 4: date them 6 s before the seed, then re-hash consistently
+      await pool.query("update rounds set client_seed_at = $1 where round_id = 'open'", [new Date(Date.now() + 3_600_000)]);
+      expect(await s.audit()).toMatchObject({ ok: false, chainOk: true, fairMismatches: [3, 4].map((seq) => ({ roundId: 'open', seq, problem: 'fair draw is dated before its round got its client seed' })) });
+      await pool.query("update rounds set client_seed_at = $1 where round_id = 'open'", [new Date(Date.now() + 3_000)]);
+      expect((await s.audit()).ok).toBe(true); // within the 5 s tolerance
+      await pool.query("update rounds set client_seed_at = $1 where round_id = 'open'", [at]);
+      expect((await s.audit()).ok).toBe(true);
     });
   });
 

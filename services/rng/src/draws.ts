@@ -183,6 +183,21 @@ const rowToResult = (r: any): DrawResult => ({
   drawId: r.draw_id, roundId: r.round_id, drawSeq: r.draw_seq, purpose: r.purpose, mode: r.mode, value: r.value, seq: Number(r.seq),
 });
 
+/** A stored draw is returned only if its value still fits its stored request: the replay path does not trust the row. */
+const checkedResult = (row: any): DrawResult => {
+  let ok = false;
+  let cause: unknown;
+  try {
+    const spec = DrawSpecSchema.parse(row.request);
+    ok = validateDrawValue(spec, row.value);
+    if (!ok) cause = new Error(`stored value of draw ${row.draw_id} does not fit its request`);
+  } catch (e) {
+    cause = e;
+  }
+  if (!ok) throw withCause(new PlatformError(ErrorCode.INTERNAL, 'stored draw failed its integrity check', {}), cause);
+  return rowToResult(row);
+};
+
 const validation = (message: string, detail: Record<string, unknown> = {}): PlatformError => new PlatformError(ErrorCode.VALIDATION, message, detail);
 
 /** Attaches the original error where the service's logs find it and JSON does not. */
@@ -307,7 +322,7 @@ export class DrawService {
     if (row.request_hash !== requestHash) {
       throw new PlatformError(ErrorCode.IDEMPOTENCY_CONFLICT, 'draw key reused with a different request', { roundId: req.roundId, purpose: req.spec.purpose, drawSeq: req.drawSeq });
     }
-    return rowToResult(row);
+    return checkedResult(row);
   }
 
   /** Idempotent per (roundId, purpose, drawSeq): a retry returns the stored value and never draws again. */
@@ -438,7 +453,7 @@ export class DrawService {
       if ((await c.query("select 1 from draw_log where round_id = $1 and mode = 'fair' limit 1", [roundId])).rowCount) {
         throw new PlatformError(ErrorCode.INVALID_STATE, 'round already has fair draws', { roundId });
       }
-      await c.query('update rounds set client_seed = $2 where round_id = $1', [roundId, clientSeed]);
+      await c.query('update rounds set client_seed = $2, client_seed_at = $3 where round_id = $1', [roundId, clientSeed, this.now()]);
       return { clientSeed };
     });
   }
@@ -561,7 +576,7 @@ export class DrawService {
       const ids = [...new Set(page.filter((r) => r.mode === 'fair').map((r) => r.round_id))];
       const rounds = new Map<string, any>();
       if (ids.length) {
-        for (const r of (await c.query('select round_id, state, commitment, client_seed, revealed_seed from rounds where round_id = any($1)', [ids])).rows) rounds.set(r.round_id, r);
+        for (const r of (await c.query('select round_id, state, commitment, client_seed, client_seed_at, revealed_seed from rounds where round_id = any($1)', [ids])).rows) rounds.set(r.round_id, r);
       }
       const events = [...new Set(page.filter((r) => r.reseed_event_id !== null).map((r) => r.reseed_event_id))];
       const recorded = new Map<string, number>((await c.query('select event_id, created_at from reseed_log where event_id = any($1)', [events])).rows.map((r) => [r.event_id, Number(r.created_at)]));
@@ -639,6 +654,8 @@ function fairDrawProblems(row: any, round: any): string[] {
   if (round.commitment !== row.round_commitment) problems.push('round commitment differs from the one logged with the draw');
   if (round.client_seed === null) problems.push('round has no client seed although a fair draw was logged');
   else if (round.client_seed !== row.client_seed) problems.push('round client seed differs from the one logged with the draw');
+  // The time is recorded, not hash-chained: it shows the order commit -> client seed -> draws only as far as the database is trusted.
+  if (round.client_seed_at instanceof Date && Number(row.created_at) < Number(round.client_seed_at) - RESEED_ORDER_TOLERANCE_MS) problems.push('fair draw is dated before its round got its client seed');
   if (round.state !== 'REVEALED') return problems;
   const seed = decodeRevealedSeed(round.revealed_seed);
   if (!seed || sha256Hex(seed) !== row.round_commitment) return problems; // already reported: as a bad seed or a changed commitment
