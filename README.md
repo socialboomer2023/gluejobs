@@ -30,6 +30,7 @@ All service APIs (`ledger`, `wallet`, `player`, `rng`) are unauthenticated. They
 - Pagination for reconciliation and audit, and an external anchor for the ledger chain heads.
 - Authorisation of the `actor` on player status changes.
 - Maximum self-exclusion length.
+- RNG (next plan): a keyed MAC for every draw and reseed log entry, with a key held outside the database, checked on replay and in the audit; publication of round commitments and chain heads to an external append-only store.
 - Wallet `deposit`/`reserve`: a `CURRENCY_INACTIVE` answer to a retry after an earlier ambiguous `LEDGER_UNAVAILABLE` is not final (the first attempt may still land); retry with the same key/ids once the currency is active, or query the ledger entry.
 
 ## Running the tests
@@ -38,7 +39,7 @@ All service APIs (`ledger`, `wallet`, `player`, `rng`) are unauthenticated. They
 npm install
 npm run db:up        # PostgreSQL 16 in docker, or set TEST_DATABASE_ADMIN_URL to an existing server
 npm test             # all tests; each test file creates and drops its own database
-npm run test:slow    # statistical battery of the rng service, about 15 minutes; red by default, see its validation report
+npm run test:slow    # statistical battery of the rng service, about 15 minutes; green for the default seeds, finds gross defects only (see its validation report)
 npm run typecheck
 ```
 
@@ -51,7 +52,7 @@ Without Docker, point `TEST_DATABASE_ADMIN_URL` at any PostgreSQL 16 server whos
 - Design: `docs/superpowers/specs/2026-12-29-rules-and-rng-design.md`; plan: `docs/superpowers/plans/2026-12-29-rng-service.md`
 - [Provably-fair protocol](docs/fairness/provably-fair-v1.md): how a player or an auditor verifies a draw
 - [Operations](docs/runbooks/rng-operations.md)
-- [Validation report](docs/validation/rng-validation-report.md): NIST vectors, SP 800-22 battery, dieharder, ent, rngtest
+- [Validation report](docs/validation/rng-validation-report.md): NIST CAVP HMAC_DRBG vectors as distributed by the `hmac-drbg` npm package (MIT), SP 800-22 battery, dieharder, ent, rngtest
 
 To repeat the external validation (needs `dieharder`, `ent` and `rng-tools5`; 5 to 10 minutes per run, not part of CI):
 
@@ -66,3 +67,4 @@ Known limits:
 - No certification by a test laboratory.
 - The entropy source (the operating system) has not been assessed; a KMS or HSM source can be plugged in through `SeedSource`.
 - Commitments and chain heads are not published to an external store yet.
+- Whoever can write to its database can decide standard draws in advance without the audit noticing: see [what a database writer can and cannot do](docs/runbooks/rng-operations.md#what-a-database-writer-can-and-cannot-do).

@@ -1,6 +1,14 @@
 # Validation of the random number generator
 
-Date: 2026-12-29. Subject: `services/rng` at commit `ece5bdf`.
+Date: 2026-12-29. Subject: `services/rng`.
+
+| Commit | What it stands for here |
+|---|---|
+| `9b77173` | battery and generator used for the tables in section 3.3 (sets `sp800-22-a` and `sp800-22-b`, 1000-seed repetition) |
+| `ece5bdf` | generator and tests used for sections 2 and 4 |
+| `e0c2194` | test code of the two-stage rule (slow test, proportion rule, battery split into steps), used for the two runs at the end of section 3.3, which are recorded in the same commit. The generator was the one of `ece5bdf` |
+
+No commit after `ece5bdf` up to the date of this report changed an output of the generator (DRBG, sampler, engine).
 
 **This is engineering evidence produced by the developers. It is not a certification, and no test laboratory was involved.** What was not validated is listed in [section 5](#5-what-was-not-validated).
 
@@ -8,7 +16,7 @@ Date: 2026-12-29. Subject: `services/rng` at commit `ece5bdf`.
 
 | Layer | Check | Result |
 |---|---|---|
-| A | NIST CAVP vectors for HMAC_DRBG, SHA-256 | 30 of 30 |
+| A | NIST CAVP HMAC_DRBG vectors (SHA-256) as distributed by the `hmac-drbg` npm package (MIT) | 30 of 30 |
 | B | SP 800-22 battery against NIST's examples | 14 of 16 small examples, and all 9 results known to us for the first 10^6 digits of e; the 2 others contradict the document's own formula (section 3.1) |
 | B | Battery on the generator, 100 seeds, set `sp800-22-a` (the default) | **29 of 30 pass proportions within the limit; one below it: 96 of 100 (needed: 97)**; all 30 uniformity checks passed |
 | B | Repetition with 100 new seeds, set `sp800-22-b` | 30 of 30 proportions, 30 of 30 uniformity checks |
@@ -18,7 +26,7 @@ Date: 2026-12-29. Subject: `services/rng` at commit `ece5bdf`.
 | C | `dieharder`, 28 test runs, 61 p-values per seed | PASSED 61 / 59, WEAK 0 / 2, FAILED 0 / 0; both WEAK tests PASSED on a new sample |
 | C | 10 million roulette draws, `int(0, 36)` | chi-square p = 0.18 / 0.13 |
 
-Nothing here points to a defect of the generator. The one result outside its limit is discussed in section 3.3; it was the reason `npm run test:slow` was red with the single-stage rule; the two-stage rule of section 3.3 resolves it.
+Nothing here points to a defect of the generator. That is a statement about gross defects: the samples of layer B are too small to show small ones (section 3.4). The one result outside its limit is discussed in section 3.3; it was the reason `npm run test:slow` was red with the single-stage rule; the two-stage rule of section 3.3 resolves it.
 
 ## 2. Layer A: known-answer vectors
 
@@ -56,6 +64,8 @@ The table compares both with the values printed in SP 800-22 Rev. 1a. **The docu
 The Python implementation also reproduces the 9 corresponding values for the first 10^6 digits of pi.
 
 **The two spectral examples.** The document's formula counts the peaks below sqrt(n ln 20) among the first n/2. For 1001010011 that threshold is 5.473 and the largest peak is 4.472, so all 5 are below it, which gives 0.468160. The printed 0.029523 needs a count of 4. For the 100 digits of pi, 48 of 50 peaks are below; the printed value needs 46. The code follows the formula. For 10^6 digits of e and of pi it gives NIST's results.
+
+The code uses the variance n x 0.95 x 0.05 / 4 of SP 800-22 Rev. 1a. Later literature suggests refinements of this variance. That statement is from memory and **was not verified** against the papers; it matters for anyone comparing this test with a newer implementation.
 
 **A known inaccuracy of the document.** Its class probabilities for the longest-run test with blocks of 10,000 bits differ from the exact ones by up to 0.0016. The battery uses the document's values, because NIST's results are based on them. The effect at 10^6 bits, by simulation: a perfect generator fails 1.06% of the time instead of 1%.
 
@@ -101,20 +111,19 @@ The longest-run test on the `int` stream passed for 96 of 100 seeds, **below the
 | approximate entropy (m=10) | 99 / 0.085587 | 100 / 0.474986 | 99 / 0.657933 |
 | spectral (DFT) | 100 / 0.514124 | 99 / 0.040108 | 99 / 0.401199 |
 
-**Repetition 2, the same test on 1000 new seeds**, `npx tsx services/rng/scripts/longest-run-followup.ts int`. Rule, fixed before the run: at least 981 pass and the p-values are uniform. A generator with a true pass rate of 0.96 would meet it with probability 0.0001.
+**Repetition 2, the same test on 1000 new seeds**, `npx tsx services/rng/scripts/longest-run-followup.ts int`. Rule, fixed before the run: at least 981 pass and the p-values are uniform. A generator with a true pass rate of 0.96 would meet it with probability 0.00014.
 
 | Stream | Passed of 1000 | Uniformity p |
 |---|---|---|
 | int | 995 | 0.410 |
 | bytes (for comparison) | 985 | 0.156 |
 
-Neither repetition shows the deviation again, so chance is the most plausible explanation. The slow test stays red with its default seeds: replacing them because of the outcome would hide this result.
+Neither repetition shows the deviation again, so chance is the most plausible explanation. The default seeds were kept: replacing them because of the outcome would hide this result. With the single-stage rule in force at that time the slow test was therefore red; since commit `e0c2194` it is green, for the reason given next.
 
-**Resolution: the two-stage proportion rule (added afterwards).** The red result came from the acceptance rule, not from the generator: applying the single interval p_hat +- 3 sigma (97 of 100) to 30 proportions at once makes a perfect generator fail at least one in about 42% of runs (1 - 0.982^30). NIST section 4.2.1 recommends investigating a failed proportion with a further independent sample, and `nist80022.slow.test.ts` now does exactly that, without changing the engine, p_hat, the 3 sigma rule, the uniformity check or the stage 1 seed labels (the earlier evidence above stays as it was):
+**Resolution: the two-stage proportion rule (added afterwards).** The red result came from the acceptance rule, not from the generator: applying the single interval p_hat +- 3 sigma (97 of 100) to 30 proportions at once makes a perfect generator fail at least one in about 43% of runs. NIST section 4.2.1 recommends investigating a failed proportion with a further independent sample, and `nist80022.slow.test.ts` now does exactly that, without changing the engine, p_hat, the 3 sigma rule, the uniformity check or the stage 1 seed labels (the earlier evidence above stays as it was):
 
 - Stage 1: the 100-seed proportion per (stream, test, p-value), at least 97 of 100.
 - Stage 2, only for a proportion below that limit: the same test on the same stream with 1000 fresh seeds (`stage2:<stream>:<test>:<i>`, same stream length), at least 0.99 - 3 sqrt(0.99 x 0.01 / 1000) = 0.98056, so 981 of 1000. The proportion is accepted iff stage 1 or stage 2 passes; each trigger is logged with its counts.
-- False failure of a perfect generator: stage 1 misses about 1.8% per proportion; stage 2 about 0.1 to 0.3% per triggered proportion; overall about 0.1% per run or less. A generator with a true pass rate of 0.96 meets the stage 2 limit with probability 0.0001, so a biased generator fails both stages.
 - Negative control (normal suite, `nist80022-proportion.test.ts`): a 55%-ones stream built from the engine, reduced to 20 sequences (limit 19) and 100 stage 2 sequences, fails both stages and so the proportion; a correct stream passes, also when stage 1 is forced to 18 of 20 and stage 2 rescues it.
 
 Runs of `npm run test:slow` with the two-stage rule (the engine is deterministic, so a second run with the default seeds would repeat the first exactly; the second run therefore uses set `sp800-22-b`):
@@ -125,6 +134,34 @@ Runs of `npm run test:slow` with the two-stage rule (the engine is deterministic
 | 2 | `sp800-22-b` (`SEED_SET`) | pass, 3 of 3 | none | 815 s |
 
 So the 96 of 100 observation is resolved by the independent 1000-seed sample (991 of 1000 here, 995 of 1000 in repetition 2 above), and the slow suite is green for the correct generator.
+
+### 3.4 What the battery can and cannot detect
+
+**It detects gross defects. It is not sensitive to small deviations.** The two-stage rule accepts a proportion when *either* stage passes, so it can only be more lenient than its first stage, which has just 100 sequences. Exact binomial probabilities (SciPy) for a test whose true pass rate is q (a correct generator has q = 0.99):
+
+| True pass rate q | Stage 1 passes (at least 97 of 100) | Stage 2 passes, if it is run (at least 981 of 1000) | Accepted overall | Rejected |
+|---|---|---|---|---|
+| 0.99 | 0.9816 | 0.9967 | 0.99994 | 0.00006 |
+| 0.98 | 0.859 | 0.469 | 0.925 | 0.075 |
+| 0.97 | 0.647 | 0.020 | 0.654 | 0.346 |
+| 0.96 | 0.429 | 0.00014 | 0.430 | 0.570 |
+| 0.95 | 0.258 | 0.0000003 | 0.258 | 0.742 |
+| 0.90 | 0.0078 | below 10^-23 | 0.0078 | 0.992 |
+
+So a generator that fails one test four times as often as it should (q = 0.96) still gets a green run in 43% of the cases. Reliable detection needs a pass rate of about 0.90 or less in one test, or a smaller deviation that shows in many of the 30 proportions together. (An earlier version of this report said that a generator with q = 0.96 "fails both stages". That was wrong: it looked at stage 2 alone.)
+
+**False failures of a correct generator**, for a run with new seeds (the default seeds always give the same result):
+
+| Source | Probability per run |
+|---|---|
+| 30 proportions, both stages missed: 1 - (1 - 0.01837 x 0.00329)^30 | 0.18% |
+| the same, with the 1.06% failure rate of the longest-run test (section 3.1) in its 3 proportions / assumed in all 30 | 0.20% / 0.41% |
+| 30 uniformity checks at 0.0001 each | 0.30%; 0.40% with the exact distribution of the statistic for 100 values in 10 bins |
+| **Total** | **about 0.5%** (0.48% to 0.81% for the combinations above) |
+
+The totals treat the 30 results as independent and the p-values as continuous. Neither is exactly true, so take them as an order of magnitude: roughly one red run in 200 without any defect.
+
+**Compared with certification.** Test laboratories use much larger samples, more tests and a review of the source code. Smaller deviations than this battery can show are covered here only by other means: the known-answer vectors and exhaustive enumeration for the algorithm (sections 2 and 5) and the larger samples of section 4.
 
 ## 4. Layer C: independent test programs
 

@@ -22,10 +22,17 @@ import type { SeedSource } from './seed';
  * `draw_log.seq` and `reseed_log.id` have gaps: a transaction that rolls back keeps the sequence numbers it took. A gap is not
  * a missing entry. Completeness is proven by the hash chain (`audit`), never by counting sequence numbers.
  *
- * Not covered by any hash: the state changes of a round (`state`, `closed_at`, `revealed_at`). Only the `rounds_guard` trigger
- * protects them, so an owner who disables triggers could backdate a close or a reveal and the audit would not notice. Likewise
- * an owner could rewrite a whole chain together with its head. The compensating control belongs to deployment (still to do):
- * publish round commitments and the head hashes to an external append-only store or a third party.
+ * TRUST BOUNDARY. The hashes have no secret key, so the log proves nothing against someone who can write to the database. The audit
+ * does NOT detect any of these:
+ *  1. A forged standard draw. INSERT on draw_log and UPDATE on chain_head, the service role's own rights, are enough to append a
+ *     correctly hashed entry with a chosen value for a draw that has not been made yet. `draw` then replays that value.
+ *  2. A whole chain rewritten together with its head (needs an owner, to disable the triggers).
+ *  3. A close or reveal with a false time: no hash covers `state`, `closed_at` and `revealed_at`.
+ *  4. A round without fair draws that was deleted or replaced (needs an owner), or a fabricated one (needs only INSERT).
+ *  5. Reseed entries for seeds that were never used.
+ * It does detect edited, deleted, reordered and cut-off entries, a commitment or client seed changed after a fair draw, and, once
+ * the seed is revealed, a forged FAIR value. Until a keyed MAC per entry and external publication of the heads exist (next plan),
+ * the control is access: nobody but the service may use its role. See docs/runbooks/rng-operations.md.
  */
 
 export const GENESIS_HASH = '0'.repeat(64);

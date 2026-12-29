@@ -38,6 +38,41 @@ The first seed must be recorded before the service exists. When the database is 
 - The service's role must not own the tables and must not have the `TRIGGER` or `TRUNCATE` privilege.
 - Keep the clocks of the service's machines synchronised. The audit reports a draw whose reseed is dated more than 5 seconds after it.
 
-## Not implemented yet
+## What a database writer can and cannot do
 
-Publishing the head hashes and the round commitments to an external append-only store. Until then an owner of the database who rewrites a whole chain together with its head is not detected (see "What the chains do not prove" in [provably-fair-v1.md](../fairness/provably-fair-v1.md)).
+The logs are hash chains without a secret key. Anyone can compute a correct next hash, so the chains protect against editing the past, **not against somebody who can write to the database**. The triggers stop the service's own role from editing or deleting; they do not stop it from appending. "Owner" below means an owner of the tables or a superuser, who can disable the triggers. All of the abilities were reproduced against a test database.
+
+**Not detected** (`audit` answers `ok: true`):
+
+| # | Ability | Rights needed |
+|---|---|---|
+| 1 | **Deciding a standard draw in advance.** Append a correctly hashed `draw_log` row for a `(roundId, purpose, drawSeq)` that has not been drawn yet, with a chosen value, and move `chain_head` to it. When the game asks for that draw, the service finds it and returns it as a replay. The audit does not even check that the value fits the request (the RNG client does, and refuses it). | the service role's own `INSERT` and `UPDATE` |
+| 2 | Rewriting a whole chain, from any point to the end, together with its stored head. | owner |
+| 3 | Closing or revealing a round with a false `closed_at` or `revealed_at`. The service role can do that at the moment of the transition; changing the times afterwards takes an owner. | service role / owner |
+| 4 | Deleting or replacing a round that has no fair draws yet. | owner |
+| 4a | Inserting a complete, already revealed round with a seed of one's own, and fitting fair draws. It verifies, but its commitment was never shown to a player. | service role |
+| 5 | Appending `reseed_log` entries for seeds that were never used. | service role |
+
+**Detected:**
+
+| Change | How |
+|---|---|
+| an edited value, request, purpose, commitment, client seed or time of a log entry | the entry does not match its hash: `chainOk: false`, `brokenAtSeq` |
+| a deleted, inserted or reordered entry in the middle | the links break: `chainOk: false`, `brokenAtSeq` |
+| entries cut off at the end | `headMatches: false` (as long as the head was not changed to match) |
+| a round's commitment or client seed changed after a fair draw, or the round deleted | `fairMismatches` |
+| a forged value of a **fair** draw | `fairMismatches`, but only after the round is revealed. Before that the audit is clean. |
+| a damaged or exchanged sealed seed | `roundProblems` |
+
+For fair draws there is a second line of defence that does not depend on the database: the player who noted the commitment before supplying a client seed. A round that was replaced, or a value that was forged, does not verify against that commitment. A writer who sets the client seed of an open round before the player does causes an `IDEMPOTENCY_CONFLICT` when the player's seed arrives; treat that as an incident. **Standard draws have no such defence.**
+
+**Control today: access.**
+
+- The database role of the RNG service is used by the service alone: no other service, no person, no shared credentials. Keep its password in the secret store and rotate it when somebody who could read it leaves.
+- Separate roles: the service, operators and auditors (`SELECT` only), migrations (the owner; used only for deployments).
+- The service needs no more than: `SELECT` on all tables; `INSERT` on `draw_log`, `reseed_log` and `rounds`; `UPDATE` on `chain_head`, `reseed_head` and `rounds`; `USAGE` on the sequences. This was tested. The repository has no script yet that creates such a role.
+- No person has direct write access. Emergency access is granted for a limited time, by a second person, and logged outside this database.
+- Only the hosts of the service can reach the database.
+- Turn on the server's statement or connection logging for the owner and send it to another system.
+
+**Planned (next plan, not implemented):** a keyed MAC for every log entry, with a key held outside the database and checked on every replay and in the audit, which stops abilities 1, 2, 4a and 5 for anyone without the key; and publishing the head hashes and round commitments regularly to an external append-only store, which also bounds what somebody with the key can change later.

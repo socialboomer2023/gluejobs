@@ -140,6 +140,8 @@ The draw service MUST satisfy the following.
 - Each round MUST use its own server seed; a revealed seed MUST never be reused for later rounds.
 - Standard (non-fair) mode draws are **not** player-verifiable. They MUST be recorded in the audit log and reviewed through that mechanism.
 
+**What a player has to trust.** For a fair draw: only that the commitment they noted before supplying their client seed is the one they compare with after the reveal. Everything else can be recomputed. For a standard draw: the operator, including everyone who can write to the operator's database. The log of section 7 does not remove that trust; see "What the chains do not prove".
+
 ## 7. What the server logs
 
 Every draw, standard or fair, is appended to a hash-chained log that the database refuses to update, delete or truncate. The log never contains a server seed, a player id or a bet. One entry holds:
@@ -173,7 +175,14 @@ Auditors MUST NOT infer a missing entry from a gap, or completeness from the abs
 
 ### What the chains do not prove
 
-- The state changes of a round (when it was closed, when its seed was revealed) are not part of any hash. A database trigger allows only open → closed → revealed and freezes the times, but a database owner who disables triggers could backdate them without the audit noticing.
-- The chains have no secret key. A database owner could rewrite a whole chain together with its stored head.
+The chains have no secret key, so they prove nothing against somebody who can write to the database. The audit does not detect:
 
-The control for both is outside the database: publish the round commitments and the head hashes regularly to an external append-only store or a third party. This is a deployment task and is **not implemented yet**.
+1. **A standard draw decided in advance.** With no more than the database rights of the service itself, a writer can append a correctly hashed entry with a chosen value for a draw that has not been made yet. The service then returns that value when the draw is requested.
+2. A whole chain rewritten together with its stored head (this and 4 take an owner of the database, who can disable the triggers).
+3. A round closed or revealed with a false time. State changes of a round are not part of any hash.
+4. A round without fair draws that was deleted or replaced. Rounds can also be fabricated as a whole, with fair draws that fit; such a round verifies, but no player received its commitment beforehand.
+5. Entries in the reseed log for seeds that were never used.
+
+It does detect edited, deleted, reordered or cut-off entries, a commitment or client seed changed after a fair draw, and, once the seed is revealed, a fair draw whose value was forged.
+
+The control today is restricted access to the database ([operations](../runbooks/rng-operations.md), "What a database writer can and cannot do"). A keyed MAC per entry, with a key held outside the database, and the publication of round commitments and head hashes to an external append-only store are planned and **not implemented yet**.

@@ -11,12 +11,15 @@
  *   Every stage 2 is logged with its counts. Nothing is kept between the stages except the p-values.
  * - Uniformity: chi-square of the 100 p-values over 10 bins, p >= 0.0001 (unchanged).
  *
- * False failures of a perfect generator: a stage 1 miss has probability about 1.8% per proportion, so about 42% over the 30
- * proportions (1 - 0.982^30). Stage 2 misses for a perfect generator with about 0.1 to 0.3% (the longest-run follow-up gave
- * 995 of 1000, 14 above the limit), so the run is red by chance with about 30 * 0.018 * 0.003 < 0.2%, in practice about 0.1%
- * or less. A biased generator fails both stages: a true pass rate of 0.96 meets the stage 2 limit with probability 0.0001, and
- * stage 1 fails for it about every second time, so it is red with overwhelming probability. Fast negative controls of the rule
- * are in nist80022-proportion.test.ts.
+ * False failures of a correct generator (exact binomial numbers): stage 1 misses with 1.84% per proportion, so with 43% somewhere
+ * among 30; stage 2 then misses with 0.33%. Both: 0.006% per proportion, 0.18% per run. The 30 uniformity checks add 0.3 to 0.4%.
+ * In total a new set of seeds is red by chance in about 0.5% of runs. (The default seeds always give the same result.)
+ *
+ * WHAT THIS DOES NOT DETECT: small deviations. A proportion is accepted if EITHER stage passes, and stage 1 has only 100 sequences:
+ * with a true pass rate of 0.96 instead of 0.99 it passes in 43% of the runs, with 0.98 in 86% (93% with stage 2). So one test
+ * that is off by that much is more likely than not, or nearly so, to go unnoticed. The battery finds gross defects, which push
+ * pass rates far down or affect many tests at once. Laboratories use much larger samples. The table is in section 3.4 of the
+ * validation report. Fast negative controls of the rule are in nist80022-proportion.test.ts.
  *
  * History: the first run with the single-stage rule had the longest-run test of the `int` stream at 96 of 100 (red, no defect);
  * see docs/validation/rng-validation-report.md.

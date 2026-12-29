@@ -2,7 +2,7 @@
 
 > **STATUS: EXECUTED. The repository is authoritative.** This plan was executed with subagents (one implementer and independent reviewers per task, then fix waves), followed by deeper independent validation. The code blocks below are the *starting point*; review rounds changed much of it. Most important changes, with the review finding that caused each:
 > - **Task 1 (contracts):** schemas are strict, refined (weight sum ≤ MAX_SAFE_INTEGER, int range width, unknown keys rejected) and never throw on malformed input.
-> - **Task 3 (DRBG):** `reseedInterval` validated; semantics documented (interval N allows N−1 generate calls); all 30 official NIST CAVP HMAC_DRBG vectors are a permanent test.
+> - **Task 3 (DRBG):** `reseedInterval` validated; semantics documented (interval N allows N−1 generate calls); all 30 NIST CAVP HMAC_DRBG vectors as distributed by the `hmac-drbg` npm package (MIT) are a permanent test.
 > - **Task 4 (sampling):** bounded rejection loop (128 consecutive rejections throws), byte-source contract checks, caps on shuffle/weights, exhaustive enumeration proofs as permanent tests.
 > - **Task 5 (fair):** the HMAC message is now an injective, versioned JSON array (`gp-rng-fair-v1`); the plan's `${clientSeed}:${roundId}:...` string collided. Strict verifier input validation; protocol document `docs/fairness/provably-fair-v1.md`.
 > - **Task 6 (engine):** entropy-source health checks (exactly 48 bytes, no constant/low-diversity/repeated seeds), `testOnly` seed guard, typed `EngineFailureError`, seed buffer zeroed.
