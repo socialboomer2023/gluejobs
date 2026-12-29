@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  ErrorCode, PlatformError, RNG_ID_RE,
+  DrawRequestSchema, ErrorCode, PlatformError, RNG_ID_RE,
   type DrawRequest, type DrawResult, type DrawSpec, type ResultProvider,
 } from '@gp/contracts';
 
@@ -17,15 +17,81 @@ const DrawResultSchema = z.object({
 /** `retryable` tells the caller whether trying again later may succeed: true for transport/5xx failures, false for malformed or mismatched answers. */
 const unavailable = (message: string, detail: Record<string, unknown> = {}, retryable = false) => new PlatformError(ErrorCode.RNG_UNAVAILABLE, message, { ...detail, retryable });
 
+/** Largest answer that is read. The largest legitimate one, a shuffle of 10 000, is about 60 kB. */
+export const MAX_RESPONSE_BYTES = 1024 * 1024;
+/** Longest error message of the server that is passed on, in characters. */
+const MAX_MESSAGE_LENGTH = 200;
+/** Most specs in one `VirtualProvider.getResults` call. */
+export const MAX_SPECS = 1000;
+
+const validation = (message: string, detail: Record<string, unknown> = {}) => new PlatformError(ErrorCode.VALIDATION, message, detail);
+
+/** An integer from `min` to `max`, both included. -0 is not one: the service never sends it. */
+const isIntIn = (v: unknown, min: number, max: number): v is number => Number.isSafeInteger(v) && !Object.is(v, -0) && (v as number) >= min && (v as number) <= max;
+
+/**
+ * Whether `value` is a possible outcome of `spec`, which must be a valid spec (DrawSpecSchema):
+ * - int: an integer in [min, max]
+ * - shuffle: an array holding each of 0..n-1 exactly once
+ * - weighted: an index into `weights`
+ * - bytes: exactly 2n lowercase hex digits
+ */
+export function validateDrawValue(spec: DrawSpec, value: unknown): boolean {
+  switch (spec.kind) {
+    case 'int':
+      return isIntIn(value, spec.min, spec.max);
+    case 'shuffle': {
+      if (!Array.isArray(value) || value.length !== spec.n) return false;
+      const seen = new Set<unknown>();
+      for (const v of value) {
+        if (!isIntIn(v, 0, spec.n - 1) || seen.has(v)) return false;
+        seen.add(v);
+      }
+      return true; // n different values, all from 0..n-1: each exactly once
+    }
+    case 'weighted':
+      return isIntIn(value, 0, spec.weights.length - 1);
+    case 'bytes':
+      return typeof value === 'string' && value.length === 2 * spec.n && !/[^0-9a-f]/.test(value);
+    default:
+      return false;
+  }
+}
+
+/** Reads a body of at most MAX_RESPONSE_BYTES (after decompression); hangs up as soon as it proves larger. */
+async function readCapped(res: Response): Promise<string> {
+  const tooLarge = () => unavailable('rng returned an oversized response', { status: res.status });
+  if (!res.body) return '';
+  if (Number(res.headers.get('content-length')) > MAX_RESPONSE_BYTES) {
+    await res.body.cancel().catch(() => undefined);
+    throw tooLarge();
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return new TextDecoder().decode(Buffer.concat(chunks));
+    size += value.byteLength;
+    if (size > MAX_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+}
+
 /** Error codes the RNG service can return for a request it understood. Anything else, and every 5xx, is "unavailable". */
 const PASS_THROUGH: ReadonlySet<string> = new Set([ErrorCode.VALIDATION, ErrorCode.IDEMPOTENCY_CONFLICT, ErrorCode.INVALID_STATE, ErrorCode.NOT_FOUND]);
 
 /**
- * HTTP client for the RNG service. It fails closed: a network failure, timeout, 5xx or malformed answer is RNG_UNAVAILABLE,
- * and the caller must not start (or must void) the round: there is no fallback randomness.
+ * HTTP client for the RNG service. It fails closed: a network failure, timeout, 5xx, malformed or oversized answer is
+ * RNG_UNAVAILABLE, and the caller must not start (or must void) the round: there is no fallback randomness. The same holds for a
+ * draw that is not an answer to the request: another round, purpose or mode, or a value the spec cannot produce.
  * Retrying a `draw` with the same (roundId, purpose, drawSeq) is always safe: the service returns the stored draw.
  */
 export class HttpRngClient {
+  /** `timeoutMs` belongs to the client: it applies to each request separately, from connecting to the end of the answer. */
   constructor(private readonly baseUrl: string, private readonly timeoutMs = 5000) {}
 
   private async call(method: 'GET' | 'POST', path: string, body?: unknown): Promise<unknown> {
@@ -39,8 +105,9 @@ export class HttpRngClient {
         signal: AbortSignal.timeout(this.timeoutMs),
       });
       status = res.status;
-      text = await res.text();
+      text = await readCapped(res);
     } catch (e) {
+      if (e instanceof PlatformError) throw e;
       throw unavailable('rng unreachable', { cause: String(e) }, true);
     }
     let json: unknown;
@@ -51,24 +118,31 @@ export class HttpRngClient {
     }
     if (status >= 200 && status < 300) return json;
     const err = (json as { error?: { code?: unknown; message?: unknown; detail?: unknown } } | null)?.error;
-    const detail = typeof err?.detail === 'object' && err.detail !== null ? (err.detail as Record<string, unknown>) : {};
+    const message = typeof err?.message === 'string' ? err.message.slice(0, MAX_MESSAGE_LENGTH) : undefined;
+    const detail = typeof err?.detail === 'object' && err.detail !== null && !Array.isArray(err.detail) ? (err.detail as Record<string, unknown>) : {};
     // A NOT_FOUND that does not name a round is a wrong URL or version, not an unknown round: that is "unavailable".
     const understood = typeof err?.code === 'string' && PASS_THROUGH.has(err.code) && (err.code !== ErrorCode.NOT_FOUND || typeof detail.roundId === 'string');
     if (status < 500 && understood) {
-      throw new PlatformError(err!.code as ErrorCode, typeof err!.message === 'string' ? err!.message : 'rng error', detail);
+      throw new PlatformError(err!.code as ErrorCode, message ?? 'rng error', detail);
     }
     if (status >= 500) {
       const retryable = status === 503 && err?.code === ErrorCode.RNG_UNAVAILABLE && typeof detail.retryable === 'boolean' ? detail.retryable : true;
-      throw unavailable(typeof err?.message === 'string' && err.code === ErrorCode.RNG_UNAVAILABLE ? err.message : `rng returned ${status}`, { status }, retryable);
+      throw unavailable(message !== undefined && err?.code === ErrorCode.RNG_UNAVAILABLE ? message : `rng returned ${status}`, { status }, retryable);
     }
     throw unavailable(`rng returned ${status}`, { status });
   }
 
-  async draw(req: DrawRequest): Promise<DrawResult> {
+  /** An invalid request is refused with VALIDATION and never sent. */
+  async draw(raw: DrawRequest): Promise<DrawResult> {
+    const checked = DrawRequestSchema.safeParse(raw);
+    if (!checked.success) throw validation('invalid draw request', { issues: checked.error.issues });
+    const req: DrawRequest = checked.data;
     const parsed = DrawResultSchema.safeParse(await this.call('POST', '/v1/draws', req));
     if (!parsed.success) throw unavailable('rng returned a malformed draw');
     const d = parsed.data;
     if (d.roundId !== req.roundId || d.drawSeq !== req.drawSeq || d.purpose !== req.spec.purpose) throw unavailable('rng answered a different draw than requested');
+    if (d.mode !== (req.mode ?? 'standard')) throw unavailable('rng answered in a different mode than requested');
+    if (!validateDrawValue(req.spec, d.value)) throw unavailable('rng returned a value that does not fit the request');
     return d;
   }
 
@@ -100,7 +174,16 @@ export class HttpRngClient {
 export class VirtualProvider implements ResultProvider {
   constructor(private readonly client: Pick<HttpRngClient, 'draw'>, private readonly mode: 'standard' | 'fair' = 'standard') {}
 
+  /**
+   * Draws the specs strictly one after the other, in the order given. The first failure is thrown and nothing after it is drawn;
+   * the draws before it stay stored. Calling again with the whole, unchanged list therefore resumes it: the stored draws are
+   * returned as they were and only the missing ones are made. Never drop or reorder specs for a retry, that changes `drawSeq`.
+   *
+   * More than MAX_SPECS specs are refused with VALIDATION before anything is drawn. There is no time limit for the whole list:
+   * the timeout of the client applies to each draw.
+   */
   async getResults(roundId: string, specs: DrawSpec[]): Promise<DrawResult[]> {
+    if (specs.length > MAX_SPECS) throw validation(`at most ${MAX_SPECS} specs per call`, { max: MAX_SPECS });
     const seen = new Map<string, number>();
     const out: DrawResult[] = [];
     for (const spec of specs) {
