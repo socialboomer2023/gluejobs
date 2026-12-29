@@ -1,0 +1,142 @@
+# Rules and RNG Services: Design Spec
+
+Date: 2026-12-29
+Status: Draft for review
+Builds on: `2026-12-29-gaming-platform-design.md` (sections 7 and 8) and the implemented ledger, wallet and player services.
+
+## 1. Purpose and scope
+
+Add the two services every game depends on and that regulators scrutinise:
+
+- **rules**: decides whether a bet is allowed (limits, responsible gaming, eligibility), keeps the counters those decisions need, and holds the layered, versioned configuration.
+- **rng**: the only source of randomness for outcomes, with an auditable draw log, optional provably-fair commitments, and a `ResultProvider` interface.
+
+Also in scope because rules is the first event consumer: a Kafka-compatible message broker in docker-compose and an outbox relay that publishes each service's outbox to it.
+
+Out of scope: licence- and jurisdiction-specific values (they arrive later as configuration data), cloud key management (the seed source is an interface; the first implementation uses OS entropy), third-party RNG certification, the game engine, gateways, KYC providers.
+
+## 2. Approach
+
+Follows the pattern large platforms use: an event-driven limits service for the hot path, with the ledger as the authoritative record that counters are reconciled against. Counters are never the source of truth.
+
+Decisions:
+
+| Topic | Decision |
+|---|---|
+| Counters | Event-driven. Rules consumes ledger and player events from the broker and keeps counters per player and currency |
+| Lag protection | The bet check counts confirmed counters plus open authorizations, so rapid bets cannot slip past a limit while events are in flight |
+| Truth | A read-only ledger activity endpoint; a reconciliation job compares and alerts. It never auto-corrects |
+| Broker | Redpanda (Kafka API) in docker-compose. Application code uses a small `Broker` interface so the cloud choice stays open |
+| Failure mode | The wallet fails closed: if rules is unreachable, no bet is accepted |
+| RNG seed | CSPRNG seeded from OS entropy behind a `SeedSource` interface; a KMS-backed source is added once the cloud is chosen |
+
+## 3. Changes to existing services
+
+1. **Ledger event payload.** `ledger.entry.posted` currently carries `{id, seq, kind, ref, currency, postings}`. Add `client`, `idempotencyKey` and `createdAt` (ISO). Counters key on the entry id; authorization release matches on `idempotencyKey` (`reserve:<betId>`).
+2. **Ledger activity endpoint.** `GET /v1/players/:playerId/activity?currency=&from=&to=` returns, from postings only, per time window: total reserved (stakes), total paid out, number of entries, and the first and last entry times. Computed from `postings` (existing index `postings_account_idx` on `(account_id, currency)`) joined to `journal_entries` for the time bound; a `(currency, created_at)` index on `journal_entries` is added if the query plan needs it. Read-only, validated like the other ledger routes (currency, player id, ISO bounds, a maximum window).
+3. **Wallet.** `BetCheck` gains `betId`. A new `HttpRulesClient` (in `packages/rules-client`) implements `RulesClient`: network failure, timeout, malformed response or any 5xx becomes `LEDGER_UNAVAILABLE`-style fail-closed refusal (`RULES_UNAVAILABLE` is added to the error codes, HTTP 503). A deny verdict becomes `RULE_VIOLATION` with the rule name, as today.
+4. **Player events.** `player.status_changed` already carries status and `selfExcludedUntil`; rules consumes it to maintain a local eligibility view.
+
+## 4. Message transport
+
+- `packages/broker`: `Broker` interface (`publish`, `subscribe(group, topics, handler)`), a Kafka implementation over Redpanda, and an in-memory implementation for tests.
+- `packages/outbox-relay`: a loop that calls `drain` with a `Publisher` backed by the broker, with backoff and metrics hooks. One relay per service database.
+- Delivery is at-least-once. Consumers are idempotent: every consumed message is recorded by `(topic, message id)` in the consumer's own `processed_events` table in the same transaction as its effect.
+- Topics: `ledger.entry.posted`, `player.status_changed`, `wallet.reservation.*` (consumed later by the engine). Messages are keyed by player or entry id to keep per-key ordering.
+
+## 5. Rules service
+
+### 5.1 Data model (own database)
+
+- `rule_configs`: `id`, `scope` (`global`, `jurisdiction`, `currency`, `game`, `player`), `scope_key`, `rules` (jsonb, validated against a schema), `version`, `effective_from`, `created_by`, `created_at`. Append-only; a new version never edits an old one.
+- `limit_requests`: pending raises of a limit with `apply_after` (cooling-off); lowering applies immediately.
+- `player_counters`: per `(player_id, currency, period_kind, period_start)`: `wagered`, `paid_out`, `net_loss`, `deposited`, updated by events. Periods: day, week, month (UTC, boundaries configurable per jurisdiction later).
+- `player_eligibility`: `status`, `self_excluded_until`, `kyc_level`, `jurisdiction`, updated from player events.
+- `authorizations`: `bet_id` (unique), `player_id`, `currency`, `amount`, `config_version`, `verdict`, `expires_at`, `released_at`.
+- `session_activity`: last-seen and start time per player session, for session limits and reality checks.
+- `processed_events` (see section 4).
+
+### 5.2 Bet check (hot path)
+
+`POST /v1/checks/bet` with `{betId, playerId, currency, currencyKind, roundId, amount, game?}`.
+
+1. Idempotent by `betId`: an existing authorization returns the stored verdict (never re-evaluated, so a retry cannot flip the outcome).
+2. Resolve effective config (most specific scope wins) as of now; record its version.
+3. Evaluate rules in a fixed order; the first failing rule is returned with its name:
+   `player_status` → `self_exclusion` → `jurisdiction_allowed` → `kyc_level` → `bet_min` / `bet_max` → `session_limit` → `wager_limit` → `loss_limit`.
+4. Limit rules use `confirmed counters + open authorizations (not released, not expired) + this bet`.
+5. On allow, insert the authorization in the same transaction as the evaluation (row lock per player and currency makes concurrent checks safe). On deny, store the deny verdict too.
+
+An authorization is released when the matching `reserve:<betId>` ledger event is consumed, and expires after a TTL (default 5 minutes) so a bet that never reached the ledger stops counting.
+
+### 5.3 Counters from events
+
+- `ledger.entry.posted` with kind `reserve` adds the stake to `wagered` for its period and releases the authorization; kind `settle` adds payout and updates `net_loss`; kind `refund` or `expire` reverses the stake; kind `deposit` adds to `deposited`. All keyed by the ledger entry id; replays do nothing.
+- The period is taken from the entry's `createdAt`, so late events land in the correct period.
+- A malformed or unknown event goes to a dead-letter table with its payload and error and does not block the stream; an alert metric counts it.
+
+### 5.4 Limits management
+
+- `PUT /v1/players/:playerId/limits` sets a player limit. A lower value takes effect at once. A higher value creates a `limit_requests` row that applies after the configured cooling-off (default 24h, configurable). A player can always lower or remove a deposit/loss/wager exposure limit, never silently raise one.
+- Operators create new `rule_configs` versions through `POST /v1/configs`; the service validates the schema and refuses a version whose `effective_from` is in the past.
+- Authorization of who may call these endpoints belongs to the gateway plan; the service enforces the protective invariants regardless of caller.
+
+### 5.5 Reconciliation
+
+A job recomputes a player's counters for a period from the ledger activity endpoint and compares with `player_counters`. It writes a `reconciliation_findings` row on drift and emits a metric; it never edits counters. A separate `rebuild` command recomputes counters from the ledger for a player or everyone (used after an incident, run deliberately).
+
+### 5.6 Reality checks and sessions
+
+Session start and activity are recorded when a bet check is made. If the effective config has a reality-check interval and the interval has elapsed since the last acknowledgement, the check response carries `realityCheckDue: true` (allowed, but the client must show the message). Acknowledgement is `POST /v1/sessions/:id/reality-check`. A hard session time limit denies with rule `session_limit`.
+
+## 6. RNG service
+
+### 6.1 Generator
+
+- `SeedSource` interface: `getSeed(): Uint8Array` (32 bytes). `OsEntropySeedSource` uses `crypto.randomBytes`. A KMS source is added when the cloud is known.
+- `Drbg`: HMAC-DRBG (SHA-256) per NIST SP 800-90A, with reseed after a fixed number of requests or on demand. No use of `Math.random` anywhere (a lint rule enforces this across the repo).
+- Draws: `int(min, max)` by rejection sampling (no modulo bias), `shuffle(n)` by Fisher–Yates, `pick(weights)` for weighted outcomes (wheel segments), `bytes(n)`. Games call by *purpose* strings; the service never sees bet data.
+
+### 6.2 API and audit log
+
+- `POST /v1/draws` with `{roundId, purpose, kind, params}` returns the values and a draw id. Idempotent per `(roundId, purpose, sequence)`: a retry returns the same values and never re-draws.
+- Every draw is appended to `draw_log`: `seq`, `round_id`, `purpose`, `request`, `result`, `prev_hash`, `hash` (hash-chained like the ledger), `created_at`. The seed and DRBG state are never logged; the log stores a commitment (hash) to each reseed event.
+- The table is append-only (triggers refuse update, delete and truncate); an `audit` function re-verifies the chain and the idempotent replay table, anchored to a head row, in one snapshot.
+
+### 6.3 Provably fair mode
+
+Per game, optional. Before a round: `commit(roundId)` creates a server seed, stores it encrypted with only its SHA-256 commitment published. After the round: `reveal(roundId)` publishes the seed. Draws in this mode are `HMAC(serverSeed, clientSeed || roundId || nonce)` mapped with the same unbiased methods, so a player can verify them. A round cannot be revealed before it is closed.
+
+### 6.4 ResultProvider
+
+`ResultProvider.getOutcome(round)` has `VirtualProvider` (uses the RNG) now and a `LiveStudioProvider` stub that throws "not configured". Everything downstream (settlement, history) is identical for both. The interface lives in `packages/contracts` so the game engine can depend on it.
+
+### 6.5 Statistical and simulation tests
+
+A reusable harness runs chi-square uniformity, runs (serial correlation) and shuffle-position tests over large samples with fixed seeds in CI, and a simulation helper computes long-run RTP for a game math model. These support later third-party certification; they do not replace it.
+
+## 7. Error handling
+
+- New error codes: `RULES_UNAVAILABLE` (503), `RNG_UNAVAILABLE` (503). Existing `RULE_VIOLATION` (403) carries `detail.rule` and `detail.configVersion`.
+- Fail closed everywhere: rules unreachable or timing out → bet refused; RNG unreachable → round not started (no fallback randomness).
+- The relay and consumers log structured errors; poison messages are dead-lettered, never retried forever.
+
+## 8. Testing
+
+- Unit tests for rule evaluation (table-driven, every rule and every ordering), config resolution (scope precedence, versions, effective dates), period boundaries (UTC edges), the limit-raise cooling-off, the DRBG against NIST test vectors, rejection sampling and shuffle bias.
+- Property tests: counters from replayed event streams equal counters from the ledger activity query; duplicate and reordered events leave counters unchanged.
+- Integration tests with a real Postgres, the in-memory broker, and the real ledger and wallet: end-to-end bet → check → reserve → event → counter, including a burst of concurrent bets against a loss limit (no over-limit bet is admitted), rules down → wallet refuses, retried check returns the same verdict.
+- Failure injection: consumer crash after effect but before ack (idempotent redelivery), broker down (outbox accumulates, then drains), relay restarts.
+- One Redpanda smoke test (skipped when the broker is not running) proving the Kafka adapter against the real broker.
+
+## 9. Build order
+
+1. Ledger event payload and activity endpoint; `BetCheck.betId`.
+2. `broker` and `outbox-relay` packages; Redpanda in docker-compose.
+3. Rules service: schema, config resolution, bet check, counters consumer, limits, sessions, reconciliation.
+4. `rules-client` and wallet integration (replace the allow-all stub in composition).
+5. RNG service: DRBG, draws, log and audit, provably-fair mode, `ResultProvider`, statistical harness.
+
+## 10. Deferred until provided
+
+Jurisdiction rule values and reporting formats, certification body requirements, KMS and cloud broker choice, actor authentication and authorisation for configuration and limit endpoints.
