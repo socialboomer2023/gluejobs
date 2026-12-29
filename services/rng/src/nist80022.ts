@@ -263,10 +263,18 @@ export const BATTERY_MIN_BITS = 2 ** 17;
  */
 export function battery(bits: Uint8Array): TestResult[] {
   if (bits.length < BATTERY_MIN_BITS) throw new RangeError(`the battery needs at least ${BATTERY_MIN_BITS} bits, got ${bits.length}`);
-  const log2n = Math.floor(Math.log2(bits.length));
-  return [
-    frequencyTest(bits), blockFrequencyTest(bits, 128), runsTest(bits), longestRunTest(bits),
-    cumulativeSumsTest(bits, 'forward'), cumulativeSumsTest(bits, 'reverse'),
-    ...serialTest(bits, Math.min(16, log2n - 3)), approximateEntropyTest(bits, Math.min(10, log2n - 6)), spectralTest(bits),
-  ];
+  return BATTERY_STEPS.flatMap((step) => step(bits));
 }
+
+/** The battery as separate steps (serial gives two results), so that one test can be repeated alone. Same parameters as `battery`. */
+export const BATTERY_STEPS: ReadonlyArray<(bits: Uint8Array) => TestResult[]> = [
+  (b) => [frequencyTest(b)],
+  (b) => [blockFrequencyTest(b, 128)],
+  (b) => [runsTest(b)],
+  (b) => [longestRunTest(b)],
+  (b) => [cumulativeSumsTest(b, 'forward')],
+  (b) => [cumulativeSumsTest(b, 'reverse')],
+  (b) => [...serialTest(b, Math.min(16, Math.floor(Math.log2(b.length)) - 3))],
+  (b) => [approximateEntropyTest(b, Math.min(10, Math.floor(Math.log2(b.length)) - 6))],
+  (b) => [spectralTest(b)],
+];

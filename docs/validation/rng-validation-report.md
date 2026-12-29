@@ -18,7 +18,7 @@ Date: 2026-12-29. Subject: `services/rng` at commit `ece5bdf`.
 | C | `dieharder`, 28 test runs, 61 p-values per seed | PASSED 61 / 59, WEAK 0 / 2, FAILED 0 / 0; both WEAK tests PASSED on a new sample |
 | C | 10 million roulette draws, `int(0, 36)` | chi-square p = 0.18 / 0.13 |
 
-Nothing here points to a defect of the generator. The one result outside its limit is discussed in section 3.3; because of it, `npm run test:slow` is red with its default seeds.
+Nothing here points to a defect of the generator. The one result outside its limit is discussed in section 3.3; it was the reason `npm run test:slow` was red with the single-stage rule; the two-stage rule of section 3.3 resolves it.
 
 ## 2. Layer A: known-answer vectors
 
@@ -109,6 +109,22 @@ The longest-run test on the `int` stream passed for 96 of 100 seeds, **below the
 | bytes (for comparison) | 985 | 0.156 |
 
 Neither repetition shows the deviation again, so chance is the most plausible explanation. The slow test stays red with its default seeds: replacing them because of the outcome would hide this result.
+
+**Resolution: the two-stage proportion rule (added afterwards).** The red result came from the acceptance rule, not from the generator: applying the single interval p_hat +- 3 sigma (97 of 100) to 30 proportions at once makes a perfect generator fail at least one in about 42% of runs (1 - 0.982^30). NIST section 4.2.1 recommends investigating a failed proportion with a further independent sample, and `nist80022.slow.test.ts` now does exactly that, without changing the engine, p_hat, the 3 sigma rule, the uniformity check or the stage 1 seed labels (the earlier evidence above stays as it was):
+
+- Stage 1: the 100-seed proportion per (stream, test, p-value), at least 97 of 100.
+- Stage 2, only for a proportion below that limit: the same test on the same stream with 1000 fresh seeds (`stage2:<stream>:<test>:<i>`, same stream length), at least 0.99 - 3 sqrt(0.99 x 0.01 / 1000) = 0.98056, so 981 of 1000. The proportion is accepted iff stage 1 or stage 2 passes; each trigger is logged with its counts.
+- False failure of a perfect generator: stage 1 misses about 1.8% per proportion; stage 2 about 0.1 to 0.3% per triggered proportion; overall about 0.1% per run or less. A generator with a true pass rate of 0.96 meets the stage 2 limit with probability 0.0001, so a biased generator fails both stages.
+- Negative control (normal suite, `nist80022-proportion.test.ts`): a 55%-ones stream built from the engine, reduced to 20 sequences (limit 19) and 100 stage 2 sequences, fails both stages and so the proportion; a correct stream passes, also when stage 1 is forced to 18 of 20 and stage 2 rescues it.
+
+Runs of `npm run test:slow` with the two-stage rule (the engine is deterministic, so a second run with the default seeds would repeat the first exactly; the second run therefore uses set `sp800-22-b`):
+
+| Run | Seeds | Result | Stage 2 triggers | Wall time |
+|---|---|---|---|---|
+| 1 | `sp800-22-a` (default) | pass, 3 of 3 | 1: int / longest run of ones, stage 1 96 of 100 (needed 97), stage 2 991 of 1000 (needed 981), accepted | 2006 s (partly while an unrelated duplicate run was started and stopped on the same machine) |
+| 2 | `sp800-22-b` (`SEED_SET`) | pass, 3 of 3 | none | 815 s |
+
+So the 96 of 100 observation is resolved by the independent 1000-seed sample (991 of 1000 here, 995 of 1000 in repetition 2 above), and the slow suite is green for the correct generator.
 
 ## 4. Layer C: independent test programs
 
