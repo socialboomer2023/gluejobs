@@ -84,7 +84,7 @@ Services write events to an outbox in the same transaction as the state change. 
 
 ## Rules service
 
-`rules` decides whether a bet or a deposit is allowed. The wallet asks it before every new bet and deposit, through `packages/rules-client`, and refuses when there is no valid answer (`RULES_UNAVAILABLE`, 503). A verdict is stored per bet or deposit id and never changes. Limits per day, week and month are checked against counters built from ledger events plus the amounts still on their way, serialised per player and currency, so concurrent bets cannot exceed them together. Lowering a limit applies at once, raising one after a cooling-off period.
+`rules` decides whether a bet or a deposit is allowed. The wallet asks it before every new bet and deposit, through `packages/rules-client`, and refuses when there is no valid answer (`RULES_UNAVAILABLE`, 503). A denial is final for its bet or deposit id. An allowance is valid only while its authorization is open; until the money has moved, a repeated request is checked again: the player's eligibility always, the limits once the authorization has expired. Limits per day, week and month are checked against counters built from ledger events plus the amounts still on their way, serialised per player and currency, so concurrent bets cannot exceed them together. Lowering a limit applies at once, raising one after a cooling-off period.
 
 - Design: section 5 of `docs/superpowers/specs/2026-12-29-rules-and-rng-design.md`; plan and failure analysis: `docs/superpowers/plans/2026-12-29-rules-service.md`
 - [Operations](docs/runbooks/rules-operations.md): first start, configuration, limits, self-exclusion, reconciliation, rebuild, incidents

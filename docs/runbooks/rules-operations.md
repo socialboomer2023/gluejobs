@@ -53,7 +53,20 @@ For step 4 the ledger topic must reach back 33 days, or to the first entry. If i
 | 503 `RULES_UNAVAILABLE` | Not decided | the same error; no money moves |
 | 409 `IDEMPOTENCY_CONFLICT` | The id was used for something else | the same error |
 
-A verdict is final for its id and is returned to every retry, also when limits, configuration or the status of the player have changed since. The wallet asks until it has recorded the bet, or until a deposit is in the ledger, and never afterwards. If it crashes in between, the retry gets the same verdict. **Consequence:** a bet that was allowed but never placed can still be placed later under its id, also after a self-exclusion. Do not keep bet ids for later use. A refused deposit needs a new idempotency key for the next attempt.
+**A denial is final for its id. An allowance is valid only while its authorization is open, and every replay of an allowance that is not posted yet re-checks eligibility.** What a repeated check of the same id gets:
+
+| Stored | Answer |
+|---|---|
+| denied, at first or at a later attempt | the same denial, for good. The next attempt needs a new id |
+| allowed, and the ledger entry has been counted | the same allowance; the money has moved |
+| allowed, authorization open | status, self-exclusion, jurisdiction, KYC level and currency policy are evaluated again; limits are not, because the amount counts already. The authorization is extended |
+| allowed, authorization expired | everything is evaluated like a new question; if allowed, the amount counts again |
+
+`replayed` is true when the answer is an earlier verdict, and false when this call decided. Every decision has a row in `decisions`; `attempt` numbers those of one id. The row in `authorizations` keeps the first verdict.
+
+The wallet asks whenever it is about to post. A retry of a `PENDING` bet looks for its ledger entry first: if it is there, the bet is adopted without asking; if not, the rules service must allow it again, and a denial makes it `REJECTED`. If an earlier post lands afterwards, the reaper returns the stake. For a deposit, a denied retry says nothing about an earlier attempt that is still in flight: the ledger entry `deposit:<key>` decides.
+
+`authorizationTtlMs` (5 minutes by default) **must exceed the longest time a post to the ledger can take**: waiting for a connection (5 s) plus its roughly 17 statements, each at its timeout of 10 s: about three minutes in theory, milliseconds in practice. Raise it together with those timeouts. A post that is in flight longer than that can land after its authorization has expired and others have used the room. That is the remaining way to exceed a limit.
 
 `cause` in the detail of `RULES_UNAVAILABLE`:
 
@@ -143,7 +156,7 @@ Scopes from general to specific: `global` (`*`), `jurisdiction` (`US`, then `US-
 ```sql
 select count(*), min(created_at) from authorizations where verdict = 'allow' and released_at is null and created_at < now() - interval '1 hour';
 -- why was this bet refused?
-select * from decisions where kind = 'bet' and subject_id = '<bet id>';
+select * from decisions where kind = 'bet' and subject_id = '<bet id>' order by attempt;
 -- which rules applied? config_version lists scope:key@version
 select rules, effective_from, created_by from rule_configs where scope = 'jurisdiction' and scope_key = 'DE' and version = 3;
 ```

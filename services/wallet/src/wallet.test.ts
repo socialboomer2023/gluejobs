@@ -767,7 +767,7 @@ describe('the gate of the rules service', () => {
     await expect(wallet.reserve(betOf(`${key}-2`))).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
   });
 
-  it('is not asked again for a bet that the wallet has recorded', async () => {
+  it('is not asked again for a bet that has reached the ledger', async () => {
     const key = `p${++k}`;
     const { wallet, asked } = gated(answer(allow), answer(allow), answer(deny));
     await wallet.deposit(depositOf(key));
@@ -775,6 +775,69 @@ describe('the gate of the rules service', () => {
     await expect(wallet.reserve(betOf(key))).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
     expect((await wallet.reserve(betOf(key))).state).toBe('RESERVED');
     expect(asked).toHaveLength(2);
+  });
+
+  describe('a retry of a PENDING bet that has not reached the ledger', () => {
+    const pending = async (...answers: (() => Promise<unknown>)[]) => {
+      const key = `q${++k}`;
+      const g = gated(answer(allow), answer(allow), ...answers);
+      await g.wallet.deposit(depositOf(key));
+      h.ledger.delayNextPost = true;
+      await expect(g.wallet.reserve(betOf(key))).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+      return { ...g, key, state: async () => (await g.wallet.getReservation(`gate-${key}`))!.state };
+    };
+    const refused = { code: ErrorCode.RULE_VIOLATION, message: 'too much', detail: { rule: 'some_limit', configVersion: 'v7' } };
+
+    it('is allowed again before anything is posted', async () => {
+      const { wallet, asked, key } = await pending(answer({ ...allow, realityCheckDue: true }));
+      expect(await wallet.reserve({ ...betOf(key), game: 'roulette' })).toMatchObject({ state: 'RESERVED', realityCheckDue: true });
+      expect(asked).toHaveLength(3);
+      expect(asked[2]).toEqual({ betId: `gate-${key}`, roundId: 'gr', playerId: `gate-${key}`, currency: 'USD', currencyKind: 'real', amount: 10n, game: 'roulette' });
+      expect(await wallet.reserve(betOf(key))).toMatchObject({ state: 'RESERVED' });
+      expect(asked).toHaveLength(3);
+    });
+
+    it('is REJECTED for good by a denial, with the same answer each time, and nothing is posted', async () => {
+      const { wallet, asked, key, state } = await pending(answer(deny), answer(allow));
+      for (let i = 0; i < 3; i++) await expect(wallet.reserve(betOf(key))).rejects.toMatchObject(refused);
+      expect(asked).toHaveLength(3);
+      expect(await state()).toBe('REJECTED');
+      expect(await wallet.balance(`gate-${key}`, 'USD')).toEqual({ cash: 100n, reserved: 0n });
+    });
+
+    it('is returned by the reaper when the first post lands after the denial', async () => {
+      const { wallet, key, state } = await pending(answer(deny));
+      await expect(wallet.reserve(betOf(key))).rejects.toMatchObject(refused);
+      await h.ledger.deliverDelayed(`reserve:gate-${key}`);
+      expect((await wallet.balance(`gate-${key}`, 'USD')).reserved).toBe(10n);
+      expect((await wallet.expireStale()).map((r) => r.betId)).toContain(`gate-${key}`);
+      expect(await wallet.balance(`gate-${key}`, 'USD')).toEqual({ cash: 100n, reserved: 0n });
+      expect(await state()).toBe('EXPIRED');
+    });
+
+    it('stays PENDING when the rules, or the ledger that is asked first, do not answer', async () => {
+      const { wallet, asked, key, state } = await pending(away, answer(allow));
+      h.ledger.failFindFor.add(`reserve:gate-${key}`);
+      try { await expect(wallet.reserve(betOf(key))).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE }); } finally { h.ledger.failFindFor.clear(); }
+      expect(asked).toHaveLength(2);
+      await expect(wallet.reserve(betOf(key))).rejects.toMatchObject({ code: ErrorCode.RULES_UNAVAILABLE });
+      expect(await state()).toBe('PENDING');
+      expect((await wallet.reserve(betOf(key))).state).toBe('RESERVED');
+    });
+
+    it('returns the reservation when the post lands while a denial is on its way', async () => {
+      let land = async () => undefined as void;
+      const { wallet, key } = await pending(async () => { await land(); return deny; });
+      const other = gated(answer(allow)).wallet;
+      land = async () => { await other.reserve(betOf(key)); };
+      expect((await wallet.reserve(betOf(key))).state).toBe('RESERVED');
+    });
+
+    it('with other parameters is a conflict, and nobody is asked', async () => {
+      const { wallet, asked, key } = await pending(answer(allow));
+      await expect(wallet.reserve(betOf(key, 11n))).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
+      expect(asked).toHaveLength(2);
+    });
   });
 
   it('passes the game on, and a due reality check back', async () => {

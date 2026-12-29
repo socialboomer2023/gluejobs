@@ -60,14 +60,21 @@ Decisions:
 
 `POST /v1/checks/bet` with `{betId, playerId, currency, currencyKind, roundId, amount, game?}`.
 
-1. Idempotent by `betId`: an existing authorization returns the stored verdict (never re-evaluated, so a retry cannot flip the outcome).
+1. Idempotent by `betId`: **a denial is final; an allow is valid only while its authorization is open, and every replay of an allow that is not yet posted re-checks eligibility.** In detail, for an existing authorization:
+   - Denied, now or at any replay: the denial is returned, for good.
+   - Allowed and posted (its ledger event has been counted): the allow is returned; no money depends on it any more.
+   - Allowed and open: player status, self-exclusion, jurisdiction, KYC and currency policy are evaluated again. If they pass, the allow stands without looking at limits, because the amount counts already, and its time begins anew. If one fails, the answer is a denial.
+   - Allowed and expired: the amount no longer counts, so everything is evaluated like a new bet. If allowed, the authorization is open again; if denied, that is final.
+   - Each of these decisions adds an audit row (`decisions.attempt`). The authorization row keeps the first verdict.
 2. Resolve effective config (most specific scope wins) as of now; record its version.
 3. Evaluate rules in a fixed order; the first failing rule is returned with its name:
    `player_status` → `self_exclusion` → `jurisdiction_allowed` → `kyc_level` → `bet_min` / `bet_max` → `session_limit` → `wager_limit` → `loss_limit`.
 4. Limit rules use `confirmed counters + open authorizations (not released, not expired) + this bet`.
 5. On allow, insert the authorization in the same transaction as the evaluation (row lock per player and currency makes concurrent checks safe). On deny, store the deny verdict too.
 
-An authorization is released when the matching `reserve:<betId>` ledger event is consumed, and expires after a TTL (default 5 minutes) so a bet that never reached the ledger stops counting.
+An authorization is released when the matching `reserve:<betId>` ledger event is consumed, and expires after a TTL (default 5 minutes) so a bet that never reached the ledger stops counting. The TTL must exceed the longest time a ledger post can take: a post that is still in flight when the authorization expires can land without counting beforehand, which is the residual risk.
+
+The wallet asks again whenever it is about to post: a retry of a `PENDING` bet first looks for its ledger entry, adopts it if it is there, and otherwise needs a new permission. A denial makes the bet `REJECTED`. Deposits follow the same rules.
 
 ### 5.3 Counters from events
 
@@ -127,7 +134,7 @@ A reusable harness runs chi-square uniformity, runs (serial correlation) and shu
 
 - Unit tests for rule evaluation (table-driven, every rule and every ordering), config resolution (scope precedence, versions, effective dates), period boundaries (UTC edges), the limit-raise cooling-off, the DRBG against NIST test vectors, rejection sampling and shuffle bias.
 - Property tests: counters from replayed event streams equal counters from the ledger activity query; duplicate and reordered events leave counters unchanged.
-- Integration tests with a real Postgres, the in-memory broker, and the real ledger and wallet: end-to-end bet → check → reserve → event → counter, including a burst of concurrent bets against a loss limit (no over-limit bet is admitted), rules down → wallet refuses, retried check returns the same verdict.
+- Integration tests with a real Postgres, the in-memory broker, and the real ledger and wallet: end-to-end bet → check → reserve → event → counter, including a burst of concurrent bets against a loss limit (no over-limit bet is admitted), rules down → wallet refuses, a retried check follows 5.2: denials are final, allowances are re-checked.
 - Failure injection: consumer crash after effect but before ack (idempotent redelivery), broker down (outbox accumulates, then drains), relay restarts.
 - One Redpanda smoke test (skipped when the broker is not running) proving the Kafka adapter against the real broker.
 
@@ -179,6 +186,7 @@ Recorded with their reasons in `docs/superpowers/plans/2026-12-29-rules-service.
 - An authorization expires only when the ledger confirms after the time-out that nothing was posted. A stopped relay or consumer can therefore not release stakes that are not counted yet.
 - Checks are refused while the consumer of player events is behind for more than a minute, and for a player with an event in the dead letters.
 - A new or rebuilt installation refuses checks until its counters have been compared with the ledger.
+- Replayed allowances are re-checked (5.2, corrected after review: the first version returned every stored verdict unchanged, which let recorded permissions pass limits and self-exclusions).
 - A pending raise is a row of `pending_limit_changes`; `limit_changes` is the append-only history.
 - Play time continues across sessions unless there was a real break.
 - `scope_key` of a currency can name a jurisdiction (`DE:EUR`). Fields that must not be loosened by narrower scopes can only be set in wide ones.

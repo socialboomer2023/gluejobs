@@ -24,6 +24,14 @@ describe('append-only tables', () => {
   });
 });
 
+it('decisions keep every attempt, one row each', async () => {
+  const add = (attempt: number) => q(`insert into decisions (kind, subject_id, attempt, player_id, currency, amount, verdict, config_version, inputs, created_at) values ('bet', 'again', ${attempt}, 'p', 'USD', 1, 'allow', 'v', '{}', now())`);
+  await add(1);
+  await add(2);
+  await expect(add(2)).rejects.toMatchObject({ code: '23505' });
+  await expect(add(0)).rejects.toMatchObject({ code: '23514' });
+});
+
 describe.each([['authorizations', 'bet_id'], ['deposit_authorizations', 'deposit_id']])('%s', (table, id) => {
   const insert = (values: string) => q(`insert into ${table} (${id}, request_hash, player_id, currency, amount, verdict, rule, reason, config_version, reality_check_due, ttl_ms, created_at, expires_at) values (${values}, 'v', false, 1000, now(), now())`);
   it('keep the verdict for good; only the release may change', async () => {

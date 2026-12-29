@@ -72,7 +72,9 @@ const DEFAULT_PENDING_GRACE_MS = 60_000;
 const DEFAULT_RECHECK_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** `unconfirmedUntil` is the row's `reserve_unconfirmed_until`: reaper bookkeeping, kept out of the public Reservation. */
-type LockedFn<T> = (c: PoolClient, r: Reservation, unconfirmedUntil: Date | null) => Promise<T>;
+type LockedFn<T> = (c: PoolClient, r: Reservation, unconfirmedUntil: Date | null, rejection: Rejection | null) => Promise<T>;
+/** The denial of the rules service that a REJECTED row keeps for later retries. */
+interface Rejection { message: string; rule: unknown; configVersion?: unknown }
 type CloseOp = { kind: 'settle'; payout: bigint } | { kind: 'refund' } | { kind: 'expire' };
 type CloseOutcome = { reservation: Reservation } | { adopted: Reservation; error: PlatformError };
 
@@ -105,6 +107,8 @@ async function permitted(ask: () => Promise<RulesVerdict>): Promise<{ realityChe
   }
   throw new PlatformError(ErrorCode.RULES_UNAVAILABLE, 'the rules check gave no verdict', { retryable: false });
 }
+
+const refusalOf = ({ message, rule, configVersion }: Rejection) => new PlatformError(ErrorCode.RULE_VIOLATION, message, { rule, ...(configVersion === undefined ? {} : { configVersion }) });
 
 const fail = (code: ErrorCode, message: string, detail: Record<string, unknown> = {}): never => {
   throw new PlatformError(code, message, detail);
@@ -190,9 +194,10 @@ export class Wallet {
 
   /**
    * Credits a player. A replay returns the original result whatever has changed since; only a new deposit needs an active
-   * currency and the permission of the rules service. The rules service keeps its verdict per idempotencyKey, so a denial
-   * (RULE_VIOLATION) is final for this key; RULES_UNAVAILABLE is not, retry with the same key. After LEDGER_UNAVAILABLE (also raised for a busy wallet database, with
-   * `detail.retryable`), retry with the same idempotencyKey.
+   * currency and the permission of the rules service, which is asked before every attempt that is not in the ledger yet. A denial
+   * (RULE_VIOLATION) is final for this key; RULES_UNAVAILABLE is not, retry with the same key. After LEDGER_UNAVAILABLE (also
+   * raised for a busy wallet database, with `detail.retryable`), retry with the same idempotencyKey. A denial of such a retry says
+   * nothing about the first attempt, which may still land: the ledger entry (`deposit:<idempotencyKey>`) decides.
    *
    * A CURRENCY_INACTIVE answer to a RETRY after an earlier ambiguous result (LEDGER_UNAVAILABLE) is NOT final: the first
    * attempt may still land. Callers must resolve by retrying with the same key once the currency is active, or by
@@ -243,9 +248,10 @@ export class Wallet {
    * attempt may still land. Callers must resolve by retrying with the same betId once the currency is active, or by
    * querying the ledger entry (`reserve:<betId>`).
    *
-   * The rules service is asked until the wallet has recorded the bet, and never afterwards. It keeps its verdict per betId: if the
-   * wallet crashes in between, the retry gets the same verdict, also when limits or the player's status have changed. A denial
-   * (RULE_VIOLATION) is final for the betId. RULES_UNAVAILABLE means that the bet was not accepted: retry with the same ids.
+   * The rules service is asked whenever the stake is about to be posted: for a new bet, and again for a retry of a PENDING one
+   * that is not in the ledger, because the first permission may have expired or the player may have been excluded since. A denial
+   * (RULE_VIOLATION) is final for the betId; a PENDING bet becomes REJECTED by it, and the reaper returns the stake if an earlier
+   * post lands after all. RULES_UNAVAILABLE means that the bet was not accepted: retry with the same ids.
    */
   async reserve(req: ReserveRequest): Promise<Reservation> {
     this.checkPlayer(req.playerId);
@@ -259,13 +265,18 @@ export class Wallet {
     if (req.game !== undefined && !(typeof req.game === 'string' && GAME_ID_RE.test(req.game))) fail(ErrorCode.VALIDATION, 'invalid game');
 
     let realityCheckDue = false;
-    let existing = await this.getReservation(req.betId);
-    if (!existing) {
-      // Only a new bet needs an active currency: a replay must return the original outcome whatever changed since.
-      const currency = await this.activeCurrency(req.currency);
+    let refusal: PlatformError | null = null;
+    // Only a stake that is about to be posted needs an active currency: a replay must return the original outcome whatever changed since.
+    const ask = async () => {
+      const { kind } = await this.activeCurrency(req.currency);
       ({ realityCheckDue } = await permitted(() => this.rules.checkBet({
-        betId: req.betId, playerId: req.playerId, currency: req.currency, currencyKind: currency.kind, roundId: req.roundId, amount: req.amount, ...(req.game === undefined ? {} : { game: req.game }),
+        betId: req.betId, playerId: req.playerId, currency: req.currency, currencyKind: kind, roundId: req.roundId, amount: req.amount, ...(req.game === undefined ? {} : { game: req.game }),
       })));
+    };
+    const recorded = await this.getReservation(req.betId);
+    let existing = recorded;
+    if (!existing) {
+      await ask();
       const expiresAt = new Date(this.now().getTime() + (req.ttlMs ?? this.defaultTtlMs));
       await this.query(
         `insert into reservations (bet_id, round_id, player_id, currency, amount, state, expires_at)
@@ -278,13 +289,29 @@ export class Wallet {
     if (row.roundId !== req.roundId || row.playerId !== req.playerId || row.currency !== req.currency || row.amount !== req.amount) {
       fail(ErrorCode.IDEMPOTENCY_CONFLICT, 'betId reused with different parameters', { betId: req.betId });
     }
+    // If the entry is in the ledger, the post below only adopts it. Otherwise the earlier permission proves nothing any more.
+    if (recorded?.state === 'PENDING' && recorded.expiresAt > this.now() && (await this.ledger.find(LEDGER_CLIENT, `reserve:${req.betId}`)) === null) {
+      try {
+        await ask();
+      } catch (e) {
+        if (!(e instanceof PlatformError) || e.code !== ErrorCode.RULE_VIOLATION) throw e; // no verdict: stays PENDING
+        refusal = e;
+      }
+    }
 
-    const outcome = await this.locked(req.betId, async (c, r) => {
+    const outcome = await this.locked(req.betId, async (c, r, _until, rejection) => {
+      if (r.state === 'REJECTED' && rejection) return { rejected: refusalOf(rejection) };
       if (r.state === 'REJECTED') return { rejected: new PlatformError(ErrorCode.INSUFFICIENT_FUNDS, 'bet was rejected for insufficient funds', { betId: r.betId }) };
       if (r.state === 'EXPIRED') return { rejected: new PlatformError(ErrorCode.INVALID_STATE, 'reservation expired', { betId: r.betId, state: r.state }) };
       if (r.state !== 'PENDING') return { reservation: r };
       if (r.expiresAt <= this.now()) {
         return fail(ErrorCode.INVALID_STATE, 'reservation expired before the ledger confirmed it; the reaper will return any reserved funds', { betId: r.betId, state: r.state });
+      }
+      if (refusal) {
+        // An earlier post for this bet may still be in flight and apply later, so the rejection is re-checked.
+        const { rule, configVersion } = refusal.detail;
+        await this.transition(c, r, 'REJECTED', { unconfirmed: true, rejection: { message: refusal.message, rule, configVersion } });
+        return { rejected: refusal };
       }
       try {
         await this.ledger.post({
@@ -484,7 +511,7 @@ export class Wallet {
       return await withTx(this.pool, async (c) => {
         const row = await c.query('select * from reservations where bet_id = $1 for update', [betId]);
         if (!row.rowCount) return fail(ErrorCode.NOT_FOUND, `unknown bet ${betId}`);
-        return fn(c, toReservation(row.rows[0]), row.rows[0].reserve_unconfirmed_until);
+        return fn(c, toReservation(row.rows[0]), row.rows[0].reserve_unconfirmed_until, row.rows[0].rejection);
       });
     } catch (e) {
       throw mapBusy(e);
@@ -496,13 +523,13 @@ export class Wallet {
    * rests on a ledger entry. A newly marked row is stamped `reserve_checked_at = now()` (the injected clock) so it joins the
    * BACK of the recheck queue instead of jumping ahead of rows that are already waiting.
    */
-  private async transition(c: PoolClient, r: Reservation, to: ReservationState, extra: { payout?: bigint; unconfirmed?: boolean } = {}): Promise<Reservation> {
+  private async transition(c: PoolClient, r: Reservation, to: ReservationState, extra: { payout?: bigint; unconfirmed?: boolean; rejection?: Rejection } = {}): Promise<Reservation> {
     const now = this.now();
     const updated = await c.query(
-      `update reservations set state = $2, payout = coalesce($3, payout), reserve_unconfirmed_until = $4, reserve_checked_at = $5,
+      `update reservations set state = $2, payout = coalesce($3, payout), reserve_unconfirmed_until = $4, reserve_checked_at = $5, rejection = coalesce($6::jsonb, rejection),
          updated_at = now()
        where bet_id = $1 returning *`,
-      [r.betId, to, extra.payout === undefined ? null : extra.payout.toString(), extra.unconfirmed ? new Date(now.getTime() + this.recheckWindowMs) : null, extra.unconfirmed ? now : null],
+      [r.betId, to, extra.payout === undefined ? null : extra.payout.toString(), extra.unconfirmed ? new Date(now.getTime() + this.recheckWindowMs) : null, extra.unconfirmed ? now : null, extra.rejection ? JSON.stringify(extra.rejection) : null],
     );
     const next = toReservation(updated.rows[0]);
     const payload = {

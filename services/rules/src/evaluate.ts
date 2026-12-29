@@ -43,7 +43,12 @@ const periodLimit = (kind: LimitKind): Rule<Facts> => (f) => {
   return null;
 };
 
-const eligibility = (what: 'bet' | 'deposit') => ({
+/** The rules about who may play at all, with what: the first of both lists. Limits, amounts and session time are not among them. */
+export const ELIGIBILITY_RULES = ['player_status', 'self_exclusion', 'jurisdiction_allowed', 'kyc_level', 'currency_kind_policy'] as const satisfies readonly (BetRule & DepositRule)[];
+type EligibilityRule = (typeof ELIGIBILITY_RULES)[number];
+export type EligibilityFacts = Pick<Facts, 'now' | 'rules' | 'player' | 'currencyKind'>;
+
+const eligibility = (what: 'bet' | 'deposit'): Record<EligibilityRule, Rule<EligibilityFacts>> => ({
   player_status: ({ player: { status } }) => (status === 'active' || status === 'self_excluded' ? null : 'the player account is not active'),
   // The marker counts, whatever the status. The status counts too: after the marker has passed, the player must return deliberately.
   self_exclusion: ({ player, now }) =>
@@ -52,7 +57,7 @@ const eligibility = (what: 'bet' | 'deposit') => ({
   kyc_level: ({ rules, player, currencyKind }) =>
     (rules.currencyKinds[currencyKind].exemptFromKyc || player.kycLevel >= rules.kycMinLevel[what] ? null : 'the player is not verified far enough'),
   currency_kind_policy: ({ rules, currencyKind }) => (rules.currencyKinds[currencyKind][`${what}Allowed`] ? null : `${what}s are not allowed in this kind of currency`),
-}) satisfies Partial<Record<BetRule & DepositRule, Rule<Facts>>>;
+});
 
 /** Evaluated in the order of BET_RULES, whatever the order here. */
 const betRules: Record<BetRule, Rule<BetFacts>> = {
@@ -75,3 +80,5 @@ function firstFailing<R extends string, F>(order: readonly R[], rules: Record<R,
 
 export const evaluateBet = (f: BetFacts): Outcome<BetRule> => firstFailing(BET_RULES, betRules, f);
 export const evaluateDeposit = (f: Facts): Outcome<DepositRule> => firstFailing(DEPOSIT_RULES, depositRules, f);
+/** For an amount that was allowed before and counts already. */
+export const evaluateEligibility = (what: 'bet' | 'deposit', f: EligibilityFacts): Outcome<EligibilityRule> => firstFailing(ELIGIBILITY_RULES, eligibility(what), f);

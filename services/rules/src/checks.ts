@@ -7,7 +7,7 @@ import {
 } from '@gp/contracts';
 import { scopeKeysFor, type ConfigStore, type EffectiveRules } from './config';
 import { unavailable, type Guard } from './errors';
-import { evaluateBet, evaluateDeposit, limitInForce, type LimitTable } from './evaluate';
+import { evaluateBet, evaluateDeposit, evaluateEligibility, limitInForce, type LimitTable, type Outcome } from './evaluate';
 import { periodStart } from './periods';
 import { playSession } from './sessions';
 import { lockPlayer, readEligibility, transaction } from './store';
@@ -66,6 +66,10 @@ const MAX_FAILURES_IN_A_ROW = 3;
  *
  * An allowed amount is an open authorization, and counts against the limits, until its ledger entry has been counted or the
  * ledger has confirmed after the time-out that there is none.
+ *
+ * A denial is final. An allowance is valid only while its authorization is open: whoever asks again, before the ledger entry has
+ * been counted, gets it only if the player may still play; and once the authorization has expired, the amount no longer counts,
+ * so the question is evaluated like a new one.
  */
 export class Checks {
   constructor(private readonly o: ChecksOptions) {
@@ -94,8 +98,9 @@ export class Checks {
     await lockPlayer(c, q.playerId, q.currency);
     const now = this.o.now(); // after the wait for the lock
     if (!(await c.query('select serving from service_state')).rows[0]?.serving) throw notServing();
-    const stored = await this.stored(c, kind, q.id, hash, now);
-    if (stored) return stored;
+    const t = AUTHORIZATIONS[kind];
+    const earlier = await this.earlier(c, kind, q.id, hash);
+    if (earlier?.final) return earlier.final;
     // An event of this player that could not be applied may be a self-exclusion.
     const lost = await c.query('select 1 from dead_letters where consumer = $1 and key = $2 and resolved_at is null limit 1', [ELIGIBILITY_GROUP, q.playerId]);
     if (lost.rowCount) throw unavailable('an event of the player could not be processed', 'player_data_incomplete');
@@ -103,57 +108,78 @@ export class Checks {
     // For a bet, the lock also covers the session, which is one for all currencies.
     const player = await readEligibility(c, q.playerId, kind === 'bet' ? 'for update' : '');
     const { rules, version } = await this.o.configs.resolve(c, scopeKeysFor({ jurisdiction: player.jurisdiction, currency: q.currency, game: q.game, playerId: q.playerId }), now);
+    const who = {
+      status: player.status, selfExcludedUntil: player.selfExcludedUntil?.toISOString() ?? null, jurisdiction: player.jurisdiction, kycLevel: player.kycLevel, currencyKind: q.currencyKind,
+      ...(q.game === undefined ? {} : { game: q.game }),
+    };
+    const audit = (attempt: number, outcome: Outcome, inputs: object) => c.query(
+      'insert into decisions (kind, subject_id, attempt, player_id, currency, amount, verdict, rule, reason, config_version, inputs, created_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)',
+      [kind, q.id, attempt, q.playerId, q.currency, q.amount.toString(), ...verdictOf(outcome), version, JSON.stringify(inputs), now],
+    );
+
+    if (earlier?.held) {
+      // The amount counts already, so the limits have nothing to add. The player may have become ineligible since.
+      const outcome = evaluateEligibility(kind, { now, rules, player, currencyKind: q.currencyKind });
+      await audit(earlier.attempts + 1, outcome, who);
+      // After a denial the amount goes on counting until its time is up: an earlier post may still be on its way.
+      if (!outcome.allowed) return this.answer(kind, q.id, outcome, version, false);
+      await c.query(`update ${t.table} set expires_at = greatest(expires_at, $2) where ${t.id} = $1`, [q.id, new Date(now.getTime() + earlier.ttlMs)]);
+      return earlier.held;
+    }
+
     const playerLimits = await readLimits(c, q.playerId, q.currency);
     const { used, open } = await readUsage(c, kind, q, rules, now);
     const facts = { now, amount: q.amount, currencyKind: q.currencyKind, rules, player, playerLimits, used, open };
     const session = kind === 'bet' ? await playSession(c, q.playerId, now, rules.session) : null;
     const outcome = session ? evaluateBet({ ...facts, playedMs: session.playedMs }) : evaluateDeposit(facts);
-
-    const verdict = outcome.allowed ? 'allow' : 'deny';
-    const rule = outcome.allowed ? null : outcome.rule;
-    const reason = outcome.allowed ? null : outcome.reason;
     const realityCheckDue = outcome.allowed && session !== null && session.realityCheckDue;
-    const { table, id, prefix } = AUTHORIZATIONS[kind];
-    // The entry may have been counted already, if someone posts without asking first. Its authorization has nothing left to bridge.
-    const inserted = await c.query(
-      `insert into ${table} (${id}, request_hash, player_id, currency, amount, verdict, rule, reason, config_version, reality_check_due, ttl_ms, created_at, expires_at, released_at, release_reason)
-       select $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz,$13::timestamptz, case when counted then $12::timestamptz end, case when counted then 'posted' end
-       from (select exists (select 1 from applied_entries where client = '${WALLET}' and idempotency_key = $14) as counted) x
-       on conflict do nothing`,
-      [q.id, hash, q.playerId, q.currency, q.amount.toString(), verdict, rule, reason, version, realityCheckDue, rules.authorizationTtlMs, now, new Date(now.getTime() + rules.authorizationTtlMs), prefix + q.id],
-    );
-    if (!inserted.rowCount) {
-      // The same id for another player, who has another lock.
-      const winner = await this.stored(c, kind, q.id, hash, now);
-      if (winner) return winner;
-      throw new Error('an authorization appeared and disappeared');
+    const expiresAt = new Date(now.getTime() + rules.authorizationTtlMs);
+    if (earlier) {
+      if (outcome.allowed) await c.query(`update ${t.table} set released_at = null, release_reason = null, expires_at = $2 where ${t.id} = $1`, [q.id, expiresAt]);
+    } else {
+      // The entry may have been counted already, if someone posts without asking first. Its authorization has nothing left to bridge.
+      const inserted = await c.query(
+        `insert into ${t.table} (${t.id}, request_hash, player_id, currency, amount, verdict, rule, reason, config_version, reality_check_due, ttl_ms, created_at, expires_at, released_at, release_reason)
+         select $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz,$13::timestamptz, case when counted then $12::timestamptz end, case when counted then 'posted' end
+         from (select exists (select 1 from applied_entries where client = '${WALLET}' and idempotency_key = $14) as counted) x
+         on conflict do nothing`,
+        [q.id, hash, q.playerId, q.currency, q.amount.toString(), ...verdictOf(outcome), version, realityCheckDue, rules.authorizationTtlMs, now, expiresAt, t.prefix + q.id],
+      );
+      if (!inserted.rowCount) {
+        // The same id for another player or currency, who has another lock: a conflict.
+        await this.earlier(c, kind, q.id, hash);
+        throw new Error('an authorization appeared under the lock of its player');
+      }
     }
     if (outcome.allowed) await session?.touch();
-    const inputs = {
-      status: player.status, selfExcludedUntil: player.selfExcludedUntil?.toISOString() ?? null, jurisdiction: player.jurisdiction, kycLevel: player.kycLevel, currencyKind: q.currencyKind,
-      ...(q.game === undefined ? {} : { game: q.game }), ...(session ? { playedMs: session.playedMs } : {}),
+    await audit((earlier?.attempts ?? 0) + 1, outcome, {
+      ...who, ...(session ? { playedMs: session.playedMs } : {}),
       open: open.toString(), used: textTable((k, p) => used[k][p]), limits: textTable((k, p) => limitInForce(facts, k, p)),
-    };
-    await c.query(
-      'insert into decisions (kind, subject_id, player_id, currency, amount, verdict, rule, config_version, inputs, created_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
-      [kind, q.id, q.playerId, q.currency, q.amount.toString(), verdict, rule, version, JSON.stringify(inputs), now],
-    );
-    return { id: q.id, kind, verdict, rule, reason, configVersion: version, realityCheckDue, replayed: false };
+    });
+    return this.answer(kind, q.id, outcome, version, realityCheckDue);
+  }
+
+  private answer(kind: CheckKind, id: string, outcome: Outcome, configVersion: string, realityCheckDue: boolean): CheckAnswer {
+    const [verdict, rule, reason] = verdictOf(outcome);
+    return { id, kind, verdict, rule, reason, configVersion, realityCheckDue, replayed: false };
   }
 
   /**
-   * The verdict of an earlier check of the same id. It is never evaluated again, so a retry cannot turn it around. An allowed
-   * amount that has not been counted is about to be posted now: its time begins anew, also if it had expired.
+   * What was decided about this id before; null if nothing. `final` ends the matter: a denial, or an allowance whose entry has
+   * been counted, so that no money depends on the answer any more. `held` is an allowance whose authorization is open. Neither:
+   * an allowance that has expired.
    */
-  private async stored(c: PoolClient, kind: CheckKind, id: string, hash: string, now: Date): Promise<CheckAnswer | null> {
+  private async earlier(c: PoolClient, kind: CheckKind, id: string, hash: string): Promise<{ attempts: number; ttlMs: number; final: CheckAnswer | null; held: CheckAnswer | null } | null> {
     const t = AUTHORIZATIONS[kind];
     const { rows: [r] } = await c.query(`select * from ${t.table} where ${t.id} = $1 for update`, [id]);
     if (!r) return null;
     if (r.request_hash !== hash) throw new PlatformError(ErrorCode.IDEMPOTENCY_CONFLICT, `${kind} id reused with different parameters`, { id });
-    if (r.verdict === 'allow' && r.release_reason !== 'posted') {
-      await c.query(`update ${t.table} set released_at = null, release_reason = null, expires_at = greatest(expires_at, $2) where ${t.id} = $1`, [id, new Date(now.getTime() + Number(r.ttl_ms))]);
-    }
-    return { id, kind, verdict: r.verdict, rule: r.rule, reason: r.reason, configVersion: r.config_version, realityCheckDue: r.reality_check_due, replayed: true };
+    const { rows: [last] } = await c.query('select attempt, verdict, rule, reason, config_version from decisions where kind = $1 and subject_id = $2 order by attempt desc limit 1', [kind, id]);
+    const attempts: number = last?.attempt ?? 1;
+    const stored: CheckAnswer = { id, kind, verdict: r.verdict, rule: r.rule, reason: r.reason, configVersion: r.config_version, realityCheckDue: r.reality_check_due, replayed: true };
+    const denied = r.verdict === 'allow' && last?.verdict === 'deny' ? { ...stored, verdict: 'deny' as const, rule: last.rule, reason: last.reason, configVersion: last.config_version, realityCheckDue: false } : null;
+    const final = denied ?? (r.verdict === 'deny' || r.release_reason === 'posted' ? stored : null);
+    return { attempts, ttlMs: Number(r.ttl_ms), final, held: final === null && r.released_at === null ? stored : null };
   }
 
   /**
@@ -195,6 +221,8 @@ export class Checks {
     return result;
   }
 }
+
+const verdictOf = (o: Outcome): ['allow' | 'deny', string | null, string | null] => (o.allowed ? ['allow', null, null] : ['deny', o.rule, o.reason]);
 
 const notServing = () => unavailable('counters are being rebuilt or have not been checked against the ledger yet', 'not_serving');
 

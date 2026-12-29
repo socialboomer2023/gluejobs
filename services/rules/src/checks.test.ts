@@ -47,6 +47,8 @@ const bet = (betId: string, o: Partial<BetQuestion> = {}): BetQuestion => ({ bet
 const deposit = (id: string, o: Partial<DepositQuestion> = {}): DepositQuestion => ({ depositId: `${player}-${id}`, playerId: player, currency: 'USD', currencyKind: 'real', amount: 100n, ...o });
 const count = async (sql: string, params: unknown[] = []) => Number((await db.pool.query(sql, params)).rows[0].n);
 const decisions = () => count('select count(*) as n from decisions where player_id = $1', [player]);
+/** Attempt, verdict and rule of every decision about a bet of the player. */
+const audited = async (id: string) => (await db.pool.query(`select attempt, verdict, rule from decisions where kind = 'bet' and subject_id = $1 order by id`, [`${player}-${id}`])).rows.map((r) => [r.attempt, r.verdict, r.rule]);
 const verdicts = (a: { verdict: string }[]) => a.map((x) => x.verdict);
 const unavailable = (cause: string, retryable = true) => ({ code: ErrorCode.RULES_UNAVAILABLE, detail: { cause, retryable } });
 /** What the consumer does when the ledger entry arrives, reduced to its effect on the checks. */
@@ -68,17 +70,15 @@ describe('a verdict', () => {
     ]);
   });
 
-  it('is returned to a retry unchanged, whatever has changed since, and is audited once', async () => {
+  it('that denies is final; one that allows is returned while its authorization is open, also when configuration or limits have become stricter', async () => {
     await configure({ betMax: '100' });
     const allowed = await checks.checkBet(bet('a'));
     const denied = await checks.checkBet(bet('b', { amount: 101n }));
-    await configure({ betMax: '200', betMin: '101' }, 2);
+    await configure({ betMax: '200', betMin: '101', limits: { wager: { day: '1' } } }, 2);
     expect(await checks.checkBet(bet('a'))).toEqual({ ...allowed, replayed: true });
     expect(await checks.checkBet(bet('b', { amount: 101n }))).toEqual({ ...denied, replayed: true });
-    await seedPlayer(db.pool, player, { status: 'blocked' });
-    expect((await checks.checkBet(bet('a'))).verdict).toBe('allow');
-    expect((await checks.checkBet(bet('c'))).rule).toBe('player_status');
-    expect(await decisions()).toBe(3);
+    expect(await audited('a')).toEqual([[1, 'allow', null], [2, 'allow', null]]); // an allowance is looked at again each time
+    expect(await audited('b')).toEqual([[1, 'deny', 'bet_max']]); // a denial is not
   });
 
   it('is refused to a question that differs in anything, also from another player', async () => {
@@ -95,7 +95,7 @@ describe('a verdict', () => {
     const other = build(db.pool);
     const answers = await Promise.all(Array.from({ length: 12 }, (_, i) => (i % 2 ? checks : other).checkBet(bet('a'))));
     expect(answers.filter((a) => !a.replayed)).toHaveLength(1);
-    expect(await decisions()).toBe(1);
+    expect((await audited('a')).map(([attempt]) => attempt)).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
     // The same id for two players at once: they wait for different locks, and still only one can have it.
     await seedPlayer(db.pool, `${player}y`);
     const race = await Promise.allSettled([checks.checkBet(bet('z')), other.checkBet(bet('z', { playerId: `${player}y` }))]);
@@ -215,7 +215,7 @@ describe('an open authorization', () => {
     expect(await next('c')).toBe('allow');
   });
 
-  it('is opened again by a retry after it had expired, and extended by one before', async () => {
+  it('is extended by a retry; after it has expired, a retry is a new question and takes the room again', async () => {
     expect(await next('a')).toBe('allow');
     later(200_000);
     expect(await next('a')).toBe('allow');
@@ -223,8 +223,40 @@ describe('an open authorization', () => {
     expect((await checks.sweepExpired()).expired).toBe(0);
     later(100_000);
     expect((await checks.sweepExpired()).expired).toBe(1);
-    expect(await next('a')).toBe('allow');
+    expect(await checks.checkBet(bet('a'))).toMatchObject({ verdict: 'allow', replayed: false });
     expect(await next('b')).toBe('deny');
+    later(300_000);
+    expect((await checks.sweepExpired()).expired).toBe(1); // its time began anew, and ends again
+  });
+
+  it('that expired does not come back once others have used the room: limits, configuration and session are evaluated afresh', async () => {
+    expect(await next('a')).toBe('allow');
+    later(300_000);
+    await checks.sweepExpired();
+    expect(await next('other')).toBe('allow');
+    expect(await checks.checkBet(bet('a'))).toMatchObject({ verdict: 'deny', rule: 'loss_limit', replayed: false });
+    later(300_000);
+    await checks.sweepExpired(); // room again, but a denial is final
+    expect(await checks.checkBet(bet('a'))).toMatchObject({ verdict: 'deny', rule: 'loss_limit', replayed: true });
+    expect(await audited('a')).toEqual([[1, 'allow', null], [2, 'deny', 'loss_limit']]);
+    expect((await db.pool.query('select verdict, release_reason from authorizations where bet_id = $1', [`${player}-a`])).rows).toEqual([{ verdict: 'allow', release_reason: 'expired' }]); // as first decided
+    expect(await next('b')).toBe('allow');
+    later(300_000);
+    await checks.sweepExpired();
+    await configure({ limits: { loss: { day: '100' } }, betMax: '99' }, 2);
+    expect(await checks.checkBet(bet('b'))).toMatchObject({ verdict: 'deny', rule: 'bet_max', configVersion: `global:*@1|player:${player}@2` });
+  });
+
+  it('that expired, for many bets: three rounds of ten that were never posted cannot all return', async () => {
+    await configure({ limits: { loss: { day: '1000' } } }, 2);
+    for (let round = 0; round < 3; round++) {
+      expect(verdicts(await Promise.all(Array.from({ length: 10 }, (_, i) => checks.checkBet(bet(`${round}-${i}`)))))).toEqual(Array(10).fill('allow'));
+      later(300_000);
+      await checks.sweepExpired();
+    }
+    const again = await Promise.all(Array.from({ length: 30 }, (_, i) => checks.checkBet(bet(`${Math.floor(i / 10)}-${i % 10}`))));
+    expect(again.filter((a) => a.verdict === 'allow')).toHaveLength(10);
+    expect(await count(`select sum(amount) as n from authorizations where player_id = $1 and verdict = 'allow' and released_at is null`, [player])).toBe(1000);
   });
 
   it('is not opened again once it has been counted', async () => {
@@ -246,6 +278,84 @@ describe('an open authorization', () => {
     const racing = build(db.pool, { ledger: { find: async () => { await checks.checkBet(bet('a')); return null; } } });
     expect((await racing.sweepExpired()).expired).toBe(0);
     expect(await next('b')).toBe('deny');
+  });
+});
+
+describe('an allowance that is asked for again', () => {
+  const past = () => new Date(now.getTime() - 1);
+  /** Each makes the player ineligible after the first verdict. */
+  const changes: [string, () => Promise<unknown>][] = [
+    ['self_exclusion', () => seedPlayer(db.pool, player, { until: new Date(now.getTime() + 60 * 86_400_000) })],
+    ['self_exclusion', () => seedPlayer(db.pool, player, { status: 'self_excluded' })],
+    ['player_status', () => seedPlayer(db.pool, player, { status: 'blocked' })],
+    ['jurisdiction_allowed', async () => { await configs.create({ scope: 'jurisdiction', scopeKey: `J${String.fromCharCode(65 + n % 26)}-${n}`, version: 1, rules: { jurisdictionAllowed: false }, createdBy: 'ops' }); await seedPlayer(db.pool, player, { jurisdiction: `J${String.fromCharCode(65 + n % 26)}-${n}` }); }],
+    ['kyc_level', () => configure({ kycMinLevel: { bet: 1, deposit: 1 } })],
+    ['currency_kind_policy', () => configure({ currencyKinds: { real: { betAllowed: false, depositAllowed: false } } })],
+  ];
+  const kinds = [['bet', 'authorizations', () => checks.checkBet(bet('a'))], ['deposit', 'deposit_authorizations', () => checks.checkDeposit(deposit('a'))]] as const;
+  it.each(changes.flatMap(([rule, change]) => kinds.map(([kind, table, ask]) => [kind, rule, table, change, ask] as const)))('%s: %s is enforced, whether its authorization is open or has expired', async (kind, rule, table, change, ask) => {
+    for (const expired of [false, true]) {
+      player = `p${++n}`;
+      await seedPlayer(db.pool, player);
+      const first = await ask();
+      expect(first.verdict).toBe('allow');
+      if (expired) await db.pool.query(`update ${table} set released_at = $2, release_reason = 'expired' where player_id = $1`, [player, past()]);
+      await change();
+      expect(await ask()).toMatchObject({ id: first.id, kind, verdict: 'deny', rule, reason: expect.any(String), replayed: false, realityCheckDue: false });
+      await seedPlayer(db.pool, player);
+      expect(await ask()).toMatchObject({ verdict: 'deny', rule, replayed: true }); // for good
+      expect((await db.pool.query(`select verdict, rule, released_at is null as open from ${table} where player_id = $1`, [player])).rows).toEqual([{ verdict: 'allow', rule: null, open: !expired }]);
+      expect((await db.pool.query('select attempt, verdict, rule from decisions where player_id = $1 order by id', [player])).rows).toEqual([{ attempt: 1, verdict: 'allow', rule: null }, { attempt: 2, verdict: 'deny', rule }]);
+    }
+  });
+
+  it('thirty days later is refused to a player who has excluded themselves since', async () => {
+    const before = now;
+    try {
+      expect((await checks.checkBet(bet('old'))).verdict).toBe('allow');
+      later(300_000);
+      await checks.sweepExpired();
+      later(30 * 86_400_000);
+      await seedPlayer(db.pool, player, { status: 'self_excluded', until: new Date(now.getTime() + 86_400_000) });
+      expect((await checks.checkBet(bet('old'))).rule).toBe('self_exclusion');
+    } finally { now = before; }
+  });
+
+  it('is not honoured while an event of the player lies in the dead letters', async () => {
+    await checks.checkBet(bet('a'));
+    await checks.checkDeposit(deposit('a'));
+    await db.pool.query(`insert into dead_letters (consumer, topic, partition, "offset", key, reason, raw_hash, error, attempts) values ('rules-eligibility', 'player', 0, 0, $1, 'malformed', $1, 'e', 0)`, [player]);
+    await expect(checks.checkBet(bet('a'))).rejects.toMatchObject(unavailable('player_data_incomplete'));
+    await expect(checks.checkDeposit(deposit('a'))).rejects.toMatchObject(unavailable('player_data_incomplete'));
+    await db.pool.query('update dead_letters set resolved_at = now() where key = $1', [player]);
+    expect((await checks.checkBet(bet('a'))).verdict).toBe('allow');
+  });
+
+  it('goes on counting after a denial until the ledger has been asked: the first post may be on its way', async () => {
+    await configure({ limits: { loss: { day: '100' } } });
+    await checks.checkBet(bet('a'));
+    await seedPlayer(db.pool, player, { status: 'blocked' });
+    expect((await checks.checkBet(bet('a'))).rule).toBe('player_status');
+    await seedPlayer(db.pool, player);
+    expect((await checks.checkBet(bet('b'))).rule).toBe('loss_limit');
+    later(300_000);
+    await checks.sweepExpired();
+    expect((await checks.checkBet(bet('c'))).verdict).toBe('allow');
+  });
+
+  it('is returned as it is once its entry has been counted: the money has moved', async () => {
+    const first = await checks.checkBet(bet('a'));
+    await counted('a', 100n);
+    await seedPlayer(db.pool, player, { status: 'blocked' });
+    expect(await checks.checkBet(bet('a'))).toEqual({ ...first, replayed: true });
+    expect(await audited('a')).toHaveLength(1);
+  });
+
+  it('five expired deposits that are repeated at once: only as many as the limit admits', async () => {
+    await configure({ limits: { deposit: { month: '1000' } } });
+    const ids = ['1', '2', '3', '4', '5'].map((i) => deposit(i, { amount: 1000n }));
+    for (const d of ids) { expect((await checks.checkDeposit(d)).verdict).toBe('allow'); later(300_000); await checks.sweepExpired(); }
+    expect(verdicts(await Promise.all(ids.map((d) => checks.checkDeposit(d)))).sort()).toEqual(['allow', 'deny', 'deny', 'deny', 'deny']);
   });
 });
 

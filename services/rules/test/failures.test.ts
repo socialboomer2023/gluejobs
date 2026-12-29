@@ -83,7 +83,7 @@ it('no limit is exceeded and the counters agree with the ledger, whatever fails 
   expect(accepted).toBe(players.length * 14);
   expect(faults.duplicated).toBeGreaterThan(20);
   expect(faults.crashed).toBeGreaterThan(10);
-  expect(Number((await w.dbs.rules.pool.query('select count(*) as n from decisions where kind = $1', ['bet'])).rows[0].n)).toBe(players.length * 25);
+  expect(Number((await w.dbs.rules.pool.query('select count(*) as n from decisions where kind = $1 and attempt = 1', ['bet'])).rows[0].n)).toBe(players.length * 25);
 });
 
 it('stakes go on counting while the relay and the consumers stand still, long after their time-out', async () => {
