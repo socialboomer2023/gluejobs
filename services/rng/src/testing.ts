@@ -23,3 +23,6 @@ export class DeterministicSeedSource implements SeedSource {
     return out;
   }
 }
+
+/** Seal key number n for tests ONLY: SHA-256('test-seal-key-n'), so that it passes the checks of the draw service. */
+export const testSealKey = (n = 1): Buffer => createHash('sha256').update(`test-seal-key-${n}`).digest();

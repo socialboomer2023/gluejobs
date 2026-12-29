@@ -3,10 +3,10 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { ErrorCode, PlatformError, type DrawRequest, type DrawSpec } from '@gp/contracts';
-import { buildRngApp, createDrawService, DeterministicSeedSource, rngMigrations, verifyFairDraw } from '@gp/rng';
+import { buildRngApp, createDrawService, DeterministicSeedSource, rngMigrations, testSealKey, verifyFairDraw } from '@gp/rng';
 import { HttpRngClient, LiveStudioProvider, MAX_RESPONSE_BYTES, MAX_SPECS, validateDrawValue, VirtualProvider } from './index';
 
-const SEAL_KEY = Buffer.alloc(32, 4);
+const SEAL_KEY = testSealKey(4);
 const wheel: DrawSpec = { kind: 'int', purpose: 'wheel', min: 0, max: 36 };
 
 /** A tiny server returning scripted responses, for the failure cases a real service would not produce. */

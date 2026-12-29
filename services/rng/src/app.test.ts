@@ -6,9 +6,9 @@ import { buildRngApp, RNG_BODY_LIMIT } from './app';
 import { open, seal, sha256Hex, verifyFairDraw } from './fair';
 import { rngMigrations } from './migrations';
 import type { SeedSource } from './seed';
-import { DeterministicSeedSource } from './testing';
+import { DeterministicSeedSource, testSealKey } from './testing';
 
-const SEAL_KEY = Buffer.alloc(32, 3);
+const SEAL_KEY = testSealKey(3);
 let db: TestDatabase;
 let svc: DrawService;
 let app: ReturnType<typeof buildRngApp>;
@@ -302,7 +302,7 @@ describe('rng HTTP when the engine is unavailable', () => {
     const good = new DeterministicSeedSource('http-down');
     let calls = 0;
     const flaky: SeedSource = { testOnly: true, getSeed: async (n) => { if (++calls > 1) throw new Error('entropy source down'); return good.getSeed(n); } };
-    svc2 = await createDrawService({ pool: db2.pool, seedSource: flaky, sealKey: Buffer.alloc(32, 4), reseedEveryOps: 1 });
+    svc2 = await createDrawService({ pool: db2.pool, seedSource: flaky, sealKey: testSealKey(4), reseedEveryOps: 1 });
     app2 = buildRngApp(svc2);
   });
   afterAll(async () => { await app2?.close(); await svc2?.shutdown(); await db2?.drop(); });
@@ -427,7 +427,7 @@ describe('rng HTTP retryable 503 through the real service', () => {
   let app3: ReturnType<typeof buildRngApp>;
   beforeAll(async () => {
     db3 = await createTestDatabase('rng_http_lock', [rngMigrations]);
-    svc3 = await createDrawService({ pool: createPool(db3.url, { lockTimeoutMs: 300, onError: () => undefined }), seedSource: new DeterministicSeedSource('http-lock'), sealKey: Buffer.alloc(32, 5) });
+    svc3 = await createDrawService({ pool: createPool(db3.url, { lockTimeoutMs: 300, onError: () => undefined }), seedSource: new DeterministicSeedSource('http-lock'), sealKey: testSealKey(5) });
     app3 = buildRngApp(svc3);
   });
   afterAll(async () => { await app3?.close(); await svc3?.shutdown(); await db3?.drop(); });

@@ -91,7 +91,10 @@ export type OnFailure = (info: FailureInfo) => void;
 export interface DrawServiceOptions {
   pool: Pool;
   engine: RngEngine;
-  /** 32-byte key that seals server seeds at rest; provided by the environment or a KMS. */
+  /**
+   * Key that seals server seeds at rest, from the environment or a KMS: 32 random bytes. Constant keys and keys with fewer than 8
+   * different byte values are refused. The service keeps its own copy.
+   */
   sealKey: Uint8Array;
   now?: () => Date;
   /** Pools that belong to this service; `shutdown()` ends them. */
@@ -205,6 +208,23 @@ export function toPlatformError(e: unknown): unknown {
 /** The caller learns only which round is damaged. `why` is for the logs and must not contain any part of a seed. */
 const seedMismatch = (roundId: string, why: string): PlatformError => withCause(new PlatformError(ErrorCode.INTERNAL, 'round seed failed its integrity check', { roundId }), new Error(why));
 
+const SEAL_KEY_BYTES = 32;
+/** Fewest different byte values in a seal key. A random key has fewer with a probability below 10^-30. */
+const MIN_DISTINCT_KEY_BYTES = 8;
+
+/**
+ * Checks the seal key and returns a copy, so that the caller may erase its own. Like the seed checks of the engine this only
+ * catches gross mistakes (a zeroed buffer, a placeholder, text instead of bytes); it cannot tell whether a key is secret or random.
+ */
+function checkedSealKey(key: unknown): Uint8Array {
+  if (!(key instanceof Uint8Array)) throw new Error(`sealKey must be a Uint8Array of ${SEAL_KEY_BYTES} bytes`);
+  if (key.length !== SEAL_KEY_BYTES) throw new Error(`sealKey must be exactly ${SEAL_KEY_BYTES} bytes, got ${key.length}`);
+  const distinct = new Set(key).size;
+  if (distinct === 1) throw new Error('sealKey rejected: constant key (all bytes equal)');
+  if (distinct < MIN_DISTINCT_KEY_BYTES) throw new Error(`sealKey rejected: only ${distinct} distinct byte values, need at least ${MIN_DISTINCT_KEY_BYTES}`);
+  return Uint8Array.from(key);
+}
+
 /** Decodes a stored revealed seed; null unless it is exactly 32 bytes in lowercase hex. (`Buffer.from` drops what it cannot read.) */
 const decodeRevealedSeed = (v: unknown): Buffer | null => (typeof v === 'string' && /^[0-9a-f]{64}$/.test(v) ? Buffer.from(v, 'hex') : null);
 
@@ -224,10 +244,9 @@ export class DrawService {
   private ownedPools: { end(): Promise<void> }[];
 
   constructor(opts: DrawServiceOptions) {
-    if (opts.sealKey.length !== 32) throw new Error('sealKey must be 32 bytes');
     this.pool = opts.pool;
     this.engine = opts.engine;
-    this.sealKey = opts.sealKey;
+    this.sealKey = checkedSealKey(opts.sealKey);
     this.now = opts.now ?? (() => new Date());
     this.auditPageSize = opts.auditPageSize ?? AUDIT_PAGE_SIZE;
     if (!Number.isInteger(this.auditPageSize) || this.auditPageSize < 1) throw new Error('auditPageSize must be a positive integer');
@@ -797,6 +816,7 @@ export interface CreateDrawServiceOptions {
 /** Builds the engine (recording every reseed commitment in reseed_log) and the service around it. Call `shutdown()` when done. */
 export async function createDrawService(opts: CreateDrawServiceOptions): Promise<DrawService> {
   if (opts.reseedPool === opts.pool) throw new Error('reseedPool must not be the draw pool: reseeds would deadlock behind waiting draws');
+  const sealKey = checkedSealKey(opts.sealKey); // before anything is opened or recorded, and before the caller can erase it
   const now = opts.now ?? (() => new Date());
   const timeouts = drawTimeouts(opts.timeouts);
   const own = opts.reseedPool ? undefined : createReseedPool(opts.pool, timeouts);
@@ -809,7 +829,7 @@ export async function createDrawService(opts: CreateDrawServiceOptions): Promise
       now,
       onReseed: reseedRecorder(reseedPool, timeouts.reseedDeadlineMs),
     });
-    return new DrawService({ pool: opts.pool, engine, sealKey: opts.sealKey, now, ownedPools, timeouts, ...(opts.auditPageSize !== undefined ? { auditPageSize: opts.auditPageSize } : {}), ...(opts.onFailure ? { onFailure: opts.onFailure } : {}) });
+    return new DrawService({ pool: opts.pool, engine, sealKey, now, ownedPools, timeouts, ...(opts.auditPageSize !== undefined ? { auditPageSize: opts.auditPageSize } : {}), ...(opts.onFailure ? { onFailure: opts.onFailure } : {}) });
   } catch (e) {
     await Promise.all(ownedPools.map((p) => p.end()));
     throw e;

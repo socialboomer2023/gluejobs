@@ -3,12 +3,12 @@ import { connect, createServer, type Socket } from 'node:net';
 import { fingerprint } from '@gp/idempotency';
 import { createPool as makePool, createTestDatabase, type Pool, type TestDatabase } from '@gp/db';
 import { ErrorCode, PlatformError, type DrawSpec } from '@gp/contracts';
-import { AUDIT_PAGE_SIZE, computeHash, createDrawService as create, DEFAULT_DRAW_TIMEOUTS, GENESIS_HASH, RESEED_ORDER_TOLERANCE_MS, toPlatformError, type CreateDrawServiceOptions, type DrawService } from './draws';
+import { AUDIT_PAGE_SIZE, computeHash, createDrawService as create, DEFAULT_DRAW_TIMEOUTS, DrawService, GENESIS_HASH, RESEED_ORDER_TOLERANCE_MS, toPlatformError, type CreateDrawServiceOptions } from './draws';
 import { EngineFailureError, EngineUnavailableError, type RngEngine } from './engine';
 import { open, seal, sha256Hex, verifyFairDraw } from './fair';
 import { rngMigrations } from './migrations';
 import type { SeedSource } from './seed';
-import { DeterministicSeedSource } from './testing';
+import { DeterministicSeedSource, testSealKey } from './testing';
 
 /** What a test has open on one database, so that it is closed however the test ends. */
 interface Opened { services: DrawService[]; pools: Pool[]; drop: () => Promise<void> }
@@ -61,7 +61,7 @@ const backends = async (pool: Pool): Promise<number[]> => (await pool.query("sel
 
 let db: TestDatabase;
 let svc: DrawService;
-const sealKey = Buffer.alloc(32, 5);
+const sealKey = testSealKey(5);
 
 beforeAll(async () => {
   db = await createTestDatabase('rng', [rngMigrations]);
@@ -1227,6 +1227,52 @@ describe('rounds are immutable commitments', () => {
   });
 });
 
+describe('the seal key', () => {
+  const bytes = (f: (i: number) => number, length = 32) => Uint8Array.from({ length }, (_, i) => f(i));
+
+  it.each<[string, unknown, RegExp]>([
+    ['missing', undefined, /Uint8Array/], ['null', null, /Uint8Array/], ['a hex string', 'ab'.repeat(16), /Uint8Array/], ['a plain array', Array.from({ length: 32 }, (_, i) => i), /Uint8Array/],
+    ['empty', new Uint8Array(0), /32 bytes/], ['too short', bytes((i) => i, 31), /32 bytes/], ['too long', bytes((i) => i, 33), /32 bytes/],
+    ['all zero', new Uint8Array(32), /constant/], ['constant', Buffer.alloc(32, 5), /constant/], ['of 7 different bytes', bytes((i) => i % 7), /distinct/],
+  ])('%s is refused before anything is recorded', async (_name, bad, message) => {
+    const before = await reseedCount(db.pool);
+    await expect(create({ pool: db.pool, seedSource: new DeterministicSeedSource('badkey'), sealKey: bad as Uint8Array })).rejects.toThrow(message);
+    expect(await reseedCount(db.pool)).toBe(before);
+    const { engine } = svc as unknown as { engine: RngEngine };
+    expect(() => new DrawService({ pool: db.pool, engine, sealKey: bad as Uint8Array })).toThrow(message);
+  });
+
+  it('does not appear in the error', async () => {
+    const e = await create({ pool: db.pool, seedSource: new DeterministicSeedSource('badkey'), sealKey: Buffer.from('hunter2'.repeat(4)) }).catch((x: unknown) => x) as Error;
+    expect(e.message).not.toMatch(/hunter2|68756e74/);
+  });
+
+  it('of 8 different bytes is accepted', async () => {
+    const s = await create({ pool: db.pool, seedSource: new DeterministicSeedSource('key8'), sealKey: bytes((i) => i % 8) });
+    await s.shutdown();
+  });
+
+  it('is copied: the caller may erase or change its own', async () => {
+    const mine = testSealKey(77);
+    const starting = create({ pool: db.pool, seedSource: new DeterministicSeedSource('copiedkey'), sealKey: mine });
+    mine.fill(0); // at once, while the service is still being created
+    const s = await starting;
+    const r = round();
+    try {
+      const { commitment } = await openRound(s, r, 'cs');
+      const sealed = (await db.pool.query('select sealed_seed from rounds where round_id = $1', [r])).rows[0].sealed_seed;
+      expect(sha256Hex(open(testSealKey(77), sealed, r))).toBe(commitment);
+      const { engine } = s as unknown as { engine: RngEngine };
+      const again = testSealKey(77);
+      const direct = new DrawService({ pool: db.pool, engine, sealKey: again });
+      again.fill(0);
+      await direct.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' });
+      await direct.close(r);
+      expect((await direct.reveal(r)).commitment).toBe(commitment);
+    } finally { await s.shutdown(); }
+  });
+});
+
 describe('a sealed seed that does not match its commitment', () => {
   it('is neither used for draws nor revealed', async () => {
     await withDb('rng_badseal', async (t) => {
@@ -1252,7 +1298,7 @@ describe('a sealed seed that cannot be opened', () => {
   it.each([
     ['corrupted', async (pool: Pool) => { await pool.query("update rounds set sealed_seed = set_byte(sealed_seed, 20, get_byte(sealed_seed, 20) # 1)"); }],
     ['empty', async (pool: Pool) => { await pool.query("update rounds set sealed_seed = ''"); }],
-    ['sealed with another key', async (pool: Pool) => { await pool.query('update rounds set sealed_seed = $1', [seal(Buffer.alloc(32, 6), Buffer.alloc(32, 0xab), 'r')]); }],
+    ['sealed with another key', async (pool: Pool) => { await pool.query('update rounds set sealed_seed = $1', [seal(testSealKey(6), Buffer.alloc(32, 0xab), 'r')]); }],
   ] as const)('%s: draw and reveal give the same error as a mismatch and leave the round unchanged', async (_name, damage) => {
     await withDb('rng_unopenable', async (t) => {
       const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('unopenable'), sealKey });

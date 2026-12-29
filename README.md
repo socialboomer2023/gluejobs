@@ -17,6 +17,20 @@ Design: docs/superpowers/specs/2026-12-29-gaming-platform-design.md; plan: docs/
 
 All service APIs (`ledger`, `wallet`, `player`, `rng`) are unauthenticated. They are for internal networks only: do not expose them to players or the internet until the gateway and authentication plan is delivered.
 
+## Changes to shared packages made with the RNG service
+
+These also apply to `ledger`, `wallet` and `player`:
+
+- `HEAD` on a `GET` route answers a typed 404 instead of running the handler.
+- A path parameter of more than 200 characters answers a typed 414 (the limit was Fastify's default of 100).
+- Malformed URLs (bad percent-encoding) answer a typed 400.
+- A 503 with `detail.retryable: true` carries `Retry-After: 1`.
+- A `PlatformError` with a 5xx status is logged at level `error`, with the message of its cause, when the app has a logger.
+- A validation error lists at most 20 issues; `detail.truncated` and `detail.issueCount` say when there were more.
+- Pooled database connections use TCP keepalive.
+
+The body limit of 64 KiB and empty JSON bodies apply to `rng` only; the others keep Fastify's 1 MiB and refuse an empty JSON body.
+
 ## Known follow-ups
 
 - Cancel path for `PENDING` bets (`refundRound` skips them).
@@ -26,11 +40,15 @@ All service APIs (`ledger`, `wallet`, `player`, `rng`) are unauthenticated. They
 - `settleRound`: detect duplicate and omitted bets.
 - Reaper: verify the contents of the reserve entry it finds, not only that it exists.
 - Restricted database role for each service.
-- Upgrade to zod 4.
+- Upgrade to zod 4.6.6 or later and to a current vitest: `npm audit` reports advisories for the versions in use. The one for zod (memory use when an oversized array is validated) is worked around for the weights of a draw only; other array schemas rely on the body limit.
 - Pagination for reconciliation and audit, and an external anchor for the ledger chain heads.
 - Authorisation of the `actor` on player status changes.
 - Maximum self-exclusion length.
 - RNG (next plan): a keyed MAC for every draw and reseed log entry, with a key held outside the database, checked on replay and in the audit; publication of round commitments and chain heads to an external append-only store.
+- RNG: rotation of the seal key, with a key id stored with each round.
+- RNG: a script or migration that creates the restricted database role of the service (rights listed in its runbook), and separate roles for operators and auditors.
+- RNG: include the state changes of a round (client seed, close, reveal) in a hash chain.
+- RNG: the 7 remaining SP 800-22 tests; compare the published example values in the validation report, which are from memory, with the NIST PDF.
 - Wallet `deposit`/`reserve`: a `CURRENCY_INACTIVE` answer to a retry after an earlier ambiguous `LEDGER_UNAVAILABLE` is not final (the first attempt may still land); retry with the same key/ids once the currency is active, or query the ledger entry.
 
 ## Running the tests

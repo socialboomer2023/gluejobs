@@ -2,7 +2,7 @@
 
 ## When draws fail with `RNG_UNAVAILABLE`
 
-`detail.retryable` says whether waiting helps; `detail.cause` says why. A retry must use the same `(roundId, purpose, drawSeq)`: a draw that was stored although its answer was lost is then replayed, never drawn again. The original error is only in the service's own logs (`cause` of the logged error).
+`detail.retryable` says whether waiting helps; `detail.cause` says why. A retry must use the same `(roundId, purpose, drawSeq)`: a draw that was stored although its answer was lost is then replayed, never drawn again. The original error is never in the answer, only in the service's own logs: start the HTTP app with a `logger`, and look for the line at level `error` with the same `code`; its `causeMessage` is the message of the original error, for example what the entropy source reported. Programs that use `DrawService` directly pass `onFailure` instead.
 
 | `retryable` | `cause` | Meaning | Action |
 |---|---|---|---|
@@ -15,6 +15,57 @@
 | false | `reseed_hook` | The database answered, but refused the reseed record for a reason a retry cannot cure (login refused, missing privilege, missing table). | Fix the cause, then restart. |
 
 With `retryable: false` the generator has stopped for good and only a restart brings it back. Logged draws can still be replayed.
+
+## `500 INTERNAL`, "round seed failed its integrity check"
+
+A round's server seed cannot be used, because it does not match the commitment that was published. The service neither draws from such a seed nor reveals it. `detail.roundId` names the round; the log line's `causeMessage` says what is wrong:
+
+| `causeMessage` | Meaning |
+|---|---|
+| `sealed seed cannot be opened: …` | Wrong seal key, or damaged data. If **many** rounds are affected at once, suspect the key: was it changed, or does this instance have another one than the rest? See "Losing or changing the seal key". |
+| `sealed seed does not match its commitment` | The seed or the commitment was replaced by somebody who has the seal key, or by a fault. Treat it as tampering. |
+| `revealed seed is missing or malformed`, `revealed seed does not match its commitment` | The record of an already revealed round was changed. Treat it as tampering. |
+
+What to do:
+
+1. Stop offering the round. Nothing is retried successfully until the cause is gone.
+2. If the key was wrong, correct it and restart. Nothing else is lost.
+3. Otherwise keep the database as it is (a copy for the investigation), run the audit, and compare the row in `rounds` with a backup and with the commitment that was shown to the player. Do not repair the row by hand: that takes disabled triggers and destroys the evidence.
+4. If the seed cannot be recovered, the round can never be revealed. Void it under the game's rules and tell the players.
+
+## Losing or changing the seal key
+
+The seal key (`sealKey`, 32 random bytes) encrypts the server seeds of all rounds that are not revealed yet. The service refuses a key that is constant or has fewer than 8 different byte values; that catches placeholders, not weak keys. Generate it with a cryptographic generator, for example `openssl rand -hex 32`, and decode the hex.
+
+If the key is lost:
+
+- Every open or closed round that was not revealed becomes **unrevealable, for good**. There is no way around it. Its fair draws can no longer be verified by anybody, and new fair draws in it fail with the 500 above. Such rounds have to be voided or settled under the game's rules, and players and, where required, the regulator told.
+- The audit reports each of them in `roundProblems` ("sealed seed cannot be opened") and stays `ok: false`.
+- Not affected: standard draws, the log, rounds already revealed, and replays of draws already made. New rounds work with a new key.
+
+If the key **leaks**, somebody who can also read the database knows the outcomes of all open fair rounds. Close and reveal or void those rounds, and use a new key.
+
+There is no rotation yet: a round does not record which key sealed it, so one instance can use only one key. To change the key, stop creating rounds, close and reveal all open ones, then restart every instance with the new key. Keep the key in a KMS or secret store with a tested backup, separate from the backups of the database.
+
+## When the audit is not `ok`
+
+`GET /v1/audit` reports what it finds and never repairs anything. For every finding: keep a copy of the database first, note the time and the last audit that was `ok`, compare with a backup, and find out who had write access. Do not delete or correct rows. Which changes the audit cannot see: see "What a database writer can and cannot do" below.
+
+| Field | Meaning | Action |
+|---|---|---|
+| `chainOk: false` with `brokenAtSeq`, `brokenReason` | The draw log was changed at or directly before that entry: edited, or entries deleted, inserted or reordered. Entries after it were **not** checked. | Tampering or a damaged restore. Stop games that use this log until it is explained; take the entry from a backup and compare. |
+| `headMatches: false` with `brokenAtSeq: null` | All entries fit together, but the stored head names another end: the newest entries were deleted, or the head was changed. | As above. After a failover or a restore, first check whether the newest transactions were lost (asynchronous replication): draws already used in games may be missing. |
+| `fairMismatches` | `seq: null`: a revealed seed does not match its commitment. Otherwise a fair draw disagrees with its round (commitment, client seed, missing round, no client seed on the round) or does not follow from the revealed seed. | The round is not provably fair. Investigate, and decide about its bets under the game's rules. |
+| `roundProblems` | A sealed seed that cannot be opened or does not match, a malformed revealed seed, or an unknown state. | See the 500 error above. Many at once: check the seal key of the instance that ran the audit. |
+| `seedProblems` | A standard draw names a reseed that is not in the reseed log, or that is dated more than 5 seconds after the draw. | First check the clocks of the machines. A missing reseed: the reseed log was changed, or the draw was not made by the service. |
+| `reseedChainOk: false` with `reseedBrokenAtId`; `reseedHeadMatches: false` | The same as for the draw log, for the reseed log. | As for the draw log. No draw value depends on it, but the proof which seed was used is gone. |
+
+`ok: true` with a jump in `seq` is normal: rolled-back transactions keep their numbers.
+
+## Test seed sources and seeds in memory
+
+- `DeterministicSeedSource` makes every draw predictable. It carries `testOnly`, and the engine refuses such a source, but only while `NODE_ENV` is exactly `production`, and only when it sees the mark: a wrapper around the source that does not pass `testOnly` on goes unnoticed. The check is a safety net against a wrong configuration, not a protection. Set `NODE_ENV=production` in every real deployment and check in the deployment review which seed source is used.
+- The engine erases its own copy of a seed after use. The buffer that the seed source returned belongs to the source and is left alone; it stays in memory until the garbage collector has reused it, and so may appear in a core dump or a swap file. The same is true of the caller's copy of the seal key (the service keeps its own for as long as it runs). Turn off core dumps and swap on the hosts, or encrypt them, and restrict debugger access.
 
 ## Rotating the database credentials
 

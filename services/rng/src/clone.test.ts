@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { rngMigrations } from './migrations';
+import { testSealKey } from './testing';
 
 /** What a virtual machine restored from a snapshot has in common with its twin. `bytes` undefined: real randomness. */
 const machine = vi.hoisted(() => ({ bytes: undefined as Buffer | undefined, hostname: 'twin' }));
@@ -11,7 +12,7 @@ vi.mock('node:crypto', async (original) => {
 vi.mock('node:os', async (original) => ({ ...(await original<typeof import('node:os')>()), hostname: () => machine.hostname }));
 
 const ROUNDS = 20;
-const sealKey = Buffer.alloc(32, 5);
+const sealKey = testSealKey(5);
 const pid = process.pid;
 let db: TestDatabase;
 beforeAll(async () => { db = await createTestDatabase('rng_clone', [rngMigrations]); });
