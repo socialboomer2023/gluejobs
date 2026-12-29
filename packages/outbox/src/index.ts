@@ -27,6 +27,7 @@ const bigintSafe = (_: string, v: unknown) => (typeof v === 'bigint' ? v.toStrin
 
 /** Call inside the same transaction as the state change, so the event and the change commit together. */
 export async function enqueue(db: Queryable, topic: string, key: string, payload: unknown): Promise<void> {
+  if (payload === undefined) throw new Error(`outbox: payload for topic "${topic}" must not be undefined`);
   await db.query('insert into outbox(topic, msg_key, payload) values ($1, $2, $3::jsonb)', [
     topic,
     key,
@@ -34,7 +35,17 @@ export async function enqueue(db: Queryable, topic: string, key: string, payload
   ]);
 }
 
-/** At-least-once delivery: consumers must de-duplicate on message.id. Returns the number published. */
+/**
+ * Publishes up to `batch` unpublished events and returns how many were published.
+ *
+ * Delivery is at-least-once: each event is published inside the claiming transaction and marked
+ * published afterwards, so a crash or failed commit after a publish causes a re-publish. Consumers
+ * MUST de-duplicate on message.id.
+ *
+ * The claiming connection and the row locks (`for update skip locked`) are held for every publish
+ * round trip, so keep `batch` small and the publisher fast. Concurrent drainers never see the same
+ * rows (skip locked), but ordering is by id and is strict only with a single drainer.
+ */
 export async function drain(pool: Pool, publisher: Publisher, batch = 100): Promise<number> {
   return withTx(pool, async (c) => {
     const { rows } = await c.query(
