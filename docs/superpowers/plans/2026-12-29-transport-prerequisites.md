@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task by task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **STATUS: EXECUTED. The repository is authoritative.** Differences from the text below: shared helpers are in `packages/broker/src/util.ts` (not `backoff.ts`); `drainExclusive` wraps a failure as `failure: { error }`; `onPublished` reports `byType`; consumer transactions also set `idle_in_transaction_session_timeout`, because a frozen member would otherwise keep an event locked for everyone; relay and consumer are additionally killed with `SIGKILL` as separate processes.
+
 **Goal:** Deliver every committed domain event from the ledger, wallet and player databases to any number of consumers, without losing one and without applying one twice, so that the rules service can build its counters from them and reconcile those counters against the ledger.
 
 **Architecture:** Each service already writes its events to an outbox in the same transaction as the state change. A relay per database, made exclusive by a transaction-scoped Postgres advisory lock, publishes the rows in id order as versioned envelopes to a Kafka-compatible log, keyed by player. Consumers record the event id and apply the effect in one database transaction and commit the broker offset only afterwards; what cannot be processed goes to a dead-letter table. Delivery is at-least-once, effects are effectively-once. A read-only ledger endpoint computes the same per-player activity from the postings and is the reference that consumers are checked against.

@@ -158,3 +158,13 @@ Recorded in `docs/superpowers/plans/2026-12-29-rng-service.md` (status banner) a
 - Not implemented, next plan: protection against someone who can write to the database. Today a holder of the service role's own `INSERT`/`UPDATE` rights can append a correctly hashed standard draw that has not been made yet; the service then returns it and the audit is clean (`docs/runbooks/rng-operations.md`, "What a database writer can and cannot do"). Planned: a keyed MAC per log entry, with a key held outside the database, checked on replay and in the audit; and publication of round commitments and head hashes to an external append-only store.
 - Not implemented: the service does not enforce contiguous `drawSeq` per purpose or a registered draw plan, so after the client seed is set an operator can evaluate other `purpose`/`drawSeq`/spec labels and present the favourable one; the game rules must fix them in advance (`docs/fairness/provably-fair-v1.md`, section 6). Planned: register the draw plan at commit time, or return the round's complete draw list at reveal and have the verifier check it.
 - Not implemented (deferred): KMS-backed seed sources, third-party certification, the other 7 SP 800-22 tests, SP 800-90B assessment of the operating-system entropy source.
+
+## 12. Refinements made while implementing the transport
+
+Recorded in `docs/superpowers/plans/2026-12-29-transport-prerequisites.md`; operations in `docs/runbooks/transport-operations.md`. These refine sections 3 and 4:
+
+- One topic per aggregate (`ledger.entry`, `wallet.reservation`, `player`) instead of one per event type, because Kafka keeps order only within a topic.
+- Event ids are `<producer>:<outbox id>`, and consumers de-duplicate on `(consumer, event id)` with a fingerprint of the content, so a reused id is noticed instead of being skipped.
+- Ledger events carry `playerId` and are keyed by it when exactly one player is involved, otherwise by the entry id. Wallet and player events are keyed by the player.
+- The activity endpoint also returns refunds, deposits and counts by kind. The index on `(currency, created_at)` was needed and added.
+- Consumers dead-letter faulty events but never because of an outage: then the partition waits.

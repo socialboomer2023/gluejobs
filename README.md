@@ -11,6 +11,8 @@ Services:
 - `player` (accounts, audited status changes, self-exclusion cool-off marker)
 - `rng` (random number generation: HMAC-DRBG, unbiased draws, hash-chained draw log, provably-fair rounds; internal HTTP API)
 
+Shared packages for events: `contracts` (versioned event schemas), `outbox`, `outbox-relay`, `broker` (Kafka and in-memory), `consumer`; see [Event transport](#event-transport).
+
 Design: docs/superpowers/specs/2026-12-29-gaming-platform-design.md; plan: docs/superpowers/plans/2026-12-29-foundations-ledger-wallet-player.md
 
 ## Security status
@@ -36,7 +38,8 @@ The body limit of 64 KiB and empty JSON bodies apply to `rng` only; the others k
 - Cancel path for `PENDING` bets (`refundRound` skips them).
 - Rules check when a bet is retried.
 - Player id case normalisation, and a wallet check that the player exists.
-- Service entry points and schedulers for the reaper, reconciliation, audit and outbox drain.
+- Service entry points, and schedulers for the reaper, reconciliation and audit. The relay and consumers are libraries that these entry points start.
+- Transport: pruning of `outbox` and `processed_events`; publishing in batches if one event per round trip becomes the limit.
 - `settleRound`: detect duplicate and omitted bets.
 - Reaper: verify the contents of the reserve entry it finds, not only that it exists.
 - Restricted database role for each service.
@@ -61,9 +64,18 @@ npm run db:up        # PostgreSQL 16 in docker, or set TEST_DATABASE_ADMIN_URL t
 npm test             # all tests; each test file creates and drops its own database
 npm run test:slow    # statistical battery of the rng service, about 15 minutes; green for the default seeds, finds gross defects only (see its validation report)
 npm run typecheck
+KAFKA_BROKERS=localhost:9092 npm run test:kafka   # transport against a real broker, see infra/kafka/README.md
 ```
 
 Without Docker, point `TEST_DATABASE_ADMIN_URL` at any PostgreSQL 16 server whose user can create databases, for example `TEST_DATABASE_ADMIN_URL=postgres://postgres@localhost:5433/postgres npm test`.
+
+## Event transport
+
+Services write events to an outbox in the same transaction as the state change. A relay per database publishes them in order to a Kafka-compatible broker, and consumers apply each one exactly once in effect, whatever crashes in between. The ledger stays the source of truth: `GET /v1/players/:playerId/activity` answers from the postings what a consumer's counters must add up to.
+
+- Plan and design decisions: `docs/superpowers/plans/2026-12-29-transport-prerequisites.md`
+- [Operations](docs/runbooks/transport-operations.md): event contracts, versioning, alerts, dead letters, replay, ordering limits
+- [Broker setup](infra/kafka/README.md)
 
 ## RNG service
 
