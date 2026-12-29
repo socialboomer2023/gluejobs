@@ -1,6 +1,7 @@
 export * from './drbg';
 export * from './sampling';
 export * from './seed';
+export * from './infrastructure';
 export * from './engine';
 export * from './fair';
 export * from './stats';

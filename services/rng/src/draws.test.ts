@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { fingerprint } from '@gp/idempotency';
 import { createPool, createTestDatabase, type Pool, type TestDatabase } from '@gp/db';
 import { ErrorCode, PlatformError, type DrawSpec } from '@gp/contracts';
-import { AUDIT_PAGE_SIZE, computeHash, createDrawService, GENESIS_HASH, type CreateDrawServiceOptions, type DrawService } from './draws';
+import { AUDIT_PAGE_SIZE, computeHash, createDrawService, GENESIS_HASH, toPlatformError, type CreateDrawServiceOptions, type DrawService } from './draws';
 import type { RngEngine } from './engine';
 import { seal, sha256Hex, verifyFairDraw } from './fair';
 import { rngMigrations } from './migrations';
@@ -579,6 +579,71 @@ describe('typed, fail-closed errors', () => {
       const lost = await createDrawService({ pool: nowhere, reseedPool: t.pool, seedSource: new DeterministicSeedSource('nowhere'), sealKey });
       await expect(lost.draw({ roundId: 'r', drawSeq: 0, spec: wheel })).rejects.toMatchObject({ ...busy, detail: { retryable: true, cause: 'ECONNREFUSED' } });
       await s.shutdown(); await pool.end(); await nowhere.end();
+    });
+  });
+
+  describe('classification of database errors', () => {
+    const retryable = [
+      '08000', '08001', '08003', '08004', '08006', '08007', '08P01', // connection exceptions
+      '53000', '53100', '53200', '53300', '53400', // insufficient resources
+      '57P01', '57P02', '57P03', '57P05', // shutdown, crash, starting up, idle session timeout
+      '25006', '25P03', '40001', '40P01', '55P03', '57014',
+      'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EPIPE', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'ECONNABORTED',
+    ];
+    it.each(retryable)('%s is retryable and shows nothing but the code', (code) => {
+      const original = Object.assign(new Error('secret-host 10.0.0.7 is gone'), { code, address: 'secret-address' });
+      const e = toPlatformError(original) as PlatformError;
+      expect(e).toBeInstanceOf(PlatformError);
+      expect(e.code).toBe(ErrorCode.RNG_UNAVAILABLE);
+      expect(e.detail).toEqual({ retryable: true, cause: code });
+      expect(`${e.message} ${JSON.stringify(e)}`).not.toMatch(/secret|10\.0/);
+    });
+
+    it.each([
+      ['timeout exceeded when trying to connect', 'CONNECT_TIMEOUT'],
+      ['Connection terminated due to connection timeout', 'CONNECT_TIMEOUT'],
+      ['Connection terminated unexpectedly', 'CONNECTION_LOST'],
+      ['Connection terminated', 'CONNECTION_LOST'],
+      ['Client has encountered a connection error and is not queryable', 'CONNECTION_LOST'],
+      ['Client was closed and is not queryable', 'CONNECTION_LOST'],
+    ])('the code-less pg error "%s" is retryable', (message, cause) => {
+      expect(toPlatformError(new Error(message))).toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: true, cause } });
+    });
+
+    it.each(['23505', '23514', '42P01', '42501', '22P02', '55000', '57000', '57P04', '25001', '25P02', '08', '530000', 'ENOENT', 'EACCES'])('%s stays untyped', (code) => {
+      const original = Object.assign(new Error('bug'), { code });
+      expect(toPlatformError(original)).toBe(original);
+    });
+
+    it('leaves plain, type and range errors and non-errors as they are', () => {
+      for (const e of [new Error('x'), new TypeError('x is not a function'), new RangeError('n must be positive'), 'text', null, undefined, { code: '08006' }]) {
+        expect(toPlatformError(e)).toBe(e);
+      }
+    });
+  });
+
+  it('reports a read-only database (a standby after failover) as retryable, and recovers', async () => {
+    await withDb('rng_readonly', async (t) => {
+      const pool = quietPool(t.url);
+      const s = await createDrawService({ pool, seedSource: new DeterministicSeedSource('readonly'), sealKey });
+      await s.commit('old', 'cs');
+      const admin = await t.pool.connect(); // its own session stays writable
+      const setReadOnly = async (value: 'on' | 'off') => {
+        await admin.query(`do $$ begin execute format('alter database %I set default_transaction_read_only = ${value}', current_database()); end $$`);
+        await admin.query('select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()');
+        await sleep(100);
+      };
+      try {
+        await setReadOnly('on');
+        const readOnly = { code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: true, cause: '25006' } };
+        for (const op of [() => s.draw({ roundId: 'r', drawSeq: 0, spec: wheel }), () => s.commit('r', 'cs'), () => s.close('old'), () => s.reveal('old')]) {
+          await expect(op()).rejects.toMatchObject(readOnly);
+        }
+        await setReadOnly('off');
+        await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel });
+        await s.commit('r', 'cs');
+        expect(await s.audit()).toMatchObject({ ok: true, entries: 1 });
+      } finally { admin.release(true); await s.shutdown(); await pool.end(); }
     });
   });
 

@@ -5,6 +5,7 @@ import { fingerprint } from '@gp/idempotency';
 import { DrawRequestSchema, DrawSpecSchema, ErrorCode, PlatformError, RNG_ID_RE, type DrawRequest, type DrawResult, type DrawValue } from '@gp/contracts';
 import { EngineFailureError, RngEngine, type ReseedEvent } from './engine';
 import { CLIENT_SEED_RE, evaluateSpec, fairByteSource, open, seal, sha256Hex } from './fair';
+import { retryableCause } from './infrastructure';
 import type { SeedSource } from './seed';
 
 /*
@@ -95,26 +96,6 @@ const rowToResult = (r: any): DrawResult => ({
 });
 
 const validation = (message: string, detail: Record<string, unknown> = {}): PlatformError => new PlatformError(ErrorCode.VALIDATION, message, detail);
-
-/** Postgres and socket errors that mean "the database is busy or unreachable": nothing was logged, or a retry replays it. */
-const RETRYABLE_CODES = new Set([
-  '55P03', '57014', '40P01', '40001', '53300', // lock timeout, statement timeout, deadlock, serialization failure, too many connections
-  '57P01', '57P02', '57P03', '08000', '08001', '08003', '08004', '08006', // server shutdown or restart, connection failures
-  'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EPIPE',
-]);
-
-/** pg reports pool exhaustion and connections that died between two statements as plain errors without a code. */
-const RETRYABLE_MESSAGES: [RegExp, string][] = [
-  [/timeout exceeded when trying to connect|^timeout expired$|terminated due to connection timeout/, 'CONNECT_TIMEOUT'],
-  [/^Connection terminated|^Client (has encountered a connection error|was closed) and is not queryable/, 'CONNECTION_LOST'],
-];
-
-function retryableCause(e: unknown): string | undefined {
-  if (!(e instanceof Error)) return undefined;
-  const code = (e as { code?: unknown }).code;
-  if (typeof code === 'string') return RETRYABLE_CODES.has(code) ? code : undefined;
-  return RETRYABLE_MESSAGES.find(([re]) => re.test(e.message))?.[1];
-}
 
 /**
  * The one place where failures of this service get their public type. A failed generator needs an operator (not retryable);
