@@ -3,7 +3,7 @@
 
 create function forbid_mutation() returns trigger language plpgsql as $$
 begin
-  raise exception 'rng logs are append-only (% on %)', tg_op, tg_table_name using errcode = '55000';
+  raise exception 'rng records are append-only (% on %)', tg_op, tg_table_name using errcode = '55000';
 end $$;
 
 -- One row per (re)seed of the generator: a commitment (hash) of the seed, never the seed.
@@ -51,10 +51,33 @@ create table rounds (
   created_at    timestamptz not null,
   closed_at     timestamptz,
   revealed_at   timestamptz,
-  check ((state = 'REVEALED') = (revealed_seed is not null))
+  check ((closed_at is not null) = (state in ('CLOSED', 'REVEALED'))),
+  check ((revealed_at is not null) = (state = 'REVEALED')),
+  check ((revealed_seed is not null) = (state = 'REVEALED'))
 );
+
+-- What was committed never changes, and a round only moves COMMITTED -> CLOSED -> REVEALED, one step per update.
+create function guard_round_update() returns trigger language plpgsql as $$
+begin
+  if (new.round_id, new.commitment, new.client_seed, new.sealed_seed, new.created_at)
+     is distinct from (old.round_id, old.commitment, old.client_seed, old.sealed_seed, old.created_at) then
+    raise exception 'a round commitment is immutable' using errcode = '55000';
+  end if;
+  if old.state = 'COMMITTED' and new.state = 'CLOSED'
+     and new.closed_at is not null and new.revealed_seed is null and new.revealed_at is null then
+    return new;
+  end if;
+  if old.state = 'CLOSED' and new.state = 'REVEALED'
+     and new.closed_at is not distinct from old.closed_at and new.revealed_seed is not null and new.revealed_at is not null then
+    return new;
+  end if;
+  raise exception 'invalid round update (% -> %)', old.state, new.state using errcode = '55000';
+end $$;
 
 create trigger draw_log_immutable before update or delete on draw_log for each row execute function forbid_mutation();
 create trigger draw_log_no_truncate before truncate on draw_log for each statement execute function forbid_mutation();
 create trigger reseed_log_immutable before update or delete on reseed_log for each row execute function forbid_mutation();
 create trigger reseed_log_no_truncate before truncate on reseed_log for each statement execute function forbid_mutation();
+create trigger rounds_guard before update on rounds for each row execute function guard_round_update();
+create trigger rounds_no_delete before delete on rounds for each row execute function forbid_mutation();
+create trigger rounds_no_truncate before truncate on rounds for each statement execute function forbid_mutation();

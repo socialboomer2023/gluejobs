@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createPool, createTestDatabase, type Pool, type TestDatabase } from '@gp/db';
-import { ErrorCode, type DrawSpec } from '@gp/contracts';
+import { ErrorCode, PlatformError, type DrawSpec } from '@gp/contracts';
 import { createDrawService, type DrawService } from './draws';
-import { verifyFairDraw } from './fair';
+import { seal, sha256Hex, verifyFairDraw } from './fair';
 import { rngMigrations } from './migrations';
 import { DeterministicSeedSource } from './testing';
 
@@ -209,6 +209,7 @@ describe('provably fair rounds', () => {
       await s.close('fr');
       await s.reveal('fr');
       expect((await s.audit()).fairMismatches).toEqual([]);
+      await t.pool.query('alter table rounds disable trigger user'); // what an owner or superuser could do
       await t.pool.query("update rounds set revealed_seed = repeat('ab', 32) where round_id = 'fr'");
       expect((await s.audit()).fairMismatches).toEqual([{ roundId: 'fr', seq: null, problem: 'revealed seed does not match its commitment' }]);
       await s.shutdown();
@@ -330,6 +331,142 @@ describe('reseed persistence', () => {
       expect(await connections()).toBe(before - 1);
       expect((await reseedPool.query('select 1 as one')).rows).toEqual([{ one: 1 }]);
       await reseedPool.end();
+    });
+  });
+});
+
+describe('fair draws racing close and reveal', () => {
+  it('close waits for a fair draw that has already read the round', async () => {
+    await withDb('rng_race', async (t) => {
+      const reached = deferred();
+      const gate = deferred();
+      const slowPool = interceptedPool(t.url, async (sql, run) => {
+        const res = await run();
+        if (/from rounds/.test(sql)) { reached.resolve(); await gate.promise; }
+        return res;
+      });
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('race-a'), sealKey });
+      const slow = await createDrawService({ pool: slowPool, seedSource: new DeterministicSeedSource('race-b'), sealKey });
+      try {
+        await s.commit('r', 'cs');
+        const drawing = slow.draw({ roundId: 'r', drawSeq: 0, spec: wheel, mode: 'fair' });
+        await reached.promise; // the draw has seen COMMITTED and has not inserted yet
+        let closed = false;
+        const closing = s.close('r').then((r) => { closed = true; return r; });
+        await sleep(300);
+        expect(closed).toBe(false);
+        gate.resolve();
+        const drawn = await drawing;
+        expect(await closing).toEqual({ state: 'CLOSED' });
+        const row = (await t.pool.query('select d.draw_id, d.created_at <= r.closed_at as before_close from draw_log d join rounds r using (round_id)')).rows;
+        expect(row).toEqual([{ draw_id: drawn.drawId, before_close: true }]);
+      } finally { gate.resolve(); await s.shutdown(); await slow.shutdown(); await slowPool.end(); }
+    });
+  });
+
+  it('never logs a fair draw after close has returned (100 rounds, 4 draws racing 1 close)', async () => {
+    const race = async (r: string) => {
+      await svc.commit(r, 'cs');
+      const logged = async () => (await db.pool.query('select count(*)::int as c from draw_log where round_id = $1', [r])).rows[0].c;
+      const closing = svc.close(r).then(logged);
+      const draws = await Promise.allSettled(Array.from({ length: 4 }, (_, i) => svc.draw({ roundId: r, drawSeq: i, spec: wheel, mode: 'fair' })));
+      const atClose = await closing;
+      const ok = draws.filter((d) => d.status === 'fulfilled').length;
+      for (const d of draws) if (d.status === 'rejected') expect(d.reason).toMatchObject({ code: ErrorCode.INVALID_STATE });
+      expect(await logged()).toBe(atClose);
+      expect(ok).toBe(atClose);
+      expect((await db.pool.query('select 1 from draw_log d join rounds r using (round_id) where round_id = $1 and d.created_at > r.closed_at', [r])).rowCount).toBe(0);
+    };
+    for (let batch = 0; batch < 25; batch++) await Promise.all(Array.from({ length: 4 }, () => race(round())));
+  });
+
+  it('refuses new fair draws after reveal but still replays the logged ones', async () => {
+    const r = round();
+    await svc.commit(r, 'cs');
+    const first = await svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' });
+    await svc.close(r);
+    await svc.reveal(r);
+    await expect(svc.draw({ roundId: r, drawSeq: 1, spec: wheel, mode: 'fair' })).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE });
+    expect(await svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' })).toEqual(first);
+  });
+});
+
+describe('rounds are immutable commitments', () => {
+  const refused = async (sql: string, args: unknown[] = []) => { await expect(db.pool.query(sql, args), sql).rejects.toMatchObject({ code: '55000' }); };
+  const toClosed = "update rounds set state = 'CLOSED', closed_at = now() where round_id = $1";
+  const toRevealed = "update rounds set state = 'REVEALED', revealed_seed = repeat('ab', 32), revealed_at = now() where round_id = $1";
+
+  it('refuses to change what was committed, in every state and also during a legitimate transition', async () => {
+    const r = round();
+    await svc.commit(r, 'cs');
+    const changes = ["commitment = repeat('a', 64)", "client_seed = 'other'", "sealed_seed = '\\x00'", "round_id = 'renamed'", "created_at = created_at + interval '1 second'"];
+    for (const next of [toClosed, toRevealed, null]) {
+      for (const change of changes) {
+        await refused(`update rounds set ${change} where round_id = $1`, [r]);
+        if (next) await refused(next.replace(' where', `, ${change} where`), [r]);
+      }
+      if (next) await db.pool.query(next, [r]);
+    }
+  });
+
+  it('allows only COMMITTED -> CLOSED -> REVEALED', async () => {
+    const r = round();
+    await svc.commit(r, 'cs');
+    await refused(toRevealed, [r]);
+    await refused(toRevealed.replace(' where', ', closed_at = now() where'), [r]);
+    await refused("update rounds set closed_at = now() where round_id = $1", [r]);
+    await refused("update rounds set state = 'CLOSED' where round_id = $1", [r]);
+    await refused('update rounds set state = state where round_id = $1', [r]);
+    await refused(toClosed.replace(' where', ', revealed_at = now() where'), [r]);
+    await svc.close(r);
+    await refused("update rounds set state = 'COMMITTED', closed_at = null where round_id = $1", [r]);
+    await refused("update rounds set closed_at = now() + interval '1 day' where round_id = $1", [r]);
+    await refused("update rounds set state = 'REVEALED', revealed_at = now() where round_id = $1", [r]);
+    await refused("update rounds set state = 'REVEALED', revealed_seed = repeat('ab', 32) where round_id = $1", [r]);
+    await refused(toRevealed.replace(' where', ", closed_at = now() + interval '1 day' where"), [r]);
+    await svc.reveal(r);
+    await refused("update rounds set state = 'COMMITTED', closed_at = null, revealed_seed = null, revealed_at = null where round_id = $1", [r]);
+    await refused("update rounds set state = 'CLOSED', revealed_seed = null, revealed_at = null where round_id = $1", [r]);
+    await refused("update rounds set revealed_seed = repeat('cd', 32) where round_id = $1", [r]);
+    expect((await db.pool.query('select state from rounds where round_id = $1', [r])).rows).toEqual([{ state: 'REVEALED' }]);
+  });
+
+  it('refuses delete and truncate', async () => {
+    const r = round();
+    await svc.commit(r, 'cs');
+    await refused('delete from rounds where round_id = $1', [r]);
+    await refused('truncate rounds');
+  });
+
+  it('refuses inconsistent timestamps even when inserted directly', async () => {
+    const insert = (state: string, closed: string, seed: string, revealed: string) => db.pool.query(
+      `insert into rounds (round_id, state, commitment, client_seed, sealed_seed, created_at, closed_at, revealed_seed, revealed_at)
+       values ($1, $2, repeat('a', 64), 'cs', '\\x00', now(), ${closed}, ${seed}, ${revealed})`, [round(), state]);
+    const bad: [string, string, string, string][] = [
+      ['COMMITTED', 'now()', 'null', 'null'], ['CLOSED', 'null', 'null', 'null'], ['CLOSED', 'now()', 'null', 'now()'],
+      ['REVEALED', 'null', "repeat('a', 64)", 'now()'], ['REVEALED', 'now()', "repeat('a', 64)", 'null'],
+    ];
+    for (const b of bad) await expect(insert(...b), b.join()).rejects.toMatchObject({ code: '23514' });
+  });
+});
+
+describe('a sealed seed that does not match its commitment', () => {
+  it('is neither used for draws nor revealed', async () => {
+    await withDb('rng_badseal', async (t) => {
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('badseal'), sealKey });
+      await s.commit('r', 'cs');
+      const wrong = Buffer.alloc(32, 0xab);
+      await t.pool.query('alter table rounds disable trigger user');
+      await t.pool.query('update rounds set sealed_seed = $1', [seal(sealKey, wrong, 'r')]);
+      await t.pool.query('alter table rounds enable trigger user');
+      await expect(s.draw({ roundId: 'r', drawSeq: 0, spec: wheel, mode: 'fair' })).rejects.toMatchObject({ code: ErrorCode.INTERNAL });
+      await s.close('r');
+      const err = await s.reveal('r').catch((e: unknown) => e) as PlatformError;
+      expect(err).toBeInstanceOf(PlatformError);
+      expect(err.code).toBe(ErrorCode.INTERNAL);
+      expect(`${err.message} ${JSON.stringify(err.detail)}`).not.toMatch(new RegExp(`${wrong.toString('hex')}|${sha256Hex(wrong)}`));
+      expect((await t.pool.query('select state, revealed_seed from rounds')).rows).toEqual([{ state: 'CLOSED', revealed_seed: null }]);
+      await s.shutdown();
     });
   });
 });

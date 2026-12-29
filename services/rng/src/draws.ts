@@ -7,6 +7,14 @@ import { RngEngine, type ReseedEvent } from './engine';
 import { CLIENT_SEED_RE, evaluateSpec, fairByteSource, open, seal, sha256Hex } from './fair';
 import type { SeedSource } from './seed';
 
+/*
+ * Lock order: `chain_head` first, then `rounds`. `draw` takes both (the round FOR SHARE); `commit`, `close` and `reveal` take
+ * only the `rounds` row. Nothing may lock `rounds` and then `chain_head`: that would deadlock against `draw`.
+ *
+ * The FOR SHARE lock is what orders fair draws against `close` (FOR UPDATE): a draw that saw COMMITTED commits before `close`
+ * can proceed, and a draw that comes later sees CLOSED. So no fair draw is ever logged after its round was closed.
+ */
+
 export const GENESIS_HASH = '0'.repeat(64);
 
 export interface HashInput {
@@ -52,6 +60,7 @@ const rowToResult = (r: any): DrawResult => ({
 });
 
 const validation = (message: string, detail: Record<string, unknown> = {}): PlatformError => new PlatformError(ErrorCode.VALIDATION, message, detail);
+const seedMismatch = (roundId: string): PlatformError => new PlatformError(ErrorCode.INTERNAL, 'round seed failed its integrity check', { roundId });
 
 /**
  * Draw service: all outcome randomness goes through here. Every draw is appended to a hash-chained, append-only log.
@@ -108,10 +117,10 @@ export class DrawService {
       let value: DrawValue;
       try {
         if (mode === 'fair') {
-          const round = (await c.query('select * from rounds where round_id = $1', [req.roundId])).rows[0];
+          const round = (await c.query('select * from rounds where round_id = $1 for share', [req.roundId])).rows[0];
           if (!round) throw new PlatformError(ErrorCode.NOT_FOUND, 'round has no commitment', { roundId: req.roundId });
           if (round.state !== 'COMMITTED') throw new PlatformError(ErrorCode.INVALID_STATE, 'round is closed to new fair draws', { roundId: req.roundId, state: round.state });
-          const seed = open(this.sealKey, round.sealed_seed, req.roundId);
+          const seed = this.openSeed(round);
           value = evaluateSpec(req.spec, fairByteSource(seed, round.client_seed, req.roundId, req.spec.purpose, req.drawSeq));
         } else {
           value = await this.engine.evaluate(req.spec);
@@ -136,6 +145,13 @@ export class DrawService {
   }
 
   // ---- provably fair rounds ----
+
+  /** Unseals a round's server seed and checks it against the published commitment, so a wrong seed is never used or shown. */
+  private openSeed(round: { round_id: string; sealed_seed: Buffer; commitment: string }): Buffer {
+    const seed = open(this.sealKey, round.sealed_seed, round.round_id);
+    if (sha256Hex(seed) !== round.commitment) throw seedMismatch(round.round_id);
+    return seed;
+  }
 
   /** Creates the round's server seed and returns only its SHA-256 commitment. Idempotent for the same client seed. */
   async commit(roundId: string, clientSeed: string): Promise<{ commitment: string }> {
@@ -181,8 +197,9 @@ export class DrawService {
       const r = (await c.query('select * from rounds where round_id = $1 for update', [roundId])).rows[0];
       if (!r) throw new PlatformError(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
       if (r.state === 'COMMITTED') throw new PlatformError(ErrorCode.INVALID_STATE, 'round must be closed before its seed is revealed', { roundId, state: r.state });
+      if (r.state === 'REVEALED' && sha256Hex(Buffer.from(r.revealed_seed, 'hex')) !== r.commitment) throw seedMismatch(roundId);
       if (r.state === 'REVEALED') return { serverSeed: r.revealed_seed, commitment: r.commitment, clientSeed: r.client_seed };
-      const serverSeed = open(this.sealKey, r.sealed_seed, roundId).toString('hex');
+      const serverSeed = this.openSeed(r).toString('hex');
       await c.query("update rounds set state = 'REVEALED', revealed_seed = $2, revealed_at = $3 where round_id = $1", [roundId, serverSeed, this.now()]);
       return { serverSeed, commitment: r.commitment, clientSeed: r.client_seed };
     });
