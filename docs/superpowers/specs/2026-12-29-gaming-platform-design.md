@@ -188,3 +188,13 @@ Each step gets its own plan and implementation cycle. The first plan covers step
 ## 13. Deferred until provided
 
 Licence and jurisdiction (rule values, certification bodies, reporting formats), cloud provider (managed Postgres, broker, deployment, secrets, KMS for RNG seeds), KYC/AML and payment providers.
+
+## 14. Refinements made while planning the financial core
+
+Recorded in `docs/superpowers/plans/2026-12-29-foundations-ledger-wallet-player.md`:
+
+- Ledger entries are single-currency and each currency has its own hash chain. Mixed-currency entries are refused by the service and by a database trigger.
+- Reservations have two internal states in addition to those in section 6: `PENDING` (created, ledger write not yet confirmed) and `REJECTED` (insufficient funds). They make a crash between wallet and ledger recoverable without losing or duplicating money.
+- The first plan builds deposit, reserve, settle and refund. `transfer` (pots and rake) comes with the poker plan and withdrawals with the cashier plan.
+- The message broker is added with the first consumer; until then the outbox publishes through a `Publisher` interface.
+- Service-to-service authentication is not part of the first plan; services are internal-network only until the cloud details are known.
