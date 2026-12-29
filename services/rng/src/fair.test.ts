@@ -20,6 +20,12 @@ const PINNED = [
     first64: 'aab8959c0e49b2433797bce076e76962807dfb2d135a597040a60e9f625e58ed774a682179e89cd4c2507a96d35c8d636b58b591cfc331c5f73c953398c60289', result: 2 },
   { name: 'bytes', clientSeed: 'abc', roundId: 'round-9', purpose: 'raw', drawSeq: 1_000_000, spec: { kind: 'bytes', purpose: 'raw', n: 16 } as DrawSpec,
     first64: '959d50be0a224df1498abc1dd7446595576329cccd6f54eaef5bc511fbffa7200d6dde44592ff279d449067122e1898122ad0ff9d3f3fca97ed7acde9dcd718c', result: '959d50be0a224df1498abc1dd7446595' },
+  { name: 'int-wide', clientSeed: 'wide-seed', roundId: 'round_2', purpose: 'lotto', drawSeq: 5, spec: { kind: 'int', purpose: 'lotto', min: 0, max: 1000 } as DrawSpec,
+    first64: 'eba35026e834c6705405ad7794f8608523f273760a19f24fb3bffced014d82fefe7e41fc8e1e30502729aa5a33e29898c23121cbad14beefda6c2246c6caf9b8', result: 931 },
+  { name: 'int-negative', clientSeed: 'wide-seed', roundId: 'round_2', purpose: 'offset', drawSeq: 6, spec: { kind: 'int', purpose: 'offset', min: -500, max: 500 } as DrawSpec,
+    first64: 'c23fe1addeeb6604b1cab3565f830e68416782756c056cdb4b86da9b9555d5fd21d7286b98f1d485790f41a1a9ce4d3b0175406ed22fa62bdf9ba671af0b3af7', result: 75 },
+  { name: 'weighted-wide', clientSeed: 'wide-seed', roundId: 'round_2', purpose: 'tier', drawSeq: 7, spec: { kind: 'weighted', purpose: 'tier', weights: [100, 100, 100, 100] } as DrawSpec,
+    first64: 'f326424b6d5fc528f631720e5d2dddc4a720882d0b23ba236f62581cadf9599965ce94762492b4cc87a707e5d8b3a2f32085de9bf3ccc66aaf427779118fa51b', result: 2 },
 ];
 const REF_COMMITMENT = '630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd';
 
@@ -169,6 +175,20 @@ describe('verifyFairDraw input validation (never throws)', () => {
     expect(verifyFairDraw({ ...args, spec: { kind: 'int', purpose: 'spin', min: 5, max: 1 } })).toBe(false);
     expect(verifyFairDraw({ ...args, spec: { kind: 'nope', purpose: 'spin' } as unknown as DrawSpec })).toBe(false);
     expect(verifyFairDraw({ ...args, spec: null as unknown as DrawSpec })).toBe(false);
+  });
+  it('rejects specs that violate the contract (oversized or unknown keys) quickly, without allocating', () => {
+    const t0 = Date.now();
+    const huge = [
+      { kind: 'bytes', purpose: 'p', n: 1e9 },
+      { kind: 'bytes', purpose: 'p', n: 1025 },
+      { kind: 'shuffle', purpose: 'p', n: 1e9 },
+      { kind: 'shuffle', purpose: 'p', n: 10_001 },
+      { kind: 'weighted', purpose: 'p', weights: [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER] },
+      { kind: 'weighted', purpose: 'p', weights: new Array(1001).fill(1) },
+      { kind: 'int', purpose: 'spin', min: 0, max: 36, extra: 1 },
+    ];
+    for (const spec of huge) expect(verifyFairDraw({ ...args, spec: spec as unknown as DrawSpec, claimed: 'x' })).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(500);
   });
 });
 

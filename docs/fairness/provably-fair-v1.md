@@ -2,9 +2,13 @@
 
 This document is the public specification of how provably-fair draws are derived. It contains everything needed to recompute a draw independently once the server seed is revealed.
 
+**Status.** The verification algorithm itself (sections 2–5: inputs, byte stream encoding, value derivation, verification) is final for protocol version `gp-rng-fair-v1`. The draw service that commits, seals, reveals and records client seeds is **not implemented yet** (a later task builds it); statements about service behaviour in sections 1 and 6 are *service requirements* — what the service MUST do — not a description of existing behaviour.
+
 **Scope.** Only draws made in *fair mode* are player-verifiable. Draws made in the standard (non-fair) mode are **not** player-verifiable; they are covered by the platform's audit log instead.
 
-## 1. Lifecycle
+## 1. Lifecycle (service requirements)
+
+The draw service MUST follow this lifecycle:
 
 1. **Commit.** Before the round starts, the server generates a random 32-byte server seed and publishes the commitment `SHA-256(server seed)` (64 lowercase hex characters). The player supplies (or is assigned) a client seed.
 2. **Play.** Every fair draw in the round is derived from the server seed, the client seed, the round id, the draw's `purpose` and a per-round draw sequence number `drawSeq`.
@@ -106,10 +110,12 @@ read = stream(seed, "<client seed>", "<round id>", "<purpose>", 0)
 print(shuffle(10, read))                    # or: lo + uniform_below(hi - lo + 1, read)
 ```
 
-## 6. Security notes
+## 6. Security notes (service requirements)
 
-- The commitment is `SHA-256(server seed)` over the 32 raw bytes. Publishing it before play binds the server to the seed without revealing it.
-- The server seed is sealed at rest (AES-256-GCM, bound to the round id as associated data) and is released only after the round is closed, so it cannot be used to predict draws in an open round.
-- The client seed is chosen by or shown to the player before play, so the server cannot select a favourable stream after seeing it. Players should use a client seed of their own.
-- Each round uses its own server seed; a revealed seed is never reused for later rounds.
-- Standard (non-fair) mode draws are **not** player-verifiable. They are recorded in the audit log and reviewed through that mechanism.
+The draw service, once built, MUST satisfy the following. These are requirements on the service, not statements about current behaviour.
+
+- The commitment MUST be `SHA-256(server seed)` over the 32 raw bytes, published before play, so the server is bound to the seed without revealing it.
+- The server seed MUST be sealed at rest (AES-256-GCM, bound to the round id as associated data) and released only after the round is closed, so it cannot be used to predict draws in an open round.
+- The client seed MUST be chosen by or shown to the player before play, so the server cannot select a favourable stream after seeing it. Players should use a client seed of their own.
+- Each round MUST use its own server seed; a revealed seed MUST never be reused for later rounds.
+- Standard (non-fair) mode draws are **not** player-verifiable. They MUST be recorded in the audit log and reviewed through that mechanism.

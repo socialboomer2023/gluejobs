@@ -76,6 +76,12 @@ VECTORS = [
          spec=dict(kind='weighted', purpose='loot', weights=[5, 3, 1, 1])),
     dict(name='bytes', clientSeed='abc', roundId='round-9', purpose='raw', drawSeq=1000000,
          spec=dict(kind='bytes', purpose='raw', n=16)),
+    dict(name='int-wide', clientSeed='wide-seed', roundId='round_2', purpose='lotto', drawSeq=5,
+         spec=dict(kind='int', purpose='lotto', min=0, max=1000)),
+    dict(name='int-negative', clientSeed='wide-seed', roundId='round_2', purpose='offset', drawSeq=6,
+         spec=dict(kind='int', purpose='offset', min=-500, max=500)),
+    dict(name='weighted-wide', clientSeed='wide-seed', roundId='round_2', purpose='tier', drawSeq=7,
+         spec=dict(kind='weighted', purpose='tier', weights=[100, 100, 100, 100])),
 ]
 
 

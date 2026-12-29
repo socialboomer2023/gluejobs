@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
-import { RNG_ID_RE, type DrawSpec, type DrawValue } from '@gp/contracts';
+import { DrawSpecSchema, RNG_ID_RE, type DrawSpec, type DrawValue } from '@gp/contracts';
 import { bytesOf, drawInt, shuffle, weightedIndex, type ByteSource } from './sampling';
 
 export const CLIENT_SEED_RE = /^[A-Za-z0-9_.:=+/-]{1,128}$/;
@@ -72,7 +72,11 @@ export function verifyFairDraw(args: { serverSeedHex: string; commitment: string
     if (!HEX64_RE.test(seedHex) || !HEX64_RE.test(args.commitment.toLowerCase())) return false;
     const seed = Buffer.from(seedHex, 'hex');
     if (sha256Hex(seed) !== args.commitment.toLowerCase()) return false;
-    const value = evaluateSpec(args.spec, fairByteSource(seed, args.clientSeed, args.roundId, args.spec.purpose, args.drawSeq));
+    // Validate against the contract first so oversized specs cannot allocate unbounded memory; evaluate the PARSED value.
+    const parsed = DrawSpecSchema.safeParse(args.spec);
+    if (!parsed.success) return false;
+    const spec = parsed.data;
+    const value = evaluateSpec(spec, fairByteSource(seed, args.clientSeed, args.roundId, spec.purpose, args.drawSeq));
     return JSON.stringify(value) === JSON.stringify(args.claimed);
   } catch {
     return false;
