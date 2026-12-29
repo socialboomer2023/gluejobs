@@ -44,4 +44,65 @@ describe('HmacDrbg', () => {
     expect(() => d.generate(0)).toThrow(/positive/);
     expect(() => d.generate(1.5)).toThrow(/positive/);
   });
+
+  it.each([NaN, 0, -1, 1.5, 2 ** 48 + 2, Infinity, -Infinity])('rejects reseedInterval %s', (bad) => {
+    expect(() => new HmacDrbg(bytes(0, 48), undefined, bad)).toThrow(/reseedInterval/);
+  });
+
+  it('accepts reseedInterval at both ends of [1, 2^48]', () => {
+    expect(() => new HmacDrbg(bytes(0, 48), undefined, 1)).not.toThrow();
+    expect(() => new HmacDrbg(bytes(0, 48), undefined, 2 ** 48)).not.toThrow();
+  });
+
+  it('an interval of N allows exactly N-1 generate calls and needsReseed flips at the boundary', () => {
+    const d = new HmacDrbg(bytes(0, 48), undefined, 4);
+    for (let i = 0; i < 3; i++) { expect(d.needsReseed).toBe(false); d.generate(1); }
+    expect(d.needsReseed).toBe(true);
+    expect(() => d.generate(1)).toThrow(/reseed required/);
+    d.reseed(bytes(50, 32));
+    expect(d.needsReseed).toBe(false);
+    const one = new HmacDrbg(bytes(0, 48), undefined, 1);
+    expect(one.needsReseed).toBe(true);
+    expect(() => one.generate(1)).toThrow(/reseed required/);
+  });
+
+  it('returned buffers never alias internal state', () => {
+    const a = new HmacDrbg(bytes(3, 48));
+    const b = new HmacDrbg(bytes(3, 48));
+    const out = a.generate(40);
+    out.fill(0xaa);
+    b.generate(40);
+    expect(hex(a.generate(32))).toBe(hex(b.generate(32)));
+  });
+
+  it('copies plain Uint8Array and offset Buffer.subarray inputs', () => {
+    const raw = bytes(0, 48);
+    const ref = new HmacDrbg(Uint8Array.from(raw), Uint8Array.from([1, 2, 3]));
+    const mutable = Uint8Array.from(raw);
+    const extra = Uint8Array.from([1, 2, 3]);
+    const d = new HmacDrbg(mutable, extra);
+    mutable.fill(0); extra.fill(0);
+    expect(hex(d.generate(32))).toBe(hex(ref.generate(32)));
+    const backing = Buffer.concat([Buffer.alloc(5, 0xee), Buffer.from(raw), Buffer.alloc(5, 0xee)]);
+    const sub = new HmacDrbg(backing.subarray(5, 53));
+    expect(hex(sub.generate(32))).toBe(hex(new HmacDrbg(Uint8Array.from(raw)).generate(32)));
+    const rs = new HmacDrbg(bytes(0, 48));
+    const rsRef = new HmacDrbg(bytes(0, 48));
+    const seed2 = Buffer.concat([Buffer.alloc(3), Buffer.from(bytes(60, 32))]);
+    rs.reseed(seed2.subarray(3));
+    seed2.fill(0);
+    rsRef.reseed(bytes(60, 32));
+    expect(hex(rs.generate(16))).toBe(hex(rsRef.generate(16)));
+  });
+
+  it('a rejected generate leaves state unchanged', () => {
+    const a = new HmacDrbg(bytes(5, 48), undefined, 3);
+    const b = new HmacDrbg(bytes(5, 48), undefined, 3);
+    for (const bad of [0, NaN, 1.5, -1, MAX_BYTES_PER_REQUEST + 1]) expect(() => a.generate(bad, Buffer.from('x'))).toThrow();
+    expect(hex(a.generate(16, Buffer.from('y')))).toBe(hex(b.generate(16, Buffer.from('y'))));
+    a.generate(1); b.generate(1);
+    expect(() => a.generate(4, Buffer.from('z'))).toThrow(/reseed required/);
+    a.reseed(bytes(70, 32)); b.reseed(bytes(70, 32));
+    expect(hex(a.generate(16))).toBe(hex(b.generate(16)));
+  });
 });

@@ -1,8 +1,13 @@
 import { createHash } from 'node:crypto';
 import type { SeedSource } from './seed';
 
-/** Deterministic seeds for tests and simulations only: seed number n of a source with label L is SHA-512(L || n). */
+/**
+ * Deterministic seeds for tests and simulations ONLY: seed number n of a source with label L is SHA-512(L || n).
+ * The output is fully predictable from the label, so using it in production would void every fairness guarantee.
+ * It carries `testOnly`, and RngEngine.create throws when given it while NODE_ENV is 'production'.
+ */
 export class DeterministicSeedSource implements SeedSource {
+  readonly testOnly = true as const;
   private n = 0;
   constructor(private readonly label: string) {}
   async getSeed(nBytes: number): Promise<Uint8Array> {
