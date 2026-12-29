@@ -20,7 +20,11 @@ export const sortPostings = (postings: PostingInput[]): PostingInput[] =>
 
 /** SHA-256 over the entry's content and the previous entry's hash in the same currency chain. */
 export function computeHash(i: HashInput): string {
-  const postings = sortPostings(i.postings).map((p) => `${p.accountId}:${p.amount}`).join(',');
-  const material = [i.prevHash, i.id, i.client, i.idempotencyKey, i.kind, i.ref ?? '', i.currency, postings, i.createdAt.toISOString()].join('|');
+  // JSON array encoding is injective: no field content can shift into a neighbouring field, and null differs from ''.
+  const material = JSON.stringify([
+    i.prevHash, i.id, i.client, i.idempotencyKey, i.kind, i.ref, i.currency,
+    sortPostings(i.postings).map((p) => [p.accountId, p.amount.toString()]),
+    i.createdAt.toISOString(),
+  ]);
   return createHash('sha256').update(material).digest('hex');
 }

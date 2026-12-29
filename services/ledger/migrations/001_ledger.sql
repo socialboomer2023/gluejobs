@@ -1,3 +1,8 @@
+-- DEPLOYMENT NOTE: the service must connect as a non-owner DB role that holds only SELECT/INSERT (and UPDATE on
+-- balances and chain_heads), and NOT TRIGGER or TRUNCATE. Table owners and superusers can disable the triggers
+-- below, so they are a guard against bugs, not against a privileged attacker; `audit` (hash chain anchored to
+-- chain_heads, rebuilt balances) is the detective control for that case.
+
 -- Append-only double-entry ledger. Entries are single-currency; each currency has its own hash chain.
 
 create table accounts (
@@ -41,7 +46,9 @@ create table balances (
   account_id text   not null,
   currency   text   not null,
   balance    bigint not null,
-  primary key (account_id, currency)
+  allow_negative boolean not null,
+  primary key (account_id, currency),
+  check (allow_negative or balance >= 0)
 );
 
 -- One row per currency; locking it serialises postings within a currency and keeps the hash chain linear.
@@ -51,12 +58,14 @@ create table chain_heads (
   last_seq  bigint not null
 );
 
--- Defence in depth: the service validates too, but the database refuses unbalanced or mixed-currency entries.
+-- Defence in depth: the service validates too, but the database refuses unbalanced entries and postings whose currency differs from their entry.
 create function check_entry_balanced() returns trigger language plpgsql as $$
 begin
   if exists (
-    select 1 from postings where entry_seq = new.entry_seq
-    group by entry_seq having sum(amount) <> 0 or count(distinct currency) <> 1
+    select 1 from postings p join journal_entries j on j.seq = p.entry_seq
+    where p.entry_seq = new.entry_seq
+    group by p.entry_seq, j.currency
+    having sum(p.amount) <> 0 or count(distinct p.currency) <> 1 or min(p.currency) <> j.currency
   ) then
     raise exception 'unbalanced or mixed-currency journal entry %', new.entry_seq using errcode = '23514';
   end if;
