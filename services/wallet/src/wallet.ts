@@ -224,7 +224,7 @@ export class Wallet {
     if (!existing) {
       // Only a new bet needs an active currency: a replay must return the original outcome whatever changed since.
       const currency = await this.activeCurrency(req.currency);
-      const verdict = await this.rules.checkBet({ playerId: req.playerId, currency: req.currency, currencyKind: currency.kind, roundId: req.roundId, amount: req.amount });
+      const verdict = await this.rules.checkBet({ betId: req.betId, playerId: req.playerId, currency: req.currency, currencyKind: currency.kind, roundId: req.roundId, amount: req.amount });
       if (!verdict.allowed) return fail(ErrorCode.RULE_VIOLATION, verdict.reason, { rule: verdict.rule });
       const expiresAt = new Date(this.now().getTime() + (req.ttlMs ?? this.defaultTtlMs));
       await this.query(
@@ -469,7 +469,7 @@ export class Wallet {
       betId: r.betId, roundId: r.roundId, playerId: r.playerId, currency: r.currency, amount: r.amount, payout: next.payout, state: to,
       // Only on `expired`: true when a close entry returned the stake, false when the wallet merely gave up.
       ...(to === 'EXPIRED' ? { stakeReturned: !extra.unconfirmed } : {}),
-    });
+    }, { version: 1, partitionKey: r.playerId });
     return next;
   }
 }

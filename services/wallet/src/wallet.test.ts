@@ -3,10 +3,11 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { audit } from '@gp/ledger';
 import { createPool } from '@gp/db';
-import { ErrorCode } from '@gp/contracts';
+import { ErrorCode, envelopeOf, parseEvent } from '@gp/contracts';
+import { drain } from '@gp/outbox';
 import { HttpLedgerClient } from '@gp/ledger-client';
 import { Wallet } from './wallet';
-import { allowAllRules } from './rules';
+import { allowAllRules, type BetCheck } from './rules';
 import { reconcileReserved } from './reconcile';
 import { startHarness, type Harness } from './testkit';
 
@@ -622,5 +623,31 @@ describe('reconciliation and audit', () => {
     for (const currency of ['USD', 'GC']) {
       expect(await audit(h.ledgerDb.pool, currency)).toMatchObject({ chainOk: true, currencyNetZero: true, balanceMismatches: [] });
     }
+  });
+});
+
+describe('rules check and events', () => {
+  it('tells the rules service which bet it is asked about', async () => {
+    const checks: BetCheck[] = [];
+    const own = await startHarness({ checkBet: async (c) => { checks.push(c); return { allowed: true }; } });
+    try {
+      await own.wallet.deposit({ playerId: 'pr', currency: 'USD', amount: 10n, idempotencyKey: 'd' });
+      await own.wallet.reserve({ betId: 'bet-r', roundId: 'round-r', playerId: 'pr', currency: 'USD', amount: 10n });
+      expect(checks).toEqual([{ betId: 'bet-r', roundId: 'round-r', playerId: 'pr', currency: 'USD', currencyKind: 'real', amount: 10n }]);
+    } finally {
+      await own.stop();
+    }
+  });
+
+  it('every event this file has caused satisfies its contract and is keyed by its player', async () => {
+    const names = new Set<string>();
+    while (await drain(h.walletDb.pool, {
+      publish: async (m) => {
+        const r = parseEvent(JSON.stringify(envelopeOf('wallet', m)));
+        expect(r).toMatchObject({ ok: true, event: { key: (m.payload as { playerId: string }).playerId } });
+        if (r.ok) names.add(r.name);
+      },
+    }));
+    expect([...names].sort()).toEqual(['expired', 'refunded', 'rejected', 'reserved', 'settled'].map((s) => `wallet.reservation.${s}@1`));
   });
 });

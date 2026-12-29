@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
-import { outboxMigrations } from '@gp/outbox';
-import { ErrorCode, type PostEntryRequest } from '@gp/contracts';
+import { drain, outboxMigrations } from '@gp/outbox';
+import { ErrorCode, envelopeOf, parseEvent, type ParsedEvent, type PostEntryRequest } from '@gp/contracts';
 import { audit, findEntry, getBalance, listBalances, postEntry } from './ledger';
 import { computeHash, GENESIS_HASH } from './hash';
 import { ledgerMigrations } from './migrations';
@@ -364,4 +364,48 @@ describe('postEntry validation limits', () => {
       expect(await audit(db.pool, 'USD')).toMatchObject({ chainOk: true, balanceMismatches: [] });
     });
   }
+});
+
+describe('ledger.entry.posted event', () => {
+  it('describes the entry completely and is keyed by its player', async () => {
+    const own = await fresh('ledger_events');
+    try {
+      const dep = await postEntry(own.pool, deposit('ev1', 700n, 'USD', 'dep-1'));
+      await postEntry(own.pool, deposit('ev1', 700n, 'USD', 'dep-1')); // a replay emits nothing
+      const transfer = await postEntry(own.pool, {
+        client: 't', idempotencyKey: 'tr', kind: 'transfer', ref: 'r1', currency: 'USD',
+        postings: [{ accountId: 'player:ev1:cash', amount: -200n }, { accountId: 'player:ev2:cash', amount: 200n }],
+      });
+      const house = await postEntry(own.pool, {
+        client: 't', idempotencyKey: 'h', kind: 'sweep', currency: 'USD',
+        postings: [{ accountId: 'house:wagers', amount: -1n }, { accountId: 'house:payouts', amount: 1n }],
+      });
+      const events: ParsedEvent[] = [];
+      await drain(own.pool, { publish: async (m) => { events.push(parseEvent(JSON.stringify(envelopeOf('ledger', m)))); } });
+      expect(events).toMatchObject([
+        {
+          ok: true, name: 'ledger.entry.posted@1',
+          event: {
+            key: 'ev1',
+            payload: {
+              id: dep.entry.id, seq: dep.entry.seq, client: 't', idempotencyKey: 'dep-1', kind: 'deposit', ref: null, currency: 'USD', playerId: 'ev1',
+              createdAt: dep.entry.createdAt.toISOString(),
+              postings: [{ accountId: 'external:deposits', amount: '-700' }, { accountId: 'player:ev1:cash', amount: '700' }],
+            },
+          },
+        },
+        { ok: true, event: { key: transfer.entry.id, payload: { playerId: null, ref: 'r1' } } },
+        { ok: true, event: { key: house.entry.id, payload: { playerId: null } } },
+      ]);
+      expect(await audit(own.pool, 'USD')).toMatchObject({ chainOk: true, entries: 3 });
+    } finally {
+      await own.drop();
+    }
+  });
+
+  it('every event this file has caused satisfies its contract', async () => {
+    let count = 0;
+    while (await drain(db.pool, { publish: async (m) => { expect(parseEvent(JSON.stringify(envelopeOf('ledger', m)))).toMatchObject({ ok: true }); count++; } }));
+    expect(count).toBeGreaterThan(10);
+  });
 });

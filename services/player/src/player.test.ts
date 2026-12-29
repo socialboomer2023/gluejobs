@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
-import { outboxMigrations } from '@gp/outbox';
-import { ErrorCode } from '@gp/contracts';
+import { drain, outboxMigrations } from '@gp/outbox';
+import { ErrorCode, envelopeOf, parseEvent } from '@gp/contracts';
 import { buildPlayerApp } from './app';
 import { playerMigrations } from './migrations';
 import { PlayerService } from './player';
@@ -247,5 +247,26 @@ describe('PlayerService', () => {
       await expect(db.pool.query("insert into player_status_history (player_id, from_status, to_status, reason, actor) values ($1,'active','bogus','r','a')", [p.id])).rejects.toMatchObject({ code: '23514' });
       await expect(db.pool.query('update players set kyc_level = 9 where id = $1', [p.id])).rejects.toMatchObject({ code: '23514' });
     });
+  });
+});
+
+describe('player events', () => {
+  it('keeps one key per player, however the caller writes the id', async () => {
+    const p = await players.create({ jurisdiction: 'MT' });
+    await players.setStatus(p.id.toUpperCase(), 'blocked', 'fraud review', 'agent-1');
+    const { rows } = await db.pool.query("select msg_key, partition_key, payload->>'playerId' as player from outbox where payload->>'playerId' ilike $1 order by id", [p.id]);
+    expect(rows).toEqual([{ msg_key: p.id, partition_key: p.id, player: p.id }, { msg_key: p.id, partition_key: p.id, player: p.id }]);
+  });
+
+  it('every event this file has caused satisfies its contract', async () => {
+    const names = new Set<string>();
+    while (await drain(db.pool, {
+      publish: async (m) => {
+        const r = parseEvent(JSON.stringify(envelopeOf('player', m)));
+        expect(r).toMatchObject({ ok: true });
+        if (r.ok) names.add(r.name);
+      },
+    }));
+    expect([...names].sort()).toEqual(['player.created@1', 'player.status_changed@1']);
   });
 });

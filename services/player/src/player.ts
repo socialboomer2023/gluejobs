@@ -56,7 +56,7 @@ export class PlayerService {
     try {
       return await withTx(this.pool, async (c) => {
         const r = await c.query('insert into players (id, external_ref, jurisdiction, kyc_level) values ($1,$2,$3,$4) returning *', [id, externalRef, input.jurisdiction, input.kycLevel ?? 0]);
-        await enqueue(c, 'player.created', id, { playerId: id, jurisdiction: input.jurisdiction });
+        await enqueue(c, 'player.created', id, { playerId: id, jurisdiction: input.jurisdiction }, { version: 1, partitionKey: id });
         return toPlayer(r.rows[0]);
       });
     } catch (e: any) {
@@ -116,7 +116,8 @@ export class PlayerService {
       const updated = await c.query('update players set status = $2, self_excluded_until = $3, updated_at = now() where id = $1::uuid returning *', [id, to, next]);
       await c.query('insert into player_status_history (player_id, from_status, to_status, reason, actor) values ($1::uuid,$2,$3,$4,$5)', [id, from, to, why, who]);
       const player = toPlayer(updated.rows[0]);
-      await enqueue(c, 'player.status_changed', id, { playerId: id, from, to, reason: why, actor: who, selfExcludedUntil: player.selfExcludedUntil });
+      // `player.id` is the id as stored: the caller may have written the UUID in capitals, which would be another partition key.
+      await enqueue(c, 'player.status_changed', player.id, { playerId: player.id, from, to, reason: why, actor: who, selfExcludedUntil: player.selfExcludedUntil }, { version: 1, partitionKey: player.id });
       return player;
     });
   }

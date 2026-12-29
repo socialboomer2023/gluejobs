@@ -1,4 +1,6 @@
 export interface BetCheck {
+  /** The rules service answers a repeated check of the same bet with the same verdict. */
+  betId: string;
   playerId: string;
   currency: string;
   currencyKind: 'real' | 'sweeps' | 'virtual';

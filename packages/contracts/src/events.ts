@@ -156,6 +156,14 @@ export const eventDefinition = (type: string, version: number): EventDefinition 
 };
 export const eventsOnTopic = (topic: string): EventName[] => EVENT_NAMES.filter((n) => EVENTS[n].topic === topic);
 
+/** An outbox row as an envelope. Always gives the same envelope for the same row, so every copy of an event is identical. */
+export const envelopeOf = (
+  producer: string,
+  row: { id: number; topic: string; version: number; partitionKey: string; createdAt: Date; payload: unknown },
+): EventEnvelope => ({
+  id: `${producer}:${row.id}`, type: row.topic, version: row.version, key: row.partitionKey, occurredAt: row.createdAt.toISOString(), producer, payload: row.payload,
+});
+
 // ---- parsing ----
 
 const EVENT_ID_RE = /^[a-z][a-z0-9-]{0,39}:[1-9]\d{0,18}$/;

@@ -5,8 +5,8 @@ import { enqueue } from '@gp/outbox';
 import { fingerprint } from '@gp/idempotency';
 import { isCurrencyCode } from '@gp/money';
 import {
-  ErrorCode, PlatformError, accountAllowsNegative, isLedgerText, isValidAccountId, ledgerTextRule,
-  type AccountBalance, type LedgerEntry, type PostEntryRequest, type PostResult, type PostingInput,
+  ErrorCode, PlatformError, accountAllowsNegative, isLedgerText, isValidAccountId, ledgerTextRule, solePlayerIdOf,
+  type AccountBalance, type EventPayload, type LedgerEntry, type PostEntryRequest, type PostResult, type PostingInput,
 } from '@gp/contracts';
 import { GENESIS_HASH, computeHash, sortPostings } from './hash';
 
@@ -93,7 +93,12 @@ async function postInTx(c: PoolClient, req: PostEntryRequest, requestHash: strin
   await c.query('update chain_heads set last_hash = $2, last_seq = $3 where currency = $1', [req.currency, hash, seq]);
 
   const entry: LedgerEntry = { id, seq, client: req.client, idempotencyKey: req.idempotencyKey, kind: req.kind, ref, currency: req.currency, postings: req.postings, prevHash: head.last_hash, hash, createdAt };
-  await enqueue(c, 'ledger.entry.posted', id, { id, seq, kind: req.kind, ref, currency: req.currency, postings: req.postings });
+  const playerId = solePlayerIdOf(req.postings);
+  const event: EventPayload<'ledger.entry.posted@1'> = {
+    id, seq, client: req.client, idempotencyKey: req.idempotencyKey, kind: req.kind, ref, currency: req.currency, playerId, createdAt: createdAt.toISOString(),
+    postings: req.postings.map((p) => ({ accountId: p.accountId, amount: p.amount.toString() })),
+  };
+  await enqueue(c, 'ledger.entry.posted', id, event, { version: 1, partitionKey: playerId ?? id });
   return { entry, replayed: false };
 }
 
