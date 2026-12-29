@@ -129,6 +129,20 @@ describe('PostEntryBody', () => {
     expect(ok(body('-9223372036854775808', '9223372036854775808'))).toBe(false);
   });
 
+  it('restricts client, idempotencyKey, kind and ref to safe ASCII text within the length limits', () => {
+    const limits = { client: 64, idempotencyKey: 200, kind: 64, ref: 200 };
+    for (const [field, max] of Object.entries(limits)) {
+      for (const bad of ['a\ud800b', 'a\udc00b', 'a\u0000b', 'a b', 'a\n', 'é', 'д', '😀', '', 'x'.repeat(max + 1)]) {
+        expect(ok(body('1', '-1', { [field]: bad })), `${field}=${JSON.stringify(bad)}`).toBe(false);
+      }
+      for (const good of ['reserve:bet_1.a-b', 'deposit:A@b/c=d+e', 'x'.repeat(max)]) {
+        expect(ok(body('1', '-1', { [field]: good })), `${field}=${good}`).toBe(true);
+      }
+    }
+    expect(ok(body('1', '-1', { ref: null }))).toBe(true);
+    expect(ok(body('1', '-1', { idempotencyKey: `reserve:${'b'.repeat(100)}` }))).toBe(true); // longest wallet key
+  });
+
   it('rejects invalid account ids, currency, duplicates, zero, unbalanced', () => {
     expect(ok({ ...body('1', '-1'), postings: [{ accountId: 'nonsense', amount: '1' }, { accountId: 'player:p1:cash', amount: '-1' }] })).toBe(false);
     expect(ok(body('1', '-1', { currency: 'usd' }))).toBe(false);

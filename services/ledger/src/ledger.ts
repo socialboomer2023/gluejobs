@@ -5,7 +5,7 @@ import { enqueue } from '@gp/outbox';
 import { fingerprint } from '@gp/idempotency';
 import { isCurrencyCode } from '@gp/money';
 import {
-  ErrorCode, PlatformError, accountAllowsNegative, isValidAccountId,
+  ErrorCode, PlatformError, accountAllowsNegative, isLedgerText, isValidAccountId, ledgerTextRule,
   type AccountBalance, type LedgerEntry, type PostEntryRequest, type PostResult, type PostingInput,
 } from '@gp/contracts';
 import { GENESIS_HASH, computeHash, sortPostings } from './hash';
@@ -14,15 +14,10 @@ const INT64_MAX = 9223372036854775807n;
 
 function validate(req: PostEntryRequest): void {
   const bad = (msg: string): never => { throw new PlatformError(ErrorCode.VALIDATION, msg); };
-  const str = (v: unknown, name: string, max: number, required: boolean): void => {
-    if (v === undefined || v === null || v === '') { if (required) bad(`${name} is required`); return; }
-    if (typeof v !== 'string') bad(`${name} must be a string`);
-    if ((v as string).length > max) bad(`${name} exceeds ${max} characters`);
-  };
-  str(req.client, 'client', 200, true);
-  str(req.idempotencyKey, 'idempotencyKey', 200, true);
-  str(req.kind, 'kind', 64, true);
-  str(req.ref, 'ref', 200, false);
+  for (const field of ['client', 'idempotencyKey', 'kind'] as const) {
+    if (!isLedgerText(field, req[field])) bad(ledgerTextRule(field));
+  }
+  if (req.ref !== undefined && req.ref !== null && !isLedgerText('ref', req.ref)) bad(ledgerTextRule('ref'));
   if (!isCurrencyCode(req.currency)) bad(`invalid currency: ${req.currency}`);
   if (!Array.isArray(req.postings)) bad('postings must be an array');
   if (req.postings.length < 2) bad('an entry needs at least two postings');

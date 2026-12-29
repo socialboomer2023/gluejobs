@@ -1,6 +1,6 @@
 import type { Pool } from '@gp/db';
 import { createApp, type FastifyInstance } from '@gp/http-kit';
-import { ErrorCode, PlatformError, PostEntryBody, entryToJson, isValidAccountId } from '@gp/contracts';
+import { ErrorCode, PlatformError, PostEntryBody, entryToJson, isLedgerText, isValidAccountId, ledgerTextRule } from '@gp/contracts';
 import { isCurrencyCode } from '@gp/money';
 import { audit, findEntry, getBalance, listBalances, postEntry } from './ledger';
 
@@ -19,7 +19,8 @@ export function buildLedgerApp(pool: Pool): FastifyInstance {
 
   app.get('/v1/entries/lookup', async (req) => {
     const { client, key } = req.query as { client?: unknown; key?: unknown };
-    if (typeof client !== 'string' || typeof key !== 'string' || !client || !key) throw new PlatformError(ErrorCode.VALIDATION, 'client and key are required');
+    if (!isLedgerText('client', client)) throw bad(ledgerTextRule('client'));
+    if (!isLedgerText('idempotencyKey', key)) throw bad(ledgerTextRule('idempotencyKey'));
     const entry = await findEntry(pool, client, key);
     if (!entry) throw new PlatformError(ErrorCode.NOT_FOUND, 'entry not found', { resource: 'entry' });
     return { entry: entryToJson(entry) };

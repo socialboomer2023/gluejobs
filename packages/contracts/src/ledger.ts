@@ -48,6 +48,26 @@ export interface LedgerClient {
   balances(currency: string, prefix: string): Promise<AccountBalance[]>;
 }
 
+// ---- Text fields of an entry ----
+
+/**
+ * Safe ASCII only. Entry text is hashed as a JS string but verified from what Postgres stored, so anything the database
+ * cannot store faithfully (lone surrogates, NUL) would break the hash chain for good.
+ */
+export const LEDGER_TEXT_RE = /^[A-Za-z0-9_.:@/=+-]+$/;
+
+export const LEDGER_TEXT_MAX = { client: 64, idempotencyKey: 200, kind: 64, ref: 200 } as const;
+
+export type LedgerTextField = keyof typeof LEDGER_TEXT_MAX;
+
+/** The one rule for entry text, used by the wire contract and by the ledger service itself. */
+export const isLedgerText = (field: LedgerTextField, value: unknown): value is string =>
+  typeof value === 'string' && value.length <= LEDGER_TEXT_MAX[field] && LEDGER_TEXT_RE.test(value);
+
+export const ledgerTextRule = (field: LedgerTextField): string => `${field} must be 1-${LEDGER_TEXT_MAX[field]} characters of [A-Za-z0-9_.:@/=+-]`;
+
+const ledgerText = (field: LedgerTextField) => z.string().refine((v) => isLedgerText(field, v), ledgerTextRule(field));
+
 // ---- JSON wire format: bigint amounts travel as decimal strings ----
 
 const CANONICAL_INT = /^(0|-?[1-9]\d*)$/;
@@ -66,10 +86,10 @@ export const AmountString = z
 
 export const PostEntryBody = z
   .object({
-    client: z.string().min(1).max(64),
-    idempotencyKey: z.string().min(1).max(200),
-    kind: z.string().min(1).max(64),
-    ref: z.string().max(200).nullish(),
+    client: ledgerText('client'),
+    idempotencyKey: ledgerText('idempotencyKey'),
+    kind: ledgerText('kind'),
+    ref: ledgerText('ref').nullish(),
     currency: z.string(),
     postings: z.array(z.object({ accountId: z.string(), amount: AmountString })).min(2).max(50),
   })

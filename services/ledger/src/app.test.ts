@@ -71,6 +71,23 @@ describe('ledger HTTP + client', () => {
     }
   });
 
+  it('rejects text Postgres cannot store faithfully with 400, and the audit stays clean', async () => {
+    for (const bad of ['a\ud800b', 'a\u0000b']) {
+      for (const field of ['client', 'idempotencyKey', 'kind', 'ref']) {
+        const res = await app.inject({ method: 'POST', url: '/v1/entries', payload: { ...requestToJson(dep('unsafe', 3n)), [field]: bad } });
+        expect(res.statusCode, field).toBe(400);
+        expect(res.json().error.code).toBe('VALIDATION');
+      }
+    }
+    for (const url of ['/v1/entries/lookup?client=http&key=a%00b', '/v1/entries/lookup?client=a%00b&key=k']) {
+      const res = await app.inject({ method: 'GET', url });
+      expect(res.statusCode, url).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION');
+    }
+    expect((await client.post(dep('reserve:legit_1.a-b', 3n))).replayed).toBe(false);
+    expect((await app.inject({ method: 'GET', url: '/v1/audit/USD' })).json()).toMatchObject({ chainOk: true, balanceMismatches: [] });
+  });
+
   it('lookup miss carries detail.resource=entry; unknown route does not', async () => {
     const a = await app.inject({ method: 'GET', url: '/v1/entries/lookup?client=http&key=zzz' });
     expect(a.statusCode).toBe(404);

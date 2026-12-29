@@ -343,7 +343,7 @@ describe('postEntry validation limits', () => {
     ['missing postings', { postings: undefined }],
     ['non-array postings', { postings: 'x' }],
     ['amount above int64', { postings: [{ accountId: 'external:deposits', amount: -(2n ** 63n) }, { accountId: 'player:v:cash', amount: 2n ** 63n }] }],
-    ['long client', { client: 'c'.repeat(201) }],
+    ['long client', { client: 'c'.repeat(65) }],
     ['long key', { idempotencyKey: 'k'.repeat(201) }],
     ['long kind', { kind: 'k'.repeat(65) }],
     ['long ref', { ref: 'r'.repeat(201) }],
@@ -351,6 +351,17 @@ describe('postEntry validation limits', () => {
   for (const [name, patch] of cases) {
     it(`rejects ${name} with VALIDATION`, async () => {
       await expect(postEntry(db.pool, { ...ok, idempotencyKey: key(), ...patch })).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+    });
+  }
+
+  const unsafe = { 'high surrogate': 'a\ud800b', 'low surrogate': 'a\udc00b', NUL: 'a\u0000b', space: 'a b', newline: 'a\n', 'non-ASCII letter': 'é', empty: '' };
+  for (const [name, value] of Object.entries(unsafe)) {
+    it(`rejects ${name} in client, idempotencyKey, kind and ref, and stays audit-clean`, async () => {
+      for (const field of ['client', 'idempotencyKey', 'kind', 'ref']) {
+        await expect(postEntry(db.pool, { ...ok, idempotencyKey: key(), [field]: value }), field).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+      }
+      await postEntry(db.pool, deposit('v', 5n, 'USD', `reserve:legit-${key()}`));
+      expect(await audit(db.pool, 'USD')).toMatchObject({ chainOk: true, balanceMismatches: [] });
     });
   }
 });
