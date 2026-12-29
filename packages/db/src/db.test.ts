@@ -48,6 +48,60 @@ describe('migrate', () => {
   });
 });
 
+describe('createPool timeouts', () => {
+  const settings = async (pool: pg.Pool) => {
+    const { rows } = await pool.query("select current_setting('statement_timeout') as statement, current_setting('lock_timeout') as lock");
+    return rows[0];
+  };
+  const withPool = async (pool: pg.Pool, fn: (pool: pg.Pool) => Promise<void>) => { try { await fn(pool); } finally { await pool.end(); } };
+
+  it('bounds statements and lock waits by default, with or without an onError argument', async () => {
+    await withPool(createPool(adminUrl), async (p) => expect(await settings(p)).toEqual({ statement: '10s', lock: '5s' }));
+    await withPool(createPool(adminUrl, () => undefined), async (p) => expect(await settings(p)).toEqual({ statement: '10s', lock: '5s' }));
+  });
+
+  it('accepts overrides', async () => {
+    await withPool(createPool(adminUrl, { statementTimeoutMs: 200, lockTimeoutMs: 100, connectionTimeoutMs: 300 }), async (p) => {
+      expect(await settings(p)).toEqual({ statement: '200ms', lock: '100ms' });
+      expect(p.options.connectionTimeoutMillis).toBe(300);
+      await expect(p.query('select pg_sleep(5)')).rejects.toMatchObject({ code: '57014' });
+    });
+    expect(() => createPool(adminUrl, { statementTimeoutMs: -1 })).toThrow(/statementTimeoutMs/);
+    expect(() => createPool(adminUrl, { lockTimeoutMs: 1.5 })).toThrow(/lockTimeoutMs/);
+  });
+
+  it('gives up on a held lock', async () => {
+    await withFreshDb(async (pool) => {
+      await pool.query('create table t (id int); insert into t values (1)');
+      const holder = await pool.connect();
+      const short = createPool(pool.options.connectionString!, { onError: () => undefined, lockTimeoutMs: 100 });
+      try {
+        await holder.query('begin; select * from t for update');
+        await expect(short.query('select * from t for update')).rejects.toMatchObject({ code: '55P03' });
+      } finally {
+        await holder.query('rollback');
+        holder.release();
+        await short.end();
+      }
+    });
+  });
+
+  it('does not apply the service timeouts to migrations, and restores them afterwards', async () => {
+    await withFreshDb(async (pool) => {
+      const dir = mkdtempSync(join(tmpdir(), 'gp-slow-'));
+      writeFileSync(join(dir, '001.sql'), 'select pg_sleep(0.5);');
+      const short = createPool(pool.options.connectionString!, { onError: () => undefined, statementTimeoutMs: 200, lockTimeoutMs: 100 });
+      try {
+        // The second run waits on the advisory lock for longer than both timeouts.
+        const runs = await Promise.all([migrate(short, [{ name: 'slow', dir }]), migrate(short, [{ name: 'slow', dir }])]);
+        expect(runs.flat()).toEqual(['slow/001.sql']);
+        const checks = await Promise.all(Array.from({ length: 4 }, () => settings(short)));
+        for (const c of checks) expect(c).toEqual({ statement: '200ms', lock: '100ms' });
+      } finally { await short.end(); }
+    });
+  });
+});
+
 describe('withTx', () => {
   const fakePool = (rollbackFails: boolean) => {
     const releases: unknown[][] = [];

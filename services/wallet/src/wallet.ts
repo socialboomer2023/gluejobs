@@ -41,6 +41,18 @@ export interface WalletDeps {
   rules: RulesClient;
   now?: () => Date;
   defaultTtlMs?: number;
+  /**
+   * How long past its TTL a PENDING reservation is left alone, so that a ledger post still in flight normally lands before
+   * the reaper looks for it. Must exceed the ledger's statement timeout (`statementTimeoutMs` in @gp/db, default 10s).
+   * Default 60s.
+   */
+  pendingGraceMs?: number;
+  /**
+   * How long the reaper keeps looking for the ledger entry of a reserve the wallet gave up on (EXPIRED or REJECTED without
+   * ledger confirmation). Must be at least the longest a ledger post can stay in flight (network plus connection wait plus
+   * every statement of the post at its timeout), and at least `pendingGraceMs`. Default 24h.
+   */
+  recheckWindowMs?: number;
   /** Called for each reservation the reaper failed to process; defaults to console.error (betId and message only). */
   onError?: (betId: string, err: unknown) => void;
 }
@@ -48,7 +60,11 @@ export interface WalletDeps {
 const ID_RE = /^[A-Za-z0-9_.:-]{1,100}$/;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 const MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DEFAULT_PENDING_GRACE_MS = 60_000;
+const DEFAULT_RECHECK_WINDOW_MS = 24 * 60 * 60 * 1000;
 
+/** `unconfirmedUntil` is the row's `reserve_unconfirmed_until`: reaper bookkeeping, kept out of the public Reservation. */
+type LockedFn<T> = (c: PoolClient, r: Reservation, unconfirmedUntil: Date | null) => Promise<T>;
 type CloseOp = { kind: 'settle'; payout: bigint } | { kind: 'refund' } | { kind: 'expire' };
 type CloseOutcome = { reservation: Reservation } | { adopted: Reservation; error: PlatformError };
 
@@ -71,6 +87,8 @@ export class Wallet {
   private readonly rules: RulesClient;
   private readonly now: () => Date;
   private readonly defaultTtlMs: number;
+  private readonly pendingGraceMs: number;
+  private readonly recheckWindowMs: number;
   private readonly onError: (betId: string, err: unknown) => void;
 
   constructor(deps: WalletDeps) {
@@ -79,6 +97,12 @@ export class Wallet {
     this.rules = deps.rules;
     this.now = deps.now ?? (() => new Date());
     this.defaultTtlMs = deps.defaultTtlMs ?? 6 * 60 * 60 * 1000;
+    this.pendingGraceMs = deps.pendingGraceMs ?? DEFAULT_PENDING_GRACE_MS;
+    this.recheckWindowMs = deps.recheckWindowMs ?? DEFAULT_RECHECK_WINDOW_MS;
+    if (!Number.isSafeInteger(this.pendingGraceMs) || this.pendingGraceMs < 0) throw new Error('pendingGraceMs must be a non-negative integer');
+    if (!Number.isSafeInteger(this.recheckWindowMs) || this.recheckWindowMs <= 0 || this.recheckWindowMs < this.pendingGraceMs) {
+      throw new Error('recheckWindowMs must be a positive integer of at least pendingGraceMs');
+    }
     this.onError = deps.onError ?? ((betId, err) => console.error(`wallet reaper failed for bet ${betId}: ${err instanceof Error ? err.message : String(err)}`));
   }
 
@@ -162,6 +186,9 @@ export class Wallet {
       if (r.state === 'REJECTED') return { rejected: new PlatformError(ErrorCode.INSUFFICIENT_FUNDS, 'bet was rejected for insufficient funds', { betId: r.betId }) };
       if (r.state === 'EXPIRED') return { rejected: new PlatformError(ErrorCode.INVALID_STATE, 'reservation expired', { betId: r.betId, state: r.state }) };
       if (r.state !== 'PENDING') return { reservation: r };
+      if (r.expiresAt <= this.now()) {
+        return fail(ErrorCode.INVALID_STATE, 'reservation expired before the ledger confirmed it; the reaper will return any reserved funds', { betId: r.betId, state: r.state });
+      }
       try {
         await this.ledger.post({
           client: LEDGER_CLIENT, idempotencyKey: `reserve:${r.betId}`, kind: 'reserve', ref: r.roundId, currency: r.currency,
@@ -169,7 +196,8 @@ export class Wallet {
         });
       } catch (e) {
         if (e instanceof PlatformError && e.code === ErrorCode.INSUFFICIENT_FUNDS) {
-          await this.transition(c, r, 'REJECTED');
+          // An earlier attempt for this bet may still be in flight and apply later, so the rejection is re-checked.
+          await this.transition(c, r, 'REJECTED', { unconfirmed: true });
           return { rejected: e };
         }
         throw e; // ledger unreachable etc.: stays PENDING; the caller may retry and the reaper cleans up
@@ -272,47 +300,97 @@ export class Wallet {
    * A reservation must be settled or refunded by the round engine before its TTL; once expired it is refunded to cash and
    * can no longer be settled (INVALID_STATE, `detail.state = 'EXPIRED'`), so engines must set ttlMs above the maximum round
    * duration and react to the `wallet.reservation.expired` outbox event. One bad row never aborts the pass: failures are
-   * reported through `onError` and the rest continue. Returns the reservations this pass expired.
+   * reported through `onError` and the rest continue.
+   *
+   * PENDING reservations get `pendingGraceMs` on top of their TTL. If the ledger has no entry even then, the row becomes
+   * EXPIRED but "no entry seen" is not final: each pass first runs `recheckUnconfirmed`. Returns the reservations this
+   * pass moved to EXPIRED or whose late stake it returned. `limit` applies to each of the two steps.
    */
   async expireStale(limit = 100): Promise<Reservation[]> {
+    const recovered = await this.recheckUnconfirmed(limit);
+    const now = this.now().getTime();
     const due = await this.pool.query(
-      "select bet_id from reservations where state in ('PENDING','RESERVED') and expires_at < $1 order by expires_at, bet_id limit $2",
+      `select bet_id from reservations
+       where (state = 'RESERVED' and expires_at < $1) or (state = 'PENDING' and expires_at < $2)
+       order by expires_at, bet_id limit $3`,
+      [new Date(now), new Date(now - this.pendingGraceMs), limit],
+    );
+    const expired = await this.forEachIsolated(due.rows, async (c, r) => {
+      if (r.state !== 'PENDING' && r.state !== 'RESERVED') return null;
+      if (r.expiresAt.getTime() + (r.state === 'PENDING' ? this.pendingGraceMs : 0) >= this.now().getTime()) return null;
+      const posted = r.state === 'RESERVED' || (await this.ledger.find(LEDGER_CLIENT, `reserve:${r.betId}`)) !== null;
+      if (!posted) return this.transition(c, r, 'EXPIRED', { unconfirmed: true });
+      return this.expire(c, r);
+    });
+    return [...recovered, ...expired];
+  }
+
+  /**
+   * Looks again for the ledger entry of reserves the wallet gave up on (EXPIRED or REJECTED while the ledger post could
+   * still be in flight). If the post has landed since, the stake is returned to cash under the bet's closing key, the row
+   * ends EXPIRED and `wallet.reservation.expired` is emitted (a second time if the row was already EXPIRED). Otherwise the
+   * row is checked again on later passes, until a check made after `reserve_unconfirmed_until` finds nothing. That final
+   * check always happens, so a reaper outage longer than the window loses nothing. Failures are isolated as in
+   * `expireStale`, which calls this on every pass. Returns the reservations whose stake was returned.
+   */
+  async recheckUnconfirmed(limit = 100): Promise<Reservation[]> {
+    // Stamping on claim (not on success) rotates failing and unresolved rows to the back of the queue.
+    const claimed = await this.pool.query(
+      `update reservations set reserve_checked_at = $1 where bet_id in (
+         select bet_id from reservations where reserve_unconfirmed_until is not null
+         order by reserve_checked_at nulls first, bet_id limit $2 for update skip locked
+       ) returning bet_id`,
       [this.now(), limit],
     );
-    const expired: Reservation[] = [];
-    for (const row of due.rows) {
+    return this.forEachIsolated(claimed.rows, async (c, r, until) => {
+      if (until === null) return null; // another pass resolved it
+      const windowPassed = until <= this.now(); // decided before looking, so the last look is after the window
+      if ((await this.ledger.find(LEDGER_CLIENT, `reserve:${r.betId}`)) !== null) return this.expire(c, r);
+      if (windowPassed) await c.query('update reservations set reserve_unconfirmed_until = null where bet_id = $1', [r.betId]);
+      return null;
+    });
+  }
+
+  /** Returns the stake to cash. Null when the ledger already held another close: that one is adopted, nothing expired. */
+  private async expire(c: PoolClient, r: Reservation): Promise<Reservation | null> {
+    const o = await this.close(c, r, { kind: 'expire' });
+    return 'reservation' in o ? o.reservation : null;
+  }
+
+  /** Runs fn on each locked row in its own transaction; a failure goes to `onError` and the rest continue. */
+  private async forEachIsolated(rows: { bet_id: string }[], fn: LockedFn<Reservation | null>): Promise<Reservation[]> {
+    const out: Reservation[] = [];
+    for (const row of rows) {
       try {
-        const result = await this.locked<Reservation | null>(row.bet_id, async (c, r) => {
-          if (r.state !== 'PENDING' && r.state !== 'RESERVED') return null;
-          if (r.expiresAt >= this.now()) return null;
-          const posted = r.state === 'RESERVED' || (await this.ledger.find(LEDGER_CLIENT, `reserve:${r.betId}`)) !== null;
-          if (!posted) return this.transition(c, r, 'EXPIRED');
-          const o = await this.close(c, r, { kind: 'expire' });
-          return 'reservation' in o ? o.reservation : null; // adopted another close: committed, nothing expired
-        });
-        if (result) expired.push(result);
+        const result = await this.locked(row.bet_id, fn);
+        if (result) out.push(result);
       } catch (e) {
         this.onError(row.bet_id, e);
       }
     }
-    return expired;
+    return out;
   }
 
   // ---- internals ----
 
   /** Row-locks one reservation for the duration of fn, so settle, refund, expire and reserve cannot interleave. */
-  private async locked<T>(betId: string, fn: (c: PoolClient, r: Reservation) => Promise<T>): Promise<T> {
+  private async locked<T>(betId: string, fn: LockedFn<T>): Promise<T> {
     return withTx(this.pool, async (c) => {
       const row = await c.query('select * from reservations where bet_id = $1 for update', [betId]);
       if (!row.rowCount) return fail(ErrorCode.NOT_FOUND, `unknown bet ${betId}`);
-      return fn(c, toReservation(row.rows[0]));
+      return fn(c, toReservation(row.rows[0]), row.rows[0].reserve_unconfirmed_until);
     });
   }
 
-  private async transition(c: PoolClient, r: Reservation, to: ReservationState, extra: { payout?: bigint } = {}): Promise<Reservation> {
+  /**
+   * `unconfirmed` marks a row given up on without ledger confirmation; every other transition clears the mark, because it
+   * rests on a ledger entry.
+   */
+  private async transition(c: PoolClient, r: Reservation, to: ReservationState, extra: { payout?: bigint; unconfirmed?: boolean } = {}): Promise<Reservation> {
     const updated = await c.query(
-      'update reservations set state = $2, payout = coalesce($3, payout), updated_at = now() where bet_id = $1 returning *',
-      [r.betId, to, extra.payout === undefined ? null : extra.payout.toString()],
+      `update reservations set state = $2, payout = coalesce($3, payout), reserve_unconfirmed_until = $4, updated_at = now()
+       where bet_id = $1 returning *`,
+      [r.betId, to, extra.payout === undefined ? null : extra.payout.toString(), extra.unconfirmed ? new Date(this.now().getTime() + this.recheckWindowMs) : null],
     );
     const next = toReservation(updated.rows[0]);
     await enqueue(c, `wallet.reservation.${to.toLowerCase()}`, r.betId, {

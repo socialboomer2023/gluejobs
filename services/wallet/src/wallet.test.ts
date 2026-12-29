@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { audit } from '@gp/ledger';
 import { ErrorCode } from '@gp/contracts';
+import { HttpLedgerClient } from '@gp/ledger-client';
 import { Wallet } from './wallet';
 import { allowAllRules } from './rules';
 import { reconcileReserved } from './reconcile';
@@ -9,8 +10,11 @@ import { startHarness, type Harness } from './testkit';
 let h: Harness;
 beforeAll(async () => { h = await startHarness(); });
 afterAll(async () => { await h.stop(); });
-afterEach(() => { h.clock.now = new Date(); h.ledger.loseNextPostResponse = false; h.ledger.failFindFor.clear(); });
+afterEach(() => { h.clock.now = new Date(); h.ledger.loseNextPostResponse = false; h.ledger.delayNextPost = false; h.ledger.failFindFor.clear(); });
 
+/** The wallet's default pendingGraceMs. */
+const GRACE = 60_000;
+const DAY = 24 * 3600_000;
 let n = 0;
 const ids = () => { n++; return { player: `p${n}`, bet: `bet${n}`, round: `round${n}` }; };
 const funded = async (amount = 1000n, currency = 'USD') => {
@@ -244,7 +248,7 @@ describe('reaper isolation and TTL', () => {
       "insert into reservations (bet_id, round_id, player_id, currency, amount, state, expires_at) values ($1,$2,$3,'USD',10,'PENDING', now() + interval '1 second')",
       [p.bet, p.round, p.player],
     );
-    h.clock.now = new Date(Date.now() + 5000);
+    h.clock.now = new Date(Date.now() + 5000 + GRACE);
     h.ledger.failFindFor.add(`reserve:${p.bet}`);
     const out = await local.expireStale();
     expect(out.map((r) => r.betId).sort()).toEqual([a.bet, b.bet].sort());
@@ -318,11 +322,145 @@ describe('reaper', () => {
       "insert into reservations (bet_id, round_id, player_id, currency, amount, state, expires_at) values ($1,$2,$3,'USD',100,'PENDING', now() + interval '1 second')",
       [lost.bet, lost.round, lost.player],
     );
-    h.clock.now = new Date(Date.now() + 5000);
+    h.clock.now = new Date(Date.now() + 5000 + GRACE);
     expect(await h.wallet.expireStale()).toHaveLength(2);
     expect(await h.wallet.balance(landed.player, 'USD')).toEqual({ cash: 1000n, reserved: 0n });
     expect(await h.wallet.balance(lost.player, 'USD')).toEqual({ cash: 1000n, reserved: 0n });
     h.clock.now = new Date();
+  });
+});
+
+describe('a reserve that lands after the wallet gave up on it', () => {
+  const row = async (bet: string) => (await h.walletDb.pool.query('select state, reserve_unconfirmed_until as until from reservations where bet_id = $1', [bet])).rows[0];
+  const expiredEvents = async (bet: string) =>
+    (await h.walletDb.pool.query("select count(*)::int as n from outbox where msg_key = $1 and topic = 'wallet.reservation.expired'", [bet])).rows[0].n;
+  const reserveReq = (i: { bet: string; round: string; player: string }, amount: bigint, ttlMs = 1000) =>
+    ({ betId: i.bet, roundId: i.round, playerId: i.player, currency: 'USD', amount, ttlMs });
+  const recovered = async (i: { bet: string; player: string }, cash: bigint) => {
+    expect(await row(i.bet)).toEqual({ state: 'EXPIRED', until: null });
+    expect(await h.wallet.balance(i.player, 'USD')).toEqual({ cash, reserved: 0n });
+    expect((await h.ledger.find('wallet', `close:${i.bet}`))?.kind).toBe('expire');
+    expect(await reconcileReserved(h.walletDb.pool, h.ledger, 'USD')).toEqual([]);
+    await auditClean();
+  };
+  const passAfter = async (ms: number) => { h.clock.now = new Date(Date.now() + ms); return (await h.wallet.expireStale()).map((r) => r.betId); };
+
+  it('returns the stake when the post was blocked inside the ledger while the reaper expired the row', async () => {
+    const i = await funded();
+    const impatient = new Wallet({ pool: h.walletDb.pool, ledger: new HttpLedgerClient(h.ledgerUrl, 300), rules: allowAllRules, now: () => h.clock.now });
+    const holder = await h.ledgerDb.pool.connect();
+    let held = false;
+    try {
+      await holder.query('begin');
+      held = true;
+      await holder.query("select * from chain_heads where currency = 'USD' for update");
+      await expect(impatient.reserve(reserveReq(i, 400n))).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+      expect((await row(i.bet)).state).toBe('PENDING');
+
+      expect(await passAfter(5000 + GRACE)).toEqual([i.bet]);
+      const gaveUp = await row(i.bet);
+      expect(gaveUp.state).toBe('EXPIRED');
+      expect(gaveUp.until).toEqual(new Date(h.clock.now.getTime() + DAY));
+      expect(await h.wallet.balance(i.player, 'USD')).toEqual({ cash: 1000n, reserved: 0n });
+
+      await holder.query('commit');
+      held = false;
+      const deadline = Date.now() + 5000;
+      while ((await h.wallet.balance(i.player, 'USD')).reserved === 0n) {
+        if (Date.now() > deadline) throw new Error('the in-flight post never landed');
+        await new Promise((ok) => setTimeout(ok, 20));
+      }
+    } finally {
+      if (held) await holder.query('rollback');
+      holder.release();
+    }
+    expect(await h.wallet.balance(i.player, 'USD')).toEqual({ cash: 600n, reserved: 400n });
+    expect(await passAfter(6000 + GRACE)).toEqual([i.bet]);
+    await recovered(i, 1000n);
+    expect(await expiredEvents(i.bet)).toBe(2); // gave up, then returned the stake
+    expect(await passAfter(7000 + GRACE)).toEqual([]);
+  });
+
+  it('returns the stake when the retry was REJECTED but the first post applied later', async () => {
+    const i = await funded(100n);
+    h.ledger.delayNextPost = true;
+    await expect(h.wallet.reserve(reserveReq(i, 400n, 3_600_000))).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    await expect(h.wallet.reserve(reserveReq(i, 400n, 3_600_000))).rejects.toMatchObject({ code: ErrorCode.INSUFFICIENT_FUNDS });
+    expect(await row(i.bet)).toEqual({ state: 'REJECTED', until: new Date(h.clock.now.getTime() + DAY) });
+
+    await h.wallet.deposit({ playerId: i.player, currency: 'USD', amount: 500n, idempotencyKey: `late-${i.player}` });
+    await h.ledger.deliverDelayed(`reserve:${i.bet}`);
+    expect(await h.wallet.balance(i.player, 'USD')).toEqual({ cash: 200n, reserved: 400n });
+    expect(await passAfter(1000)).toEqual([i.bet]);
+    await recovered(i, 600n);
+    expect(await expiredEvents(i.bet)).toBe(1);
+  });
+
+  it('keeps re-checking until the window passes, then makes one last check before giving up for good', async () => {
+    const late = await funded();
+    const never = await funded();
+    for (const i of [late, never]) {
+      h.ledger.delayNextPost = true;
+      await expect(h.wallet.reserve(reserveReq(i, 50n))).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    }
+    expect((await passAfter(5000 + GRACE)).sort()).toEqual([late.bet, never.bet].sort());
+    expect(await passAfter(DAY)).not.toContain(never.bet);
+    expect((await row(never.bet)).until).not.toBeNull();
+    await h.ledger.deliverDelayed(`reserve:${late.bet}`);
+    // The reaper was down for the whole window: the landed post is still found by the final check.
+    expect(await passAfter(3 * DAY)).toContain(late.bet);
+    await recovered(late, 1000n);
+    expect(await row(never.bet)).toEqual({ state: 'EXPIRED', until: null });
+  });
+
+  it('isolates a failing re-check and does not let unresolved rows starve the others', async () => {
+    const errors: string[] = [];
+    const local = new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRules, now: () => h.clock.now, onError: (b) => errors.push(b) });
+    const bad = await funded(10n); const missing = await funded(10n); const landed = await funded(10n);
+    for (const i of [bad, missing, landed]) {
+      h.ledger.delayNextPost = i === landed;
+      if (i === landed) await expect(local.reserve(reserveReq(i, 40n))).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+      await expect(local.reserve(reserveReq(i, 40n))).rejects.toMatchObject({ code: ErrorCode.INSUFFICIENT_FUNDS });
+    }
+    await local.deposit({ playerId: landed.player, currency: 'USD', amount: 100n, idempotencyKey: `late-${landed.player}` });
+    await h.ledger.deliverDelayed(`reserve:${landed.bet}`);
+    h.ledger.failFindFor.add(`reserve:${bad.bet}`);
+    const total = (await h.walletDb.pool.query('select count(*)::int as n from reservations where reserve_unconfirmed_until is not null')).rows[0].n;
+    const found: string[] = [];
+    for (let k = 0; k < total; k++) found.push(...(await local.recheckUnconfirmed(1)).map((r) => r.betId)); // one row per pass
+    expect(found).toEqual([landed.bet]);
+    expect(errors).toEqual([bad.bet]);
+    expect((await row(bad.bet)).until).not.toBeNull();
+    await recovered(landed, 110n);
+  });
+
+  it('never marks a confirmed reservation', async () => {
+    const i = await funded();
+    await h.wallet.reserve(reserveReq(i, 10n));
+    expect((await row(i.bet)).until).toBeNull();
+    expect(await passAfter(5000)).toEqual([i.bet]);
+    expect(await row(i.bet)).toEqual({ state: 'EXPIRED', until: null });
+  });
+
+  it('refuses to revive a PENDING reservation past its TTL, and leaves it alone during the grace period', async () => {
+    const i = await funded();
+    h.ledger.loseNextPostResponse = true;
+    await expect(h.wallet.reserve(reserveReq(i, 100n))).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    h.clock.now = new Date(Date.now() + 5000);
+    await expect(h.wallet.reserve(reserveReq(i, 100n))).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE, message: expect.stringMatching(/expired/), detail: { state: 'PENDING' } });
+    expect(await passAfter(GRACE - 5000)).toEqual([]);
+    expect((await row(i.bet)).state).toBe('PENDING');
+    expect(await passAfter(5000 + GRACE)).toEqual([i.bet]);
+    expect(await h.wallet.balance(i.player, 'USD')).toEqual({ cash: 1000n, reserved: 0n });
+  });
+
+  it('validates its timing options', () => {
+    const make = (o: object) => () => new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRules, ...o });
+    for (const v of [-1, NaN, Infinity, 1.5]) {
+      expect(make({ pendingGraceMs: v })).toThrow(/pendingGraceMs/);
+      expect(make({ recheckWindowMs: v })).toThrow(/recheckWindowMs/);
+    }
+    expect(make({ pendingGraceMs: 1000, recheckWindowMs: 999 })).toThrow(/recheckWindowMs/);
   });
 });
 

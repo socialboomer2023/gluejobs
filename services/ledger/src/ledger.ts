@@ -159,6 +159,7 @@ export async function audit(pool: Pool, currency: string): Promise<AuditReport> 
   const c = await pool.connect();
   try {
     await c.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    await c.query('set local statement_timeout = 0'); // full scans of a large ledger may outlast the service timeout; nothing is locked
     let prev = GENESIS_HASH;
     let lastSeq = 0;
     let count = 0;

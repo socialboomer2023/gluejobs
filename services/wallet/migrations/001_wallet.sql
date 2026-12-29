@@ -22,7 +22,13 @@ create table reservations (
   payout      bigint check (payout >= 0),
   expires_at  timestamptz not null,
   created_at  timestamptz not null default now(),
-  updated_at  timestamptz not null default now()
+  updated_at  timestamptz not null default now(),
+  -- Set when the wallet gave up on a reserve (EXPIRED/REJECTED) that the ledger had not confirmed. A late ledger post may
+  -- still land, so the reaper keeps looking for it until a check made after this time finds nothing.
+  reserve_unconfirmed_until timestamptz check (reserve_unconfirmed_until is null or state in ('EXPIRED', 'REJECTED')),
+  -- When the reaper last looked; the least recently checked rows go first, so no row starves.
+  reserve_checked_at        timestamptz
 );
 create index reservations_round_idx on reservations (round_id);
 create index reservations_expiry_idx on reservations (expires_at) where state in ('PENDING', 'RESERVED');
+create index reservations_unconfirmed_idx on reservations (reserve_checked_at nulls first, bet_id) where reserve_unconfirmed_until is not null;
