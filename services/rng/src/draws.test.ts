@@ -5,7 +5,7 @@ import { createPool as makePool, createTestDatabase, type Pool, type TestDatabas
 import { ErrorCode, PlatformError, type DrawSpec } from '@gp/contracts';
 import { AUDIT_PAGE_SIZE, computeHash, createDrawService as create, DEFAULT_DRAW_TIMEOUTS, GENESIS_HASH, RESEED_ORDER_TOLERANCE_MS, toPlatformError, type CreateDrawServiceOptions, type DrawService } from './draws';
 import { EngineFailureError, EngineUnavailableError, type RngEngine } from './engine';
-import { seal, sha256Hex, verifyFairDraw } from './fair';
+import { open, seal, sha256Hex, verifyFairDraw } from './fair';
 import { rngMigrations } from './migrations';
 import type { SeedSource } from './seed';
 import { DeterministicSeedSource } from './testing';
@@ -72,6 +72,12 @@ afterAll(async () => { await svc?.shutdown(); await db?.drop(); });
 let n = 0;
 const round = () => `round-${++n}`;
 const wheel: DrawSpec = { kind: 'int', purpose: 'wheel', min: 0, max: 36 };
+/** What must happen before the first fair draw: the server commits to its seed, and only then the player supplies theirs. */
+const openRound = async (s: DrawService, roundId: string, clientSeed: string): Promise<{ commitment: string }> => {
+  const committed = await s.commit(roundId);
+  await s.setClientSeed(roundId, clientSeed);
+  return committed;
+};
 
 describe('standard draws', () => {
   it('returns values in range for every draw kind', async () => {
@@ -190,9 +196,9 @@ describe('append-only log and audit', () => {
 describe('provably fair rounds', () => {
   it('commit, draw, close, reveal: every logged fair draw verifies against the commitment', async () => {
     const r = round();
-    const { commitment } = await svc.commit(r, 'player-seed');
+    const { commitment } = await openRound(svc, r, 'player-seed');
     expect(commitment).toMatch(/^[0-9a-f]{64}$/);
-    expect((await svc.commit(r, 'player-seed')).commitment).toBe(commitment); // idempotent
+    expect((await svc.commit(r)).commitment).toBe(commitment); // idempotent, also once the client seed is set
     const specs: DrawSpec[] = [wheel, { kind: 'shuffle', purpose: 'deck', n: 52 }, { kind: 'weighted', purpose: 'seg', weights: [5, 1, 1] }];
     const draws = [];
     for (const [i, spec] of specs.entries()) draws.push({ spec, drawSeq: i, res: await svc.draw({ roundId: r, drawSeq: i, spec, mode: 'fair' }) });
@@ -214,7 +220,7 @@ describe('provably fair rounds', () => {
   it('refuses fair draws without a commitment or after close, but still replays existing ones', async () => {
     const r = round();
     await expect(svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' })).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
-    await svc.commit(r, 'cs');
+    await openRound(svc, r, 'cs');
     const first = await svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' });
     await svc.close(r);
     await expect(svc.draw({ roundId: r, drawSeq: 1, spec: wheel, mode: 'fair' })).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE });
@@ -223,23 +229,95 @@ describe('provably fair rounds', () => {
     await expect(svc.reveal('no-such-round')).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
   });
 
-  it('refuses to re-commit a round with another client seed and rejects unsafe seeds', async () => {
+  it('commit knows no client seed: it seals the server seed and publishes the commitment, and fair draws wait for the client seed', async () => {
     const r = round();
-    await svc.commit(r, 'one');
-    await expect(svc.commit(r, 'two')).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
-    await expect(svc.commit(round(), 'has space')).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
-    await expect(svc.commit('bad id', 'ok')).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+    const { commitment, ...rest } = await svc.commit(r);
+    expect(rest).toEqual({});
+    const stored = async () => (await db.pool.query('select state, commitment, client_seed, sealed_seed from rounds where round_id = $1', [r])).rows[0];
+    const before = await stored();
+    expect(before).toMatchObject({ state: 'COMMITTED', commitment, client_seed: null });
+    expect(sha256Hex(open(sealKey, before.sealed_seed, r))).toBe(commitment);
+    const fair = () => svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' });
+    await expect(fair()).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE, message: 'client seed not set', detail: { roundId: r } });
+    expect((await db.pool.query('select 1 from draw_log where round_id = $1', [r])).rowCount).toBe(0);
+
+    expect(await svc.setClientSeed(r, 'mine')).toEqual({ clientSeed: 'mine' });
+    expect(await stored()).toEqual({ ...before, client_seed: 'mine' }); // the server seed was fixed before the client seed existed
+    const drawn = await fair();
+    await svc.close(r);
+    const revealed = await svc.reveal(r);
+    expect(revealed).toMatchObject({ commitment, clientSeed: 'mine' });
+    expect(verifyFairDraw({ ...revealed, serverSeedHex: revealed.serverSeed, roundId: r, drawSeq: 0, spec: wheel, claimed: drawn.value })).toBe(true);
+  });
+
+  it('commit takes only a round id and rejects a bad one', async () => {
+    const r = round();
+    // @ts-expect-error a client seed is not a parameter of commit
+    const { commitment } = await svc.commit(r, 'x');
+    expect((await db.pool.query('select client_seed from rounds where round_id = $1', [r])).rows).toEqual([{ client_seed: null }]);
+    expect(await svc.commit(r)).toEqual({ commitment });
+    await expect(svc.commit('bad id')).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+  });
+
+  it('setClientSeed: once per round, idempotent for the same value, only while the round is open', async () => {
+    const r = round();
+    await expect(svc.setClientSeed(r, 'one')).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND, detail: { roundId: r } });
+    await svc.commit(r);
+    for (const bad of ['', 'has space', 'a'.repeat(129), 'é', 'x\n', null, undefined, 5]) await expect(svc.setClientSeed(r, bad as string), String(bad)).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+    await expect(svc.setClientSeed('bad id', 'one')).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+    expect(await svc.setClientSeed(r, 'one')).toEqual({ clientSeed: 'one' });
+    const again = async () => {
+      expect(await svc.setClientSeed(r, 'one')).toEqual({ clientSeed: 'one' });
+      await expect(svc.setClientSeed(r, 'two')).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT, detail: { roundId: r } });
+    };
+    await again();
+    await svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' });
+    await again(); // a retry whose first answer was lost may come after the first draw
+    await svc.close(r);
+    for (const seed of ['one', 'two']) await expect(svc.setClientSeed(r, seed)).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE, detail: { state: 'CLOSED' } });
+    await svc.reveal(r);
+    await expect(svc.setClientSeed(r, 'one')).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE, detail: { state: 'REVEALED' } });
+    expect((await db.pool.query('select client_seed from rounds where round_id = $1', [r])).rows).toEqual([{ client_seed: 'one' }]);
+  });
+
+  it('a round without a client seed can be closed and revealed; its client seed is null and nothing verifies against it', async () => {
+    const r = round();
+    const { commitment } = await svc.commit(r);
+    await svc.close(r);
+    await expect(svc.setClientSeed(r, 'late')).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE });
+    const revealed = await svc.reveal(r);
+    expect(revealed).toEqual({ serverSeed: expect.stringMatching(/^[0-9a-f]{64}$/), commitment, clientSeed: null });
+    expect(await svc.reveal(r)).toEqual(revealed);
+    for (let v = 0; v <= 36; v++) expect(verifyFairDraw({ ...revealed, serverSeedHex: revealed.serverSeed, roundId: r, drawSeq: 0, spec: wheel, claimed: v })).toBe(false);
+    expect((await svc.audit()).ok).toBe(true);
+  });
+
+  it('fair draws that were logged without a client seed on the round: setClientSeed refuses and the audit reports them', async () => {
+    await withDb('rng_noclientseed', async (t) => {
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('noclientseed'), sealKey });
+      await openRound(s, 'r', 'cs');
+      await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel, mode: 'fair' });
+      await t.pool.query('alter table rounds disable trigger user');
+      await t.pool.query('update rounds set client_seed = null');
+      await t.pool.query('alter table rounds enable trigger user');
+      await expect(s.setClientSeed('r', 'chosen-later')).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE });
+      const missing = { ok: false, chainOk: true, fairMismatches: [{ roundId: 'r', seq: 1, problem: 'round has no client seed although a fair draw was logged' }] };
+      expect(await s.audit()).toMatchObject(missing);
+      await s.close('r');
+      expect((await s.reveal('r')).clientSeed).toBeNull();
+      expect(await s.audit()).toMatchObject(missing);
+    });
   });
 
   it('concurrent first commits of one round agree on one commitment', async () => {
     const r = round();
-    const out = await Promise.all(Array.from({ length: 6 }, () => svc.commit(r, 'same')));
+    const out = await Promise.all(Array.from({ length: 6 }, () => svc.commit(r)));
     expect(new Set(out.map((o) => o.commitment)).size).toBe(1);
   });
 
   it('never stores the server seed in the clear before reveal, and the sealed value is not the seed', async () => {
     const r = round();
-    const { commitment } = await svc.commit(r, 'cs');
+    const { commitment } = await svc.commit(r);
     const row = (await db.pool.query('select sealed_seed, revealed_seed from rounds where round_id = $1', [r])).rows[0];
     expect(row.revealed_seed).toBeNull();
     expect(Buffer.from(row.sealed_seed).toString('hex')).not.toContain(commitment);
@@ -250,7 +328,7 @@ describe('provably fair rounds', () => {
   it('audit flags a revealed seed that does not match its commitment and a fair value that does not re-derive', async () => {
     await withDb('rng_fairaudit', async (t) => {
       const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('fa'), sealKey });
-      await s.commit('fr', 'cs');
+      await openRound(s, 'fr', 'cs');
       await s.draw({ roundId: 'fr', drawSeq: 0, spec: wheel, mode: 'fair' });
       await s.close('fr');
       await s.reveal('fr');
@@ -422,7 +500,7 @@ describe('an outage while a reseed must be recorded', SIDE_BY_SIDE, () => {
         reseedPool.options.connectionTimeoutMillis = 100; // the pool is empty now, so this limit cannot end a healthy attempt
         for (let i = 0; i < 4; i++) { // the first refusal comes after four attempts, each later one after one
           await expect(s.draw({ roundId: 'r', drawSeq: 2, spec: wheel })).rejects.toMatchObject(pending);
-          await expect(s.commit('c', 'cs')).rejects.toMatchObject(pending);
+          await expect(s.commit('c')).rejects.toMatchObject(pending);
         }
         reseedPool.options.connectionTimeoutMillis = connectionTimeoutMillis;
         expect([await drawCount(t.pool), await reseedCount(t.pool)]).toEqual([2, 1]);
@@ -472,7 +550,7 @@ describe('an outage while a reseed must be recorded', SIDE_BY_SIDE, () => {
         await expect(s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })).rejects.toMatchObject(failed);
         await t.pool.query('alter table gone rename to reseed_log');
         await expect(s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })).rejects.toMatchObject(failed);
-        await expect(s.commit('c', 'cs')).rejects.toMatchObject(failed);
+        await expect(s.commit('c')).rejects.toMatchObject(failed);
         expect([await drawCount(t.pool), await reseedCount(t.pool)]).toEqual([1, 1]);
       } finally { await s.shutdown(); }
     });
@@ -592,8 +670,8 @@ describe('an outage while a reseed must be recorded', SIDE_BY_SIDE, () => {
           let calls = 0;
           return createDrawService({ pool: t.pool, seedSource: { getSeed: async (n) => (++calls === 2 ? seed : own.getSeed(n)) }, sealKey, now, reseedEveryOps: 1 });
         })) as [DrawService, DrawService];
-        await a.commit(`a-${i}`, 'cs'); await b.commit(`b-${i}`, 'cs');
-        const again = () => Promise.allSettled([a.commit(`a2-${i}`, 'cs'), b.commit(`b2-${i}`, 'cs')]);
+        await a.commit(`a-${i}`); await b.commit(`b-${i}`);
+        const again = () => Promise.allSettled([a.commit(`a2-${i}`), b.commit(`b2-${i}`)]);
         const first = await again();
         const loser = first.findIndex((o) => o.status === 'rejected');
         expect(first.filter((o) => o.status === 'rejected')).toHaveLength(1);
@@ -618,8 +696,8 @@ describe('an outage while a reseed must be recorded', SIDE_BY_SIDE, () => {
         expect(warm).toHaveLength(1);
         await sleep(200); // four times the idle limit
         expect(await pids()).toEqual(warm);
-        await s.commit('a', 'cs');
-        await s.commit('b', 'cs');
+        await s.commit('a');
+        await s.commit('b');
         await waitFor('the idle draw connection to go', async () => (await pids()).length === 1);
         await sleep(200);
         expect(await pids()).toEqual(warm);
@@ -941,7 +1019,7 @@ describe('a reseed event id that is already in the log', () => {
       const reused = { code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: false, cause: 'seed_reuse' } };
       await expect(s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })).rejects.toMatchObject(reused);
       await expect(s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })).rejects.toMatchObject(reused);
-      await expect(s.commit('c', 'cs')).rejects.toMatchObject(reused);
+      await expect(s.commit('c')).rejects.toMatchObject(reused);
       expect((await pool.query('select (select count(*) from draw_log)::int as draws, (select count(*) from rounds)::int as rounds')).rows).toEqual([{ draws: 1, rounds: 0 }]);
     });
   });
@@ -967,7 +1045,7 @@ describe('fair draws racing close and reveal', () => {
       const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('race-a'), sealKey });
       const slow = await createDrawService({ pool: slowPool, seedSource: new DeterministicSeedSource('race-b'), sealKey });
       try {
-        await s.commit('r', 'cs');
+        await openRound(s, 'r', 'cs');
         const drawing = slow.draw({ roundId: 'r', drawSeq: 0, spec: wheel, mode: 'fair' });
         await reached.promise; // the draw has seen COMMITTED and has not inserted yet
         let closed = false;
@@ -985,7 +1063,7 @@ describe('fair draws racing close and reveal', () => {
 
   it('never logs a fair draw after close has returned (100 rounds, 4 draws racing 1 close)', async () => {
     const race = async (r: string) => {
-      await svc.commit(r, 'cs');
+      await openRound(svc, r, 'cs');
       const logged = async () => (await db.pool.query('select count(*)::int as c from draw_log where round_id = $1', [r])).rows[0].c;
       const closing = svc.close(r).then(logged);
       const draws = await Promise.allSettled(Array.from({ length: 4 }, (_, i) => svc.draw({ roundId: r, drawSeq: i, spec: wheel, mode: 'fair' })));
@@ -1001,12 +1079,72 @@ describe('fair draws racing close and reveal', () => {
 
   it('refuses new fair draws after reveal but still replays the logged ones', async () => {
     const r = round();
-    await svc.commit(r, 'cs');
+    await openRound(svc, r, 'cs');
     const first = await svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' });
     await svc.close(r);
     await svc.reveal(r);
     await expect(svc.draw({ roundId: r, drawSeq: 1, spec: wheel, mode: 'fair' })).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE });
     expect(await svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' })).toEqual(first);
+  });
+});
+
+describe('setClientSeed racing the first fair draw', () => {
+  it('either the draw is refused or it uses the client seed that is stored (50 rounds, two rival client seeds)', async () => {
+    let drawnCount = 0;
+    for (let i = 0; i < 50; i++) {
+      const r = round();
+      await svc.commit(r);
+      const draw = () => svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' });
+      // Storing the client seed is quicker than drawing, so in most rounds it starts up to 4.5 ms later: both orders occur.
+      const set = async (clientSeed: string) => { if (i % 10) await sleep((i % 10) / 2); return svc.setClientSeed(r, clientSeed); };
+      const ops = [() => set('a'), () => set('b'), draw, draw];
+      const order = [...ops.slice(i % 4), ...ops.slice(0, i % 4)];
+      const out = await Promise.allSettled<any>(order.map((op) => op()));
+      const seeds = out.filter((o) => o.status === 'fulfilled' && 'clientSeed' in o.value);
+      const draws = out.filter((o) => o.status === 'fulfilled' && 'drawId' in o.value);
+      expect(seeds).toHaveLength(1);
+      const { clientSeed } = (seeds[0] as PromiseFulfilledResult<any>).value;
+      const refusals = out.filter((o) => o.status === 'rejected').map((o) => (o as PromiseRejectedResult).reason);
+      expect(refusals.filter((e) => e.code === ErrorCode.IDEMPOTENCY_CONFLICT)).toHaveLength(1);
+      for (const e of refusals) if (e.code !== ErrorCode.IDEMPOTENCY_CONFLICT) expect(e).toMatchObject({ code: ErrorCode.INVALID_STATE, message: 'client seed not set' });
+      const rows = (await db.pool.query('select client_seed from draw_log where round_id = $1', [r])).rows;
+      expect(rows).toEqual(draws.length ? [{ client_seed: clientSeed }] : []);
+      drawnCount += rows.length;
+
+      const { value } = await draw();
+      await svc.close(r);
+      const revealed = await svc.reveal(r);
+      expect(revealed.clientSeed).toBe(clientSeed);
+      expect(verifyFairDraw({ ...revealed, serverSeedHex: revealed.serverSeed, roundId: r, drawSeq: 0, spec: wheel, claimed: value })).toBe(true);
+    }
+    console.info(`setClientSeed race: ${drawnCount} of 50 rounds had their first draw after the client seed, in the others it was refused`);
+    expect((await svc.audit()).ok).toBe(true);
+  });
+
+  it('a draw that arrives while the client seed is being stored waits for it and uses it', async () => {
+    await withDb('rng_seedrace', async (t) => {
+      const reached = deferred();
+      const gate = deferred();
+      const slowPool = interceptedPool(t.url, async (sql, run) => {
+        const res = await run();
+        if (/update rounds set client_seed/.test(sql)) { reached.resolve(); await gate.promise; }
+        return res;
+      });
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('seedrace-a'), sealKey });
+      const slow = await createDrawService({ pool: slowPool, seedSource: new DeterministicSeedSource('seedrace-b'), sealKey });
+      try {
+        await s.commit('r');
+        const setting = slow.setClientSeed('r', 'cs');
+        await reached.promise; // stored, but not committed yet
+        const drawing = s.draw({ roundId: 'r', drawSeq: 0, spec: wheel, mode: 'fair' });
+        await waitFor('the draw to wait for the lock on the round', async () => await lockWaiters(t.pool) === 1);
+        gate.resolve();
+        expect(await setting).toEqual({ clientSeed: 'cs' });
+        await drawing;
+        expect((await t.pool.query('select client_seed from draw_log')).rows).toEqual([{ client_seed: 'cs' }]);
+        expect((await s.audit()).ok).toBe(true);
+      } finally { gate.resolve(); await s.shutdown(); await slow.shutdown(); await slowPool.end(); }
+    });
   });
 });
 
@@ -1017,7 +1155,7 @@ describe('rounds are immutable commitments', () => {
 
   it('refuses to change what was committed, in every state and also during a legitimate transition', async () => {
     const r = round();
-    await svc.commit(r, 'cs');
+    await openRound(svc, r, 'cs');
     const changes = ["commitment = repeat('a', 64)", "client_seed = 'other'", "sealed_seed = '\\x00'", "round_id = 'renamed'", "created_at = created_at + interval '1 second'"];
     for (const next of [toClosed, toRevealed, null]) {
       for (const change of changes) {
@@ -1028,9 +1166,29 @@ describe('rounds are immutable commitments', () => {
     }
   });
 
+  it('lets the client seed go from null to a value once, while the round is COMMITTED, and changes nothing else with it', async () => {
+    const setSeed = (value: string, also = '') => `update rounds set client_seed = ${value}${also} where round_id = $1`;
+    const r = round();
+    await svc.commit(r);
+    for (const also of [", commitment = repeat('a', 64)", ", sealed_seed = '\\x00'", ", created_at = created_at + interval '1 second'", ', closed_at = now()', ", state = 'CLOSED', closed_at = now()"]) await refused(setSeed("'a'", also), [r]);
+    await refused(setSeed('null'), [r]);
+    await db.pool.query(setSeed("'a'"), [r]);
+    for (const value of ["'b'", "'a'", 'null']) await refused(setSeed(value), [r]);
+    await db.pool.query(toClosed, [r]);
+    for (const value of ["'b'", 'null']) await refused(setSeed(value), [r]);
+
+    const late = round(); // closed, then revealed, without a client seed
+    await svc.commit(late);
+    for (const next of [toClosed, toRevealed]) {
+      await db.pool.query(next, [late]);
+      await refused(setSeed("'a'"), [late]);
+    }
+    expect((await db.pool.query('select client_seed from rounds where round_id = any($1) order by created_at', [[r, late]])).rows).toEqual([{ client_seed: 'a' }, { client_seed: null }]);
+  });
+
   it('allows only COMMITTED -> CLOSED -> REVEALED', async () => {
     const r = round();
-    await svc.commit(r, 'cs');
+    await openRound(svc, r, 'cs');
     await refused(toRevealed, [r]);
     await refused(toRevealed.replace(' where', ', closed_at = now() where'), [r]);
     await refused("update rounds set closed_at = now() where round_id = $1", [r]);
@@ -1052,7 +1210,7 @@ describe('rounds are immutable commitments', () => {
 
   it('refuses delete and truncate', async () => {
     const r = round();
-    await svc.commit(r, 'cs');
+    await openRound(svc, r, 'cs');
     await refused('delete from rounds where round_id = $1', [r]);
     await refused('truncate rounds');
   });
@@ -1073,7 +1231,7 @@ describe('a sealed seed that does not match its commitment', () => {
   it('is neither used for draws nor revealed', async () => {
     await withDb('rng_badseal', async (t) => {
       const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('badseal'), sealKey });
-      await s.commit('r', 'cs');
+      await openRound(s, 'r', 'cs');
       const wrong = Buffer.alloc(32, 0xab);
       await t.pool.query('alter table rounds disable trigger user');
       await t.pool.query('update rounds set sealed_seed = $1', [seal(sealKey, wrong, 'r')]);
@@ -1099,7 +1257,7 @@ describe('a sealed seed that cannot be opened', () => {
     await withDb('rng_unopenable', async (t) => {
       const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('unopenable'), sealKey });
       try {
-        await s.commit('r', 'cs');
+        await openRound(s, 'r', 'cs');
         await t.pool.query('alter table rounds disable trigger user');
         await damage(t.pool);
         await t.pool.query('alter table rounds enable trigger user');
@@ -1138,7 +1296,7 @@ describe('typed, fail-closed errors', () => {
       const other = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('other'), sealKey });
       try {
         await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel });
-        for (const op of [() => s.draw({ roundId: 'r', drawSeq: 1, spec: wheel }), () => s.commit('c', 'cs'), () => s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })]) {
+        for (const op of [() => s.draw({ roundId: 'r', drawSeq: 1, spec: wheel }), () => s.commit('c'), () => s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })]) {
           const e = await op().catch((x: unknown) => x) as PlatformError;
           expect(e).toBeInstanceOf(PlatformError);
           expect(e).toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE, message: 'random number generator unavailable', detail: { retryable: false, cause: 'seed_source' } });
@@ -1172,12 +1330,12 @@ describe('typed, fail-closed errors', () => {
     await withDb('rng_roundlock', async (t) => {
       const pool = quietPool(t.url, { lockTimeoutMs: 100 });
       const s = await createDrawService({ pool, seedSource: new DeterministicSeedSource('roundlock'), sealKey });
-      await s.commit('r', 'cs');
+      await openRound(s, 'r', 'cs');
       const holder = await t.pool.connect();
       try {
         await holder.query('begin');
         await holder.query('select * from rounds for update');
-        for (const op of [() => s.commit('r', 'cs'), () => s.close('r'), () => s.reveal('r'), () => s.draw({ roundId: 'r', drawSeq: 0, spec: wheel, mode: 'fair' })]) {
+        for (const op of [() => s.commit('r'), () => s.setClientSeed('r', 'cs'), () => s.close('r'), () => s.reveal('r'), () => s.draw({ roundId: 'r', drawSeq: 0, spec: wheel, mode: 'fair' })]) {
           await expect(op()).rejects.toMatchObject(busy);
         }
       } finally { holder.release(true); await s.shutdown(); await pool.end(); }
@@ -1281,7 +1439,7 @@ describe('typed, fail-closed errors', () => {
     await withDb('rng_readonly', async (t) => {
       const pool = quietPool(t.url);
       const s = await createDrawService({ pool, seedSource: new DeterministicSeedSource('readonly'), sealKey });
-      await s.commit('old', 'cs');
+      await s.commit('old');
       const admin = await t.pool.connect(); // its own session stays writable
       const setReadOnly = async (value: 'on' | 'off') => {
         await admin.query(`do $$ begin execute format('alter database %I set default_transaction_read_only = ${value}', current_database()); end $$`);
@@ -1291,12 +1449,12 @@ describe('typed, fail-closed errors', () => {
       try {
         await setReadOnly('on');
         const readOnly = { code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: true, cause: '25006' } };
-        for (const op of [() => s.draw({ roundId: 'r', drawSeq: 0, spec: wheel }), () => s.commit('r', 'cs'), () => s.close('old'), () => s.reveal('old')]) {
+        for (const op of [() => s.draw({ roundId: 'r', drawSeq: 0, spec: wheel }), () => s.commit('r'), () => s.setClientSeed('old', 'cs'), () => s.close('old'), () => s.reveal('old')]) {
           await expect(op()).rejects.toMatchObject(readOnly);
         }
         await setReadOnly('off');
         await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel });
-        await s.commit('r', 'cs');
+        await s.commit('r');
         expect(await s.audit()).toMatchObject({ ok: true, entries: 1 });
       } finally { admin.release(true); await s.shutdown(); await pool.end(); }
     });
@@ -1319,7 +1477,7 @@ describe('audit', () => {
     const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource(label), sealKey, reseedEveryOps: 1, ...opts });
     try {
       const fair = (roundId: string, drawSeq: number) => s.draw({ roundId, drawSeq, spec: wheel, mode: 'fair' });
-      for (const r of ['open', 'closed', 'revealed']) await s.commit(r, `seed-${r}`);
+      for (const r of ['open', 'closed', 'revealed']) await openRound(s, r, `seed-${r}`);
       await s.draw({ roundId: 'std', drawSeq: 0, spec: wheel });
       await s.draw({ roundId: 'std', drawSeq: 1, spec: wheel });
       await fair('open', 0); await fair('open', 1);
@@ -1482,7 +1640,7 @@ describe('audit', () => {
 
   it('refuses a revealed seed that is not 64 lowercase hex digits', async () => {
     const r = round();
-    await svc.commit(r, 'cs');
+    await svc.commit(r);
     await svc.close(r);
     for (const bad of ['', 'ab', 'a'.repeat(63), 'a'.repeat(65), 'A'.repeat(64), `${'a'.repeat(63)}g`, `${'a'.repeat(64)}\n`]) {
       await expect(db.pool.query("update rounds set state = 'REVEALED', revealed_seed = $2, revealed_at = now() where round_id = $1", [r, bad]), JSON.stringify(bad)).rejects.toMatchObject({ code: '23514' });
@@ -1523,7 +1681,7 @@ describe('audit', () => {
     await withDb('rng_reseedtail', async (t) => {
       const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('reseedtail'), sealKey, reseedEveryOps: 1 });
       try {
-        for (let i = 0; i < 4; i++) await s.commit(`r-${i}`, 'cs'); // reseed ids 1 to 4, and no draw that refers to them
+        for (let i = 0; i < 4; i++) await s.commit(`r-${i}`); // reseed ids 1 to 4, and no draw that refers to them
         const head = (await t.pool.query('select * from reseed_head')).rows;
         expect(head).toEqual([{ id: 1, last_id: '4', last_hash: (await t.pool.query('select hash from reseed_log where id = 4')).rows[0].hash }]);
         expect(await s.audit()).toMatchObject({ ok: true, reseedChainOk: true, reseedHeadMatches: true });
@@ -1537,12 +1695,12 @@ describe('audit', () => {
         await t.pool.query('delete from reseed_log where id > 2');
         await t.pool.query('alter table reseed_log enable trigger user');
         expect(await s.audit()).toMatchObject({ ...cut, reseedBrokenAtId: null });
-        await s.commit('r-4', 'cs');
+        await s.commit('r-4');
         expect(await s.audit()).toMatchObject({ ...cut, reseedBrokenAtId: 5 }); // the new entry links to the deleted one
 
         await t.pool.query('delete from reseed_head');
         expect(await s.audit()).toMatchObject(cut);
-        await expect(s.commit('r-5', 'cs')).rejects.toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: false } });
+        await expect(s.commit('r-5')).rejects.toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: false } });
       } finally { await s.shutdown(); }
     });
   });
@@ -1560,7 +1718,7 @@ describe('audit', () => {
   it('keeps the reseed chain linear when several generators reseed at once', async () => {
     await withDb('rng_multi', async (t) => {
       const services = await Promise.all(Array.from({ length: 4 }, (_, i) => createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource(`multi-${i}`), sealKey, reseedEveryOps: 1 })));
-      await Promise.all(services.flatMap((s, i) => Array.from({ length: 5 }, (_, k) => s.commit(`m-${i}-${k}`, 'cs'))));
+      await Promise.all(services.flatMap((s, i) => Array.from({ length: 5 }, (_, k) => s.commit(`m-${i}-${k}`))));
       expect(await reseedCount(t.pool)).toBe(4 * 5); // one init each, then one before every operation but the first
       expect((await services[0]!.audit()).ok).toBe(true);
       await Promise.all(services.map((s) => s.shutdown()));
@@ -1571,7 +1729,7 @@ describe('audit', () => {
     await withDb('rng_pages', async (t) => {
       const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('pages'), sealKey, auditPageSize: 5, reseedEveryOps: 1 });
       const add = async (from: number, to: number) => {
-        for (let i = from; i <= to; i++) { await s.commit(`p-${i}`, 'cs'); await s.draw({ roundId: `p-${i}`, drawSeq: 0, spec: wheel, mode: 'fair' }); }
+        for (let i = from; i <= to; i++) { await openRound(s, `p-${i}`, 'cs'); await s.draw({ roundId: `p-${i}`, drawSeq: 0, spec: wheel, mode: 'fair' }); }
       };
       let have = 0;
       for (const n of [0, 1, 4, 5, 6, 10, 11]) {
@@ -1617,7 +1775,7 @@ describe('audit', () => {
       const writes = Promise.all(Array.from({ length: 30 }, async (_, i) => {
         if (i >= 15) await waitFor('a report', () => entries.size >= (i === 29 ? 2 : 1));
         if (i % 3 === 0) {
-          await s.commit(`l-${i}`, 'cs');
+          await openRound(s, `l-${i}`, 'cs');
           await s.draw({ roundId: `l-${i}`, drawSeq: 0, spec: wheel, mode: 'fair' });
           await s.close(`l-${i}`);
           await s.reveal(`l-${i}`);
@@ -1644,7 +1802,7 @@ describe('idempotency under concurrency', () => {
 
   it.each(['standard', 'fair'] as const)('20 concurrent identical %s draws give one row and one value', async (mode) => {
     const r = round();
-    if (mode === 'fair') await svc.commit(r, 'cs');
+    if (mode === 'fair') await openRound(svc, r, 'cs');
     const spec: DrawSpec = { ...wheel, max: 1_000_000_000 };
     const out = await Promise.all(Array.from({ length: 20 }, () => svc.draw({ roundId: r, drawSeq: 0, spec, mode })));
     for (const o of out) expect(o).toEqual(out[0]);
@@ -1662,7 +1820,7 @@ describe('idempotency under concurrency', () => {
 
   it('replays a fair draw after reveal, for concurrent callers too, and still refuses a different request', async () => {
     const r = round();
-    await svc.commit(r, 'cs');
+    await openRound(svc, r, 'cs');
     const first = await svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' });
     await svc.close(r);
     const { serverSeed, commitment, clientSeed } = await svc.reveal(r);

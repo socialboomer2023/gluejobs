@@ -64,9 +64,13 @@ export function evaluateSpec(spec: DrawSpec, read: ByteSource): DrawValue {
   }
 }
 
-/** What a player (or auditor) runs after the server seed is revealed. Returns false (never throws) for any malformed input. */
-export function verifyFairDraw(args: { serverSeedHex: string; commitment: string; clientSeed: string; roundId: string; drawSeq: number; spec: DrawSpec; claimed: DrawValue }): boolean {
+/**
+ * What a player (or auditor) runs after the server seed is revealed. Returns false (never throws) for any malformed input. A null
+ * client seed means that the round never had one, so no fair draw was made in it: no claimed value verifies.
+ */
+export function verifyFairDraw(args: { serverSeedHex: string; commitment: string; clientSeed: string | null; roundId: string; drawSeq: number; spec: DrawSpec; claimed: DrawValue }): boolean {
   try {
+    if (args.clientSeed === null) return false;
     if (typeof args.serverSeedHex !== 'string' || typeof args.commitment !== 'string') return false;
     const seedHex = args.serverSeedHex.toLowerCase();
     if (!HEX64_RE.test(seedHex) || !HEX64_RE.test(args.commitment.toLowerCase())) return false;

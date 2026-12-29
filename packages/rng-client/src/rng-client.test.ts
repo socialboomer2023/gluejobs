@@ -6,6 +6,7 @@ import { ErrorCode, PlatformError, type DrawRequest, type DrawSpec } from '@gp/c
 import { buildRngApp, createDrawService, DeterministicSeedSource, rngMigrations, verifyFairDraw } from '@gp/rng';
 import { HttpRngClient, LiveStudioProvider, MAX_RESPONSE_BYTES, MAX_SPECS, validateDrawValue, VirtualProvider } from './index';
 
+const SEAL_KEY = Buffer.alloc(32, 4);
 const wheel: DrawSpec = { kind: 'int', purpose: 'wheel', min: 0, max: 36 };
 
 /** A tiny server returning scripted responses, for the failure cases a real service would not produce. */
@@ -22,7 +23,7 @@ describe('against the real RNG service', () => {
   let client: HttpRngClient;
   beforeAll(async () => {
     db = await createTestDatabase('rngc', [rngMigrations]);
-    service = await createDrawService({ pool: db.pool, seedSource: new DeterministicSeedSource('client'), sealKey: Buffer.alloc(32, 4) });
+    service = await createDrawService({ pool: db.pool, seedSource: new DeterministicSeedSource('client'), sealKey: SEAL_KEY });
     app = buildRngApp(service);
     client = new HttpRngClient(await app.listen({ port: 0, host: '127.0.0.1' }));
   });
@@ -56,7 +57,8 @@ describe('against the real RNG service', () => {
       { kind: 'weighted', purpose: 'w1', weights: [1] }, { kind: 'weighted', purpose: 'w', weights: Array.from({ length: 1000 }, (_, i) => i + 1) },
       { kind: 'bytes', purpose: 'b1', n: 1 }, { kind: 'bytes', purpose: 'b', n: 1024 },
     ];
-    await client.commit('kinds-fair', 'cs');
+    await client.commit('kinds-fair');
+    await client.setClientSeed('kinds-fair', 'cs');
     for (const mode of ['standard', 'fair'] as const) {
       const out = await new VirtualProvider(client, mode).getResults(`kinds-${mode}`, specs);
       expect(out.map((d) => d.mode)).toEqual(specs.map(() => mode));
@@ -95,12 +97,50 @@ describe('against the real RNG service', () => {
 
   it('a provably fair round verifies from the client side', async () => {
     const fair = new VirtualProvider(client, 'fair');
-    const { commitment } = await client.commit('c4', 'my-seed');
+    const { commitment } = await client.commit('c4');
+    await expect(fair.getResults('c4', [wheel])).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE, message: 'client seed not set' });
+    expect(await client.setClientSeed('c4', 'my-seed')).toEqual({ clientSeed: 'my-seed' });
     const [r] = await fair.getResults('c4', [wheel]);
     await client.close('c4');
     const reveal = await client.reveal('c4');
-    expect(reveal.commitment).toBe(commitment);
+    expect(reveal).toMatchObject({ commitment, clientSeed: 'my-seed' });
     expect(verifyFairDraw({ serverSeedHex: reveal.serverSeed, commitment, clientSeed: 'my-seed', roundId: 'c4', drawSeq: 0, spec: wheel, claimed: r!.value })).toBe(true);
+  });
+});
+
+describe('client seed', () => {
+  it('passes the typed errors of setClientSeed through, and reveals a round without one', async () => {
+    const db = await createTestDatabase('rngc_seed', [rngMigrations]);
+    const service = await createDrawService({ pool: db.pool, seedSource: new DeterministicSeedSource('client-seed'), sealKey: SEAL_KEY });
+    const app = buildRngApp(service);
+    try {
+      const client = new HttpRngClient(await app.listen({ port: 0, host: '127.0.0.1' }));
+      await expect(client.setClientSeed('cs1', 'a')).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
+      // @ts-expect-error a client seed is not a parameter of commit
+      const { commitment } = await client.commit('cs1', 'a');
+      await expect(client.setClientSeed('cs1', 'has space')).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+      await client.setClientSeed('cs1', 'a');
+      expect(await client.setClientSeed('cs1', 'a')).toEqual({ clientSeed: 'a' });
+      await expect(client.setClientSeed('cs1', 'b')).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
+      expect(await client.commit('cs1')).toEqual({ commitment });
+      await client.close('cs1');
+      await expect(client.setClientSeed('cs1', 'a')).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE });
+      await client.commit('cs2');
+      await client.close('cs2');
+      expect((await client.reveal('cs2')).clientSeed).toBeNull();
+    } finally { await app.close(); await service.shutdown(); await db.drop(); }
+  });
+
+  it('refuses an answer that does not echo the client seed, or a malformed one', async () => {
+    for (const body of ['{}', 'null', '{"clientSeed":"other"}', '{"clientSeed":null}', '{"clientSeed":["mine"]}']) {
+      const s = await scripted(200, body);
+      try { await expect(new HttpRngClient(s.url).setClientSeed('r', 'mine'), body).rejects.toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: false } }); } finally { await s.close(); }
+    }
+    const seeds = { serverSeed: 'a'.repeat(64), commitment: 'b'.repeat(64) };
+    for (const clientSeed of [undefined, '', 5]) {
+      const s = await scripted(200, JSON.stringify({ ...seeds, clientSeed }));
+      try { await expect(new HttpRngClient(s.url).reveal('r'), String(clientSeed)).rejects.toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE }); } finally { await s.close(); }
+    }
   });
 });
 

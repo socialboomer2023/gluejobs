@@ -10,10 +10,26 @@ This document is the public specification of how provably-fair draws are derived
 
 The draw service MUST follow this lifecycle:
 
-1. **Commit.** Before the round starts, the server generates a random 32-byte server seed and publishes the commitment `SHA-256(server seed)` (64 lowercase hex characters). The player supplies (or is assigned) a client seed.
-2. **Play.** Every fair draw in the round is derived from the server seed, the client seed, the round id, the draw's `purpose` and a per-round draw sequence number `drawSeq`.
-3. **Close.** The round is closed; no further draws are made with this seed.
-4. **Reveal.** Only after the round is closed, the server seed is revealed (64 hex characters). A player checks that `SHA-256(revealed seed)` equals the commitment published in step 1, then recomputes each draw.
+| Step | What happens | Endpoint |
+|---|---|---|
+| 1. Commit | The server generates a random 32-byte server seed and stores it sealed. It returns only the commitment `SHA-256(server seed)` (64 lowercase hex characters). The request cannot contain a client seed; one is refused. | `POST /v1/rounds/:roundId/commit`, no body → `{ commitment }` |
+| 2. Publish | The operator shows the commitment to the player. | |
+| 3. Client seed | The player supplies a client seed, after having seen the commitment. It is stored once and is final. | `POST /v1/rounds/:roundId/client-seed`, `{ clientSeed }` → `{ clientSeed }` |
+| 4. Play | Every fair draw in the round is derived from the server seed, the client seed, the round id, the draw's `purpose` and a per-round draw sequence number `drawSeq`. Fair draws are refused until the client seed is set. | `POST /v1/draws`, `mode: "fair"` |
+| 5. Close | No further draws are made with this seed. | `POST /v1/rounds/:roundId/close`, no body → `{ state }` |
+| 6. Reveal | Only after the round is closed, the server seed is revealed (64 hex characters). The player checks that `SHA-256(revealed seed)` equals the commitment received in step 2, then recomputes each draw. | `POST /v1/rounds/:roundId/reveal`, no body → `{ serverSeed, commitment, clientSeed }` |
+
+### Why the order matters
+
+- **The server is bound first.** The server seed is fixed, and its hash is out, before the client seed exists. If the server knew the client seed first, it could try many server seeds, compute the outcomes of each, and commit to one that suits it. The revealed seed would still match the commitment, so the player could not notice.
+- **The player is bound second.** The client seed is final before the first draw, so it cannot be changed to suit outcomes already seen.
+
+**What the player must do.** The order is only worth something to a player who sees it: note the commitment *before* supplying the client seed, and supply a seed of one's own that the server could not predict. A commitment first shown afterwards, or a client seed assigned by the server, proves nothing about the choice of the server seed. The service enforces the order of the requests it receives; that the commitment really reaches the player in between is the duty of the game front end.
+
+### Details
+
+- Repeating `commit` returns the same commitment. Repeating `client-seed` with the same value succeeds while the round is open; another value is refused with `IDEMPOTENCY_CONFLICT`, and after closing any value is refused with `INVALID_STATE`.
+- A round can be closed and revealed without ever having a client seed. `reveal` then returns `clientSeed: null`, which means that **no fair draws were made** in it. The verifier returns "not verified" for every value claimed for such a round, and the audit reports a logged fair draw whose round has no client seed.
 
 ## 2. Inputs and constraints
 
@@ -25,7 +41,7 @@ The draw service MUST follow this lifecycle:
 | purpose | `^[A-Za-z0-9_.:-]{1,100}$` |
 | drawSeq | integer, 0 to 1,000,000 inclusive |
 
-Inputs outside these constraints are rejected; the verifier returns "not verified".
+Inputs outside these constraints, including a `null` client seed, are rejected; the verifier returns "not verified".
 
 ## 3. Byte stream
 
@@ -106,7 +122,7 @@ def shuffle(n, read):
     return a
 
 seed_hex = "<revealed server seed>"
-commitment = "<commitment published before the round>"
+commitment = "<commitment you noted before supplying the client seed>"
 seed = bytes.fromhex(seed_hex)
 assert len(seed) == 32 and hashlib.sha256(seed).hexdigest() == commitment
 
@@ -118,9 +134,9 @@ print(shuffle(10, read))                    # or: lo + uniform_below(hi - lo + 1
 
 The draw service MUST satisfy the following.
 
-- The commitment MUST be `SHA-256(server seed)` over the 32 raw bytes, published before play, so the server is bound to the seed without revealing it.
+- The commitment MUST be `SHA-256(server seed)` over the 32 raw bytes, published before the client seed is requested, so the server is bound to the seed without revealing it.
 - The server seed MUST be sealed at rest (AES-256-GCM, bound to the round id as associated data) and released only after the round is closed, so it cannot be used to predict draws in an open round.
-- The client seed MUST be chosen by or shown to the player before play, so the server cannot select a favourable stream after seeing it. Players should use a client seed of their own.
+- The server seed MUST be generated and committed before the client seed is known to the server, so the server cannot select a favourable stream after seeing it. The client seed MUST be set before the first fair draw and never change. Players should use a client seed of their own.
 - Each round MUST use its own server seed; a revealed seed MUST never be reused for later rounds.
 - Standard (non-fair) mode draws are **not** player-verifiable. They MUST be recorded in the audit log and reviewed through that mechanism.
 

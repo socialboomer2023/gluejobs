@@ -20,6 +20,12 @@ beforeAll(async () => {
 afterAll(async () => { await app?.close(); await svc?.shutdown(); await db?.drop(); });
 
 const post = (url: string, payload: unknown) => app.inject({ method: 'POST', url, payload: payload as object });
+/** Commit, then the client seed; returns the answer to the commit. */
+const openRound = async (id: string, clientSeed: string) => {
+  const committed = await post(`/v1/rounds/${id}/commit`, {});
+  if (committed.statusCode === 200) expect((await post(`/v1/rounds/${id}/client-seed`, { clientSeed })).statusCode).toBe(200);
+  return committed;
+};
 const spec = { kind: 'int', purpose: 'wheel', min: 0, max: 36 };
 
 describe('rng HTTP', () => {
@@ -32,7 +38,7 @@ describe('rng HTTP', () => {
   });
 
   it('runs a provably fair round end to end over HTTP', async () => {
-    const c = await post('/v1/rounds/hf/commit', { clientSeed: 'seed1' });
+    const c = await openRound('hf', 'seed1');
     expect(c.statusCode).toBe(200);
     const { commitment } = c.json();
     const d = (await post('/v1/draws', { roundId: 'hf', drawSeq: 0, spec, mode: 'fair' })).json();
@@ -50,8 +56,9 @@ describe('rng HTTP', () => {
     expect(clash.statusCode).toBe(409);
     expect(clash.json().error.code).toBe('IDEMPOTENCY_CONFLICT');
     expect((await post('/v1/rounds/nope/close', {})).json().error.code).toBe('NOT_FOUND');
-    expect((await post('/v1/rounds/bad id/commit', { clientSeed: 'x' })).statusCode).toBe(400);
-    expect((await post('/v1/rounds/ok/commit', { clientSeed: 'has space' })).statusCode).toBe(400);
+    expect((await post('/v1/rounds/bad id/commit', {})).statusCode).toBe(400);
+    expect((await post('/v1/rounds/bad id/client-seed', { clientSeed: 'x' })).statusCode).toBe(400);
+    expect((await post('/v1/rounds/ok/client-seed', { clientSeed: 'has space' })).statusCode).toBe(400);
     const malformed = await app.inject({ method: 'POST', url: '/v1/draws', headers: { 'content-type': 'application/json' }, payload: '{' });
     expect(malformed.statusCode).toBe(400);
     expect(malformed.json().error.code).toBe('VALIDATION');
@@ -69,7 +76,7 @@ describe('rng HTTP', () => {
   it('exposes no seed or state through any response', async () => {
     const all = JSON.stringify([
       (await post('/v1/draws', { roundId: 'h9', drawSeq: 0, spec })).json(),
-      (await post('/v1/rounds/h9f/commit', { clientSeed: 's' })).json(),
+      (await openRound('h9f', 's')).json(),
       (await post('/v1/rounds/h9f/close', {})).json(),
       (await app.inject({ method: 'GET', url: '/v1/audit' })).json(),
       (await post('/v1/rounds/nope/close', {})).json(),
@@ -79,7 +86,7 @@ describe('rng HTTP', () => {
   });
 
   it('reveals serverSeed only for a closed round', async () => {
-    const commitment = (await post('/v1/rounds/hr/commit', { clientSeed: 'abc' })).json().commitment;
+    const commitment = (await openRound('hr', 'abc')).json().commitment;
     const early = await post('/v1/rounds/hr/reveal', {});
     expect(early.statusCode).toBe(409);
     expect(early.body).not.toMatch(/serverSeed|sealed|seed_material/i);
@@ -103,16 +110,44 @@ describe('rng HTTP strict bodies and routing', () => {
     expect(e).toHaveProperty('detail');
   };
 
-  it('commit rejects unknown keys', async () => {
-    const res = await post('/v1/rounds/sk1/commit', { clientSeed: 'abc', playerId: 'p-1' });
-    expect(res.statusCode).toBe(400);
-    expect(res.json().error.code).toBe('VALIDATION');
+  it('commit refuses a client seed and any other key: the server seed must exist before the client seed is known', async () => {
+    for (const payload of [{ clientSeed: 'abc' }, { playerId: 'p-1' }, { clientSeed: 'abc', playerId: 'p-1' }]) {
+      const res = await post('/v1/rounds/sk1/commit', payload);
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION');
+    }
     expect((await db.pool.query("select 1 from rounds where round_id = 'sk1'")).rowCount).toBe(0);
+    const none = await app.inject({ method: 'POST', url: '/v1/rounds/sk1/commit' });
+    expect(none.statusCode).toBe(200);
+    expect(none.json()).toEqual({ commitment: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect((await post('/v1/rounds/sk1/commit', {})).json()).toEqual(none.json());
+  });
+
+  it('client-seed: strict body, echo, and typed errors', async () => {
+    const set = (id: string, payload: unknown) => post(`/v1/rounds/${id}/client-seed`, payload);
+    const code = async (id: string, payload: unknown) => { const res = await set(id, payload); return [res.statusCode, res.json().error?.code]; };
+    expect(await code('cseed', { clientSeed: 'abc' })).toEqual([404, 'NOT_FOUND']);
+    await post('/v1/rounds/cseed/commit', {});
+    const early = await post('/v1/draws', { roundId: 'cseed', drawSeq: 0, spec, mode: 'fair' });
+    expect(early.statusCode).toBe(409);
+    expect(early.json().error).toMatchObject({ code: 'INVALID_STATE', message: 'client seed not set' });
+    for (const bad of [undefined, {}, [], { clientSeed: 5 }, { clientSeed: null }, { clientSeed: '' }, { clientSeed: 'a'.repeat(129) }, { clientSeed: 'abc', playerId: 'p-1' }]) {
+      expect(await code('cseed', bad), JSON.stringify(bad)).toEqual([400, 'VALIDATION']);
+    }
+    expect((await db.pool.query("select client_seed from rounds where round_id = 'cseed'")).rows).toEqual([{ client_seed: null }]);
+    for (let i = 0; i < 2; i++) {
+      const ok = await set('cseed', { clientSeed: 'abc' });
+      expect([ok.statusCode, ok.json()]).toEqual([200, { clientSeed: 'abc' }]);
+    }
+    expect(await code('cseed', { clientSeed: 'other' })).toEqual([409, 'IDEMPOTENCY_CONFLICT']);
+    expect((await post('/v1/draws', { roundId: 'cseed', drawSeq: 0, spec, mode: 'fair' })).statusCode).toBe(200);
+    await post('/v1/rounds/cseed/close', {});
+    expect(await code('cseed', { clientSeed: 'abc' })).toEqual([409, 'INVALID_STATE']);
   });
 
   for (const op of ['close', 'reveal'] as const) {
     it(`${op} rejects any body but none or {}`, async () => {
-      await post(`/v1/rounds/nb-${op}/commit`, { clientSeed: 'abc' });
+      await openRound(`nb-${op}`, 'abc');
       for (const payload of ['{"playerId":"x"}', '[]', 'null', '"x"', '{"a":1}', '0']) {
         const res = await app.inject({ method: 'POST', url: `/v1/rounds/nb-${op}/${op}`, headers: H, payload });
         expect(res.statusCode, payload).toBe(400);
@@ -123,7 +158,7 @@ describe('rng HTTP strict bodies and routing', () => {
   }
 
   it('close and reveal accept no body, an empty JSON body and {}', async () => {
-    await post('/v1/rounds/eb/commit', { clientSeed: 'abc' });
+    await openRound('eb', 'abc');
     const close = await app.inject({ method: 'POST', url: '/v1/rounds/eb/close', headers: H, payload: '' });
     expect(close.statusCode).toBe(200);
     expect(close.json()).toEqual({ state: 'CLOSED' });
@@ -144,10 +179,11 @@ describe('rng HTTP strict bodies and routing', () => {
         isTyped(res);
         expect([400, 404]).toContain(res.statusCode);
       }
-      isTyped(await post(`/v1/rounds/${id}/commit`, { clientSeed: 'abc' }));
+      isTyped(await post(`/v1/rounds/${id}/commit`, {}));
+      isTyped(await post(`/v1/rounds/${id}/client-seed`, { clientSeed: 'abc' }));
     }
     // ':' is a legal id character: a known round with one works, an unknown one is a typed 404.
-    expect((await post('/v1/rounds/c%3Ax/commit', { clientSeed: 'abc' })).statusCode).toBe(200);
+    expect((await openRound('c%3Ax', 'abc')).statusCode).toBe(200);
     expect((await post('/v1/rounds/c%3Ax/close', {})).statusCode).toBe(200);
     expect((await post('/v1/rounds/zz%3Ayy/close', {})).json().error.code).toBe('NOT_FOUND');
     expect((await post('/v1/rounds/%0A/close', {})).json().error.code).toBe('VALIDATION');
@@ -195,7 +231,7 @@ describe('rng HTTP strict bodies and routing', () => {
 describe('rng HTTP secret scan', () => {
   it('the stored server seed appears only in the reveal response and its replay', async () => {
     const id = 'scan1';
-    const commit = await post(`/v1/rounds/${id}/commit`, { clientSeed: 'scan-seed' });
+    const commit = await openRound(id, 'scan-seed');
     const row = (await db.pool.query('select sealed_seed from rounds where round_id = $1', [id])).rows[0];
     const seedHex = open(SEAL_KEY, row.sealed_seed, id).toString('hex');
     expect(seedHex).toMatch(/^[0-9a-f]{64}$/);
@@ -208,12 +244,12 @@ describe('rng HTTP secret scan', () => {
       await post('/v1/draws', { roundId: id, drawSeq: 0, spec, mode: 'fair' }),
       await post('/v1/draws', { roundId: id, drawSeq: 0, spec, mode: 'fair' }),
       await post('/v1/draws', { roundId: `${id}-std`, drawSeq: 0, spec }),
-      await post(`/v1/rounds/${id}/commit`, { clientSeed: 'scan-seed' }),
+      await openRound(id, 'scan-seed'),
       await post(`/v1/rounds/${id}/close`, {}),
       await post(`/v1/rounds/${id}/reveal`, {}),
       await post(`/v1/rounds/${id}-none/reveal`, {}),
       await post('/v1/draws', { roundId: id, drawSeq: 9, spec: { kind: 'int', purpose: 'p', min: 9, max: 1 } }),
-      await post(`/v1/rounds/${id}/commit`, { clientSeed: 'x', playerId: 'p' }),
+      await post(`/v1/rounds/${id}/client-seed`, { clientSeed: 'x', playerId: 'p' }),
       await app.inject({ method: 'GET', url: '/v1/audit' }),
       await app.inject({ method: 'GET', url: '/nope' }),
       await app.inject({ method: 'POST', url: '/v1/rounds/%/close' }),
@@ -222,11 +258,11 @@ describe('rng HTTP secret scan', () => {
 
     // BEFORE reveal: build the list without reveal/close calls.
     const preRound = 'scan-pre';
-    await post(`/v1/rounds/${preRound}/commit`, { clientSeed: 'abc' });
+    await openRound(preRound, 'abc');
     const preSeed = open(SEAL_KEY, (await db.pool.query('select sealed_seed from rounds where round_id = $1', [preRound])).rows[0].sealed_seed, preRound).toString('hex');
     const pre = [
       await post('/v1/draws', { roundId: preRound, drawSeq: 0, spec, mode: 'fair' }),
-      await post(`/v1/rounds/${preRound}/commit`, { clientSeed: 'abc' }),
+      await openRound(preRound, 'abc'),
       await post(`/v1/rounds/${preRound}/reveal`, {}),
       await post(`/v1/rounds/${preRound}/close`, {}),
       await app.inject({ method: 'GET', url: '/v1/audit' }),
@@ -250,8 +286,8 @@ describe('rng HTTP secret scan', () => {
     expect(all[revealIdx]!.json().serverSeed).toBe(seedHex);
     const replay = await post(`/v1/rounds/${id}/reveal`, {});
     expect(replay.json().serverSeed).toBe(seedHex);
-    // after reveal, audit/draws/commit/close stay clean
-    for (const r of [await app.inject({ method: 'GET', url: '/v1/audit' }), await post('/v1/draws', { roundId: id, drawSeq: 0, spec, mode: 'fair' }), await post(`/v1/rounds/${id}/close`, {}), await post(`/v1/rounds/${id}/commit`, { clientSeed: 'scan-seed' })]) {
+    // after reveal, audit/draws/close/commit/client-seed stay clean
+    for (const r of [await app.inject({ method: 'GET', url: '/v1/audit' }), await post('/v1/draws', { roundId: id, drawSeq: 0, spec, mode: 'fair' }), await post(`/v1/rounds/${id}/close`, {}), await post(`/v1/rounds/${id}/commit`, {}), await post(`/v1/rounds/${id}/client-seed`, { clientSeed: 'scan-seed' })]) {
       expect(r.body).not.toContain(seedHex);
     }
   });

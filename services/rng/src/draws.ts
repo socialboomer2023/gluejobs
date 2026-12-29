@@ -9,11 +9,15 @@ import { isRetryableInfrastructureError, retryableCause } from './infrastructure
 import type { SeedSource } from './seed';
 
 /*
- * Lock order: `chain_head` first, then `rounds`. `draw` takes both (the round FOR SHARE); `commit`, `close` and `reveal` take
- * only the `rounds` row. Nothing may lock `rounds` and then `chain_head`: that would deadlock against `draw`.
+ * Lock order: `chain_head` first, then `rounds`. `draw` takes both (the round FOR SHARE); `commit`, `setClientSeed`, `close` and
+ * `reveal` take only the `rounds` row. Nothing may lock `rounds` and then `chain_head`: that would deadlock against `draw`.
  *
  * The FOR SHARE lock is what orders fair draws against `close` (FOR UPDATE): a draw that saw COMMITTED commits before `close`
- * can proceed, and a draw that comes later sees CLOSED. So no fair draw is ever logged after its round was closed.
+ * can proceed, and a draw that comes later sees CLOSED. So no fair draw is ever logged after its round was closed. In the same way
+ * it orders them against `setClientSeed` (FOR UPDATE): a draw sees either no client seed, and is refused, or the final one.
+ *
+ * Order of a fair round: `commit` fixes the server seed and publishes its hash, only then the client seed is supplied, and only
+ * then fair draws are made. The server cannot choose its seed to suit the client seed, nor the player theirs to suit the draws.
  *
  * `draw_log.seq` and `reseed_log.id` have gaps: a transaction that rolls back keeps the sequence numbers it took. A gap is not
  * a missing entry. Completeness is proven by the hash chain (`audit`), never by counting sequence numbers.
@@ -276,6 +280,7 @@ export class DrawService {
           const round = (await c.query('select * from rounds where round_id = $1 for share', [req.roundId])).rows[0];
           if (!round) throw new PlatformError(ErrorCode.NOT_FOUND, 'round has no commitment', { roundId: req.roundId });
           if (round.state !== 'COMMITTED') throw new PlatformError(ErrorCode.INVALID_STATE, 'round is closed to new fair draws', { roundId: req.roundId, state: round.state });
+          if (round.client_seed === null) throw new PlatformError(ErrorCode.INVALID_STATE, 'client seed not set', { roundId: req.roundId });
           const seed = this.openSeed(round);
           roundCommitment = round.commitment as string;
           clientSeed = round.client_seed as string;
@@ -316,27 +321,26 @@ export class DrawService {
     return seed;
   }
 
-  /** Creates the round's server seed and returns only its SHA-256 commitment. Idempotent for the same client seed. */
-  commit(roundId: string, clientSeed: string): Promise<{ commitment: string }> {
-    return typed(() => this.commitTx(roundId, clientSeed));
+  /**
+   * Step 1 of a fair round: creates and seals the round's server seed and returns only its SHA-256 commitment. It takes no client
+   * seed on purpose: show the commitment to the player before asking for theirs. Idempotent.
+   */
+  commit(roundId: string): Promise<{ commitment: string }> {
+    return typed(() => this.commitTx(roundId));
   }
 
-  private async commitTx(roundId: string, clientSeed: string): Promise<{ commitment: string }> {
+  private async commitTx(roundId: string): Promise<{ commitment: string }> {
     if (!RNG_ID_RE.test(roundId)) throw validation('invalid round id');
-    if (!CLIENT_SEED_RE.test(clientSeed)) throw validation('invalid client seed');
     for (let attempt = 0; ; attempt++) {
       try {
         return await this.tx(async (c) => {
-          const existing = await c.query('select client_seed, commitment from rounds where round_id = $1 for update', [roundId]);
-          if (existing.rowCount) {
-            if (existing.rows[0].client_seed !== clientSeed) throw new PlatformError(ErrorCode.IDEMPOTENCY_CONFLICT, 'round already committed with a different client seed', { roundId });
-            return { commitment: existing.rows[0].commitment };
-          }
+          const existing = await c.query('select commitment from rounds where round_id = $1 for update', [roundId]);
+          if (existing.rowCount) return { commitment: existing.rows[0].commitment };
           const serverSeed = await this.engine.bytes(32);
           const commitment = sha256Hex(serverSeed);
           await c.query(
-            "insert into rounds (round_id, state, commitment, client_seed, sealed_seed, created_at) values ($1, 'COMMITTED', $2, $3, $4, $5)",
-            [roundId, commitment, clientSeed, seal(this.sealKey, serverSeed, roundId), this.now()],
+            "insert into rounds (round_id, state, commitment, sealed_seed, created_at) values ($1, 'COMMITTED', $2, $3, $4)",
+            [roundId, commitment, seal(this.sealKey, serverSeed, roundId), this.now()],
           );
           return { commitment };
         });
@@ -346,6 +350,34 @@ export class DrawService {
         throw e;
       }
     }
+  }
+
+  /**
+   * Step 2 of a fair round: stores the client seed, which is final from then on. Fair draws are refused until it is set. A retry with
+   * the same value succeeds while the round is open, also after the first draw; another value is a conflict.
+   */
+  setClientSeed(roundId: string, clientSeed: string): Promise<{ clientSeed: string }> {
+    return typed(() => this.setClientSeedTx(roundId, clientSeed));
+  }
+
+  private async setClientSeedTx(roundId: string, clientSeed: string): Promise<{ clientSeed: string }> {
+    if (!RNG_ID_RE.test(roundId)) throw validation('invalid round id');
+    if (typeof clientSeed !== 'string' || !CLIENT_SEED_RE.test(clientSeed)) throw validation('invalid client seed');
+    return this.tx(async (c) => {
+      const r = (await c.query('select state, client_seed from rounds where round_id = $1 for update', [roundId])).rows[0];
+      if (!r) throw new PlatformError(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
+      if (r.state !== 'COMMITTED') throw new PlatformError(ErrorCode.INVALID_STATE, 'round is closed', { roundId, state: r.state });
+      if (r.client_seed === clientSeed) return { clientSeed };
+      if (r.client_seed !== null) throw new PlatformError(ErrorCode.IDEMPOTENCY_CONFLICT, 'round already has a different client seed', { roundId });
+      // Draws without a client seed are refused, so this finds something only if the records were tampered with. It needs no lock on
+      // the log: a fair draw locks the round FOR SHARE, so none can be added while we hold it. It must be a statement of its own,
+      // begun after the lock was granted, to see the draws that were committed while we waited for it.
+      if ((await c.query("select 1 from draw_log where round_id = $1 and mode = 'fair' limit 1", [roundId])).rowCount) {
+        throw new PlatformError(ErrorCode.INVALID_STATE, 'round already has fair draws', { roundId });
+      }
+      await c.query('update rounds set client_seed = $2 where round_id = $1', [roundId, clientSeed]);
+      return { clientSeed };
+    });
   }
 
   /** Stops new fair draws for the round; required before the seed can be revealed. Idempotent. */
@@ -362,12 +394,15 @@ export class DrawService {
     });
   }
 
-  /** Publishes the server seed of a closed round so every fair draw can be re-derived. Idempotent. */
-  reveal(roundId: string): Promise<{ serverSeed: string; commitment: string; clientSeed: string }> {
+  /**
+   * Publishes the server seed of a closed round so every fair draw can be re-derived. `clientSeed` is null when none was ever set:
+   * the round then has no fair draws. Idempotent.
+   */
+  reveal(roundId: string): Promise<{ serverSeed: string; commitment: string; clientSeed: string | null }> {
     return typed(() => this.revealTx(roundId));
   }
 
-  private async revealTx(roundId: string): Promise<{ serverSeed: string; commitment: string; clientSeed: string }> {
+  private async revealTx(roundId: string): Promise<{ serverSeed: string; commitment: string; clientSeed: string | null }> {
     return this.tx(async (c) => {
       const r = (await c.query('select * from rounds where round_id = $1 for update', [roundId])).rows[0];
       if (!r) throw new PlatformError(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
@@ -536,7 +571,8 @@ function fairDrawProblems(row: any, round: any): string[] {
   if (!round) return ['round record is missing'];
   const problems: string[] = [];
   if (round.commitment !== row.round_commitment) problems.push('round commitment differs from the one logged with the draw');
-  if (round.client_seed !== row.client_seed) problems.push('round client seed differs from the one logged with the draw');
+  if (round.client_seed === null) problems.push('round has no client seed although a fair draw was logged');
+  else if (round.client_seed !== row.client_seed) problems.push('round client seed differs from the one logged with the draw');
   if (round.state !== 'REVEALED') return problems;
   const seed = decodeRevealedSeed(round.revealed_seed);
   if (!seed || sha256Hex(seed) !== row.round_commitment) return problems; // already reported: as a bad seed or a changed commitment

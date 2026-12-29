@@ -65,7 +65,7 @@ create table rounds (
   round_id      text primary key,
   state         text        not null check (state in ('COMMITTED', 'CLOSED', 'REVEALED')),
   commitment    text        not null check (commitment ~ '^[0-9a-f]{64}$'),
-  client_seed   text        not null,
+  client_seed   text, -- null until the player supplies it, after the commitment was published; never changes afterwards
   sealed_seed   bytea       not null,
   revealed_seed text check (revealed_seed ~ '^[0-9a-f]{64}$'), -- null until reveal
   created_at    timestamptz not null,
@@ -76,12 +76,20 @@ create table rounds (
   check ((revealed_seed is not null) = (state = 'REVEALED'))
 );
 
--- What was committed never changes, and a round only moves COMMITTED -> CLOSED -> REVEALED, one step per update.
+-- What was committed never changes, and a round only moves COMMITTED -> CLOSED -> REVEALED, one step per update. The client seed is
+-- set once, from null to a value, by an update of a COMMITTED round that changes nothing else.
 create function guard_round_update() returns trigger language plpgsql as $$
 begin
-  if (new.round_id, new.commitment, new.client_seed, new.sealed_seed, new.created_at)
-     is distinct from (old.round_id, old.commitment, old.client_seed, old.sealed_seed, old.created_at) then
+  if (new.round_id, new.commitment, new.sealed_seed, new.created_at)
+     is distinct from (old.round_id, old.commitment, old.sealed_seed, old.created_at) then
     raise exception 'a round commitment is immutable' using errcode = '55000';
+  end if;
+  if new.client_seed is distinct from old.client_seed then
+    if old.client_seed is null and old.state = 'COMMITTED' and new.state = 'COMMITTED'
+       and (new.closed_at, new.revealed_seed, new.revealed_at) is not distinct from (old.closed_at, old.revealed_seed, old.revealed_at) then
+      return new;
+    end if;
+    raise exception 'the client seed of a round is set once, while it is open' using errcode = '55000';
   end if;
   if old.state = 'COMMITTED' and new.state = 'CLOSED'
      and new.closed_at is not null and new.revealed_seed is null and new.revealed_at is null then

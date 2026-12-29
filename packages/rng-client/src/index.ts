@@ -146,9 +146,18 @@ export class HttpRngClient {
     return d;
   }
 
-  async commit(roundId: string, clientSeed: string): Promise<{ commitment: string }> {
-    const parsed = z.object({ commitment: z.string().regex(/^[0-9a-f]{64}$/) }).safeParse(await this.call('POST', `/v1/rounds/${encodeURIComponent(roundId)}/commit`, { clientSeed }));
+  /** Step 1 of a provably-fair round. Show the commitment to the player before asking for their client seed. */
+  async commit(roundId: string): Promise<{ commitment: string }> {
+    const parsed = z.object({ commitment: z.string().regex(/^[0-9a-f]{64}$/) }).safeParse(await this.call('POST', `/v1/rounds/${encodeURIComponent(roundId)}/commit`, {}));
     if (!parsed.success) throw unavailable('rng returned a malformed commitment');
+    return parsed.data;
+  }
+
+  /** Step 2: stores the player's client seed, once, before the first fair draw. A retry with the same value is safe. */
+  async setClientSeed(roundId: string, clientSeed: string): Promise<{ clientSeed: string }> {
+    const parsed = z.object({ clientSeed: z.string() }).safeParse(await this.call('POST', `/v1/rounds/${encodeURIComponent(roundId)}/client-seed`, { clientSeed }));
+    if (!parsed.success) throw unavailable('rng returned a malformed client seed');
+    if (parsed.data.clientSeed !== clientSeed) throw unavailable('rng stored a different client seed than requested');
     return parsed.data;
   }
 
@@ -158,9 +167,10 @@ export class HttpRngClient {
     return parsed.data;
   }
 
-  async reveal(roundId: string): Promise<{ serverSeed: string; commitment: string; clientSeed: string }> {
+  /** `clientSeed` is null when the round never had one, and so no fair draws. */
+  async reveal(roundId: string): Promise<{ serverSeed: string; commitment: string; clientSeed: string | null }> {
     const parsed = z
-      .object({ serverSeed: z.string().regex(/^[0-9a-f]{64}$/), commitment: z.string().regex(/^[0-9a-f]{64}$/), clientSeed: z.string().min(1) })
+      .object({ serverSeed: z.string().regex(/^[0-9a-f]{64}$/), commitment: z.string().regex(/^[0-9a-f]{64}$/), clientSeed: z.string().min(1).nullable() })
       .safeParse(await this.call('POST', `/v1/rounds/${encodeURIComponent(roundId)}/reveal`, {}));
     if (!parsed.success) throw unavailable('rng returned a malformed reveal');
     return parsed.data;
@@ -170,6 +180,9 @@ export class HttpRngClient {
 /**
  * Outcomes from our own RNG. `drawSeq` is the occurrence number of each purpose within the round (the second 'die' draw is
  * drawSeq 1), so calling getResults again for the same round and specs returns the same results and consumes no randomness.
+ *
+ * In `fair` mode the round must have been prepared: `commit(roundId)`, then `setClientSeed(roundId, ...)` with the seed the player
+ * supplied after seeing the commitment. Until then getResults fails with NOT_FOUND or INVALID_STATE and draws nothing.
  */
 export class VirtualProvider implements ResultProvider {
   constructor(private readonly client: Pick<HttpRngClient, 'draw'>, private readonly mode: 'standard' | 'fair' = 'standard') {}
