@@ -27,6 +27,25 @@ const clientStatus = (err: unknown): number | null => {
   return typeof s === 'number' && Number.isInteger(s) && s >= 400 && s < 500 ? s : null;
 };
 
+const MAX_LOGGED_TEXT = 2000;
+const clip = (v: unknown): string => String(v).slice(0, MAX_LOGGED_TEXT);
+
+/**
+ * The only parts of an unexpected error that are logged. Never the object itself: database errors carry `detail` (with "Failing row
+ * contains (...)"), `where`, `parameters`, `cause` and similar fields that can hold sealed or revealed seeds. The stack holds the
+ * message at most, which is clipped too.
+ */
+function sanitizeError(err: unknown): { name: string; code?: string; message: string; stack?: string } {
+  if (!(err instanceof Error)) return { name: 'NonError', message: '(a value that is not an Error was thrown)' };
+  const code = (err as { code?: unknown }).code;
+  return {
+    name: clip(err.name),
+    ...(typeof code === 'string' ? { code: clip(code) } : {}),
+    message: clip(err.message),
+    ...(typeof err.stack === 'string' ? { stack: clip(err.stack) } : {}),
+  };
+}
+
 /** A Fastify app whose errors always come back as { error: { code, message, detail } }. */
 export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
   const app = Fastify({
@@ -72,7 +91,7 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
       const fcode = (err as { code?: unknown }).code;
       return reply.status(status).send({ error: { code, message: (err as Error).message || 'bad request', detail: typeof fcode === 'string' ? { reason: fcode } : {} } });
     }
-    app.log.error(err);
+    app.log.error({ err: sanitizeError(err) }, 'unexpected error');
     return reply.status(500).send({ error: { code: ErrorCode.INTERNAL, message: 'internal error', detail: {} } });
   });
   app.setNotFoundHandler((_req, reply) => reply.status(404).send({ error: { code: ErrorCode.NOT_FOUND, message: 'route not found', detail: {} } }));

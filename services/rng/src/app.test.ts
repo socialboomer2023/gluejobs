@@ -451,3 +451,44 @@ describe('rng HTTP retryable 503 through the real service', () => {
     expect((await app3.inject({ method: 'POST', url: '/v1/draws', payload: { roundId: 'l1', drawSeq: 0, spec } })).statusCode).toBe(200);
   });
 });
+
+describe('rng HTTP unexpected database errors', () => {
+  it('a real constraint violation on rounds answers a generic 500 and logs no seed, sealed or revealed', async () => {
+    const db5 = await createTestDatabase('rng_http_pgerr', [rngMigrations]);
+    const svc5 = await createDrawService({ pool: db5.pool, seedSource: new DeterministicSeedSource('http-pgerr'), sealKey: SEAL_KEY });
+    const lines: string[] = [];
+    const app5 = buildRngApp(svc5, { logger: { level: 'trace', stream: { write: (l: string) => { lines.push(l); } } } });
+    const send = (url: string, payload: object = {}) => app5.inject({ method: 'POST', url, payload });
+    const errors = () => lines.map((l) => JSON.parse(l)).filter((l) => l.level >= 50);
+    try {
+      await send('/v1/rounds/r1/commit');
+      await send('/v1/rounds/r1/client-seed', { clientSeed: 'cs' });
+      const box: Buffer = (await db5.pool.query("select sealed_seed from rounds where round_id = 'r1'")).rows[0].sealed_seed;
+      const seedHex = open(SEAL_KEY, box, 'r1').toString('hex');
+      // PostgreSQL clips long values in `detail` (to about 60 characters), so the start of each secret is what can leak.
+      const secrets = [seedHex.slice(0, 32), box.toString('hex').slice(0, 32)];
+
+      // Precondition: the raw database error really does carry the row, otherwise this test proves nothing.
+      await db5.pool.query("alter table rounds add constraint no_close check (state <> 'CLOSED') not valid");
+      const raw = await db5.pool.query("update rounds set state = 'CLOSED', closed_at = now() where round_id = 'r1'").catch((e: unknown) => e as { code: string; detail: string });
+      expect(raw).toMatchObject({ code: '23514' });
+      expect((raw as { detail: string }).detail).toContain(box.toString('hex').slice(0, 32));
+
+      const closed = await send('/v1/rounds/r1/close');
+      expect(closed.statusCode).toBe(500);
+      expect(closed.json()).toEqual({ error: { code: 'INTERNAL', message: 'internal error', detail: {} } });
+      expect(errors()).toHaveLength(1);
+      expect(errors()[0]).toMatchObject({ msg: 'unexpected error', err: { name: 'error', code: '23514' } });
+
+      await db5.pool.query('alter table rounds drop constraint no_close');
+      expect((await send('/v1/rounds/r1/close')).statusCode).toBe(200);
+      await db5.pool.query("alter table rounds add constraint no_reveal check (state <> 'REVEALED') not valid");
+      const revealed = await send('/v1/rounds/r1/reveal');
+      expect(revealed.statusCode).toBe(500);
+      expect(revealed.body).not.toContain(seedHex.slice(0, 32));
+      expect(errors()).toHaveLength(2);
+      for (const secret of secrets) expect(lines.join('')).not.toContain(secret);
+      expect(lines.join('')).not.toMatch(/Failing row|"detail"/);
+    } finally { await app5.close(); await svc5.shutdown(); await db5.drop(); }
+  });
+});

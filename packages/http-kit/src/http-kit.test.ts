@@ -55,6 +55,35 @@ describe('createApp typed errors', () => {
     expect(JSON.parse(lines[0]!).err.message).toBe('secret-db-password');
   });
 
+  it('logs an unexpected error as a sanitized record: name, code, message and stack, nothing else', async () => {
+    const lines: string[] = [];
+    const app = createApp({ logger: { level: 'trace', stream: { write: (l: string) => { lines.push(l); } } } });
+    const pgError = () => Object.assign(new Error('duplicate key value violates unique constraint "rounds_pkey"'), {
+      name: 'DatabaseError', code: '23505', detail: 'Failing row contains (SECRET-SEED-VALUE)', where: 'SQL statement WHERE-SECRET', hint: 'HINT-SECRET',
+      parameters: ['SECRET'], routine: 'ROUTINE-SECRET', table: 'rounds', column: 'sealed_seed', constraint: 'CONSTRAINT-SECRET', schema: 'public',
+      cause: Object.assign(new Error('CAUSE-SECRET'), { detail: 'CAUSE-DETAIL-SECRET' }), body: { password: 'BODY-SECRET' },
+    });
+    app.post('/pg', async () => { throw pgError(); });
+    app.get('/long', async () => { throw new Error('m'.repeat(5000)); });
+    app.get('/string', async () => { throw 'thrown-string-SECRET'; }); // eslint-disable-line @typescript-eslint/only-throw-error
+    const res = await app.inject({ method: 'POST', url: '/pg', payload: { password: 'BODY-SECRET' } });
+    expect(res.statusCode).toBe(500);
+    expect(res.json()).toEqual({ error: { code: 'INTERNAL', message: 'internal error', detail: {} } });
+    const errors = lines.map((l) => JSON.parse(l)).filter((l) => l.level >= 50);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ msg: 'unexpected error', err: { name: 'DatabaseError', code: '23505', message: 'duplicate key value violates unique constraint "rounds_pkey"' } });
+    expect(errors[0].err.stack).toContain('duplicate key value');
+    expect(Object.keys(errors[0].err).filter((k) => k !== 'type').sort()).toEqual(['code', 'message', 'name', 'stack']);
+    expect(lines.join('')).not.toMatch(/SECRET|Failing row|"parameters"|"detail"|"where"|"hint"|"cause"|"table"|"column"|"routine"|"constraint"/);
+    await app.inject({ method: 'GET', url: '/long' });
+    await app.inject({ method: 'GET', url: '/string' });
+    const more = lines.map((l) => JSON.parse(l)).filter((l) => l.level >= 50).slice(1);
+    expect(more[0].err.message).toHaveLength(2000);
+    expect(more[0].err.stack.length).toBeLessThanOrEqual(2000);
+    expect(more[1].msg).toBe('unexpected error');
+    expect(lines.join('')).not.toContain('thrown-string-SECRET');
+  });
+
   it('logs a PlatformError with a 5xx status: code, detail and only the message of its cause', async () => {
     const lines: string[] = [];
     const app = createApp({ logger: { level: 'trace', stream: { write: (l: string) => { lines.push(l); } } } });
