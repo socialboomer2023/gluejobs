@@ -40,7 +40,7 @@ export class World {
     // Several files run at once, and the server has 100 connections.
     for (const d of [ledger, wallet, player, rules]) (d.pool.options as { max: number }).max = 4;
     await broker.createTopics([...COUNTERS_TOPICS, ...ELIGIBILITY_TOPICS].map((topic) => ({ topic, partitions: 4 })));
-    const app = buildLedgerApp(ledger.pool);
+    const app = buildLedgerApp(ledger.pool, { closeGraceMs: 2_000 });
     const url = await app.listen({ port: 0, host: '127.0.0.1' });
     const running = [['ledger', ledger], ['player', player]].flatMap(([producer, db]) => Array.from({ length: relays }, () =>
       new OutboxRelay({ pool: (db as TestDatabase).pool, broker, producer: producer as string, batch: 25, pollIntervalMs: 5, backoff: { baseMs: 5, maxMs: 200 } })));
@@ -59,7 +59,7 @@ export class World {
       pool, broker: this.broker, ledger: this.ledger, now: this.now, closeAfterStop: [() => pool.end()],
       sweepIntervalMs: 20, applyIntervalMs: 20, freshnessIntervalMs: 10, ...o,
     });
-    const app = buildRulesApp(runtime.service);
+    const app = buildRulesApp(runtime.service, { closeGraceMs: 2_000 });
     await runtime.start();
     const url = await app.listen({ port, host: '127.0.0.1' });
     await until(() => runtime.service.blocked() === null, 'fresh player data');

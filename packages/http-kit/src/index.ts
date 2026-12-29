@@ -17,6 +17,12 @@ export interface CreateAppOptions {
    * Default false (unchanged behaviour).
    */
   allowEmptyJsonBody?: boolean;
+  /**
+   * After this long, `app.close()` cuts the connections that are still open. Without it, close waits for every connection that is
+   * not idle, and one on which a client has never sent anything (it gave up while connecting) does not count as idle: it holds
+   * up the shutdown for a minute or more. Set it above the longest request. Default: no limit (unchanged behaviour).
+   */
+  closeGraceMs?: number;
 }
 
 /** Longest accepted path parameter (Fastify's default is 100; ids here are short, 200 leaves headroom). Longer -> typed 414. */
@@ -75,6 +81,8 @@ const causeMessageOf = (err: Error): string | undefined => {
 
 /** A Fastify app whose errors always come back as { error: { code, message, detail } }. */
 export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
+  const { closeGraceMs } = opts;
+  if (closeGraceMs !== undefined && (!Number.isSafeInteger(closeGraceMs) || closeGraceMs < 1)) throw new Error('closeGraceMs must be a positive integer');
   const app = Fastify({
     logger: opts.logger ?? false,
     routerOptions: { maxParamLength: MAX_PARAM_LENGTH },
@@ -89,6 +97,13 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
       return (reply as unknown as { status(n: number): { send(p: unknown): unknown } }).status(status).send(payload);
     },
   });
+  if (closeGraceMs !== undefined) {
+    app.addHook('preClose', async () => {
+      const timer = setTimeout(() => app.server.closeAllConnections(), closeGraceMs);
+      timer.unref();
+      app.server.once('close', () => clearTimeout(timer));
+    });
+  }
   if (opts.allowEmptyJsonBody === true) {
     const secureParse = app.getDefaultJsonParser('error', 'error');
     app.removeContentTypeParser('application/json');

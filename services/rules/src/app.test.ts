@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import { connect } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { consumerMigrations } from '@gp/consumer';
 import { createTestDatabase, createTransportPool, type TestDatabase } from '@gp/db';
@@ -109,6 +111,17 @@ it('configurations: create, repeat, effective rules', async () => {
 it('reconciliation passes an outage of the ledger on as such', async () => {
   const res = await call('POST', '/v1/reconciliations', { playerId: player, currency: 'USD', from: '2026-06-10T00:00:00Z', to: '2026-06-11T00:00:00Z' });
   expect([res.statusCode, res.json().error.code]).toEqual([503, 'LEDGER_UNAVAILABLE']);
+});
+
+it('closing does not wait for a client that never sends anything', async () => {
+  const other = buildRulesApp(new RulesService({ pool: db.pool, ledger, lag: async () => 0n }), { closeGraceMs: 20 });
+  const url = await other.listen({ port: 0, host: '127.0.0.1' });
+  const socket = connect(Number(new URL(url).port), '127.0.0.1');
+  socket.on('error', () => undefined);
+  await once(socket, 'connect');
+  await fetch(`${url}/health`);
+  await other.close();
+  socket.destroy();
 });
 
 it('health is about the process, readiness about whether checks are answered', async () => {

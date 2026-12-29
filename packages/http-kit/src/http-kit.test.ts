@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import { connect } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { ErrorCode, PlatformError } from '@gp/contracts';
@@ -244,4 +246,33 @@ describe('createApp router-level errors and options', () => {
     expect(c.statusCode).toBe(409);
     expect(c.headers['retry-after']).toBeUndefined();
   });
+});
+
+describe('closing', () => {
+  /** A connection on which nothing was ever sent, as a client leaves behind that gave up while connecting. */
+  const silentConnection = async (url: string) => {
+    const socket = connect(Number(new URL(url).port), '127.0.0.1');
+    socket.on('error', () => undefined);
+    await once(socket, 'connect');
+    return socket;
+  };
+  it('with closeGraceMs, a silent connection cannot hold up close, and a request in hand is still answered', async () => {
+    const app = createApp({ closeGraceMs: 150 });
+    let release!: () => void;
+    let arrived!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    const inHand = new Promise<void>((r) => { arrived = r; });
+    app.get('/slow', async () => { arrived(); await held; return { ok: true }; });
+    const url = await app.listen({ port: 0, host: '127.0.0.1' });
+    const socket = await silentConnection(url);
+    await fetch(`${url}/none`); // the server has seen the socket by now
+    const answer = fetch(`${url}/slow`).then((r) => r.json());
+    await inHand;
+    const closed = app.close();
+    release();
+    expect(await answer).toEqual({ ok: true });
+    await closed;
+    socket.destroy();
+  });
+  it('refuses a grace that is not a positive integer', () => { for (const closeGraceMs of [0, -1, 1.5, NaN]) expect(() => createApp({ closeGraceMs })).toThrow(/closeGraceMs/); });
 });

@@ -28,7 +28,7 @@ await app.listen({ port });
 
 - Run a relay with `producer: 'rules'` for `rules.limit_changed`, and create the topic `rules.limit`.
 - Run several instances. They share all state through the database.
-- Termination grace period: 60 s (the handler in hand up to 30 s, a query up to 15 s).
+- Termination grace period: 60 s (open connections are cut after 20 s, then the handler in hand up to 30 s).
 - The clocks of rules and ledger instances must be synchronised: periods come from the ledger's clock for counted entries and from this service's clock for checks.
 - Internal networks only. The API is unauthenticated until the gateway plan: whoever reaches it can write configurations.
 - The database role should not own the tables, and should have neither `TRIGGER` nor `TRUNCATE`: an owner can switch the append-only triggers off.
