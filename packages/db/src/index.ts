@@ -94,12 +94,25 @@ export async function withClient<T>(pool: pg.Pool, fn: (client: pg.PoolClient, d
   }
 }
 
+/** The transaction was not committed although nothing threw: a failed statement was caught inside it, and Postgres rolled it back. */
+export class TransactionAbortedError extends Error {
+  override name = 'TransactionAbortedError';
+  constructor() {
+    super('the transaction was rolled back instead of committed: a failed statement was caught inside it');
+  }
+}
+
+/**
+ * Runs fn in a transaction. Throws unless the transaction was committed: after a failed statement that fn has caught, Postgres
+ * answers COMMIT with ROLLBACK and no error, and everything written would be gone without notice.
+ */
 export async function withTx<T>(pool: pg.Pool, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
   return withClient(pool, async (client, discard) => {
     try {
       await client.query('BEGIN');
       const result = await fn(client);
-      await client.query('COMMIT');
+      const committed = await client.query('COMMIT');
+      if (committed?.command === 'ROLLBACK') throw new TransactionAbortedError(); // `?.`: some tests use stand-ins for a client
       return result;
     } catch (err) {
       await client.query('ROLLBACK').catch(discard); // the original error is what the caller needs

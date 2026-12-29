@@ -1,11 +1,11 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { createPool, createTestDatabase, type TestDatabase } from '@gp/db';
+import { createPool, createTestDatabase, type PoolClient, type TestDatabase } from '@gp/db';
 import { freezableProxy } from '@gp/db/src/testing';
 import { ErrorCode, PlatformError, type EventEnvelope } from '@gp/contracts';
 import { InMemoryBroker, type Broker } from '@gp/broker';
 import { deferred, until } from '@gp/broker/src/testing';
 import {
-  NonRetryableError, TransientError, consume, consumerMigrations, replayDeadLetters,
+  NonRetryableError, TransactionControlError, TransientError, consume, consumerMigrations, replayDeadLetters,
   type ConsumeOptions, type Consumer, type DeadLetterInfo, type EventHandler, type RetryInfo, type Tx,
 } from './index';
 
@@ -207,6 +207,56 @@ describe('consume', () => {
     await caughtUp();
     expect(await effects()).toEqual([]);
     expect(told).toMatchObject([{ reason: 'handler_failed', error: expect.stringContaining('swallow') }]);
+  });
+
+  it.each(['ROLLBACK', 'rollback', ' /*x*/ ROLLBACK', 'select 1; ROLLBACK', 'COMMIT', 'BEGIN', "ROLLBACK; INSERT INTO effects (event_id, reason) VALUES ('stray', 'stray')", 'SAVEPOINT a', 'SET TRANSACTION READ ONLY', 'END', 'ABORT'])(
+    'never loses an event silently when its handler runs %s, whether or not it hides the error', async (sql) => {
+      for (const hide of [false, true]) {
+        await send(event('x'));
+        let error: unknown;
+        const { letters: told, consumer } = await start(async (e, tx) => {
+          await record(e, tx);
+          await tx.query(sql).catch((err: unknown) => { error = err; if (!hide) throw err; });
+        }, { maxAttempts: 2 });
+        await caughtUp();
+        expect(error).toBeInstanceOf(TransactionControlError);
+        expect(consumer.status()).toMatchObject({ processed: 0, deadLettered: 1 });
+        expect(told).toMatchObject([{ reason: 'handler_failed', error: expect.stringContaining('transaction') }]);
+        await consumer.stop();
+      }
+      expect(await effects()).toEqual([]);
+      expect((await db.pool.query('select 1 from processed_events')).rowCount).toBe(0);
+    });
+
+  it('notices a lost mark even when the statement that ended the transaction got past the check', async () => {
+    // A stand-in for any way round the check: the same connection, without the guard.
+    const clients: PoolClient[] = [];
+    const remember = (c: PoolClient) => { clients.push(c); };
+    db.pool.on('acquire', remember);
+    try {
+      for (const sql of ['ROLLBACK; BEGIN', 'COMMIT; BEGIN', 'ROLLBACK', 'COMMIT']) {
+        await send(event(sql));
+        const { retries, consumer } = await start(async (_e, tx) => {
+          const { pid } = (await tx.query('select pg_backend_pid() as pid')).rows[0];
+          await clients.find((c) => (c as unknown as { processID: number }).processID === pid)!.query(sql);
+        }, { group: `g-${sql}` });
+        await until(async () => (await consumer.lag()) === 0n, sql);
+        expect(retries[0], sql).toMatchObject({ message: expect.stringContaining('ended') });
+        await consumer.stop();
+        await db.pool.query('truncate dead_letters');
+      }
+    } finally { db.pool.off('acquire', remember); }
+  });
+
+  it('allows ordinary statements, several in one string too', async () => {
+    await send(event('x'));
+    await start(async (e, tx) => {
+      await tx.query("insert into effects (event_id, reason) values ('a', 'commit; rollback'); update effects set reason = reason || '!'");
+      expect((await tx.query('select reason from effects where event_id = $1', ['a'])).rows).toEqual([{ reason: 'commit; rollback!' }]);
+      await record(e, tx);
+    });
+    await caughtUp();
+    expect(await effects()).toEqual(['commit; rollback!', 'x']);
   });
 
   it('rolls back a handler that takes too long, keeps it off the connection, and tries again', async () => {

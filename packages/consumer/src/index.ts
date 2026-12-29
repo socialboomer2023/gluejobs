@@ -1,11 +1,15 @@
-export * from './rebuild';
-
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { transientDbCause, withClient, type MigrationSource, type Pool, type PoolClient } from '@gp/db';
 import { fingerprint } from '@gp/idempotency';
 import { PlatformError, eventsOnTopic, httpStatusFor, isEventName, parseEvent, type EventEnvelope, type EventName, type EventOf } from '@gp/contracts';
+import { NonRetryableError, TransientError } from './errors';
+import { TransactionControlError, transactionControlIn } from './sql-guard';
 import { BrokerError, errorText, fullJitter, notify, sleep, withTimeout, type BackoffOptions, type Broker, type BrokerMessage, type SubscriptionIssue } from '@gp/broker';
+
+export * from './errors';
+export * from './rebuild';
+export { TransactionControlError } from './sql-guard';
 
 /** Add this to the migration sources of every service that consumes events. */
 export const consumerMigrations: MigrationSource = {
@@ -15,6 +19,7 @@ export const consumerMigrations: MigrationSource = {
 
 /** The transaction of one event. Usable only while the handler runs. */
 export interface Tx {
+  /** Rejects with TransactionControlError for BEGIN, COMMIT, ROLLBACK, SAVEPOINT and the like. To undo everything, throw. */
   query(text: string, params?: unknown[]): Promise<{ rows: any[]; rowCount: number | null }>;
 }
 
@@ -25,16 +30,6 @@ export interface Tx {
 export type EventHandler<N extends EventName> = (event: EventOf<N>, tx: Tx) => Promise<void>;
 export type Handlers = { [N in EventName]?: EventHandler<N> };
 type AnyHandler = (event: EventEnvelope, tx: Tx) => Promise<void>;
-
-/** Throw this from a handler when trying again cannot help: the event is dead-lettered at once. */
-export class NonRetryableError extends Error {
-  override name = 'NonRetryableError';
-}
-
-/** Throw this from a handler when something it needs is away for now: the event is tried again until it succeeds, and never dead-lettered. */
-export class TransientError extends Error {
-  override name = 'TransientError';
-}
 
 export type DeadLetterReason = 'malformed' | 'unknown_event' | 'invalid_payload' | 'id_conflict' | 'handler_failed';
 
@@ -115,7 +110,7 @@ function isTransient(e: unknown): boolean {
   return false;
 }
 
-/** Like `withTx`, but notices a commit that did not happen, and leaves nothing behind when the handler or the connection hangs. */
+/** Like `withTx`, but leaves nothing behind when the handler or the connection hangs. */
 async function inTransaction<T>(pool: Pool, handlerTimeoutMs: number, fn: (c: PoolClient) => Promise<T>): Promise<T> {
   return withClient(pool, async (c, discard) => {
     try {
@@ -124,9 +119,8 @@ async function inTransaction<T>(pool: Pool, handlerTimeoutMs: number, fn: (c: Po
       // in processed_events, and nobody else can process the event.
       await c.query("select set_config('idle_in_transaction_session_timeout', $1, true)", [String(handlerTimeoutMs)]);
       const result = await fn(c);
-      // After a failed statement that the handler caught, Postgres answers COMMIT with ROLLBACK, and that is not an error.
-      const { command } = await c.query('COMMIT');
-      if (command !== 'COMMIT') throw new Error('the transaction was rolled back: a handler must not swallow a failed statement');
+      const { command } = await c.query('COMMIT'); // of an aborted transaction, Postgres answers ROLLBACK, without an error
+      if (command !== 'COMMIT') throw new Error('the transaction was rolled back instead of committed');
       return result;
     } catch (e) {
       // The handler may still be using the connection: close it instead of giving it back.
@@ -135,6 +129,21 @@ async function inTransaction<T>(pool: Pool, handlerTimeoutMs: number, fn: (c: Po
       throw e;
     }
   });
+}
+
+/**
+ * Checks that the mark is still there and was written by the transaction that is open now. If the handler has ended the
+ * transaction in whatever way, COMMIT would succeed all the same, and the event would be lost, or half applied.
+ */
+async function assertMarkHeld(c: PoolClient, consumer: string, eventId: string): Promise<void> {
+  let held: boolean;
+  try {
+    held = (await c.query('select 1 from processed_events where consumer = $1 and event_id = $2 and xmin = pg_current_xact_id()::xid', [consumer, eventId])).rowCount === 1;
+  } catch (e) {
+    if ((e as { code?: unknown }).code !== '25P02') throw e; // in_failed_sql_transaction
+    throw new Error('the transaction was aborted: a handler must not swallow a failed statement');
+  }
+  if (!held) throw new Error('the handler has ended the transaction of the event');
 }
 
 /** Marks the event as processed and runs the handler, both in the given transaction. */
@@ -148,15 +157,24 @@ async function apply(c: PoolClient, consumer: string, event: EventEnvelope, hand
     return 'duplicate';
   }
   let over = false;
+  let refused: TransactionControlError | undefined;
   const tx: Tx = {
-    // Late queries of a handler must not run on a connection that belongs to someone else by then.
-    query: async (text, params) => { if (over) throw new Error('the transaction of this event is over'); return c.query(text, params); },
+    query: async (text, params) => {
+      // Late queries of a handler must not run on a connection that belongs to someone else by then.
+      if (over) throw new Error('the transaction of this event is over');
+      if (typeof text !== 'string') throw new TypeError('tx.query takes the statement as a string'); // an object would get past the check
+      const control = transactionControlIn(text);
+      if (control) throw (refused = new TransactionControlError(control));
+      return c.query(text, params);
+    },
   };
   try {
     await withTimeout((async () => handler(event, tx))(), timeoutMs, () => new HandlerTimeoutError(`handler took longer than ${timeoutMs} ms`));
   } finally {
     over = true;
   }
+  if (refused) throw refused; // the handler has caught it, but it relied on something that did not happen
+  await assertMarkHeld(c, consumer, event.id);
   return 'processed';
 }
 

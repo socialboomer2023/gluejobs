@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import pg from 'pg';
-import { createPool, createTestDatabase, migrate, withClient, withTx, type TestDatabase } from './index';
+import { TransactionAbortedError, createPool, createTestDatabase, migrate, withClient, withTx, type TestDatabase } from './index';
 import { freezableProxy } from './testing';
 
 const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? 'postgres://postgres:postgres@localhost:5432/postgres';
@@ -157,6 +157,23 @@ describe('withTx', () => {
     const failed = fakePool(false);
     await expect(withTx(failed.pool, async () => { throw new Error('x'); })).rejects.toThrow('x');
     expect(failed.releases[0]![0]).toBeFalsy();
+  });
+
+  it('fails when a statement error was swallowed: Postgres answers that COMMIT with ROLLBACK and no error', async () => {
+    await withFreshDb(async (pool) => {
+      await pool.query('create table t (id int primary key)');
+      const attempt = withTx(pool, async (c) => {
+        await c.query('insert into t values (1)');
+        await c.query("insert into t values ('secret')").catch(() => undefined);
+        return 'success';
+      });
+      await expect(attempt).rejects.toBeInstanceOf(TransactionAbortedError);
+      await expect(attempt).rejects.toThrow(/rolled back/);
+      await expect(attempt).rejects.not.toThrow(/secret/);
+      expect((await pool.query('select * from t')).rowCount).toBe(0);
+      expect(await withTx(pool, async (c) => (await c.query('insert into t values (2)')).rowCount), 'the pool stays usable').toBe(1);
+      expect(pool.totalCount).toBe(1);
+    });
   });
 });
 

@@ -107,7 +107,7 @@ const consumer = await consume({
 `packages/consumer/test/activity-consumer.ts` is a complete example. Apply `consumerMigrations` to the consumer's database first.
 
 - Write only through `tx`, await every query, and do not catch a failed statement and go on.
-- Never end the transaction in a handler: neither `COMMIT` nor `ROLLBACK`. A `ROLLBACK` takes the mark and the effect of the event with it. To undo, throw an error.
+- Never end the transaction in a handler: neither `COMMIT` nor `ROLLBACK`. `tx.query` refuses both, as well as `BEGIN`, `SAVEPOINT` and `SET TRANSACTION`, and the event is dead-lettered. To undo, throw an error.
 - The group name is also the key of `processed_events`. Renaming a group applies every event again.
 - The pool needs a connection for every partition worked on at once (`partitionsConsumedConcurrently`, default 4), besides what else uses it.
 
