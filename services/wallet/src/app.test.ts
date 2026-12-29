@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildWalletApp } from './app';
 import { createPool } from '@gp/db';
-import { ErrorCode } from '@gp/contracts';
-import { allowAllRules } from './rules';
+import { ErrorCode, PlatformError, type RulesClient } from '@gp/contracts';
+import { allowAllRulesForTests } from './testing';
 import { Wallet } from './wallet';
 import { startHarness, type Harness } from './testkit';
 
@@ -42,7 +42,7 @@ describe('wallet HTTP', () => {
     await post('/v1/deposits', { playerId: 'wb', currency: 'USD', amount: '100', idempotencyKey: 'wbd' });
     await post('/v1/reservations', { betId: 'wb1', roundId: 'wbr', playerId: 'wb', currency: 'USD', amount: '10' });
     const pool = createPool(h.walletDb.url, { lockTimeoutMs: 300, onError: () => undefined });
-    const busyApp = buildWalletApp(new Wallet({ pool, ledger: h.ledger, rules: allowAllRules }));
+    const busyApp = buildWalletApp(new Wallet({ pool, ledger: h.ledger, rules: allowAllRulesForTests }));
     const holder = await h.walletDb.pool.connect();
     try {
       await holder.query('begin');
@@ -102,6 +102,22 @@ describe('wallet HTTP', () => {
     await conflict('/v1/reservations/cb1/settle', { payout: '60' }, 'IDEMPOTENCY_CONFLICT');
     await conflict('/v1/reservations/cb1/refund', {}, 'INVALID_STATE');
     expect((await app.inject({ method: 'GET', url: '/v1/players/c1/balances/USD' })).json()).toEqual({ cash: '950', reserved: '0' });
+  });
+
+  it('answers 403 to a denial and 503 to an outage of the rules, for deposits and bets', async () => {
+    const replies = async (rules: RulesClient) => {
+      const gated = buildWalletApp(new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules }));
+      const res = [
+        await gated.inject({ method: 'POST', url: '/v1/deposits', payload: { playerId: 'gx', currency: 'USD', amount: '5', idempotencyKey: 'gx' } }),
+        await gated.inject({ method: 'POST', url: '/v1/reservations', payload: { betId: 'gx', roundId: 'r', playerId: 'gx', currency: 'USD', amount: '5' } }),
+      ];
+      await gated.close();
+      return res.map((r) => [r.statusCode, r.json().error.code, r.headers['retry-after'], r.json().error.detail.rule]);
+    };
+    const deny = async () => ({ allowed: false as const, rule: 'x_limit', reason: 'no', configVersion: 'v' });
+    expect(await replies({ checkBet: deny, checkDeposit: deny })).toEqual(Array(2).fill([403, 'RULE_VIOLATION', undefined, 'x_limit']));
+    const away = async () => { throw new PlatformError(ErrorCode.RULES_UNAVAILABLE, 'away', { retryable: true }); };
+    expect(await replies({ checkBet: away, checkDeposit: away })).toEqual(Array(2).fill([503, 'RULES_UNAVAILABLE', '1', undefined]));
   });
 
   it('rejects a malformed JSON body with 400 VALIDATION', async () => {

@@ -6,7 +6,8 @@ import type { LedgerClient, PostEntryRequest, PostResult } from '@gp/contracts';
 import { ErrorCode, PlatformError } from '@gp/contracts';
 import { Wallet } from './wallet';
 import { walletMigrations } from './migrations';
-import { allowAllRules, type RulesClient } from './rules';
+import type { RulesClient } from './rules';
+import { allowAllRulesForTests } from './testing';
 
 /** Wraps a ledger client and can simulate "the ledger applied the write but the response was lost". */
 export class FlakyLedger implements LedgerClient {
@@ -55,7 +56,7 @@ export interface Harness {
   stop(): Promise<void>;
 }
 
-export async function startHarness(rules: RulesClient = allowAllRules): Promise<Harness> {
+export async function startHarness(rules: RulesClient = allowAllRulesForTests): Promise<Harness> {
   const ledgerDb = await createTestDatabase('w_ledger', [outboxMigrations, ledgerMigrations]);
   const walletDb = await createTestDatabase('w_wallet', [outboxMigrations, walletMigrations]);
   const app = buildLedgerApp(ledgerDb.pool);

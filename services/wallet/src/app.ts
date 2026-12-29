@@ -8,13 +8,14 @@ const amount = AmountString.refine((s) => s !== '0' && !s.startsWith('-'), 'amou
 const payout = AmountString.refine((s) => !s.startsWith('-'), 'payout must not be negative').transform((s) => BigInt(s));
 
 const DepositBody = z.object({ playerId: z.string(), currency: z.string(), amount, idempotencyKey: z.string().min(1).max(100) });
-const ReserveBody = z.object({ betId: z.string().min(1).max(100), roundId: z.string().min(1).max(100), playerId: z.string(), currency: z.string(), amount, ttlMs: z.number().int().positive().optional() });
+const ReserveBody = z.object({ betId: z.string().min(1).max(100), roundId: z.string().min(1).max(100), playerId: z.string(), currency: z.string(), amount, game: z.string().max(64).optional(), ttlMs: z.number().int().positive().optional() });
 const SettleBody = z.object({ payout });
 const SettleRoundBody = z.object({ results: z.array(z.object({ betId: z.string(), payout })).min(1) });
 
 const view = (r: Reservation) => ({
   betId: r.betId, roundId: r.roundId, playerId: r.playerId, currency: r.currency,
   amount: r.amount.toString(), state: r.state, payout: r.payout === null ? null : r.payout.toString(), expiresAt: r.expiresAt.toISOString(),
+  ...(r.realityCheckDue ? { realityCheckDue: true } : {}),
 });
 
 /** Internal API for the game engine and other platform services. Players never call this directly. */

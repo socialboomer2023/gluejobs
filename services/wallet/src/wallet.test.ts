@@ -3,11 +3,12 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { audit } from '@gp/ledger';
 import { createPool } from '@gp/db';
-import { ErrorCode, envelopeOf, parseEvent, type LedgerClient } from '@gp/contracts';
+import { ErrorCode, PlatformError, envelopeOf, parseEvent, type LedgerClient } from '@gp/contracts';
 import { drain } from '@gp/outbox';
 import { HttpLedgerClient } from '@gp/ledger-client';
 import { Wallet } from './wallet';
-import { allowAllRules, type BetCheck } from './rules';
+import type { BetCheck, RulesClient } from './rules';
+import { allowAllRulesForTests } from './testing';
 import { reconcileReserved } from './reconcile';
 import { startHarness, type Harness } from './testkit';
 
@@ -144,7 +145,7 @@ describe('failure handling', () => {
     const broken = createServer((_q, r) => { r.writeHead(500, { 'content-type': 'application/json' }); r.end('{"error":{"code":"INTERNAL","message":"internal error","detail":{}}}'); });
     await new Promise<void>((ok) => broken.listen(0, '127.0.0.1', ok));
     try {
-      const w = new Wallet({ pool: h.walletDb.pool, ledger: new HttpLedgerClient(`http://127.0.0.1:${(broken.address() as AddressInfo).port}`), rules: allowAllRules });
+      const w = new Wallet({ pool: h.walletDb.pool, ledger: new HttpLedgerClient(`http://127.0.0.1:${(broken.address() as AddressInfo).port}`), rules: allowAllRulesForTests });
       await expect(w.deposit({ playerId: i.player, currency: 'USD', amount: 1n, idempotencyKey: `5xx-${i.player}` })).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
       await expect(w.balance(i.player, 'USD')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
       await expect(w.reserve({ betId: i.bet, roundId: i.round, playerId: i.player, currency: 'USD', amount: 1n })).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
@@ -258,7 +259,7 @@ describe('single closing key per bet', () => {
 describe('reaper isolation and TTL', () => {
   it('a poison row does not stop the pass, is reported once, and expires after recovery', async () => {
     const errors: string[] = [];
-    const local = new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRules, now: () => h.clock.now, onError: (b) => errors.push(b) });
+    const local = new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRulesForTests, now: () => h.clock.now, onError: (b) => errors.push(b) });
     const a = await funded(); const p = await funded(); const b = await funded();
     for (const x of [a, b]) await local.reserve({ betId: x.bet, roundId: x.round, playerId: x.player, currency: 'USD', amount: 10n, ttlMs: 1000 });
     await h.walletDb.pool.query(
@@ -352,7 +353,7 @@ describe('wallet busy', () => {
     const i = await funded();
     await h.wallet.reserve({ betId: i.bet, roundId: i.round, playerId: i.player, currency: 'USD', amount: 100n });
     const pool = createPool(h.walletDb.url, { lockTimeoutMs: 300, onError: () => undefined });
-    const impatient = new Wallet({ pool, ledger: h.ledger, rules: allowAllRules, now: () => h.clock.now });
+    const impatient = new Wallet({ pool, ledger: h.ledger, rules: allowAllRulesForTests, now: () => h.clock.now });
     const holder = await h.walletDb.pool.connect();
     try {
       await holder.query('begin');
@@ -370,7 +371,7 @@ describe('wallet busy', () => {
 
   it('maps a connection-acquire timeout the same way', async () => {
     const pool = createPool(h.walletDb.url, { connectionTimeoutMs: 200, onError: () => undefined });
-    const busy = new Wallet({ pool, ledger: h.ledger, rules: allowAllRules, now: () => h.clock.now });
+    const busy = new Wallet({ pool, ledger: h.ledger, rules: allowAllRulesForTests, now: () => h.clock.now });
     const held = await Promise.all(Array.from({ length: 10 }, () => pool.connect()));
     try {
       await expect(busy.getReservation('nobody')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE, detail: { retryable: true } });
@@ -401,7 +402,7 @@ describe('a reserve that lands after the wallet gave up on it', () => {
 
   it('returns the stake when the post was blocked inside the ledger while the reaper expired the row', async () => {
     const i = await funded();
-    const impatient = new Wallet({ pool: h.walletDb.pool, ledger: new HttpLedgerClient(h.ledgerUrl, 300), rules: allowAllRules, now: () => h.clock.now });
+    const impatient = new Wallet({ pool: h.walletDb.pool, ledger: new HttpLedgerClient(h.ledgerUrl, 300), rules: allowAllRulesForTests, now: () => h.clock.now });
     const holder = await h.ledgerDb.pool.connect();
     let held = false;
     try {
@@ -471,7 +472,7 @@ describe('a reserve that lands after the wallet gave up on it', () => {
 
   it('isolates a failing re-check and does not let unresolved rows starve the others', async () => {
     const errors: string[] = [];
-    const local = new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRules, now: () => h.clock.now, onError: (b) => errors.push(b) });
+    const local = new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRulesForTests, now: () => h.clock.now, onError: (b) => errors.push(b) });
     const bad = await funded(10n); const missing = await funded(10n); const landed = await funded(10n);
     for (const i of [bad, missing, landed]) {
       h.ledger.delayNextPost = i === landed;
@@ -534,7 +535,7 @@ describe('a reserve that lands after the wallet gave up on it', () => {
   });
 
   it('validates its timing options', () => {
-    const make = (o: object) => () => new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRules, ...o });
+    const make = (o: object) => () => new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRulesForTests, ...o });
     for (const v of [-1, NaN, Infinity, 1.5]) {
       expect(make({ pendingGraceMs: v })).toThrow(/pendingGraceMs/);
       expect(make({ recheckWindowMs: v })).toThrow(/recheckWindowMs/);
@@ -594,7 +595,7 @@ describe('multi-currency and rules', () => {
   });
 
   it('refuses a bet the rules service denies, without touching money or leaving a reservation', async () => {
-    const denied = await startHarness({ checkBet: async () => ({ allowed: false, rule: 'daily_loss_limit', reason: 'daily loss limit reached' }) });
+    const denied = await startHarness({ ...allowAllRulesForTests, checkBet: async () => ({ allowed: false, rule: 'daily_loss_limit', reason: 'daily loss limit reached' }) });
     try {
       await denied.wallet.deposit({ playerId: 'rp', currency: 'USD', amount: 100n, idempotencyKey: 'd' });
       await expect(denied.wallet.reserve({ betId: 'rb', roundId: 'rr', playerId: 'rp', currency: 'USD', amount: 10n }))
@@ -629,7 +630,7 @@ describe('reconciliation and audit', () => {
 describe('rules check and events', () => {
   it('tells the rules service which bet it is asked about', async () => {
     const checks: BetCheck[] = [];
-    const own = await startHarness({ checkBet: async (c) => { checks.push(c); return { allowed: true }; } });
+    const own = await startHarness({ ...allowAllRulesForTests, checkBet: async (c) => { checks.push(c); return { allowed: true }; } });
     try {
       await own.wallet.deposit({ playerId: 'pr', currency: 'USD', amount: 10n, idempotencyKey: 'd' });
       await own.wallet.reserve({ betId: 'bet-r', roundId: 'round-r', playerId: 'pr', currency: 'USD', amount: 10n });
@@ -681,7 +682,7 @@ describe('rules check and events', () => {
   it('a change whose event would break its contract fails, and the reservation stays as it was', async () => {
     await h.walletDb.pool.query("insert into currencies (code, kind, exponent, cashout_allowed) values ('not a code', 'virtual', 2, false)");
     const ledger: LedgerClient = { post: async () => ({}) as never, find: async () => null, balance: async () => 0n, balances: async () => [] };
-    const wallet = new Wallet({ pool: h.walletDb.pool, ledger, rules: allowAllRules });
+    const wallet = new Wallet({ pool: h.walletDb.pool, ledger, rules: allowAllRulesForTests });
     await expect(wallet.reserve({ betId: 'contract', roundId: 'r', playerId: 'p', currency: 'not a code', amount: 1n }))
       .rejects.toMatchObject({ code: ErrorCode.INTERNAL, message: expect.stringContaining('wallet.reservation.reserved@1') });
     expect((await h.wallet.getReservation('contract'))!.state).toBe('PENDING');
@@ -699,5 +700,104 @@ describe('rules check and events', () => {
       },
     }));
     expect([...names].sort()).toEqual(['expired', 'refunded', 'rejected', 'reserved', 'settled'].map((s) => `wallet.reservation.${s}@1`));
+  });
+});
+
+describe('the gate of the rules service', () => {
+  const allow = { allowed: true as const, configVersion: 'v1' };
+  const deny = { allowed: false as const, rule: 'some_limit', reason: 'too much', configVersion: 'v7' };
+  /** A wallet whose rules answer from a list, one after the other; the last answer repeats. */
+  const gated = (...answers: (() => Promise<unknown>)[]) => {
+    const asked: unknown[] = [];
+    const next = async (q: unknown) => { asked.push(q); return (answers.length > 1 ? answers.shift()! : answers[0]!)(); };
+    const rules = { checkBet: next, checkDeposit: next } as RulesClient;
+    return { asked, wallet: new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules, now: () => h.clock.now }) };
+  };
+  const answer = (v: unknown) => async () => v;
+  const fails = (e: unknown) => async () => { throw e; };
+  const away = fails(new PlatformError(ErrorCode.RULES_UNAVAILABLE, 'away', { retryable: true }));
+  let k = 0;
+  const depositOf = (key: string, amount = 100n) => ({ playerId: `gate-${key}`, currency: 'USD', amount, idempotencyKey: `gate-${key}` });
+  const betOf = (key: string, amount = 10n) => ({ betId: `gate-${key}`, roundId: 'gr', playerId: `gate-${key}`, currency: 'USD', amount });
+
+  it('is asked before a deposit is posted, and not again for one that is in the ledger', async () => {
+    const key = `d${++k}`;
+    const { wallet, asked } = gated(answer(allow), away);
+    expect(await wallet.deposit(depositOf(key))).toEqual({ replayed: false });
+    expect(asked).toEqual([{ depositId: `gate-${key}`, playerId: `gate-${key}`, currency: 'USD', currencyKind: 'real', amount: 100n }]);
+    expect(await wallet.deposit(depositOf(key))).toEqual({ replayed: true });
+    expect(asked).toHaveLength(1);
+  });
+
+  it('a denial names rule and configuration, and no money moves', async () => {
+    const key = `d${++k}`;
+    const { wallet } = gated(answer(deny));
+    const denied = { code: ErrorCode.RULE_VIOLATION, message: 'too much', detail: { rule: 'some_limit', configVersion: 'v7' } };
+    await expect(wallet.deposit(depositOf(key))).rejects.toMatchObject(denied);
+    await expect(wallet.reserve(betOf(key))).rejects.toMatchObject(denied);
+    expect(await wallet.balance(`gate-${key}`, 'USD')).toEqual({ cash: 0n, reserved: 0n });
+    expect(await wallet.getReservation(`gate-${key}`)).toBeNull();
+  });
+
+  it('an outage, an unknown error and anything that is not a verdict refuse both bets and deposits', async () => {
+    const cases: [string, () => Promise<unknown>][] = [
+      ['outage', away], ['foreign error', fails(new TypeError('boom'))], ['foreign code', fails(new PlatformError(ErrorCode.NOT_FOUND, 'x'))], ['nothing', answer(undefined)], ['null', answer(null)], ['true', answer(true)],
+      ['truthy', answer({ allowed: 'true' })], ['one', answer({ allowed: 1 })], ['empty', answer({})], ['denial without rule', answer({ allowed: false })],
+    ];
+    for (const [name, reply] of cases) {
+      const key = `x${++k}`;
+      const { wallet } = gated(reply);
+      await expect(wallet.deposit(depositOf(key)), name).rejects.toMatchObject({ code: ErrorCode.RULES_UNAVAILABLE });
+      await expect(wallet.reserve(betOf(key)), name).rejects.toMatchObject({ code: ErrorCode.RULES_UNAVAILABLE });
+      expect(await h.ledger.find('wallet', `deposit:gate-${key}`)).toBeNull();
+      expect(await wallet.getReservation(`gate-${key}`)).toBeNull();
+    }
+    const noDeposits = new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: { checkBet: async () => allow } as unknown as RulesClient });
+    await expect(noDeposits.deposit(depositOf(`x${++k}`))).rejects.toMatchObject({ code: ErrorCode.RULES_UNAVAILABLE });
+  });
+
+  it('after an outage the same request succeeds; a reused id is the fault of the caller', async () => {
+    const key = `r${++k}`;
+    const conflict = fails(new PlatformError(ErrorCode.IDEMPOTENCY_CONFLICT, 'reused'));
+    const { wallet } = gated(away, answer(allow), away, answer(allow), conflict);
+    await expect(wallet.deposit(depositOf(key))).rejects.toMatchObject({ code: ErrorCode.RULES_UNAVAILABLE });
+    await wallet.deposit(depositOf(key));
+    await expect(wallet.reserve(betOf(key))).rejects.toMatchObject({ code: ErrorCode.RULES_UNAVAILABLE });
+    expect((await wallet.reserve(betOf(key))).state).toBe('RESERVED');
+    await expect(wallet.reserve(betOf(`${key}-2`))).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
+  });
+
+  it('is not asked again for a bet that the wallet has recorded', async () => {
+    const key = `p${++k}`;
+    const { wallet, asked } = gated(answer(allow), answer(allow), answer(deny));
+    await wallet.deposit(depositOf(key));
+    h.ledger.loseNextPostResponse = true;
+    await expect(wallet.reserve(betOf(key))).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    expect((await wallet.reserve(betOf(key))).state).toBe('RESERVED');
+    expect(asked).toHaveLength(2);
+  });
+
+  it('passes the game on, and a due reality check back', async () => {
+    const key = `g${++k}`;
+    const { wallet, asked } = gated(answer(allow), answer({ ...allow, realityCheckDue: true }));
+    await wallet.deposit(depositOf(key));
+    expect(await wallet.reserve({ ...betOf(key), game: 'roulette' })).toMatchObject({ state: 'RESERVED', realityCheckDue: true });
+    expect(asked[1]).toMatchObject({ game: 'roulette' });
+    await expect(wallet.reserve({ ...betOf(`${key}-2`), game: 'No Such Game' })).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+  });
+
+  it('cannot be left open in production', () => {
+    const before = process.env.NODE_ENV;
+    const make = (rules: RulesClient) => new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules });
+    process.env.NODE_ENV = 'production';
+    try {
+      expect(() => make(allowAllRulesForTests)).toThrow(/production/);
+      expect(() => make({ ...allowAllRulesForTests })).toThrow(/production/);
+      expect(() => make({ checkBet: async () => allow, checkDeposit: async () => allow })).not.toThrow();
+    } finally { process.env.NODE_ENV = before; }
+  });
+
+  it('the stub is not part of the package', async () => {
+    expect(Object.keys(await import('./index')).filter((name) => /allow|test/i.test(name))).toEqual([]);
   });
 });

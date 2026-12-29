@@ -2,10 +2,10 @@ import type { Pool, PoolClient } from '@gp/db';
 import { withTx } from '@gp/db';
 import { enqueueEvent } from '@gp/outbox';
 import {
-  ErrorCode, EXTERNAL_DEPOSITS, HOUSE_PAYOUTS, HOUSE_WAGERS, PLAYER_ID_RE, PlatformError, playerAccount,
+  ErrorCode, EXTERNAL_DEPOSITS, GAME_ID_RE, HOUSE_PAYOUTS, HOUSE_WAGERS, PLAYER_ID_RE, PlatformError, playerAccount,
   type CurrencyKind, type LedgerClient, type PostEntryRequest, type PostingInput,
 } from '@gp/contracts';
-import type { RulesClient } from './rules';
+import type { RulesClient, RulesVerdict } from './rules';
 
 export type ReservationState = 'PENDING' | 'RESERVED' | 'SETTLED' | 'REFUNDED' | 'EXPIRED' | 'REJECTED';
 
@@ -18,6 +18,11 @@ export interface Reservation {
   state: ReservationState;
   payout: bigint | null;
   expiresAt: Date;
+  /**
+   * Only on the result of the `reserve` that asked the rules service: the player must be shown a reality check. Not stored; a client
+   * that lost the answer finds it in the player's session at the rules service.
+   */
+  realityCheckDue?: true;
 }
 
 export interface ReserveRequest {
@@ -26,6 +31,8 @@ export interface ReserveRequest {
   playerId: string;
   currency: string;
   amount: bigint;
+  /** The game, for limits that are configured per game. Used for the rules check only, and not stored. */
+  game?: string;
   /**
    * How long an unsettled reservation lives before the reaper refunds it. The round engine must settle or refund the
    * bet before this elapses: an expired reservation is refunded to cash and can no longer be settled (INVALID_STATE
@@ -38,6 +45,7 @@ export interface ReserveRequest {
 export interface WalletDeps {
   pool: Pool;
   ledger: LedgerClient;
+  /** Asked before every new bet and deposit. Whatever it does except return a verdict refuses the operation. */
   rules: RulesClient;
   now?: () => Date;
   defaultTtlMs?: number;
@@ -77,6 +85,27 @@ const toReservation = (r: any): Reservation => ({
   amount: BigInt(r.amount), state: r.state, payout: r.payout === null ? null : BigInt(r.payout), expiresAt: r.expires_at,
 });
 
+/** What the caller has to deal with itself: the question was wrong, or its id was used for another. */
+const RULES_PASS_THROUGH: ReadonlySet<ErrorCode> = new Set([ErrorCode.RULES_UNAVAILABLE, ErrorCode.IDEMPOTENCY_CONFLICT, ErrorCode.VALIDATION]);
+
+/** Returns only for an explicit permission. A denial is RULE_VIOLATION; anything that is not a verdict is RULES_UNAVAILABLE. */
+async function permitted(ask: () => Promise<RulesVerdict>): Promise<{ realityCheckDue: boolean }> {
+  let verdict: Partial<Record<'allowed' | 'rule' | 'reason' | 'configVersion' | 'realityCheckDue', unknown>> | null | undefined;
+  try {
+    verdict = await ask();
+  } catch (e) {
+    if (e instanceof PlatformError && RULES_PASS_THROUGH.has(e.code)) throw e;
+    throw Object.assign(new PlatformError(ErrorCode.RULES_UNAVAILABLE, 'the rules check failed', { retryable: true }), { cause: e });
+  }
+  if (verdict?.allowed === true) return { realityCheckDue: verdict.realityCheckDue === true };
+  if (verdict?.allowed === false && typeof verdict.rule === 'string') {
+    throw new PlatformError(ErrorCode.RULE_VIOLATION, typeof verdict.reason === 'string' ? verdict.reason : 'refused by the rules', {
+      rule: verdict.rule, ...(typeof verdict.configVersion === 'string' ? { configVersion: verdict.configVersion } : {}),
+    });
+  }
+  throw new PlatformError(ErrorCode.RULES_UNAVAILABLE, 'the rules check gave no verdict', { retryable: false });
+}
+
 const fail = (code: ErrorCode, message: string, detail: Record<string, unknown> = {}): never => {
   throw new PlatformError(code, message, detail);
 };
@@ -114,6 +143,7 @@ export class Wallet {
   private readonly onError: (betId: string, err: unknown) => void;
 
   constructor(deps: WalletDeps) {
+    if (process.env.NODE_ENV === 'production' && (deps.rules as { testOnly?: unknown }).testOnly) throw new Error('the allow-all rules stub must not be used in production');
     this.pool = deps.pool;
     this.ledger = deps.ledger;
     this.rules = deps.rules;
@@ -159,8 +189,9 @@ export class Wallet {
   }
 
   /**
-   * Credits a player. A replay returns the original result even if the currency was deactivated since; only a new deposit
-   * needs an active currency. After LEDGER_UNAVAILABLE (also raised for a busy wallet database, with
+   * Credits a player. A replay returns the original result whatever has changed since; only a new deposit needs an active
+   * currency and the permission of the rules service. The rules service keeps its verdict per idempotencyKey, so a denial
+   * (RULE_VIOLATION) is final for this key; RULES_UNAVAILABLE is not, retry with the same key. After LEDGER_UNAVAILABLE (also raised for a busy wallet database, with
    * `detail.retryable`), retry with the same idempotencyKey.
    *
    * A CURRENCY_INACTIVE answer to a RETRY after an earlier ambiguous result (LEDGER_UNAVAILABLE) is NOT final: the first
@@ -182,7 +213,8 @@ export class Wallet {
       }
       return { replayed: true };
     }
-    await this.activeCurrency(req.currency);
+    const { kind } = await this.activeCurrency(req.currency);
+    await permitted(() => this.rules.checkDeposit({ depositId: req.idempotencyKey, playerId: req.playerId, currency: req.currency, currencyKind: kind, amount: req.amount }));
     const { replayed } = await this.ledger.post(entry);
     return { replayed };
   }
@@ -210,6 +242,10 @@ export class Wallet {
    * A CURRENCY_INACTIVE answer to a RETRY after an earlier ambiguous result (LEDGER_UNAVAILABLE) is NOT final: the first
    * attempt may still land. Callers must resolve by retrying with the same betId once the currency is active, or by
    * querying the ledger entry (`reserve:<betId>`).
+   *
+   * The rules service is asked until the wallet has recorded the bet, and never afterwards. It keeps its verdict per betId: if the
+   * wallet crashes in between, the retry gets the same verdict, also when limits or the player's status have changed. A denial
+   * (RULE_VIOLATION) is final for the betId. RULES_UNAVAILABLE means that the bet was not accepted: retry with the same ids.
    */
   async reserve(req: ReserveRequest): Promise<Reservation> {
     this.checkPlayer(req.playerId);
@@ -220,12 +256,16 @@ export class Wallet {
       fail(ErrorCode.VALIDATION, 'ttlMs must be a positive integer of at most 30 days');
     }
 
+    if (req.game !== undefined && !(typeof req.game === 'string' && GAME_ID_RE.test(req.game))) fail(ErrorCode.VALIDATION, 'invalid game');
+
+    let realityCheckDue = false;
     let existing = await this.getReservation(req.betId);
     if (!existing) {
       // Only a new bet needs an active currency: a replay must return the original outcome whatever changed since.
       const currency = await this.activeCurrency(req.currency);
-      const verdict = await this.rules.checkBet({ betId: req.betId, playerId: req.playerId, currency: req.currency, currencyKind: currency.kind, roundId: req.roundId, amount: req.amount });
-      if (!verdict.allowed) return fail(ErrorCode.RULE_VIOLATION, verdict.reason, { rule: verdict.rule });
+      ({ realityCheckDue } = await permitted(() => this.rules.checkBet({
+        betId: req.betId, playerId: req.playerId, currency: req.currency, currencyKind: currency.kind, roundId: req.roundId, amount: req.amount, ...(req.game === undefined ? {} : { game: req.game }),
+      })));
       const expiresAt = new Date(this.now().getTime() + (req.ttlMs ?? this.defaultTtlMs));
       await this.query(
         `insert into reservations (bet_id, round_id, player_id, currency, amount, state, expires_at)
@@ -262,7 +302,7 @@ export class Wallet {
       return { reservation: await this.transition(c, r, 'RESERVED') };
     });
     if ('rejected' in outcome) throw outcome.rejected;
-    return outcome.reservation;
+    return realityCheckDue ? { ...outcome.reservation, realityCheckDue } : outcome.reservation;
   }
 
   // ---- settle ----
