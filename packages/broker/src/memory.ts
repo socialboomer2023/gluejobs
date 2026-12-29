@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { EventEnvelope } from '@gp/contracts';
 import {
-  BrokerError, checkSubscribe, checkTopicSpec, encodeEnvelope,
-  type Broker, type BrokerMessage, type SubscribeOptions, type Subscription, type TopicSpec,
+  BrokerError, checkGroupTopics, checkSubscribe, checkTopicSpec, encodeEnvelope,
+  type Broker, type BrokerMessage, type OffsetReset, type ResetOptions, type SubscribeOptions, type Subscription, type TopicSpec,
 } from './types';
 import { errorText, fullJitter, notify, sleep, type BackoffOptions } from './util';
 
@@ -141,6 +141,20 @@ export class InMemoryBroker implements Broker {
       partitions.forEach((list, p) => { behind += list.length - (this.groups.get(group)?.committed.get(slot(t, p)) ?? 0); });
     }
     return BigInt(behind);
+  }
+
+  async resetOffsets(name: string, topics: string[], { dryRun }: ResetOptions): Promise<OffsetReset[]> {
+    this.assertUsable();
+    checkGroupTopics({ group: name, topics });
+    const group = this.groups.get(name);
+    if (group && group.members.length > 0) throw new BrokerError('GROUP_ACTIVE', 'the group still has members');
+    const plan = topics.flatMap((topic) => {
+      const partitions = this.topics.get(topic);
+      if (!partitions) throw new BrokerError('UNKNOWN_TOPIC', `unknown topic ${topic}`);
+      return partitions.map((list, partition) => ({ topic, partition, from: group?.committed.get(slot(topic, partition))?.toString() ?? null, to: '0', end: String(list.length) }));
+    });
+    if (!dryRun) for (const p of plan) { group?.committed.set(slot(p.topic, p.partition), 0); group?.attempts.delete(slot(p.topic, p.partition)); }
+    return plan;
   }
 
   async close(): Promise<void> {

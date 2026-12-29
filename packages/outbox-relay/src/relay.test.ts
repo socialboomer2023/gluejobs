@@ -47,7 +47,7 @@ const expectComplete = (b: InMemoryBroker, count: number) => {
 };
 /** A broker whose publish goes through `before`. */
 const wrap = (inner: InMemoryBroker, before: (e: EventEnvelope) => Promise<void> | void): Broker => ({
-  createTopics: (t) => inner.createTopics(t), subscribe: (o) => inner.subscribe(o), lag: (g, t) => inner.lag(g, t), close: () => inner.close(),
+  createTopics: (t) => inner.createTopics(t), subscribe: (o) => inner.subscribe(o), lag: (g, t) => inner.lag(g, t), resetOffsets: (g, t, o) => inner.resetOffsets(g, t, o), close: () => inner.close(),
   publish: async (topic, key, e) => { await before(e); await inner.publish(topic, key, e); },
 });
 

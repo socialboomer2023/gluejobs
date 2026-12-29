@@ -1,3 +1,5 @@
+export * from './rebuild';
+
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { transientDbCause, withClient, type MigrationSource, type Pool, type PoolClient } from '@gp/db';
@@ -162,9 +164,13 @@ async function apply(c: PoolClient, consumer: string, event: EventEnvelope, hand
 const storable = (s: string | null): string | null => s?.replaceAll('\0', '\uFFFD').slice(0, 1000) ?? null;
 
 async function storeDeadLetter(pool: Pool, consumer: string, m: BrokerMessage, d: { reason: DeadLetterReason; error: string; eventId: string | null; attempts: number }): Promise<string | null> {
+  // After a rebuild the same message can fail a second time although its dead letter was resolved: that opens it again.
   const { rows } = await pool.query(
-    `insert into dead_letters (consumer, topic, partition, "offset", key, event_id, reason, raw, raw_hash, error, attempts)
-     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) on conflict do nothing returning id`,
+    `insert into dead_letters as d (consumer, topic, partition, "offset", key, event_id, reason, raw, raw_hash, error, attempts)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) 
+     on conflict (consumer, topic, partition, "offset", raw_hash) do update
+       set resolved_at = null, reason = excluded.reason, error = excluded.error, attempts = excluded.attempts where d.resolved_at is not null
+     returning id`,
     [consumer, m.topic, m.partition, m.offset, storable(m.key), d.eventId, d.reason, m.value, createHash('sha256').update(m.value ?? 'null').digest('hex'), storable(d.error), d.attempts],
   );
   return rows[0]?.id ?? null;
@@ -208,7 +214,7 @@ export async function consume(options: ConsumeOptions): Promise<Consumer> {
 
   const deadLetter = async (m: BrokerMessage, d: { reason: DeadLetterReason; error: string; eventId: string | null; attempts: number }): Promise<void> => {
     const id = await storeDeadLetter(pool, group, m, d);
-    if (id === null) return; // stored by an earlier delivery of the same message
+    if (id === null) return; // still open from an earlier delivery of the same message
     status.deadLettered++;
     notify(hooks.onDeadLetter, { id, topic: m.topic, partition: m.partition, offset: m.offset, ...d });
   };

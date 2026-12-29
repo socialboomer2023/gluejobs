@@ -2,8 +2,8 @@ import type { ConnectionOptions } from 'node:tls';
 import { Kafka, Partitioners, logLevel, type Admin, type EachBatchPayload, type ISocketFactory, type Producer, type SASLOptions } from 'kafkajs';
 import type { EventEnvelope } from '@gp/contracts';
 import {
-  BrokerError, checkSubscribe, checkTopicSpec, encodeEnvelope,
-  type Broker, type SubscribeOptions, type Subscription, type TopicSpec,
+  BrokerError, checkGroupTopics, checkSubscribe, checkTopicSpec, encodeEnvelope,
+  type Broker, type OffsetReset, type ResetOptions, type SubscribeOptions, type Subscription, type TopicSpec,
 } from './types';
 import { errorText, fullJitter, notify, sleep, withTimeout, type BackoffOptions } from './util';
 
@@ -194,6 +194,30 @@ export class KafkaBroker implements Broker {
         }
       }
       return behind;
+    });
+  }
+
+  async resetOffsets(group: string, topics: string[], { dryRun }: ResetOptions): Promise<OffsetReset[]> {
+    checkGroupTopics({ group, topics });
+    return this.withAdmin(async (admin) => {
+      const { groups } = await admin.describeGroups([group]);
+      // A member that crashed counts until its session times out.
+      if (groups.some((g) => g.members.length > 0 || !['Empty', 'Dead'].includes(g.state))) throw new BrokerError('GROUP_ACTIVE', 'the group still has members');
+      const plan: OffsetReset[] = [];
+      for (const topic of topics) {
+        const stored = (await admin.fetchTopicOffsets(topic)).sort((a, b) => a.partition - b.partition);
+        const committed = new Map((await admin.fetchOffsets({ groupId: group, topics: [topic] }))[0]?.partitions.map((p) => [p.partition, p.offset]));
+        for (const { partition, low, high } of stored) {
+          const from = committed.get(partition);
+          plan.push({ topic, partition, from: from === undefined || from.startsWith('-') ? null : from, to: low, end: high });
+        }
+      }
+      if (!dryRun) {
+        for (const topic of topics) {
+          await admin.setOffsets({ groupId: group, topic, partitions: plan.filter((p) => p.topic === topic).map((p) => ({ partition: p.partition, offset: p.to })) });
+        }
+      }
+      return plan;
     });
   }
 

@@ -87,7 +87,7 @@ describe('consume', () => {
     let crashes = 2;
     // The handler of `consume` has committed when it resolves; failing after that is what the broker sees of a crash.
     const crashing: Broker = {
-      createTopics: (t) => broker.createTopics(t), publish: (t, k, e) => broker.publish(t, k, e), lag: (g, t) => broker.lag(g, t), close: () => broker.close(),
+      createTopics: (t) => broker.createTopics(t), publish: (t, k, e) => broker.publish(t, k, e), lag: (g, t) => broker.lag(g, t), resetOffsets: (g, t, o) => broker.resetOffsets(g, t, o), close: () => broker.close(),
       subscribe: (o) => broker.subscribe({ ...o, handler: async (m) => { await o.handler(m); if (crashes-- > 0) throw new Error('killed'); } }),
     };
     await send(event('1'), event('2'));

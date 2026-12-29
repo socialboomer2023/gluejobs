@@ -71,7 +71,7 @@ Without Docker, point `TEST_DATABASE_ADMIN_URL` at any PostgreSQL 16 server whos
 
 ## Event transport
 
-Services write events to an outbox in the same transaction as the state change. A relay per database publishes them in order to a Kafka-compatible broker, and consumers apply each one exactly once in effect, whatever crashes in between. The ledger stays the source of truth: `GET /v1/players/:playerId/activity` answers from the postings what a consumer's counters must add up to.
+Services write events to an outbox in the same transaction as the state change. A relay per database publishes them in order to a Kafka-compatible broker, and delivery to consumers is at-least-once. A consumer applies each event exactly once in effect, whatever crashes in between, but only for what its handler writes through the transaction it is given (`tx`): calls to other services and writes through other connections can repeat. An event that ends in `dead_letters` has no effect until it is replayed. The ledger stays the source of truth: `GET /v1/players/:playerId/activity` answers from the postings what a consumer's counters must add up to.
 
 - Plan and design decisions: `docs/superpowers/plans/2026-12-29-transport-prerequisites.md`
 - [Operations](docs/runbooks/transport-operations.md): event contracts, versioning, alerts, dead letters, replay, ordering limits

@@ -53,6 +53,23 @@ export interface Subscription {
   stop(): Promise<void>;
 }
 
+export interface ResetOptions {
+  /** True: only say what a reset would do. NOTHING is changed, exactly like `kafka-consumer-groups.sh` without `--execute`. */
+  dryRun: boolean;
+}
+
+/** One partition of a reset to the oldest stored message. */
+export interface OffsetReset {
+  topic: string;
+  partition: number;
+  /** The committed offset before, null when the group had none. */
+  from: string | null;
+  /** The oldest message still stored: where the group starts after the reset. */
+  to: string;
+  /** One past the newest message: `end - to` messages will be delivered again. */
+  end: string;
+}
+
 /** At-least-once transport with order per key. Implementations share the contract suite in `test/contract.ts`. */
 export interface Broker {
   /** Creates what is missing. Refuses an existing topic with another partition count: changing it would move keys to other partitions. */
@@ -65,11 +82,17 @@ export interface Broker {
   subscribe(options: SubscribeOptions): Promise<Subscription>;
   /** How many messages the group has not committed yet, over all partitions of the topics. */
   lag(group: string, topics: string[]): Promise<bigint>;
+  /**
+   * Moves the group back to the oldest message stored, on every partition of the topics. Rejects with GROUP_ACTIVE while the
+   * group has members: they would go on from their own position and commit over the reset. Resolving says that the broker was
+   * asked, not that the group moved: check `lag` before relying on it, as `rebuildConsumer` (@gp/consumer) does.
+   */
+  resetOffsets(group: string, topics: string[], options: ResetOptions): Promise<OffsetReset[]>;
   /** Stops every subscription and disconnects. Idempotent. */
   close(): Promise<void>;
 }
 
-export type BrokerErrorCode = 'UNAVAILABLE' | 'UNKNOWN_TOPIC' | 'CLOSED' | 'INVALID';
+export type BrokerErrorCode = 'UNAVAILABLE' | 'UNKNOWN_TOPIC' | 'CLOSED' | 'INVALID' | 'GROUP_ACTIVE';
 
 export class BrokerError extends Error {
   constructor(readonly code: BrokerErrorCode, message: string, options?: { cause?: unknown }) {
@@ -90,8 +113,10 @@ export function encodeEnvelope(key: string, envelope: EventEnvelope): Buffer {
   return Buffer.from(JSON.stringify(envelope));
 }
 
-export function checkSubscribe(o: SubscribeOptions): void {
+export function checkGroupTopics(o: { group: string; topics: string[] }): void {
   if (!o.group) throw new BrokerError('INVALID', 'group is required');
   if (!Array.isArray(o.topics) || o.topics.length === 0 || new Set(o.topics).size !== o.topics.length) throw new BrokerError('INVALID', 'topics must be a non-empty list without duplicates');
   o.topics.forEach((topic) => checkTopicSpec({ topic }));
 }
+
+export const checkSubscribe = (o: SubscribeOptions): void => checkGroupTopics(o);

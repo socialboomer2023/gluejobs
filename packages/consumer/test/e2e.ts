@@ -92,6 +92,7 @@ export function faulty(inner: Broker, faults: Faults): Broker & { duplicated: nu
     crashed: 0,
     createTopics: inner.createTopics.bind(inner),
     lag: inner.lag.bind(inner),
+    resetOffsets: inner.resetOffsets.bind(inner),
     close: inner.close.bind(inner),
     async publish(topic: string, key: string, e: Parameters<Broker['publish']>[2]) {
       await inner.publish(topic, key, e);

@@ -24,6 +24,7 @@ export function withTopicPrefix(inner: Broker, prefix: string): Broker {
     publish: (topic, key, e) => inner.publish(add(topic), key, e),
     subscribe: (o) => inner.subscribe({ ...o, group: add(o.group), topics: o.topics.map(add), handler: (m) => o.handler({ ...m, topic: m.topic.slice(prefix.length + 1) }) }),
     lag: (group, topics) => inner.lag(add(group), topics.map(add)),
+    resetOffsets: async (group, topics, o) => (await inner.resetOffsets(add(group), topics.map(add), o)).map((r) => ({ ...r, topic: r.topic.slice(prefix.length + 1) })),
     close: () => inner.close(),
   };
 }

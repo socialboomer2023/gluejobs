@@ -197,6 +197,35 @@ export function brokerContract(name: string, create: () => Broker, publishRaw: (
       await Promise.all([a.stop(), b.stop()]);
     });
 
+    it('resetOffsets: a dry run changes nothing; a real reset delivers everything again; a group with members is refused', async () => {
+      const t = await topic(2);
+      const untouched = await topic(1);
+      const group = unique('g');
+      const seen: number[] = [];
+      const join = () => broker.subscribe({ group, topics: [t, untouched], handler: async (m) => { seen.push(decode(m).n); } });
+      await publish(t, 'k', 3);
+      await publish(untouched, 'k', 1, 100);
+      const first = await join();
+      await until(async () => (await broker.lag(group, [t, untouched])) === 0n, 'the first pass');
+      await expect(broker.resetOffsets(group, [t], { dryRun: false })).rejects.toMatchObject({ code: 'GROUP_ACTIVE' });
+      await first.stop();
+      const messages = (plan: { to: string; end: string }[]) => plan.reduce((n, p) => n + Number(p.end) - Number(p.to), 0);
+      await until(async () => broker.resetOffsets(group, [t], { dryRun: true }).then(() => true, () => false), 'the group to be empty');
+      const dry = await broker.resetOffsets(group, [t], { dryRun: true });
+      expect(dry.map((p) => [p.topic, p.partition])).toEqual([[t, 0], [t, 1]]);
+      expect(messages(dry)).toBe(3);
+      expect(await broker.lag(group, [t]), 'a dry run leaves the group where it is').toBe(0n);
+      expect(messages(await broker.resetOffsets(group, [t], { dryRun: false }))).toBe(3);
+      expect(await broker.lag(group, [t])).toBe(3n);
+      expect(await broker.lag(group, [untouched]), 'other topics keep their offsets').toBe(0n);
+      const again = await join();
+      await until(async () => (await broker.lag(group, [t, untouched])) === 0n, 'the second pass');
+      expect(seen.filter((n) => n < 100)).toEqual([0, 1, 2, 0, 1, 2]);
+      expect(seen.filter((n) => n >= 100)).toEqual([100]);
+      await again.stop();
+      await expect(broker.resetOffsets(group, [unique('missing')], { dryRun: true })).rejects.toMatchObject({ code: 'UNKNOWN_TOPIC' });
+    });
+
     it('creating topics is idempotent and never changes the number of partitions', async () => {
       const t = await topic(3);
       await broker.createTopics([{ topic: t, partitions: 3 }, { topic: t }]);

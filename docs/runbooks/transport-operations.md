@@ -13,7 +13,8 @@ Packages: `packages/contracts/src/events.ts` (schemas), `packages/outbox`, `pack
 ## What is guaranteed
 
 - **No loss.** An event exists if and only if its state change was committed. It is marked as published only after the broker has acknowledged it, and an offset is committed only after its effect.
-- **Effects once.** Delivery is at-least-once: any crash can cause duplicates. `consume` drops them by event id, in the same transaction as the effect. This holds for writes through the handler's `tx`; a call to another service from a handler can happen more than once and needs its own idempotency key.
+- **Effects once, for writes through `tx`.** Delivery is at-least-once: any crash can cause duplicates. `consume` drops them by event id, in the same transaction as the effect. This holds only for what a handler writes through its `tx`. Anything else, such as a call to another service or a write through another connection, can happen more than once and needs its own idempotency key.
+- **Dead letters are not applied.** An event in `dead_letters` has had no effect until it is replayed or corrected by hand. Until then the consumer's state lacks it.
 - **Order per key.** For one partition key, the first delivery of each event comes in commit order.
 - **Unknown means stop, not skip.** An unregistered event halts the relay. An unreadable message goes to `dead_letters`. A consumer with an undecided event type does not start.
 
@@ -105,7 +106,8 @@ const consumer = await consume({
 
 `packages/consumer/test/activity-consumer.ts` is a complete example. Apply `consumerMigrations` to the consumer's database first.
 
-- Write only through `tx`, await every query, do not catch a failed statement and go on, and do not `COMMIT` in a handler.
+- Write only through `tx`, await every query, and do not catch a failed statement and go on.
+- Never end the transaction in a handler: neither `COMMIT` nor `ROLLBACK`. A `ROLLBACK` takes the mark and the effect of the event with it. To undo, throw an error.
 - The group name is also the key of `processed_events`. Renaming a group applies every event again.
 - The pool needs a connection for every partition worked on at once (`partitionsConsumedConcurrently`, default 4), besides what else uses it.
 
@@ -156,9 +158,66 @@ update dead_letters set resolved_at = now() where id = 17;
 
 ## Replaying a topic
 
-*Rebuild a consumer from the start*, for instance after a bug in its counters: stop it; in one transaction, delete its effects **and** its rows in `processed_events`; set the group's offsets to the beginning (`kafka-consumer-groups.sh --reset-offsets --to-earliest`); start it. If effects are kept and marks deleted, everything counts twice; the other way round, nothing is applied.
+### Rebuild a consumer from the start
 
-*Fill a gap in the topic*, for instance after the broker has lost data: on the producer's database, `update outbox set published_at = null where id between ... and ...`. The relay publishes them again under the same ids; consumers that had them skip them. Their order relative to newer events is lost.
+For instance after a bug in its counters. **The danger:** a consumer whose counters were cleared but whose offsets did not move has nothing to read. It shows lag 0 and no error, its counters are zero, and limits computed from them allow bets they must refuse. `kafka-consumer-groups.sh --reset-offsets` does exactly nothing unless `--execute` is given, and what it prints without it looks like success.
+
+So: **from step 1 until step 8 has passed, nothing may use this consumer's state for a limit check. The service that does must refuse (fail closed).**
+
+`rebuildConsumer` (`@gp/consumer`) does steps 3 to 6 and refuses to clear anything unless the broker confirms that the messages come again. Use it, or its command, rather than doing them by hand. The command shows a dry run unless `--execute` is given, and keeps copies of the tables:
+
+```bash
+export CONSUMER_DATABASE_URL=... KAFKA_BROKERS=...
+npx tsx packages/consumer/scripts/rebuild-consumer.ts --group rules-counters --topic ledger.entry --clear-table player_activity            # dry run
+npx tsx packages/consumer/scripts/rebuild-consumer.ts --group rules-counters --topic ledger.entry --clear-table player_activity --execute
+```
+
+Name every topic the consumer subscribes to and every table it fills. By hand:
+
+1. **Refuse limit checks** that depend on this consumer.
+2. **Stop every instance of the consumer.** The group must be empty; a killed instance counts as a member until its session times out (30 s). `--describe --members` must list none.
+3. **Dry run.** This changes NOTHING. Check that `NEW-OFFSET` is the start of each partition:
+
+   ```bash
+   kafka-consumer-groups.sh --bootstrap-server "$KAFKA_BROKERS" --group rules-counters --topic ledger.entry --reset-offsets --to-earliest --dry-run
+   ```
+
+4. **The reset itself**, with `--execute`. Repeat it for every topic of the consumer:
+
+   ```bash
+   kafka-consumer-groups.sh --bootstrap-server "$KAFKA_BROKERS" --group rules-counters --topic ledger.entry --reset-offsets --to-earliest --execute
+   ```
+
+5. **Mandatory: check that the lag is above 0.**
+
+   ```bash
+   kafka-consumer-groups.sh --bootstrap-server "$KAFKA_BROKERS" --group rules-counters --describe
+   ```
+
+   `CURRENT-OFFSET` must be the `NEW-OFFSET` of step 3, and `LAG` must be `LOG-END-OFFSET` minus `CURRENT-OFFSET`: above 0 for every partition that holds messages. If `LAG` is 0 everywhere, the reset did not happen (usually `--execute` was missing): **do not go on.** Nothing is broken yet; go back to step 4.
+
+6. **Copy and clear the derived state and the marks, in one transaction**, on the consumer's database. The marks in `processed_events` must go together with the counters: with the marks kept, every event is skipped as a duplicate and the counters stay at zero; with the counters kept, everything counts twice.
+
+   ```sql
+   \set ON_ERROR_STOP on
+   begin;
+   create table player_activity_before_rebuild as table player_activity;   -- the copy; one for each derived table
+   select count(*) from processed_events where consumer = 'rules-counters'; -- compare with the lag of step 5
+   delete from processed_events where consumer = 'rules-counters';
+   delete from player_activity;                                             -- every table the consumer fills
+   commit;
+   ```
+
+   If the count is above the lag, the topic no longer holds all events that had been applied: the rebuilt counters will be too low, and the missing part has to come from the ledger. Do `rollback` and decide first. Check the lag once more after the commit: it must not have fallen.
+
+7. **Start the consumer** and wait until its lag is 0. Look at `dead_letters`: an event that fails again is opened again there, also if it had been resolved before.
+8. **Mandatory: reconcile with the ledger.** For every player and currency that is in the copy, in the new table, or in both, compare the new counters with `GET /v1/players/:playerId/activity` as described under [Checking counters against the ledger](#checking-counters-against-the-ledger), over the whole time the counters cover (several windows if it is longer than 366 days). A player missing from the new table is a difference too. **The consumer must not serve limit checks until this passes without a difference.** If it does not pass, keep refusing and find the cause; do not put the copy back beside the new marks.
+
+If something fails before the commit of step 6, starting the consumer is safe: its marks are in place, and it skips what comes again.
+
+### Fill a gap in the topic
+
+For instance after the broker has lost data: on the producer's database, `update outbox set published_at = null where id between ... and ...`. The relay publishes them again under the same ids; consumers that had them skip them. Their order relative to newer events is lost.
 
 Both need the events to exist still, in the topic or in the outbox. For the ledger, `GET /v1/players/:playerId/activity` gives the totals in any case.
 
@@ -188,5 +247,5 @@ Keep `processed_events` longer than the topic retention and the outbox history t
 ## Known limits
 
 - The APIs and topics are not authenticated: internal networks only until the gateway plan.
-- Rows that were in a ledger outbox before the payload was extended do not satisfy the contract and would be dead-lettered as `invalid_payload`. No deployment has such rows; if one ever does, mark them as published before the first start of the relay and take the totals from the ledger.
+- Rows written to an outbox before the transport phase break the contract and would be dead-lettered as `invalid_payload`. **Ledger** rows lack fields of the payload. **Wallet** rows have no `partition_key`, so their key falls back to the bet id, which is not the partition key of the payload (the player). No deployment has such rows; if one ever does, mark them as published before the first start of the relay, and take the totals from the ledger and the states of bets from the wallet.
 - If a group's offset falls behind the retention of a topic, Kafka clients continue at the oldest message still there. The gap is reported only as a client log message ("Offset out of range", `onClientLog`). Reconciliation against the ledger finds it.
