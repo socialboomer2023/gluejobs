@@ -86,7 +86,8 @@ describe.skipIf(!HAS_KAFKA)('real Kafka', () => {
     })();
     await until(() => round >= 15, 'the stream to be under way');
     kafkaControl('kill');
-    await until(() => failures > 0, 'the producer to notice');
+    // Long enough for kafkajs to give up on the consumer, so that the subscription has to replace it.
+    await until(() => failures > 1 && issues.filter((i) => i === 'client').length > 1, 'producer and consumer to fail', 90_000);
     kafkaControl('start');
     await producing;
     await until(async () => (await b.lag(group, [t]).catch(() => 1n)) === 0n, 'the consumer to catch up', 90_000);
