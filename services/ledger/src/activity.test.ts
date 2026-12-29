@@ -73,6 +73,17 @@ describe('ledger activity', () => {
     expect(await client.activity({ playerId: 'm2', currency: 'USD', ...window() })).toMatchObject({ entries: 1, deposited: 0n });
   });
 
+  it('counts an entry that touches only the bonus account as an entry, and never as money', async () => {
+    const e = await post('bonus', [['house:bonus_liability', -40n], ['player:bo:bonus', 40n]]);
+    // The kinds that count as money do so for cash and reserved only.
+    for (const kind of ['deposit', 'settle', 'refund', 'expire', 'reserve']) await post(kind, [['house:bonus_liability', -1n], ['player:bo:bonus', 1n]]);
+    const a = await client.activity({ playerId: 'bo', currency: 'USD', ...window() });
+    expect(a).toMatchObject({ staked: 0n, refunded: 0n, paidOut: 0n, deposited: 0n, entries: 6, firstAt: e.createdAt });
+    expect(a.byKind).toContainEqual({ kind: 'bonus', entries: 1 });
+    const zero = { staked: 0n, refunded: 0n, paidOut: 0n, deposited: 0n };
+    expect([...activityDeltas({ kind: 'deposit', postings: [{ accountId: 'house:bonus_liability', amount: -1n }, { accountId: 'player:bo:bonus', amount: 1n }] })], 'consumers count the same').toEqual([['bo', zero]]);
+  });
+
   it('keeps full precision when sums pass 2^53 and 2^63', async () => {
     const big = 9_000_000_000_000_000_001n;
     await deposit('big', big);
