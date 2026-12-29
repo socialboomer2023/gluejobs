@@ -20,6 +20,14 @@ create table reseed_log (
   created_at timestamptz not null
 );
 
+-- Single row: the end of the reseed chain, updated with every insert, so that deleting the newest entries is detected.
+create table reseed_head (
+  id        integer primary key check (id = 1),
+  last_hash text   not null,
+  last_id   bigint not null
+);
+insert into reseed_head (id, last_hash, last_id) values (1, repeat('0', 64), 0);
+
 -- Every draw ever made, hash-chained. Standard draws are idempotent per (round, purpose, draw_seq).
 create table draw_log (
   seq              bigserial primary key check (seq > 0),
@@ -59,7 +67,7 @@ create table rounds (
   commitment    text        not null check (commitment ~ '^[0-9a-f]{64}$'),
   client_seed   text        not null,
   sealed_seed   bytea       not null,
-  revealed_seed text,
+  revealed_seed text check (revealed_seed ~ '^[0-9a-f]{64}$'), -- null until reveal
   created_at    timestamptz not null,
   closed_at     timestamptz,
   revealed_at   timestamptz,

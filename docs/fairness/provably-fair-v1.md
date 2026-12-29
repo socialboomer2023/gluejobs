@@ -143,10 +143,17 @@ The array is written compactly, as in section 3. `prevHash` is the `hash` of the
 
 Every (re)seed of the standard-mode generator is logged in a second chain, as the SHA-256 commitment of the seed: `hash = SHA-256(JSON [prevHash, eventId, reason, commitment, createdAt])`. `eventId` is a random 128-bit id, one per reseed; `createdAt` is when the seed was applied. After a database outage an event can be stored later than that, so `createdAt` is not always increasing along the chain.
 
-A reseed is recorded before the first value is drawn from the new seed. While it cannot be recorded, the generator refuses to draw. Because every standard draw names its reseed, the audit reports any draw whose reseed is not in the log.
+A reseed is recorded before the first value is drawn from the new seed. While it cannot be recorded, the generator refuses to draw. Because every standard draw names its reseed, the audit reports any draw whose reseed is not in the log. The end of this chain is stored too (`reseed_head`), so removing its newest entries is detected.
 
 ### Gaps in `seq` are normal
 
 Each entry also has a database sequence number, `seq`. It gives the order of the entries and nothing else. A transaction that is rolled back (a timeout, a lost connection, a refused request) keeps the number it took, so `seq` can jump, for example from 41 to 43, without any draw missing. The ids of the reseed log behave the same way.
 
 Auditors MUST NOT infer a missing entry from a gap, or completeness from the absence of gaps. Completeness is verified through the chain: walk the entries in `seq` order, recompute every `hash`, check that every `prevHash` equals the `hash` before it, and check that the last `hash` equals the stored chain head. A removed, inserted, reordered or edited entry breaks a link; removing entries at the end leaves a head that no longer matches.
+
+### What the chains do not prove
+
+- The state changes of a round (when it was closed, when its seed was revealed) are not part of any hash. A database trigger allows only open → closed → revealed and freezes the times, but a database owner who disables triggers could backdate them without the audit noticing.
+- The chains have no secret key. A database owner could rewrite a whole chain together with its stored head.
+
+The control for both is outside the database: publish the round commitments and the head hashes regularly to an external append-only store or a third party. This is a deployment task and is **not implemented yet**.

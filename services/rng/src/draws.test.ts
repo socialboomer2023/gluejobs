@@ -736,6 +736,38 @@ describe('a sealed seed that does not match its commitment', () => {
   });
 });
 
+describe('a sealed seed that cannot be opened', () => {
+  it.each([
+    ['corrupted', async (pool: Pool) => { await pool.query("update rounds set sealed_seed = set_byte(sealed_seed, 20, get_byte(sealed_seed, 20) # 1)"); }],
+    ['empty', async (pool: Pool) => { await pool.query("update rounds set sealed_seed = ''"); }],
+    ['sealed with another key', async (pool: Pool) => { await pool.query('update rounds set sealed_seed = $1', [seal(Buffer.alloc(32, 6), Buffer.alloc(32, 0xab), 'r')]); }],
+  ] as const)('%s: draw and reveal give the same error as a mismatch and leave the round unchanged', async (_name, damage) => {
+    await withDb('rng_unopenable', async (t) => {
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('unopenable'), sealKey });
+      try {
+        await s.commit('r', 'cs');
+        await t.pool.query('alter table rounds disable trigger user');
+        await damage(t.pool);
+        await t.pool.query('alter table rounds enable trigger user');
+        const state = async () => (await t.pool.query('select * from rounds')).rows;
+        const expectIntegrityError = async (op: () => Promise<unknown>) => {
+          const before = await state();
+          const e = await op().catch((x: unknown) => x) as PlatformError;
+          expect(e).toBeInstanceOf(PlatformError);
+          expect(e).toMatchObject({ code: ErrorCode.INTERNAL, message: 'round seed failed its integrity check' });
+          expect(e.detail).toEqual({ roundId: 'r' });
+          expect((e as Error).cause).toBeUndefined();
+          expect(await state()).toEqual(before);
+        };
+        await expectIntegrityError(() => s.draw({ roundId: 'r', drawSeq: 0, spec: wheel, mode: 'fair' }));
+        await s.close('r');
+        await expectIntegrityError(() => s.reveal('r'));
+        expect((await t.pool.query('select count(*)::int as c from draw_log')).rows[0].c).toBe(0);
+      } finally { await s.shutdown(); }
+    });
+  });
+});
+
 describe('typed, fail-closed errors', () => {
   const engineOf = (s: DrawService) => (s as unknown as { engine: RngEngine }).engine;
   const busy = { code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: true } };
@@ -934,7 +966,7 @@ describe('audit', () => {
       await s.close('closed');
       await s.close('revealed'); await s.reveal('revealed');
       expect(await s.audit()).toEqual({
-        ok: true, entries: 7, chainOk: true, headMatches: true, brokenAtSeq: null, fairMismatches: [], roundProblems: [], seedProblems: [], reseedChainOk: true, reseedBrokenAtId: null,
+        ok: true, entries: 7, chainOk: true, headMatches: true, brokenAtSeq: null, fairMismatches: [], roundProblems: [], seedProblems: [], reseedChainOk: true, reseedHeadMatches: true, reseedBrokenAtId: null,
       });
       for (const table of ['draw_log', 'rounds', 'reseed_log']) await t.pool.query(`alter table ${table} disable trigger user`);
       await body(s, t.pool);
@@ -1066,6 +1098,83 @@ describe('audit', () => {
       expect((await s.audit()).ok).toBe(true);
       await pool.query('delete from reseed_log where id = $1', [id]);
       expect(await s.audit()).toMatchObject(broken(Number(rows[3].id)));
+    });
+  });
+
+  it('refuses a revealed seed that is not 64 lowercase hex digits', async () => {
+    const r = round();
+    await svc.commit(r, 'cs');
+    await svc.close(r);
+    for (const bad of ['', 'ab', 'a'.repeat(63), 'a'.repeat(65), 'A'.repeat(64), `${'a'.repeat(63)}g`, `${'a'.repeat(64)}\n`]) {
+      await expect(db.pool.query("update rounds set state = 'REVEALED', revealed_seed = $2, revealed_at = now() where round_id = $1", [r, bad]), JSON.stringify(bad)).rejects.toMatchObject({ code: '23514' });
+    }
+    await svc.reveal(r);
+  });
+
+  it('reports missing or malformed revealed seeds and unknown states, even without any constraint', async () => {
+    await withLog('rng_garbage', async (s, pool) => {
+      await pool.query(`do $$ declare c record; begin
+        for c in select conname from pg_constraint where conrelid = 'rounds'::regclass and contype = 'c' loop execute format('alter table rounds drop constraint %I', c.conname); end loop;
+      end $$`);
+      await pool.query('alter table rounds alter state drop not null, alter commitment drop not null, alter client_seed drop not null, alter sealed_seed drop not null');
+      const good = (await pool.query("select revealed_seed from rounds where round_id = 'revealed'")).rows[0].revealed_seed as string;
+      const setSeed = (v: string | null) => pool.query("update rounds set revealed_seed = $1 where round_id = 'revealed'", [v]);
+      // `good` followed by anything decodes to the right bytes when the decoder stops at the first bad digit or ignores the case.
+      for (const bad of [null, '', 'garbage', `${good}zz`, `${good}a`, good.toUpperCase(), good.slice(0, 62)]) {
+        await setSeed(bad);
+        const report = await s.audit();
+        expect(report, String(bad)).toMatchObject({ ok: false, chainOk: true, roundProblems: [{ roundId: 'revealed', problem: 'revealed seed is missing or malformed' }] });
+        await expect(s.reveal('revealed'), String(bad)).rejects.toMatchObject({ code: ErrorCode.INTERNAL, detail: { roundId: 'revealed' } });
+      }
+      await setSeed(good);
+      expect((await s.audit()).ok).toBe(true);
+      for (const state of ['BOGUS', '', 'revealed', null]) {
+        await pool.query("update rounds set state = $1 where round_id = 'closed'", [state]);
+        expect(await s.audit(), String(state)).toMatchObject({ ok: false, chainOk: true, roundProblems: [{ roundId: 'closed', problem: 'unknown round state' }] });
+        await expect(s.reveal('closed')).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE });
+      }
+      await pool.query('update rounds set commitment = null, client_seed = null, sealed_seed = null, revealed_seed = null, state = null');
+      const report = await s.audit();
+      expect(report).toMatchObject({ ok: false, chainOk: true });
+      expect(report.roundProblems.map((p) => p.roundId)).toEqual(['closed', 'open', 'revealed']);
+    });
+  });
+
+  it('detects reseed entries deleted from the end, also after the generator has gone on', async () => {
+    await withDb('rng_reseedtail', async (t) => {
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('reseedtail'), sealKey, reseedEveryOps: 1 });
+      try {
+        for (let i = 0; i < 4; i++) await s.commit(`r-${i}`, 'cs'); // reseed ids 1 to 4, and no draw that refers to them
+        const head = (await t.pool.query('select * from reseed_head')).rows;
+        expect(head).toEqual([{ id: 1, last_id: '4', last_hash: (await t.pool.query('select hash from reseed_log where id = 4')).rows[0].hash }]);
+        expect(await s.audit()).toMatchObject({ ok: true, reseedChainOk: true, reseedHeadMatches: true });
+        const cut = { ok: false, chainOk: true, reseedChainOk: false, reseedHeadMatches: false };
+
+        await t.pool.query('update reseed_head set last_id = 3');
+        expect(await s.audit()).toMatchObject({ ...cut, reseedBrokenAtId: null });
+        await t.pool.query('update reseed_head set last_id = 4');
+
+        await t.pool.query('alter table reseed_log disable trigger user');
+        await t.pool.query('delete from reseed_log where id > 2');
+        await t.pool.query('alter table reseed_log enable trigger user');
+        expect(await s.audit()).toMatchObject({ ...cut, reseedBrokenAtId: null });
+        await s.commit('r-4', 'cs');
+        expect(await s.audit()).toMatchObject({ ...cut, reseedBrokenAtId: 5 }); // the new entry links to the deleted one
+
+        await t.pool.query('delete from reseed_head');
+        expect(await s.audit()).toMatchObject(cut);
+        await expect(s.commit('r-5', 'cs')).rejects.toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: false } });
+      } finally { await s.shutdown(); }
+    });
+  });
+
+  it('detects a reseed log that was emptied', async () => {
+    await withDb('rng_reseedempty', async (t) => {
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('reseedempty'), sealKey });
+      await t.pool.query('alter table reseed_log disable trigger user');
+      await t.pool.query('delete from reseed_log');
+      expect(await s.audit()).toMatchObject({ ok: false, chainOk: true, reseedChainOk: false, reseedHeadMatches: false, reseedBrokenAtId: null });
+      await s.shutdown();
     });
   });
 
