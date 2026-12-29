@@ -1,0 +1,316 @@
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { transientDbCause, withClient, type MigrationSource, type Pool, type PoolClient } from '@gp/db';
+import { fingerprint } from '@gp/idempotency';
+import { PlatformError, eventsOnTopic, httpStatusFor, isEventName, parseEvent, type EventEnvelope, type EventName, type EventOf } from '@gp/contracts';
+import { BrokerError, errorText, fullJitter, notify, sleep, withTimeout, type BackoffOptions, type Broker, type BrokerMessage, type SubscriptionIssue } from '@gp/broker';
+
+/** Add this to the migration sources of every service that consumes events. */
+export const consumerMigrations: MigrationSource = {
+  name: 'consumer',
+  dir: fileURLToPath(new URL('../migrations', import.meta.url)),
+};
+
+/** The transaction of one event. Usable only while the handler runs. */
+export interface Tx {
+  query(text: string, params?: unknown[]): Promise<{ rows: any[]; rowCount: number | null }>;
+}
+
+/**
+ * Applies one event. Everything it writes must go through `tx`: only then does it commit together with the mark that the event
+ * was processed. It must await all its queries, and must not end the transaction itself.
+ */
+export type EventHandler<N extends EventName> = (event: EventOf<N>, tx: Tx) => Promise<void>;
+export type Handlers = { [N in EventName]?: EventHandler<N> };
+type AnyHandler = (event: EventEnvelope, tx: Tx) => Promise<void>;
+
+/** Throw this from a handler when trying again cannot help: the event is dead-lettered at once. */
+export class NonRetryableError extends Error {
+  override name = 'NonRetryableError';
+}
+
+/** Throw this from a handler when something it needs is away for now: the event is tried again until it succeeds, and never dead-lettered. */
+export class TransientError extends Error {
+  override name = 'TransientError';
+}
+
+export type DeadLetterReason = 'malformed' | 'unknown_event' | 'invalid_payload' | 'id_conflict' | 'handler_failed';
+
+interface Position { topic: string; partition: number; offset: string }
+export interface ProcessedInfo extends Position { eventId: string; name: EventName }
+export interface RetryInfo extends Position {
+  message: string;
+  attempt: number;
+  /** True: an outage or contention, retried without limit. False: counts towards `maxAttempts`. */
+  transient: boolean;
+}
+export interface DeadLetterInfo extends Position { id: string; eventId: string | null; reason: DeadLetterReason; error: string; attempts: number }
+
+/** For metrics and alarms. Hooks get ids, positions and error messages, never payloads; what they throw is ignored. */
+export interface ConsumerHooks {
+  onProcessed?: (info: ProcessedInfo) => unknown;
+  onDuplicate?: (info: ProcessedInfo) => unknown;
+  onRetry?: (info: RetryInfo) => unknown;
+  onDeadLetter?: (info: DeadLetterInfo) => unknown;
+  /** Trouble with the broker connection or the group. The subscription recovers by itself. */
+  onIssue?: (issue: SubscriptionIssue) => unknown;
+}
+
+export interface ConsumeOptions {
+  /**
+   * The consumer's own database, with `consumerMigrations` applied. Needs a connection for every partition worked on at the same
+   * time. Give it `queryTimeoutMs` (@gp/db), or a connection that freezes without closing stops its partition for good.
+   */
+  pool: Pool;
+  broker: Broker;
+  /** The consumer group. Also the name under which processed events and dead letters are kept, so it must never change. */
+  group: string;
+  topics: string[];
+  handlers: Handlers;
+  /** Events on the topics that this consumer has no use for. Every registered one needs a handler or an entry here. */
+  ignore?: EventName[];
+  /** How often a handler is tried before the event is dead-lettered. Default 5. Outages do not count. */
+  maxAttempts?: number;
+  /** Wait between those attempts. Default up to 100 ms, doubling to at most 5 s. */
+  backoff?: BackoffOptions;
+  /** Longest time for one handler call. Default 30 000. Its transaction is then rolled back and the event tried again. */
+  handlerTimeoutMs?: number;
+  /** Default true. */
+  fromBeginning?: boolean;
+  hooks?: ConsumerHooks;
+}
+
+export interface ConsumerStatus {
+  running: boolean;
+  processed: number;
+  duplicates: number;
+  retries: number;
+  deadLettered: number;
+  lastProcessedAt: Date | null;
+}
+
+export interface Consumer {
+  /** Resolves once the group has been joined. */
+  ready(): Promise<void>;
+  /** Finishes the event in hand and leaves the group. Idempotent. */
+  stop(): Promise<void>;
+  status(): ConsumerStatus;
+  /** Messages the group has not processed yet. */
+  lag(): Promise<bigint>;
+}
+
+class HandlerTimeoutError extends Error {}
+class IdConflictError extends Error {}
+
+/** Whether the same work can succeed later without any change to the event or the code. Looks through wrapped errors. */
+function isTransient(e: unknown): boolean {
+  for (let i = 0, x = e; x instanceof Error && i < 5; i++, x = x.cause) {
+    if (x instanceof NonRetryableError) return false;
+    if (x instanceof TransientError || x instanceof HandlerTimeoutError || transientDbCause(x) !== undefined) return true;
+    if (x instanceof PlatformError && httpStatusFor(x.code) === 503) return true;
+    if (x instanceof BrokerError && x.code === 'UNAVAILABLE') return true;
+  }
+  return false;
+}
+
+/** Like `withTx`, but notices a commit that did not happen, and leaves nothing behind when the handler or the connection hangs. */
+async function inTransaction<T>(pool: Pool, handlerTimeoutMs: number, fn: (c: PoolClient) => Promise<T>): Promise<T> {
+  return withClient(pool, async (c, discard) => {
+    try {
+      await c.query('BEGIN');
+      // If this process or its connection freezes, the database must end the transaction: until then it holds the event's row
+      // in processed_events, and nobody else can process the event.
+      await c.query("select set_config('idle_in_transaction_session_timeout', $1, true)", [String(handlerTimeoutMs)]);
+      const result = await fn(c);
+      // After a failed statement that the handler caught, Postgres answers COMMIT with ROLLBACK, and that is not an error.
+      const { command } = await c.query('COMMIT');
+      if (command !== 'COMMIT') throw new Error('the transaction was rolled back: a handler must not swallow a failed statement');
+      return result;
+    } catch (e) {
+      // The handler may still be using the connection: close it instead of giving it back.
+      if (e instanceof HandlerTimeoutError) discard(e);
+      else await c.query('ROLLBACK').catch(discard);
+      throw e;
+    }
+  });
+}
+
+/** Marks the event as processed and runs the handler, both in the given transaction. */
+async function apply(c: PoolClient, consumer: string, event: EventEnvelope, handler: AnyHandler, timeoutMs: number): Promise<'processed' | 'duplicate'> {
+  const print = fingerprint({ type: event.type, version: event.version, key: event.key, occurredAt: event.occurredAt, payload: event.payload });
+  // Waits if another member is processing the same event right now, and then sees whether it committed.
+  const marked = await c.query('insert into processed_events (consumer, event_id, fingerprint) values ($1, $2, $3) on conflict do nothing', [consumer, event.id, print]);
+  if (!marked.rowCount) {
+    const { rows } = await c.query('select fingerprint from processed_events where consumer = $1 and event_id = $2', [consumer, event.id]);
+    if (rows[0]?.fingerprint !== print) throw new IdConflictError('another event with this id was processed before');
+    return 'duplicate';
+  }
+  let over = false;
+  const tx: Tx = {
+    // Late queries of a handler must not run on a connection that belongs to someone else by then.
+    query: async (text, params) => { if (over) throw new Error('the transaction of this event is over'); return c.query(text, params); },
+  };
+  try {
+    await withTimeout((async () => handler(event, tx))(), timeoutMs, () => new HandlerTimeoutError(`handler took longer than ${timeoutMs} ms`));
+  } finally {
+    over = true;
+  }
+  return 'processed';
+}
+
+/** Postgres text cannot hold NUL. */
+const storable = (s: string | null): string | null => s?.replaceAll('\0', '\uFFFD').slice(0, 1000) ?? null;
+
+async function storeDeadLetter(pool: Pool, consumer: string, m: BrokerMessage, d: { reason: DeadLetterReason; error: string; eventId: string | null; attempts: number }): Promise<string | null> {
+  const { rows } = await pool.query(
+    `insert into dead_letters (consumer, topic, partition, "offset", key, event_id, reason, raw, raw_hash, error, attempts)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) on conflict do nothing returning id`,
+    [consumer, m.topic, m.partition, m.offset, storable(m.key), d.eventId, d.reason, m.value, createHash('sha256').update(m.value ?? 'null').digest('hex'), storable(d.error), d.attempts],
+  );
+  return rows[0]?.id ?? null;
+}
+
+function checkHandlers({ group, topics, handlers, ignore = [] }: ConsumeOptions): void {
+  const fail = (m: string): never => { throw new Error(`consumer ${group}: ${m}`); };
+  if (!group) fail('group is required');
+  const expected = new Set<string>();
+  for (const topic of topics) {
+    const names = eventsOnTopic(topic);
+    if (names.length === 0) fail(`no registered event uses topic ${topic}`);
+    names.forEach((n) => expected.add(n));
+  }
+  const handled = Object.keys(handlers).filter((n) => handlers[n as EventName] !== undefined);
+  for (const n of [...handled, ...ignore]) if (!isEventName(n) || !expected.has(n)) fail(`${n} is not an event of the subscribed topics`);
+  for (const n of ignore) if (handled.includes(n)) fail(`${n} is both handled and ignored`);
+  const missing = [...expected].filter((n) => !handled.includes(n) && !ignore.includes(n as EventName));
+  if (missing.length > 0) fail(`no handler for ${missing.join(', ')}: add one, or list the event in \`ignore\``);
+}
+
+/**
+ * Consumes events with effectively-once effects over an at-least-once broker. For each message, one database transaction holds
+ * the mark that the event was processed and everything the handler wrote; the broker offset is committed after it. A crash
+ * between the two brings the message back, and the mark turns it into a no-op.
+ *
+ * A message that cannot be read, or whose handler keeps failing, goes to `dead_letters`, and the partition goes on. Outages and
+ * contention are different: they block the partition until they pass, because an effect left out without notice would be wrong
+ * for ever, while lag is visible and heals.
+ *
+ * Refuses to start when an event of the topics has neither a handler nor an entry in `ignore`.
+ */
+export async function consume(options: ConsumeOptions): Promise<Consumer> {
+  checkHandlers(options);
+  const { pool, broker, group, topics, hooks = {}, maxAttempts = 5, backoff = { baseMs: 100, maxMs: 5_000 }, handlerTimeoutMs = 30_000 } = options;
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1) throw new Error('maxAttempts must be a positive integer');
+  if (!Number.isInteger(handlerTimeoutMs) || handlerTimeoutMs < 1) throw new Error('handlerTimeoutMs must be a positive integer'); // 0 would switch the database's limit off
+  const handlers = options.handlers as Record<string, AnyHandler | undefined>;
+  const stopping = new AbortController();
+  const status: ConsumerStatus = { running: true, processed: 0, duplicates: 0, retries: 0, deadLettered: 0, lastProcessedAt: null };
+
+  const deadLetter = async (m: BrokerMessage, d: { reason: DeadLetterReason; error: string; eventId: string | null; attempts: number }): Promise<void> => {
+    const id = await storeDeadLetter(pool, group, m, d);
+    if (id === null) return; // stored by an earlier delivery of the same message
+    status.deadLettered++;
+    notify(hooks.onDeadLetter, { id, topic: m.topic, partition: m.partition, offset: m.offset, ...d });
+  };
+
+  /** Resolves when the message is dealt with and its offset may be committed; rejects to get it delivered again. */
+  const handle = async (m: BrokerMessage): Promise<void> => {
+    const parsed = parseEvent(m.value, m);
+    if (!parsed.ok) return deadLetter(m, { reason: parsed.reason, error: parsed.error, eventId: parsed.eventId, attempts: 0 });
+    const { event, name } = parsed;
+    const handler = handlers[name];
+    if (!handler) return; // in `ignore`: checkHandlers has made sure
+    const at = { topic: m.topic, partition: m.partition, offset: m.offset };
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const outcome = await inTransaction(pool, handlerTimeoutMs, (c) => apply(c, group, event, handler, handlerTimeoutMs));
+        status[outcome === 'processed' ? 'processed' : 'duplicates']++;
+        status.lastProcessedAt = new Date();
+        notify(outcome === 'processed' ? hooks.onProcessed : hooks.onDuplicate, { ...at, eventId: event.id, name });
+        return;
+      } catch (e) {
+        if (isTransient(e)) throw e; // the broker delivers it again, with its own backoff
+        const conflict = e instanceof IdConflictError;
+        if (conflict || e instanceof NonRetryableError || attempt >= maxAttempts) {
+          return deadLetter(m, { reason: conflict ? 'id_conflict' : 'handler_failed', error: errorText(e), eventId: event.id, attempts: attempt });
+        }
+        status.retries++;
+        notify(hooks.onRetry, { ...at, message: errorText(e), attempt, transient: false });
+        await sleep(fullJitter(attempt - 1, backoff), stopping.signal);
+        if (stopping.signal.aborted) throw e;
+      }
+    }
+  };
+
+  const subscription = await broker.subscribe({
+    group, topics, handler: handle, fromBeginning: options.fromBeginning ?? true,
+    onIssue: (issue) => {
+      if (issue.stage === 'handler') {
+        status.retries++;
+        notify(hooks.onRetry, { topic: issue.topic!, partition: issue.partition!, offset: issue.offset!, message: issue.message, attempt: issue.attempt, transient: true });
+      } else {
+        notify(hooks.onIssue, issue);
+      }
+    },
+  });
+
+  return {
+    ready: () => subscription.ready(),
+    stop: async () => {
+      stopping.abort();
+      await subscription.stop();
+      status.running = false;
+    },
+    status: () => ({ ...status }),
+    lag: () => broker.lag(group, topics),
+  };
+}
+
+export interface ReplayOptions {
+  pool: Pool;
+  group: string;
+  handlers: Handlers;
+  /** Only these dead letters; otherwise the oldest unresolved ones. */
+  ids?: string[];
+  /** Default 100. */
+  limit?: number;
+  handlerTimeoutMs?: number;
+}
+
+export interface ReplayResult {
+  /** Applied now, or found to have been applied before. */
+  resolved: string[];
+  failed: { id: string; error: string }[];
+}
+
+/**
+ * Applies dead letters after their cause has been removed, oldest first, each in a transaction of its own that also marks it as
+ * resolved. Safe to repeat and to run while the consumer works: an event that was applied meanwhile is not applied again. The
+ * events come late, after others with the same key, so handlers must not depend on order here.
+ */
+export async function replayDeadLetters({ pool, group, handlers, ids, limit = 100, handlerTimeoutMs = 30_000 }: ReplayOptions): Promise<ReplayResult> {
+  const open = await pool.query(
+    'select id from dead_letters where consumer = $1 and resolved_at is null and ($2::bigint[] is null or id = any($2)) order by id limit $3',
+    [group, ids ?? null, limit],
+  );
+  const result: ReplayResult = { resolved: [], failed: [] };
+  for (const { id } of open.rows as { id: string }[]) {
+    try {
+      const done = await inTransaction(pool, handlerTimeoutMs, async (c) => {
+        const { rows } = await c.query('select topic, key, raw from dead_letters where id = $1 and resolved_at is null for update skip locked', [id]);
+        if (rows.length === 0) return false; // another replay has it
+        const parsed = parseEvent(rows[0].raw, { topic: rows[0].topic, key: rows[0].key });
+        if (!parsed.ok) throw new Error(`${parsed.reason}: ${parsed.error}`);
+        const handler = (handlers as Record<string, AnyHandler | undefined>)[parsed.name];
+        if (!handler) throw new Error(`no handler for ${parsed.name}`);
+        await apply(c, group, parsed.event, handler, handlerTimeoutMs);
+        await c.query('update dead_letters set resolved_at = now() where id = $1', [id]);
+        return true;
+      });
+      if (done) result.resolved.push(id);
+    } catch (e) {
+      result.failed.push({ id, error: errorText(e) });
+    }
+  }
+  return result;
+}
