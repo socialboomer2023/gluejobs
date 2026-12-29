@@ -29,6 +29,9 @@ const PINNED = [
 ];
 const REF_COMMITMENT = '630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd';
 
+/** CPU time of this process since `from`, in ms. Unlike the clock it does not advance while other processes have the machine. */
+const cpuMs = (from: NodeJS.CpuUsage): number => { const { user, system } = process.cpuUsage(from); return (user + system) / 1000; };
+
 describe('pinned known-answer vectors (Python reference)', () => {
   it('uses the documented protocol version', () => {
     expect(FAIR_PROTOCOL_VERSION).toBe('gp-rng-fair-v1');
@@ -177,7 +180,7 @@ describe('verifyFairDraw input validation (never throws)', () => {
     expect(verifyFairDraw({ ...args, spec: null as unknown as DrawSpec })).toBe(false);
   });
   it('rejects specs that violate the contract (oversized or unknown keys) quickly, without allocating', () => {
-    const t0 = Date.now();
+    const t0 = process.cpuUsage();
     const huge = [
       { kind: 'bytes', purpose: 'p', n: 1e9 },
       { kind: 'bytes', purpose: 'p', n: 1025 },
@@ -188,7 +191,7 @@ describe('verifyFairDraw input validation (never throws)', () => {
       { kind: 'int', purpose: 'spin', min: 0, max: 36, extra: 1 },
     ];
     for (const spec of huge) expect(verifyFairDraw({ ...args, spec: spec as unknown as DrawSpec, claimed: 'x' })).toBe(false);
-    expect(Date.now() - t0).toBeLessThan(500);
+    expect(cpuMs(t0)).toBeLessThan(500);
   });
 });
 
@@ -203,10 +206,10 @@ describe('read granularity and performance', () => {
     expect(hex(Buffer.concat(parts))).toBe(hex(whole));
   });
   it('a 1024-byte bytes draw and a 10000-element shuffle are fast and granularity-independent', () => {
-    const t0 = Date.now();
+    const t0 = process.cpuUsage();
     const b = evaluateSpec({ kind: 'bytes', purpose: 'p', n: 1024 }, fairByteSource(seed, 'c', 'r', 'p', 0)) as string;
     const sh = evaluateSpec({ kind: 'shuffle', purpose: 'p', n: 10000 }, fairByteSource(seed, 'c', 'r', 'p', 1)) as number[];
-    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(cpuMs(t0)).toBeLessThan(2000);
     expect(b).toBe(hex(fairByteSource(seed, 'c', 'r', 'p', 0)(1024)));
     const one = fairByteSource(seed, 'c', 'r', 'p', 1);
     const byOne = (n: number) => { const out = new Uint8Array(n); for (let i = 0; i < n; i++) out[i] = one(1)[0]!; return out; };

@@ -52,7 +52,7 @@ describe('two machines with the same random number state', () => {
       machine.bytes = await nextBytes();
       const before = (await log()).length;
       const first = await start({ pid: 7, startedAt: 1n }, 'os');
-      await new Promise((ok) => { setTimeout(ok, 2); }); // the clocks of the twins differ
+      for (const from = Date.now(); Date.now() <= from;) await new Promise((ok) => { setTimeout(ok, 1); }); // the clocks of the twins differ
       await expect(start({ pid: i % 2 ? 7 : 8, startedAt: 1n }, 'os')).rejects.toMatchObject({ name: 'EngineFailureError', kind: 'seed_reuse' });
       expect(await log()).toHaveLength(before + 1);
       await first.shutdown();

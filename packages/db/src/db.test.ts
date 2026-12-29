@@ -66,9 +66,9 @@ describe('createPool timeouts', () => {
   });
 
   it('accepts overrides', async () => {
-    await withPool(createPool(adminUrl, { statementTimeoutMs: 200, lockTimeoutMs: 100, connectionTimeoutMs: 300 }), async (p) => {
+    await withPool(createPool(adminUrl, { statementTimeoutMs: 200, lockTimeoutMs: 100, connectionTimeoutMs: 4321 }), async (p) => {
       expect(await settings(p)).toEqual({ statement: '200ms', lock: '100ms' });
-      expect(p.options.connectionTimeoutMillis).toBe(300);
+      expect(p.options.connectionTimeoutMillis).toBe(4321);
       await expect(p.query('select pg_sleep(5)')).rejects.toMatchObject({ code: '57014' });
     });
     expect(() => createPool(adminUrl, { statementTimeoutMs: -1 })).toThrow(/statementTimeoutMs/);
@@ -155,9 +155,10 @@ describe('a connection lost while checked out', () => {
     const { pid } = (await c.query('select pg_backend_pid() as pid')).rows[0];
     const admin = new pg.Client({ connectionString: adminUrl });
     await admin.connect();
+    const ended = new Promise<void>((ok) => { c.once('end', () => ok()); });
     await admin.query('select pg_terminate_backend($1)', [pid]);
     await admin.end();
-    await sleep(100); // the callback is busy elsewhere (no query running) when the connection dies
+    await ended; // no query is running when the connection dies, and by now the client knows
   };
   const usable = async (pool: pg.Pool) => {
     expect((await pool.query('select 1 as one')).rows).toEqual([{ one: 1 }]);

@@ -76,6 +76,8 @@ export interface DrawServiceOptions {
   ownedPools?: { end(): Promise<void> }[];
   /** Rows the audit reads at a time. Default AUDIT_PAGE_SIZE. */
   auditPageSize?: number;
+  /** For tests and tuning. Default DEFAULT_DRAW_TIMEOUTS. Only `idleInTransactionMs` matters here. */
+  timeouts?: Partial<DrawTimeouts>;
 }
 
 export interface AuditReport {
@@ -106,12 +108,45 @@ export const AUDIT_PAGE_SIZE = 500;
 /** How much later than a draw its reseed may be dated: both times come from one machine, whose clock can be set back in between. */
 export const RESEED_ORDER_TOLERANCE_MS = 5000;
 
-/**
- * The database ends a transaction of this service that has been idle for this long: a client that hangs must not keep the
- * chain head for ever. The longest legitimate pause is a draw waiting for the generator, which is bounded by
- * RESEED_DEADLINE_MS (at worst for one reseed ahead of it and then its own).
- */
-const IDLE_IN_TRANSACTION_TIMEOUT_MS = 15_000;
+/** Time limits of the service, in ms. Production uses DEFAULT_DRAW_TIMEOUTS; other values are for tests and tuning. */
+export interface DrawTimeouts {
+  /**
+   * The database ends a transaction of this service that has been idle for this long: a client that hangs must not keep the
+   * chain head for ever. The longest legitimate pause is a draw waiting for the generator, which is bounded by
+   * `reseedDeadlineMs` (at worst for one reseed ahead of it and then its own), so this must be more than twice that.
+   */
+  idleInTransactionMs: number;
+  /** Ends the recording of a reseed, whatever it is doing. The comment at "Time limits" explains this and the next four. */
+  reseedDeadlineMs: number;
+  /** The next four apply to the reseed pool that the service creates; a pool passed in keeps its own. */
+  reseedConnectMs: number;
+  reseedLockMs: number;
+  reseedStatementMs: number;
+  reseedQueryMs: number;
+  /** How long `shutdown()` waits for connections to close properly before it destroys them. */
+  shutdownGraceMs: number;
+}
+
+export const DEFAULT_DRAW_TIMEOUTS: Readonly<DrawTimeouts> = Object.freeze({
+  idleInTransactionMs: 15_000,
+  reseedDeadlineMs: 4000,
+  reseedConnectMs: 2000,
+  reseedLockMs: 1000,
+  reseedStatementMs: 2000,
+  reseedQueryMs: 3000,
+  shutdownGraceMs: 2000,
+});
+
+/** The defaults with `over` applied. 0 is refused, because to Postgres and pg it means "no limit". */
+function drawTimeouts(over: Partial<DrawTimeouts> = {}): DrawTimeouts {
+  const timeouts = { ...DEFAULT_DRAW_TIMEOUTS };
+  for (const name of Object.keys(DEFAULT_DRAW_TIMEOUTS) as (keyof DrawTimeouts)[]) {
+    const ms = over[name] ?? DEFAULT_DRAW_TIMEOUTS[name];
+    if (!Number.isSafeInteger(ms) || ms < 1 || ms > 2_147_483_647) throw new Error(`timeouts.${name} must be a positive integer number of milliseconds`);
+    timeouts[name] = ms;
+  }
+  return timeouts;
+}
 
 const rowToResult = (r: any): DrawResult => ({
   drawId: r.draw_id, roundId: r.round_id, drawSeq: r.draw_seq, purpose: r.purpose, mode: r.mode, value: r.value, seq: Number(r.seq),
@@ -164,6 +199,7 @@ export class DrawService {
   private readonly sealKey: Uint8Array;
   private readonly now: () => Date;
   private readonly auditPageSize: number;
+  private readonly idleInTransactionMs: number;
   private ownedPools: { end(): Promise<void> }[];
 
   constructor(opts: DrawServiceOptions) {
@@ -174,6 +210,7 @@ export class DrawService {
     this.now = opts.now ?? (() => new Date());
     this.auditPageSize = opts.auditPageSize ?? AUDIT_PAGE_SIZE;
     if (!Number.isInteger(this.auditPageSize) || this.auditPageSize < 1) throw new Error('auditPageSize must be a positive integer');
+    this.idleInTransactionMs = drawTimeouts(opts.timeouts).idleInTransactionMs;
     this.ownedPools = opts.ownedPools ?? [];
   }
 
@@ -190,7 +227,7 @@ export class DrawService {
   /** A transaction that takes locks: withTx, plus the limit on idling in it. Set per transaction, as the pool belongs to the caller. */
   private tx<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
     return withTx(this.pool, async (c) => {
-      await c.query("select set_config('idle_in_transaction_session_timeout', $1, true)", [String(IDLE_IN_TRANSACTION_TIMEOUT_MS)]);
+      await c.query("select set_config('idle_in_transaction_session_timeout', $1, true)", [String(this.idleInTransactionMs)]);
       return fn(c);
     });
   }
@@ -516,7 +553,7 @@ const RESEED_LOCK_KEY = 727275;
 /*
  * Time limits. A reseed is recorded while a draw holds the chain head, so every other draw of every instance waits for it.
  *
- * - RESEED_DEADLINE_MS ends the recording of an event, whatever it is doing: connecting, waiting, or listening to a connection
+ * - `reseedDeadlineMs` (4 s) ends the recording of an event, whatever it is doing: connecting, waiting, or listening to a connection
  *   that has gone silent. The connection is then destroyed.
  * - Below that, the smaller limits end the usual cases earlier and with a more precise error. Of two locks taken one after the
  *   other, each may be waited for 1 s; with the wait for a connection (2 s) that is still no more than the deadline. A statement
@@ -524,18 +561,9 @@ const RESEED_LOCK_KEY = 727275;
  * - If the network fails in the middle of the transaction, the server never learns that we have gone. It ends the session, and
  *   frees the locks on the reseed log, when the transaction has been idle for as long as the deadline.
  */
-const RESEED_DEADLINE_MS = 4000;
-const RESEED_CONNECT_TIMEOUT_MS = 2000;
-const RESEED_LOCK_TIMEOUT_MS = 1000;
-const RESEED_STATEMENT_TIMEOUT_MS = 2000;
-const RESEED_QUERY_TIMEOUT_MS = 3000;
-
 const RESEED_RETRY_DELAYS_MS = [50, 100, 200];
 /** After an infrastructure error, no new attempt once this much time has passed. */
 const RESEED_RETRY_BUDGET_MS = 1000;
-
-/** How long `shutdown()` waits for connections to close properly before it destroys them. */
-const SHUTDOWN_GRACE_MS = 2000;
 
 /** Closes the socket at once. `end()` and `release()` only say goodbye, which a silent connection never answers. */
 const destroySocket = (client: PoolClient): void => {
@@ -550,16 +578,16 @@ const destroySocket = (client: PoolClient): void => {
  * One connection stays open for good (`min` 1, no idle timeout, TCP keepalive), so a reseed after a quiet period does not
  * depend on the server having a free connection slot at that moment.
  *
- * `end` closes the pool within SHUTDOWN_GRACE_MS, even when a connection no longer answers.
+ * `end` closes the pool within `shutdownGraceMs`, even when a connection no longer answers.
  */
-function createReseedPool(pool: Pool): { pool: Pool; end: () => Promise<void> } {
+function createReseedPool(pool: Pool, limits: DrawTimeouts): { pool: Pool; end: () => Promise<void> } {
   const PoolClass = pool.constructor as new (options: Pool['options']) => Pool;
   // pg makes `password` non-enumerable, so the spread does not carry it.
   const sibling = new PoolClass({
     ...pool.options, password: pool.options.password, max: 2, min: 1, idleTimeoutMillis: 0, keepAlive: true, keepAliveInitialDelayMillis: 30_000,
-    connectionTimeoutMillis: Math.min(pool.options.connectionTimeoutMillis || RESEED_CONNECT_TIMEOUT_MS, RESEED_CONNECT_TIMEOUT_MS), // 0 = wait forever
-    lock_timeout: RESEED_LOCK_TIMEOUT_MS, statement_timeout: RESEED_STATEMENT_TIMEOUT_MS, query_timeout: RESEED_QUERY_TIMEOUT_MS,
-    idle_in_transaction_session_timeout: RESEED_DEADLINE_MS,
+    connectionTimeoutMillis: Math.min(pool.options.connectionTimeoutMillis || limits.reseedConnectMs, limits.reseedConnectMs), // 0 = wait forever
+    lock_timeout: limits.reseedLockMs, statement_timeout: limits.reseedStatementMs, query_timeout: limits.reseedQueryMs,
+    idle_in_transaction_session_timeout: limits.reseedDeadlineMs,
   });
   // An idle connection killed by the server must not crash the process: hand it to whoever handles it for the main pool.
   sibling.on('error', (err, client) => {
@@ -574,7 +602,7 @@ function createReseedPool(pool: Pool): { pool: Pool; end: () => Promise<void> } 
   const end = async (): Promise<void> => {
     const closed = Promise.all([sibling.end(), ...[...open].map((client) => new Promise<void>((ok) => { client.once('end', () => ok()); }))]);
     let timer: NodeJS.Timeout | undefined;
-    await Promise.race([closed, new Promise<void>((ok) => { timer = setTimeout(ok, SHUTDOWN_GRACE_MS); })]);
+    await Promise.race([closed, new Promise<void>((ok) => { timer = setTimeout(ok, limits.shutdownGraceMs); })]);
     clearTimeout(timer);
     for (const client of open) destroySocket(client);
   };
@@ -645,10 +673,10 @@ async function recordReseed(pool: Pool, event: ReseedEvent, again: boolean, sign
 
 /**
  * The engine's `onReseed`. When the engine reports an event again after a retryable failure, one more such failure is enough to
- * give up: the engine keeps the event and the caller's next draw retries. Always settles within RESEED_DEADLINE_MS; an attempt
+ * give up: the engine keeps the event and the caller's next draw retries. Always settles within `deadlineMs`; an attempt
  * that is abandoned then may still have been stored, which the next one recognises by the event id.
  */
-function reseedRecorder(pool: Pool): (event: ReseedEvent) => Promise<void> {
+function reseedRecorder(pool: Pool, deadlineMs: number): (event: ReseedEvent) => Promise<void> {
   let reported: string | undefined;
   return async (event) => {
     const again = reported === event.eventId;
@@ -657,7 +685,7 @@ function reseedRecorder(pool: Pool): (event: ReseedEvent) => Promise<void> {
     const expired = new Promise<never>((_, reject) => { deadline.signal.addEventListener('abort', () => reject(deadline.signal.reason), { once: true }); });
     const timer = setTimeout(() => {
       deadline.abort(Object.assign(new Error('the reseed could not be recorded in time'), { code: 'ETIMEDOUT' })); // retryable
-    }, RESEED_DEADLINE_MS);
+    }, deadlineMs);
     try {
       await Promise.race([recordReseed(pool, event, again, deadline.signal), expired]);
     } finally {
@@ -679,13 +707,16 @@ export interface CreateDrawServiceOptions {
   reseedEveryOps?: number;
   now?: () => Date;
   auditPageSize?: number;
+  /** For tests and tuning; production uses DEFAULT_DRAW_TIMEOUTS. */
+  timeouts?: Partial<DrawTimeouts>;
 }
 
 /** Builds the engine (recording every reseed commitment in reseed_log) and the service around it. Call `shutdown()` when done. */
 export async function createDrawService(opts: CreateDrawServiceOptions): Promise<DrawService> {
   if (opts.reseedPool === opts.pool) throw new Error('reseedPool must not be the draw pool: reseeds would deadlock behind waiting draws');
   const now = opts.now ?? (() => new Date());
-  const own = opts.reseedPool ? undefined : createReseedPool(opts.pool);
+  const timeouts = drawTimeouts(opts.timeouts);
+  const own = opts.reseedPool ? undefined : createReseedPool(opts.pool, timeouts);
   const reseedPool = opts.reseedPool ?? own!.pool;
   const ownedPools = own ? [own] : [];
   try {
@@ -693,9 +724,9 @@ export async function createDrawService(opts: CreateDrawServiceOptions): Promise
       seedSource: opts.seedSource,
       ...(opts.reseedEveryOps !== undefined ? { reseedEveryOps: opts.reseedEveryOps } : {}),
       now,
-      onReseed: reseedRecorder(reseedPool),
+      onReseed: reseedRecorder(reseedPool, timeouts.reseedDeadlineMs),
     });
-    return new DrawService({ pool: opts.pool, engine, sealKey: opts.sealKey, now, ownedPools, ...(opts.auditPageSize !== undefined ? { auditPageSize: opts.auditPageSize } : {}) });
+    return new DrawService({ pool: opts.pool, engine, sealKey: opts.sealKey, now, ownedPools, timeouts, ...(opts.auditPageSize !== undefined ? { auditPageSize: opts.auditPageSize } : {}) });
   } catch (e) {
     await Promise.all(ownedPools.map((p) => p.end()));
     throw e;

@@ -149,6 +149,7 @@ export async function migrate(pool: pg.Pool, sources: MigrationSource[]): Promis
 export interface TestDatabase {
   pool: pg.Pool;
   url: string;
+  /** Ends the pool and drops the database. Also works when a failed test still holds a connection. May be called again. */
   drop(): Promise<void>;
 }
 
@@ -176,7 +177,12 @@ export async function createTestDatabase(label: string, sources: MigrationSource
       pool,
       url: url.toString(),
       async drop() {
-        await pool.end();
+        if (!pool.ending) {
+          let timer: NodeJS.Timeout | undefined;
+          // end() waits for every checked-out client, which a failed test may never give back.
+          await Promise.race([pool.end(), new Promise<void>((ok) => { timer = setTimeout(ok, 5000); })]);
+          clearTimeout(timer);
+        }
         const a = new pg.Client({ connectionString: adminUrl });
         await a.connect();
         try {
