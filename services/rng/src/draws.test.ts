@@ -809,3 +809,55 @@ describe('audit', () => {
     });
   });
 });
+
+describe('idempotency under concurrency', () => {
+  const rowsOf = async (r: string) => (await db.pool.query('select value from draw_log where round_id = $1', [r])).rows;
+
+  it.each(['standard', 'fair'] as const)('20 concurrent identical %s draws give one row and one value', async (mode) => {
+    const r = round();
+    if (mode === 'fair') await svc.commit(r, 'cs');
+    const spec: DrawSpec = { ...wheel, max: 1_000_000_000 };
+    const out = await Promise.all(Array.from({ length: 20 }, () => svc.draw({ roundId: r, drawSeq: 0, spec, mode })));
+    for (const o of out) expect(o).toEqual(out[0]);
+    expect(await rowsOf(r)).toEqual([{ value: out[0]!.value }]);
+  });
+
+  it('20 concurrent conflicting draws give one success and one row', async () => {
+    const r = round();
+    const out = await Promise.allSettled(Array.from({ length: 20 }, (_, i) => svc.draw({ roundId: r, drawSeq: 0, spec: { ...wheel, max: 100 + i } })));
+    const won = out.filter((o) => o.status === 'fulfilled');
+    expect(won).toHaveLength(1);
+    for (const o of out) if (o.status === 'rejected') expect(o.reason).toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
+    expect(await rowsOf(r)).toEqual([{ value: won[0]!.value.value }]);
+  });
+
+  it('replays a fair draw after reveal, for concurrent callers too, and still refuses a different request', async () => {
+    const r = round();
+    await svc.commit(r, 'cs');
+    const first = await svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' });
+    await svc.close(r);
+    const { serverSeed, commitment, clientSeed } = await svc.reveal(r);
+    for (const again of await Promise.all(Array.from({ length: 5 }, () => svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' })))) expect(again).toEqual(first);
+    expect(verifyFairDraw({ serverSeedHex: serverSeed, commitment, clientSeed, roundId: r, drawSeq: 0, spec: wheel, claimed: first.value })).toBe(true);
+    await expect(svc.draw({ roundId: r, drawSeq: 0, spec: { ...wheel, max: 37 }, mode: 'fair' })).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
+    expect(await rowsOf(r)).toHaveLength(1);
+  });
+
+  it('leaves a gap in seq when a draw rolls back, and the audit stays clean', async () => {
+    await withDb('rng_gap', async (t) => {
+      let fail = false;
+      const pool = interceptedPool(t.url, async (sql, run) => {
+        if (/update chain_head/.test(sql) && fail) { fail = false; throw new Error('crash after insert'); }
+        return run();
+      });
+      const s = await createDrawService({ pool, seedSource: new DeterministicSeedSource('gap'), sealKey });
+      await s.draw({ roundId: 'g', drawSeq: 0, spec: wheel });
+      fail = true;
+      await expect(s.draw({ roundId: 'g', drawSeq: 1, spec: wheel })).rejects.toThrow('crash after insert');
+      expect((await s.draw({ roundId: 'g', drawSeq: 1, spec: wheel })).seq).toBe(3);
+      expect(await s.audit()).toMatchObject({ ok: true, entries: 2 });
+      await s.shutdown();
+      await pool.end();
+    });
+  });
+});

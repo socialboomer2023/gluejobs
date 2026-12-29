@@ -141,3 +141,9 @@ hash = SHA-256( UTF-8( JSON array [ prevHash, drawId, roundId, purpose, drawSeq,
 The array is written compactly, as in section 3. `prevHash` is the `hash` of the entry before it, and 64 zeros for the first. Because the commitment and the client seed are part of the hash, changing them on the round after a draw was made is detected by the audit.
 
 Every (re)seed of the standard-mode generator is logged in a second chain, as the SHA-256 commitment of the seed: `hash = SHA-256(JSON [prevHash, reason, commitment, createdAt])`.
+
+### Gaps in `seq` are normal
+
+Each entry also has a database sequence number, `seq`. It gives the order of the entries and nothing else. A transaction that is rolled back (a timeout, a lost connection, a refused request) keeps the number it took, so `seq` can jump, for example from 41 to 43, without any draw missing. The ids of the reseed log behave the same way.
+
+Auditors MUST NOT infer a missing entry from a gap, or completeness from the absence of gaps. Completeness is verified through the chain: walk the entries in `seq` order, recompute every `hash`, check that every `prevHash` equals the `hash` before it, and check that the last `hash` equals the stored chain head. A removed, inserted, reordered or edited entry breaks a link; removing entries at the end leaves a head that no longer matches.
