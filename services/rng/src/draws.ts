@@ -1,0 +1,241 @@
+import { randomUUID } from 'node:crypto';
+import { ZodError } from 'zod';
+import { withClient, withTx, type Pool } from '@gp/db';
+import { fingerprint } from '@gp/idempotency';
+import { DrawRequestSchema, ErrorCode, PlatformError, RNG_ID_RE, type DrawRequest, type DrawResult, type DrawSpec, type DrawValue } from '@gp/contracts';
+import { RngEngine } from './engine';
+import { CLIENT_SEED_RE, evaluateSpec, fairByteSource, open, seal, sha256Hex } from './fair';
+import type { SeedSource } from './seed';
+
+export const GENESIS_HASH = '0'.repeat(64);
+
+export interface HashInput {
+  prevHash: string;
+  drawId: string;
+  roundId: string;
+  purpose: string;
+  drawSeq: number;
+  mode: 'standard' | 'fair';
+  requestHash: string;
+  value: DrawValue;
+  createdAt: Date;
+}
+
+/** SHA-256 over a JSON array of the entry's fields and the previous hash (injective: no delimiter ambiguity). */
+export function computeHash(i: HashInput): string {
+  return sha256Hex(JSON.stringify([i.prevHash, i.drawId, i.roundId, i.purpose, i.drawSeq, i.mode, i.requestHash, i.value, i.createdAt.toISOString()]));
+}
+
+export interface DrawServiceOptions {
+  pool: Pool;
+  engine: RngEngine;
+  /** 32-byte key that seals server seeds at rest; provided by the environment or a KMS. */
+  sealKey: Uint8Array;
+  now?: () => Date;
+}
+
+export interface AuditReport {
+  entries: number;
+  chainOk: boolean;
+  headMatches: boolean;
+  brokenAtSeq: number | null;
+  /** Fair rounds whose revealed seed does not match its commitment, or whose logged draws do not re-derive. */
+  fairMismatches: { roundId: string; seq: number | null; problem: string }[];
+}
+
+const AUDIT_PAGE = 500;
+
+const rowToResult = (r: any): DrawResult => ({
+  drawId: r.draw_id, roundId: r.round_id, drawSeq: r.draw_seq, purpose: r.purpose, mode: r.mode, value: r.value, seq: Number(r.seq),
+});
+
+const validation = (message: string, detail: Record<string, unknown> = {}): PlatformError => new PlatformError(ErrorCode.VALIDATION, message, detail);
+
+/**
+ * Draw service: all outcome randomness goes through here. Every draw is appended to a hash-chained, append-only log.
+ * Standard draws come from the DRBG; fair draws are derived from a committed server seed so players can verify them.
+ * The service never receives bet, player or money data: only round ids, purposes and ranges.
+ */
+export class DrawService {
+  private readonly pool: Pool;
+  private readonly engine: RngEngine;
+  private readonly sealKey: Uint8Array;
+  private readonly now: () => Date;
+
+  constructor(opts: DrawServiceOptions) {
+    if (opts.sealKey.length !== 32) throw new Error('sealKey must be 32 bytes');
+    this.pool = opts.pool;
+    this.engine = opts.engine;
+    this.sealKey = opts.sealKey;
+    this.now = opts.now ?? (() => new Date());
+  }
+
+  // ---- draws ----
+
+  /** Idempotent per (roundId, purpose, drawSeq): a retry returns the stored value and never draws again. */
+  async draw(raw: DrawRequest): Promise<DrawResult> {
+    let req: DrawRequest;
+    try {
+      req = DrawRequestSchema.parse(raw) as DrawRequest;
+    } catch (e) {
+      if (e instanceof ZodError) throw validation('invalid draw request', { issues: e.issues });
+      throw e;
+    }
+    const mode = req.mode ?? 'standard';
+    const requestHash = fingerprint({ roundId: req.roundId, drawSeq: req.drawSeq, spec: req.spec, mode });
+
+    return withTx(this.pool, async (c) => {
+      const head = (await c.query('select last_hash from chain_head where id = 1 for update')).rows[0];
+      const existing = await c.query('select * from draw_log where round_id = $1 and purpose = $2 and draw_seq = $3', [req.roundId, req.spec.purpose, req.drawSeq]);
+      if (existing.rowCount) {
+        if (existing.rows[0].request_hash !== requestHash) {
+          throw new PlatformError(ErrorCode.IDEMPOTENCY_CONFLICT, 'draw key reused with a different request', { roundId: req.roundId, purpose: req.spec.purpose, drawSeq: req.drawSeq });
+        }
+        return rowToResult(existing.rows[0]);
+      }
+
+      let value: DrawValue;
+      try {
+        if (mode === 'fair') {
+          const round = (await c.query('select * from rounds where round_id = $1', [req.roundId])).rows[0];
+          if (!round) throw new PlatformError(ErrorCode.NOT_FOUND, 'round has no commitment', { roundId: req.roundId });
+          if (round.state !== 'COMMITTED') throw new PlatformError(ErrorCode.INVALID_STATE, 'round is closed to new fair draws', { roundId: req.roundId, state: round.state });
+          const seed = open(this.sealKey, round.sealed_seed, req.roundId);
+          value = evaluateSpec(req.spec, fairByteSource(seed, round.client_seed, req.roundId, req.spec.purpose, req.drawSeq));
+        } else {
+          value = await this.engine.evaluate(req.spec);
+        }
+      } catch (e) {
+        if (e instanceof RangeError) throw validation(e.message);
+        throw e;
+      }
+
+      const drawId = randomUUID();
+      const createdAt = this.now();
+      const hash = computeHash({ prevHash: head.last_hash, drawId, roundId: req.roundId, purpose: req.spec.purpose, drawSeq: req.drawSeq, mode, requestHash, value, createdAt });
+      const ins = await c.query(
+        `insert into draw_log (draw_id, round_id, purpose, draw_seq, mode, request_hash, request, value, prev_hash, hash, created_at)
+         values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11) returning seq`,
+        [drawId, req.roundId, req.spec.purpose, req.drawSeq, mode, requestHash, JSON.stringify(req.spec), JSON.stringify(value), head.last_hash, hash, createdAt],
+      );
+      const seq = Number(ins.rows[0].seq);
+      await c.query('update chain_head set last_hash = $1, last_seq = $2 where id = 1', [hash, seq]);
+      return { drawId, roundId: req.roundId, drawSeq: req.drawSeq, purpose: req.spec.purpose, mode, value, seq };
+    });
+  }
+
+  // ---- provably fair rounds ----
+
+  /** Creates the round's server seed and returns only its SHA-256 commitment. Idempotent for the same client seed. */
+  async commit(roundId: string, clientSeed: string): Promise<{ commitment: string }> {
+    if (!RNG_ID_RE.test(roundId)) throw validation('invalid round id');
+    if (!CLIENT_SEED_RE.test(clientSeed)) throw validation('invalid client seed');
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await withTx(this.pool, async (c) => {
+          const existing = await c.query('select client_seed, commitment from rounds where round_id = $1 for update', [roundId]);
+          if (existing.rowCount) {
+            if (existing.rows[0].client_seed !== clientSeed) throw new PlatformError(ErrorCode.IDEMPOTENCY_CONFLICT, 'round already committed with a different client seed', { roundId });
+            return { commitment: existing.rows[0].commitment };
+          }
+          const serverSeed = await this.engine.bytes(32);
+          const commitment = sha256Hex(serverSeed);
+          await c.query(
+            "insert into rounds (round_id, state, commitment, client_seed, sealed_seed, created_at) values ($1, 'COMMITTED', $2, $3, $4, $5)",
+            [roundId, commitment, clientSeed, seal(this.sealKey, serverSeed, roundId), this.now()],
+          );
+          return { commitment };
+        });
+      } catch (e: any) {
+        // Two first-time commits of one round race on the primary key; the retry sees the winner and replays it.
+        if (e?.code === '23505' && attempt === 0) continue;
+        throw e;
+      }
+    }
+  }
+
+  /** Stops new fair draws for the round; required before the seed can be revealed. Idempotent. */
+  async close(roundId: string): Promise<{ state: 'CLOSED' | 'REVEALED' }> {
+    return withTx(this.pool, async (c) => {
+      const r = (await c.query('select state from rounds where round_id = $1 for update', [roundId])).rows[0];
+      if (!r) throw new PlatformError(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
+      if (r.state === 'COMMITTED') await c.query("update rounds set state = 'CLOSED', closed_at = $2 where round_id = $1", [roundId, this.now()]);
+      return { state: r.state === 'REVEALED' ? 'REVEALED' : 'CLOSED' };
+    });
+  }
+
+  /** Publishes the server seed of a closed round so every fair draw can be re-derived. Idempotent. */
+  async reveal(roundId: string): Promise<{ serverSeed: string; commitment: string; clientSeed: string }> {
+    return withTx(this.pool, async (c) => {
+      const r = (await c.query('select * from rounds where round_id = $1 for update', [roundId])).rows[0];
+      if (!r) throw new PlatformError(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
+      if (r.state === 'COMMITTED') throw new PlatformError(ErrorCode.INVALID_STATE, 'round must be closed before its seed is revealed', { roundId, state: r.state });
+      if (r.state === 'REVEALED') return { serverSeed: r.revealed_seed, commitment: r.commitment, clientSeed: r.client_seed };
+      const serverSeed = open(this.sealKey, r.sealed_seed, roundId).toString('hex');
+      await c.query("update rounds set state = 'REVEALED', revealed_seed = $2, revealed_at = $3 where round_id = $1", [roundId, serverSeed, this.now()]);
+      return { serverSeed, commitment: r.commitment, clientSeed: r.client_seed };
+    });
+  }
+
+  // ---- audit ----
+
+  /** Re-verifies the whole chain against its head, and every revealed fair round, in one REPEATABLE READ snapshot. */
+  async audit(): Promise<AuditReport> {
+    return withClient(this.pool, async (c, discard) => {
+      try {
+        await c.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        await c.query('set local statement_timeout = 0');
+        const revealed = new Map<string, { seed: Buffer; clientSeed: string }>();
+        const fairMismatches: AuditReport['fairMismatches'] = [];
+        for (const r of (await c.query("select round_id, commitment, client_seed, revealed_seed from rounds where state = 'REVEALED'")).rows) {
+          const seed = Buffer.from(r.revealed_seed, 'hex');
+          if (sha256Hex(seed) !== r.commitment) fairMismatches.push({ roundId: r.round_id, seq: null, problem: 'revealed seed does not match its commitment' });
+          else revealed.set(r.round_id, { seed, clientSeed: r.client_seed });
+        }
+
+        let prev = GENESIS_HASH;
+        let lastSeq = 0;
+        let count = 0;
+        let brokenAtSeq: number | null = null;
+        for (;;) {
+          const page = await c.query('select * from draw_log where seq > $1 order by seq limit $2', [lastSeq, AUDIT_PAGE]);
+          if (!page.rowCount) break;
+          for (const row of page.rows) {
+            const expected = computeHash({
+              prevHash: prev, drawId: row.draw_id, roundId: row.round_id, purpose: row.purpose, drawSeq: row.draw_seq, mode: row.mode,
+              requestHash: row.request_hash, value: row.value, createdAt: row.created_at,
+            });
+            if (row.prev_hash !== prev || row.hash !== expected) { brokenAtSeq = Number(row.seq); break; }
+            if (row.mode === 'fair' && revealed.has(row.round_id)) {
+              const rr = revealed.get(row.round_id)!;
+              const spec = row.request as DrawSpec;
+              const again = evaluateSpec(spec, fairByteSource(rr.seed, rr.clientSeed, row.round_id, row.purpose, row.draw_seq));
+              if (JSON.stringify(again) !== JSON.stringify(row.value)) fairMismatches.push({ roundId: row.round_id, seq: Number(row.seq), problem: 'logged value does not re-derive from the revealed seed' });
+            }
+            prev = row.hash;
+            lastSeq = Number(row.seq);
+            count++;
+          }
+          if (brokenAtSeq !== null || page.rowCount < AUDIT_PAGE) break;
+        }
+        const head = (await c.query('select last_hash, last_seq from chain_head where id = 1')).rows[0];
+        const headMatches = brokenAtSeq === null && head !== undefined && Number(head.last_seq) === lastSeq && head.last_hash === prev;
+        await c.query('COMMIT');
+        return { entries: count, chainOk: brokenAtSeq === null && headMatches, headMatches, brokenAtSeq, fairMismatches };
+      } catch (e) {
+        await c.query('ROLLBACK').catch(discard);
+        throw e;
+      }
+    });
+  }
+}
+
+/** Builds the engine (recording every reseed commitment in reseed_log) and the service around it. */
+export async function createDrawService(opts: { pool: Pool; seedSource: SeedSource; sealKey: Uint8Array; reseedEveryOps?: number; now?: () => Date }): Promise<DrawService> {
+  const engine = await RngEngine.create({
+    seedSource: opts.seedSource,
+    ...(opts.reseedEveryOps !== undefined ? { reseedEveryOps: opts.reseedEveryOps } : {}),
+    onReseed: async (e) => { await opts.pool.query('insert into reseed_log (reason, commitment) values ($1, $2)', [e.reason, e.commitment]); },
+  });
+  return new DrawService({ pool: opts.pool, engine, sealKey: opts.sealKey, ...(opts.now ? { now: opts.now } : {}) });
+}

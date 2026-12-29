@@ -1,0 +1,60 @@
+-- RNG service schema. Run the service as a non-owner role without TRIGGER or TRUNCATE privileges: owners and superusers
+-- can disable the triggers below, so `audit` is the detective control and these triggers are the preventive one.
+
+create function forbid_mutation() returns trigger language plpgsql as $$
+begin
+  raise exception 'rng logs are append-only (% on %)', tg_op, tg_table_name using errcode = '55000';
+end $$;
+
+-- One row per (re)seed of the generator: a commitment (hash) of the seed, never the seed.
+create table reseed_log (
+  id         bigserial primary key,
+  reason     text        not null check (reason in ('init', 'schedule', 'manual')),
+  commitment text        not null check (commitment ~ '^[0-9a-f]{64}$'),
+  created_at timestamptz not null default now()
+);
+
+-- Every draw ever made, hash-chained. Standard draws are idempotent per (round, purpose, draw_seq).
+create table draw_log (
+  seq          bigserial primary key,
+  draw_id      uuid        not null unique,
+  round_id     text        not null,
+  purpose      text        not null,
+  draw_seq     integer     not null check (draw_seq >= 0),
+  mode         text        not null check (mode in ('standard', 'fair')),
+  request_hash text        not null,
+  request      jsonb       not null,
+  value        jsonb       not null,
+  prev_hash    text        not null,
+  hash         text        not null,
+  created_at   timestamptz not null,
+  unique (round_id, purpose, draw_seq)
+);
+create index draw_log_round_idx on draw_log (round_id, seq);
+
+-- Single row; locking it serialises appends so the chain stays linear.
+create table chain_head (
+  id        integer primary key check (id = 1),
+  last_hash text   not null,
+  last_seq  bigint not null
+);
+insert into chain_head (id, last_hash, last_seq) values (1, repeat('0', 64), 0);
+
+-- Provably-fair rounds. The server seed is stored sealed (AES-256-GCM) until reveal.
+create table rounds (
+  round_id      text primary key,
+  state         text        not null check (state in ('COMMITTED', 'CLOSED', 'REVEALED')),
+  commitment    text        not null check (commitment ~ '^[0-9a-f]{64}$'),
+  client_seed   text        not null,
+  sealed_seed   bytea       not null,
+  revealed_seed text,
+  created_at    timestamptz not null,
+  closed_at     timestamptz,
+  revealed_at   timestamptz,
+  check ((state = 'REVEALED') = (revealed_seed is not null))
+);
+
+create trigger draw_log_immutable before update or delete on draw_log for each row execute function forbid_mutation();
+create trigger draw_log_no_truncate before truncate on draw_log for each statement execute function forbid_mutation();
+create trigger reseed_log_immutable before update or delete on reseed_log for each row execute function forbid_mutation();
+create trigger reseed_log_no_truncate before truncate on reseed_log for each statement execute function forbid_mutation();

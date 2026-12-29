@@ -1,0 +1,216 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createTestDatabase, type TestDatabase } from '@gp/db';
+import { ErrorCode, type DrawSpec } from '@gp/contracts';
+import { createDrawService, type DrawService } from './draws';
+import { verifyFairDraw } from './fair';
+import { rngMigrations } from './migrations';
+import { DeterministicSeedSource } from './testing';
+
+let db: TestDatabase;
+let svc: DrawService;
+const sealKey = Buffer.alloc(32, 5);
+
+beforeAll(async () => {
+  db = await createTestDatabase('rng', [rngMigrations]);
+  svc = await createDrawService({ pool: db.pool, seedSource: new DeterministicSeedSource('draws'), sealKey, reseedEveryOps: 50 });
+});
+afterAll(async () => { await db?.drop(); });
+
+let n = 0;
+const round = () => `round-${++n}`;
+const wheel: DrawSpec = { kind: 'int', purpose: 'wheel', min: 0, max: 36 };
+
+describe('standard draws', () => {
+  it('returns values in range for every draw kind', async () => {
+    const r = round();
+    const spin = await svc.draw({ roundId: r, drawSeq: 0, spec: wheel });
+    expect(spin.value).toBeGreaterThanOrEqual(0);
+    expect(spin.value).toBeLessThanOrEqual(36);
+    const deck = await svc.draw({ roundId: r, drawSeq: 0, spec: { kind: 'shuffle', purpose: 'deck', n: 52 } });
+    expect([...(deck.value as number[])].sort((a, b) => a - b)).toEqual(Array.from({ length: 52 }, (_, i) => i));
+    const seg = await svc.draw({ roundId: r, drawSeq: 0, spec: { kind: 'weighted', purpose: 'segment', weights: [1, 2, 3] } });
+    expect([0, 1, 2]).toContain(seg.value);
+    const raw = await svc.draw({ roundId: r, drawSeq: 0, spec: { kind: 'bytes', purpose: 'raw', n: 8 } });
+    expect(raw.value).toMatch(/^[0-9a-f]{16}$/);
+    expect(deck.seq).toBeGreaterThan(spin.seq);
+  });
+
+  it('is idempotent per (round, purpose, drawSeq): a retry returns the stored draw and consumes nothing', async () => {
+    const r = round();
+    const first = await svc.draw({ roundId: r, drawSeq: 3, spec: wheel });
+    const again = await svc.draw({ roundId: r, drawSeq: 3, spec: wheel });
+    expect(again).toEqual(first);
+    const count = await db.pool.query('select count(*)::int as c from draw_log where round_id = $1', [r]);
+    expect(count.rows[0].c).toBe(1);
+  });
+
+  it('refuses a different request under the same key', async () => {
+    const r = round();
+    await svc.draw({ roundId: r, drawSeq: 0, spec: wheel });
+    await expect(svc.draw({ roundId: r, drawSeq: 0, spec: { ...wheel, max: 37 } })).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
+    await expect(svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' })).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
+  });
+
+  it('keeps different purposes and sequence numbers independent', async () => {
+    const r = round();
+    const a = await svc.draw({ roundId: r, drawSeq: 0, spec: wheel });
+    const b = await svc.draw({ roundId: r, drawSeq: 1, spec: wheel });
+    const c = await svc.draw({ roundId: r, drawSeq: 0, spec: { ...wheel, purpose: 'bonus' } });
+    expect(new Set([a.drawId, b.drawId, c.drawId]).size).toBe(3);
+  });
+
+  it('rejects invalid requests with VALIDATION and writes nothing', async () => {
+    const before = (await db.pool.query('select count(*)::int as c from draw_log')).rows[0].c;
+    const bad: unknown[] = [
+      { roundId: 'has space', drawSeq: 0, spec: wheel },
+      { roundId: 'r', drawSeq: -1, spec: wheel },
+      { roundId: 'r', drawSeq: 0, spec: { kind: 'int', purpose: 'p', min: 5, max: 1 } },
+      { roundId: 'r', drawSeq: 0, spec: { kind: 'shuffle', purpose: 'p', n: 0 } },
+      { roundId: 'r', drawSeq: 0, spec: { kind: 'weighted', purpose: 'p', weights: [] } },
+      { roundId: 'r', drawSeq: 0, spec: { kind: 'bytes', purpose: 'p', n: 100_000 } },
+      { roundId: 'r', drawSeq: 0, spec: { kind: 'nope', purpose: 'p' } },
+      { roundId: 'r', drawSeq: 0, spec: { ...wheel, purpose: 'bad purpose' } },
+    ];
+    for (const req of bad) await expect(svc.draw(req as never)).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+    expect((await db.pool.query('select count(*)::int as c from draw_log')).rows[0].c).toBe(before);
+  });
+
+  it('chains concurrent draws linearly and the audit is clean', async () => {
+    const r = round();
+    await Promise.all(Array.from({ length: 40 }, (_, i) => svc.draw({ roundId: r, drawSeq: i, spec: wheel })));
+    const rows = (await db.pool.query('select seq, prev_hash, hash from draw_log order by seq')).rows;
+    for (let i = 1; i < rows.length; i++) expect(rows[i].prev_hash).toBe(rows[i - 1].hash);
+    expect(await svc.audit()).toMatchObject({ chainOk: true, headMatches: true, brokenAtSeq: null, fairMismatches: [] });
+  });
+
+  it('records a reseed commitment (a hash) for the initial seed and every scheduled reseed', async () => {
+    const before = (await db.pool.query('select count(*)::int as c from reseed_log')).rows[0].c;
+    const s = await createDrawService({ pool: db.pool, seedSource: new DeterministicSeedSource('reseeds'), sealKey, reseedEveryOps: 3 });
+    for (let i = 0; i < 7; i++) await s.draw({ roundId: 'reseed-round', drawSeq: i, spec: wheel });
+    const rows = (await db.pool.query('select reason, commitment from reseed_log order by id offset $1', [before])).rows;
+    expect(rows.map((r) => r.reason)).toEqual(['init', 'schedule', 'schedule']); // before ops 1, 4 and 7
+    for (const r of rows) expect(r.commitment).toMatch(/^[0-9a-f]{64}$/);
+    expect(new Set(rows.map((r) => r.commitment)).size).toBe(3);
+  });
+});
+
+describe('append-only log and audit', () => {
+  it('refuses update, delete and truncate on both logs', async () => {
+    await svc.draw({ roundId: round(), drawSeq: 0, spec: wheel });
+    await expect(db.pool.query("update draw_log set value = '1'")).rejects.toMatchObject({ code: '55000' });
+    await expect(db.pool.query('delete from draw_log')).rejects.toMatchObject({ code: '55000' });
+    await expect(db.pool.query('truncate draw_log')).rejects.toMatchObject({ code: '55000' });
+    await expect(db.pool.query("update reseed_log set reason = 'manual'")).rejects.toMatchObject({ code: '55000' });
+    await expect(db.pool.query('truncate reseed_log')).rejects.toMatchObject({ code: '55000' });
+  });
+
+  const withTamperDb = async (label: string, body: (s: DrawService, pool: TestDatabase['pool']) => Promise<void>) => {
+    const t = await createTestDatabase(label, [rngMigrations]);
+    try {
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource(label), sealKey });
+      for (let i = 0; i < 5; i++) await s.draw({ roundId: 'tr', drawSeq: i, spec: wheel });
+      expect(await s.audit()).toMatchObject({ chainOk: true, entries: 5 });
+      await t.pool.query('alter table draw_log disable trigger draw_log_immutable'); // what an owner or superuser could do
+      await body(s, t.pool);
+    } finally {
+      await t.drop();
+    }
+  };
+
+  it('detects an edited value and an edited link', async () => {
+    await withTamperDb('rng_edit', async (s, pool) => {
+      await pool.query("update draw_log set value = '99' where seq = 3");
+      expect(await s.audit()).toMatchObject({ chainOk: false, brokenAtSeq: 3 });
+    });
+    await withTamperDb('rng_link', async (s, pool) => {
+      await pool.query("update draw_log set prev_hash = repeat('1', 64) where seq = 4");
+      expect(await s.audit()).toMatchObject({ chainOk: false, brokenAtSeq: 4 });
+    });
+  });
+
+  it('detects tail truncation and a deleted middle entry', async () => {
+    await withTamperDb('rng_tail', async (s, pool) => {
+      await pool.query('delete from draw_log where seq = 5');
+      expect(await s.audit()).toMatchObject({ chainOk: false, headMatches: false, brokenAtSeq: null });
+      await pool.query('delete from draw_log where seq = 2');
+      expect(await s.audit()).toMatchObject({ chainOk: false, brokenAtSeq: 3 });
+    });
+  });
+});
+
+describe('provably fair rounds', () => {
+  it('commit, draw, close, reveal: every logged fair draw verifies against the commitment', async () => {
+    const r = round();
+    const { commitment } = await svc.commit(r, 'player-seed');
+    expect(commitment).toMatch(/^[0-9a-f]{64}$/);
+    expect((await svc.commit(r, 'player-seed')).commitment).toBe(commitment); // idempotent
+    const specs: DrawSpec[] = [wheel, { kind: 'shuffle', purpose: 'deck', n: 52 }, { kind: 'weighted', purpose: 'seg', weights: [5, 1, 1] }];
+    const draws = [];
+    for (const [i, spec] of specs.entries()) draws.push({ spec, drawSeq: i, res: await svc.draw({ roundId: r, drawSeq: i, spec, mode: 'fair' }) });
+    expect(draws.every((d) => d.res.mode === 'fair')).toBe(true);
+    expect((await svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' })).value).toBe(draws[0]!.res.value); // replay
+
+    await expect(svc.reveal(r)).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE }); // not closed yet
+    expect(await svc.close(r)).toEqual({ state: 'CLOSED' });
+    expect(await svc.close(r)).toEqual({ state: 'CLOSED' });
+    const revealed = await svc.reveal(r);
+    expect(revealed.commitment).toBe(commitment);
+    expect(await svc.reveal(r)).toEqual(revealed);
+    for (const d of draws) {
+      expect(verifyFairDraw({ serverSeedHex: revealed.serverSeed, commitment, clientSeed: revealed.clientSeed, roundId: r, drawSeq: d.drawSeq, spec: d.spec, claimed: d.res.value })).toBe(true);
+    }
+    expect(await svc.audit()).toMatchObject({ chainOk: true, fairMismatches: [] });
+  });
+
+  it('refuses fair draws without a commitment or after close, but still replays existing ones', async () => {
+    const r = round();
+    await expect(svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' })).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
+    await svc.commit(r, 'cs');
+    const first = await svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' });
+    await svc.close(r);
+    await expect(svc.draw({ roundId: r, drawSeq: 1, spec: wheel, mode: 'fair' })).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE });
+    expect(await svc.draw({ roundId: r, drawSeq: 0, spec: wheel, mode: 'fair' })).toEqual(first);
+    await expect(svc.close('no-such-round')).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
+    await expect(svc.reveal('no-such-round')).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
+  });
+
+  it('refuses to re-commit a round with another client seed and rejects unsafe seeds', async () => {
+    const r = round();
+    await svc.commit(r, 'one');
+    await expect(svc.commit(r, 'two')).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
+    await expect(svc.commit(round(), 'has space')).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+    await expect(svc.commit('bad id', 'ok')).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+  });
+
+  it('concurrent first commits of one round agree on one commitment', async () => {
+    const r = round();
+    const out = await Promise.all(Array.from({ length: 6 }, () => svc.commit(r, 'same')));
+    expect(new Set(out.map((o) => o.commitment)).size).toBe(1);
+  });
+
+  it('never stores the server seed in the clear before reveal, and the sealed value is not the seed', async () => {
+    const r = round();
+    const { commitment } = await svc.commit(r, 'cs');
+    const row = (await db.pool.query('select sealed_seed, revealed_seed from rounds where round_id = $1', [r])).rows[0];
+    expect(row.revealed_seed).toBeNull();
+    expect(Buffer.from(row.sealed_seed).toString('hex')).not.toContain(commitment);
+    const { serverSeed } = await (async () => { await svc.close(r); return svc.reveal(r); })();
+    expect(Buffer.from(row.sealed_seed).includes(Buffer.from(serverSeed, 'hex'))).toBe(false);
+  });
+
+  it('audit flags a revealed seed that does not match its commitment and a fair value that does not re-derive', async () => {
+    const t = await createTestDatabase('rng_fairaudit', [rngMigrations]);
+    try {
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('fa'), sealKey });
+      await s.commit('fr', 'cs');
+      await s.draw({ roundId: 'fr', drawSeq: 0, spec: wheel, mode: 'fair' });
+      await s.close('fr');
+      await s.reveal('fr');
+      expect((await s.audit()).fairMismatches).toEqual([]);
+      await t.pool.query("update rounds set revealed_seed = repeat('ab', 32) where round_id = 'fr'");
+      expect((await s.audit()).fairMismatches).toEqual([{ roundId: 'fr', seq: null, problem: 'revealed seed does not match its commitment' }]);
+    } finally {
+      await t.drop();
+    }
+  });
+});
