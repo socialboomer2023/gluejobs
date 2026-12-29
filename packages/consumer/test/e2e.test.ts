@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { InMemoryBroker } from '@gp/broker';
-import { until } from '@gp/broker/src/testing';
+import { TestBroker, until } from '@gp/broker/testing';
 import { TOPIC, closeBets, createWorld, expectCountersEqualLedger, faulty, fund, killPublishingRelay, openBets, settled, startConsumer, startRelay, type World } from './e2e';
 
 let w: World;
@@ -9,7 +8,7 @@ afterAll(async () => { await w.stop(); });
 
 describe('ledger -> outbox -> relay -> broker -> counters', () => {
   it('counters equal the ledger after duplicates, crashes, restarts and an outage under concurrent postings', async () => {
-    const memory = new InMemoryBroker();
+    const memory = new TestBroker();
     await memory.createTopics([{ topic: TOPIC, partitions: 4 }]);
     const broker = faulty(memory, { duplicateEvery: 7, crashAfterCommit: 10 });
     const errors = { count: 0 };
@@ -44,7 +43,7 @@ describe('ledger -> outbox -> relay -> broker -> counters', () => {
   });
 
   it('a new consumer group rebuilds the same counters from the log', async () => {
-    const memory = new InMemoryBroker();
+    const memory = new TestBroker();
     await memory.createTopics([{ topic: TOPIC, partitions: 8 }]);
     await w.consumerDb.pool.query('truncate player_activity, processed_events');
     await w.ledgerDb.pool.query('update outbox set published_at = null'); // republish everything, as in the runbook

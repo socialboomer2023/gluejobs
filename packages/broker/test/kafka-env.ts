@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { KafkaBroker, kafkaConfigFromEnv, type Broker, type KafkaBrokerOptions } from '../src/index';
+import { kafkaConfigFromEnv, type Broker } from '../src/index';
+import { TestKafkaBroker, type TestKafkaBrokerOptions } from '../src/testing';
 
 /** Set to run the tests against a real broker. */
 export const HAS_KAFKA = Boolean(process.env.KAFKA_BROKERS);
@@ -9,7 +10,7 @@ export const CAN_KILL_KAFKA = HAS_KAFKA && Boolean(CONTROL);
 export const kafkaControl = (command: 'kill' | 'start'): void => { execFileSync(CONTROL!, [command], { stdio: 'ignore', timeout: 90_000 }); };
 
 /** Short timeouts, so that the tests need not wait for production values. */
-export const testKafka = (overrides: Partial<KafkaBrokerOptions> = {}): KafkaBroker => new KafkaBroker({
+export const testKafka = (overrides: Partial<TestKafkaBrokerOptions> = {}): TestKafkaBroker => new TestKafkaBroker({
   ...kafkaConfigFromEnv(process.env, 'gp-test'),
   requestTimeoutMs: 3_000, publishTimeoutMs: 5_000, sessionTimeoutMs: 6_000, heartbeatIntervalMs: 500, rebalanceTimeoutMs: 10_000, maxWaitMs: 100,
   redelivery: { baseMs: 5, maxMs: 100 }, reconnect: { baseMs: 50, maxMs: 1_000 },

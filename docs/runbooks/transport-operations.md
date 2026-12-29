@@ -67,6 +67,7 @@ relay.start();
 // on SIGTERM: await relay.stop(); await broker.close(); await pool.end();
 ```
 
+- **Termination grace period: at least 30 s** (`terminationGracePeriodSeconds`). `relay.stop()` finishes the event in hand and starts no other, which takes at most one publish (15 s with `KafkaBroker`, `publishTimeoutMs` 20 s otherwise), plus the query timeout (15 s) if the database hangs as well: use 60 s to cover that too. A relay that is killed earlier loses nothing; its successor publishes some events a second time.
 - Run two instances per database for failover. A Postgres advisory lock lets one publish at a time; if it dies, the other goes on with the first unpublished event. More instances do not add throughput.
 - If the holder hangs with an open connection, Postgres ends its transaction after twice `publishTimeoutMs` (40 s by default).
 - The relay and `consume` refuse a pool without a client-side query timeout, because a connection that freezes without closing would stop them until a restart. `createTransportPool` sets 15 s; keep it above the statement timeout (10 s), so that the server gives up first and the outcome is known.
@@ -109,6 +110,7 @@ const consumer = await consume({
 
 `packages/consumer/test/activity-consumer.ts` is a complete example. Apply `consumerMigrations` to the consumer's database first.
 
+- **Termination grace period: `handlerTimeoutMs` plus 15 s** (45 s by default): `consumer.stop()` waits for the handlers in hand and then leaves the group. A consumer that is killed earlier loses nothing either.
 - Write only through `tx`, await every query, and do not catch a failed statement and go on.
 - Never end the transaction in a handler: neither `COMMIT` nor `ROLLBACK`. `tx.query` refuses both, as well as `BEGIN`, `SAVEPOINT` and `SET TRANSACTION`, and the event is dead-lettered. To undo, throw an error.
 - The group name is also the key of `processed_events`. Renaming a group applies every event again.
@@ -118,7 +120,7 @@ What happens when a handler fails:
 
 | Failure | Reaction |
 |---|---|
-| Database or a called service unreachable, lock timeout, deadlock, handler timeout, `TransientError` | The partition waits, with backoff and without limit. Never dead-lettered |
+| Database or a called service unreachable, lock timeout, deadlock, handler timeout, `TransientError`; also when the handler catches such a database error and hides it | The partition waits, with backoff and without limit. Never dead-lettered |
 | `NonRetryableError` | Dead-lettered at once |
 | Any other error | Tried `maxAttempts` times (default 5), then dead-lettered |
 
@@ -146,10 +148,13 @@ from dead_letters where consumer = 'rules-counters' and resolved_at is null orde
 Replay with the handlers of the running consumer; it is safe while the consumer works, and safe to repeat:
 
 ```ts
-const { resolved, failed } = await replayDeadLetters({ pool, group: 'rules-counters', handlers, ids: ['17'] });
+const { resolved, failed, skipped } = await replayDeadLetters({ pool, group: 'rules-counters', handlers, ids: ['17'] });
 ```
 
-Without `ids` it takes the 100 oldest. Look at one first, then replay the rest. Resolve by hand only when the event must not be applied, and note why in the incident:
+Without `ids` it takes the 100 oldest. Look at one first, then replay the rest.
+
+A dead letter whose replay has failed 10 times (`maxReplayAttempts`; column `replay_attempts`) is left out from then on, so that it cannot block newer ones, and is listed in `skipped`. Failures during an outage count too. **`skipped` must be empty at the end:** remove the cause and replay those by `ids`, or resolve them by hand. Alert on open dead letters by the query above, not by the result of a replay.
+ Resolve by hand only when the event must not be applied, and note why in the incident:
 
 ```sql
 update dead_letters set resolved_at = now() where id = 17;
@@ -226,7 +231,7 @@ Both need the events to exist still, in the topic or in the outbox. For the ledg
 
 ## Checking counters against the ledger
 
-`GET /v1/players/:playerId/activity?currency=USD&from=...&to=...` (at most 366 days, `from` inclusive, `to` exclusive) computes stakes, returns, payouts and deposits from the postings. `activityDeltas(event)` applies the same rules to one event; summed over a window, the two are equal. Compare only windows that ended at least a minute ago and only when `consumer.lag()` was zero afterwards: an entry gets its time shortly before it commits.
+`GET /v1/players/:playerId/activity?currency=USD&from=...&to=...` (at most 366 days, `from` inclusive, `to` exclusive) computes stakes, returns, payouts and deposits from the postings. `entries` and `byKind` count every entry that touches any of the player's accounts, `bonus` included; the four amounts count only `cash` and `reserved`, so an entry that touches nothing but the bonus account adds to `entries` and to no amount. `activityDeltas(event)` applies the same rules to one event; summed over a window, the two are equal. Compare only windows that ended at least a minute ago and only when `consumer.lag()` was zero afterwards: an entry gets its time shortly before it commits.
 
 ## Broker outage
 
@@ -242,8 +247,14 @@ Nothing is pruned automatically yet. Suggested, once a day:
 
 ```sql
 delete from outbox where published_at < now() - interval '30 days';                                      -- producer
-delete from processed_events where consumer = '...' and processed_at < now() - interval '60 days';       -- consumer
+
+-- consumer: never the mark of an event with an open dead letter, or replaying that would apply the event a second time
+delete from processed_events p
+where p.consumer = 'rules-counters' and p.processed_at < now() - interval '60 days'
+  and not exists (select 1 from dead_letters d where d.consumer = p.consumer and d.event_id = p.event_id and d.resolved_at is null);
 ```
+
+`pruneProcessedEvents(pool, group, olderThanMs)` runs the second statement.
 
 Keep `processed_events` longer than the topic retention and the outbox history together. A mark that is deleted while its event can still be delivered allows a second effect. Keep `outbox` as long as you want to be able to publish again.
 

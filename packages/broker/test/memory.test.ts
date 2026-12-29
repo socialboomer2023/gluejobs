@@ -1,12 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { InMemoryBroker } from '../src/index';
-import { deferred, until } from '../src/testing';
+import { TestBroker, deferred, until } from '../src/testing';
 import { brokerContract, decode, envelope, firstSeen } from './contract';
 
-brokerContract('InMemoryBroker', () => new InMemoryBroker(), async (b, topic, key, value) => { (b as InMemoryBroker).publishRaw(topic, key, value); });
+brokerContract('InMemoryBroker', () => new TestBroker(), async (b, topic, key, value) => { (b as TestBroker).publishRaw(topic, key, value); });
 
 describe('InMemoryBroker faults', () => {
-  const setup = async () => { const b = new InMemoryBroker(); await b.createTopics([{ topic: 't', partitions: 2 }]); return b; };
+  const setup = async () => { const b = new TestBroker(); await b.createTopics([{ topic: 't', partitions: 2 }]); return b; };
 
   it('crash(): the message in hand is not committed and goes to another member', async () => {
     const b = await setup();

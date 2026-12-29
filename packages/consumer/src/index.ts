@@ -135,13 +135,14 @@ async function inTransaction<T>(pool: Pool, handlerTimeoutMs: number, fn: (c: Po
  * Checks that the mark is still there and was written by the transaction that is open now. If the handler has ended the
  * transaction in whatever way, COMMIT would succeed all the same, and the event would be lost, or half applied.
  */
-async function assertMarkHeld(c: PoolClient, consumer: string, eventId: string): Promise<void> {
+async function assertMarkHeld(c: PoolClient, consumer: string, eventId: string, failed: unknown): Promise<void> {
   let held: boolean;
   try {
     held = (await c.query('select 1 from processed_events where consumer = $1 and event_id = $2 and xmin = pg_current_xact_id()::xid', [consumer, eventId])).rowCount === 1;
   } catch (e) {
     if ((e as { code?: unknown }).code !== '25P02') throw e; // in_failed_sql_transaction
-    throw new Error('the transaction was aborted: a handler must not swallow a failed statement');
+    // With the hidden error as its cause, an outage is still recognised as one.
+    throw new Error('the transaction was aborted: a handler must not swallow a failed statement', { cause: failed });
   }
   if (!held) throw new Error('the handler has ended the transaction of the event');
 }
@@ -158,6 +159,8 @@ async function apply(c: PoolClient, consumer: string, event: EventEnvelope, hand
   }
   let over = false;
   let refused: TransactionControlError | undefined;
+  /** The first statement that failed: whatever happens later in the transaction follows from it. */
+  let failed: { error: unknown } | undefined;
   const tx: Tx = {
     query: async (text, params) => {
       // Late queries of a handler must not run on a connection that belongs to someone else by then.
@@ -165,16 +168,26 @@ async function apply(c: PoolClient, consumer: string, event: EventEnvelope, hand
       if (typeof text !== 'string') throw new TypeError('tx.query takes the statement as a string'); // an object would get past the check
       const control = transactionControlIn(text);
       if (control) throw (refused = new TransactionControlError(control));
-      return c.query(text, params);
+      try {
+        return await c.query(text, params);
+      } catch (error) {
+        failed ??= { error };
+        throw error;
+      }
     },
   };
   try {
     await withTimeout((async () => handler(event, tx))(), timeoutMs, () => new HandlerTimeoutError(`handler took longer than ${timeoutMs} ms`));
+  } catch (e) {
+    // The handler has hidden a lock timeout or the like and then failed for another reason, usually because Postgres refuses every
+    // further statement (25P02). The outage is what counts, unless the handler says that trying again is no use.
+    if (e instanceof NonRetryableError || isTransient(e) || !failed || !isTransient(failed.error)) throw e;
+    throw new TransientError(`${errorText(failed.error)} (hidden by the handler, which then failed: ${errorText(e)})`, { cause: failed.error });
   } finally {
     over = true;
   }
   if (refused) throw refused; // the handler has caught it, but it relied on something that did not happen
-  await assertMarkHeld(c, consumer, event.id);
+  await assertMarkHeld(c, consumer, event.id, failed?.error);
   return 'processed';
 }
 
@@ -187,7 +200,7 @@ async function storeDeadLetter(pool: Pool, consumer: string, m: BrokerMessage, d
     `insert into dead_letters as d (consumer, topic, partition, "offset", key, event_id, reason, raw, raw_hash, error, attempts)
      values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) 
      on conflict (consumer, topic, partition, "offset", raw_hash) do update
-       set resolved_at = null, reason = excluded.reason, error = excluded.error, attempts = excluded.attempts where d.resolved_at is not null
+       set resolved_at = null, replay_attempts = 0, reason = excluded.reason, error = excluded.error, attempts = excluded.attempts where d.resolved_at is not null
      returning id`,
     [consumer, m.topic, m.partition, m.offset, storable(m.key), d.eventId, d.reason, m.value, createHash('sha256').update(m.value ?? 'null').digest('hex'), storable(d.error), d.attempts],
   );
@@ -299,6 +312,8 @@ export interface ReplayOptions {
   ids?: string[];
   /** Default 100. */
   limit?: number;
+  /** A dead letter whose replay has failed this often is left out unless named in `ids`. Default 10. */
+  maxReplayAttempts?: number;
   handlerTimeoutMs?: number;
 }
 
@@ -306,19 +321,25 @@ export interface ReplayResult {
   /** Applied now, or found to have been applied before. */
   resolved: string[];
   failed: { id: string; error: string }[];
+  /**
+   * Open dead letters that have used up `maxReplayAttempts` and will be left out of further replays, oldest first, at most 1000.
+   * They need a decision: remove the cause and name them in `ids`, or resolve them by hand. Empty when `ids` was given.
+   */
+  skipped: string[];
 }
 
 /**
  * Applies dead letters after their cause has been removed, oldest first, each in a transaction of its own that also marks it as
- * resolved. Safe to repeat and to run while the consumer works: an event that was applied meanwhile is not applied again. The
+ * resolved. Every failure counts, outages too, so that rows which keep failing cannot keep newer ones from their turn. Safe to repeat and to run while the consumer works: an event that was applied meanwhile is not applied again. The
  * events come late, after others with the same key, so handlers must not depend on order here.
  */
-export async function replayDeadLetters({ pool, group, handlers, ids, limit = 100, handlerTimeoutMs = 30_000 }: ReplayOptions): Promise<ReplayResult> {
+export async function replayDeadLetters({ pool, group, handlers, ids, limit = 100, maxReplayAttempts = 10, handlerTimeoutMs = 30_000 }: ReplayOptions): Promise<ReplayResult> {
   const open = await pool.query(
-    'select id from dead_letters where consumer = $1 and resolved_at is null and ($2::bigint[] is null or id = any($2)) order by id limit $3',
-    [group, ids ?? null, limit],
+    `select id from dead_letters where consumer = $1 and resolved_at is null and (id = any($2::bigint[]) or ($2::bigint[] is null and replay_attempts < $4))
+     order by created_at, id limit $3`,
+    [group, ids ?? null, limit, maxReplayAttempts],
   );
-  const result: ReplayResult = { resolved: [], failed: [] };
+  const result: ReplayResult = { resolved: [], failed: [], skipped: [] };
   for (const { id } of open.rows as { id: string }[]) {
     try {
       const done = await inTransaction(pool, handlerTimeoutMs, async (c) => {
@@ -335,7 +356,30 @@ export async function replayDeadLetters({ pool, group, handlers, ids, limit = 10
       if (done) result.resolved.push(id);
     } catch (e) {
       result.failed.push({ id, error: errorText(e) });
+      await pool.query('update dead_letters set replay_attempts = replay_attempts + 1 where id = $1 and resolved_at is null', [id]);
     }
   }
+  if (!ids) {
+    const { rows } = await pool.query(
+      'select id from dead_letters where consumer = $1 and resolved_at is null and replay_attempts >= $2 order by created_at, id limit 1000',
+      [group, maxReplayAttempts],
+    );
+    result.skipped = rows.map((r) => r.id);
+  }
   return result;
+}
+
+/** $1 consumer, $2 age in ms. The mark of an event with an open dead letter stays: without it, a replay would apply the event again. */
+export const PRUNE_PROCESSED_EVENTS_SQL = `
+delete from processed_events p
+where p.consumer = $1 and p.processed_at < now() - $2 * interval '1 millisecond'
+  and not exists (select 1 from dead_letters d where d.consumer = p.consumer and d.event_id = p.event_id and d.resolved_at is null)`;
+
+/**
+ * Deletes marks older than `olderThanMs` and returns how many. The age must exceed the time for which an event can still come
+ * again: topic retention and outbox history together (docs/runbooks/transport-operations.md).
+ */
+export async function pruneProcessedEvents(pool: Pool, group: string, olderThanMs: number): Promise<number> {
+  if (!Number.isSafeInteger(olderThanMs) || olderThanMs < 1) throw new Error('olderThanMs must be a positive integer');
+  return (await pool.query(PRUNE_PROCESSED_EVENTS_SQL, [group, olderThanMs])).rowCount ?? 0;
 }

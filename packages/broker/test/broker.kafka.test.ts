@@ -1,8 +1,7 @@
 import { connect, type Socket } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 import { describe, expect, it } from 'vitest';
-import type { KafkaBroker } from '../src/index';
-import { until } from '../src/testing';
+import { until, type TestKafkaBroker } from '../src/testing';
 import { brokerContract, decode, envelope, firstSeen } from './contract';
 import { CAN_KILL_KAFKA, HAS_KAFKA, kafkaControl, testKafka } from './kafka-env';
 
@@ -10,7 +9,7 @@ let seq = 0;
 const unique = (name: string) => `${name}-${process.pid}-${Date.now().toString(36)}-${++seq}`;
 
 describe.skipIf(!HAS_KAFKA)('real Kafka', () => {
-  brokerContract('KafkaBroker', () => testKafka(), (b, topic, key, value) => (b as KafkaBroker).publishRaw(topic, key, value));
+  brokerContract('KafkaBroker', () => testKafka(), (b, topic, key, value) => (b as TestKafkaBroker).publishRaw(topic, key, value));
 
   /** Sockets whose incoming data can be thrown away: requests arrive at the broker, answers do not arrive here. */
   const deafSockets = () => {

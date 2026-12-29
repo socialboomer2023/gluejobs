@@ -1,5 +1,5 @@
 import type { ConnectionOptions } from 'node:tls';
-import { Kafka, Partitioners, logLevel, type Admin, type EachBatchPayload, type ISocketFactory, type Producer, type SASLOptions } from 'kafkajs';
+import { Kafka, Partitioners, logLevel, type Admin, type EachBatchPayload, type KafkaConfig, type Producer, type SASLOptions } from 'kafkajs';
 import type { EventEnvelope } from '@gp/contracts';
 import {
   BrokerError, checkGroupTopics, checkSubscribe, checkTopicSpec, encodeEnvelope,
@@ -35,8 +35,6 @@ export interface KafkaBrokerOptions {
   topicDefaults?: { replicationFactor?: number; config?: Record<string, string> };
   /** Errors and warnings of the client library: text only, never message content. */
   onClientLog?: (entry: { level: 'error' | 'warn'; message: string }) => void;
-  /** TEST: to inject network faults. */
-  socketFactory?: ISocketFactory;
 }
 
 const ADMIN_TIMEOUT_MS = 30_000;
@@ -87,9 +85,13 @@ export class KafkaBroker implements Broker {
   }
 
   /** A client of its own for every producer, consumer and admin: kafkajs clients share offset state between consumers of a group. */
-  client(): Kafka {
+  protected client(): Kafka {
+    return new Kafka(this.clientConfig());
+  }
+
+  protected clientConfig(): KafkaConfig {
     const o = this.opts;
-    return new Kafka({
+    return {
       brokers: o.brokers, clientId: o.clientId, ssl: o.ssl, sasl: o.sasl,
       connectionTimeout: o.connectionTimeoutMs, requestTimeout: o.requestTimeoutMs,
       retry: { retries: 3, initialRetryTime: 100, maxRetryTime: 2_000 },
@@ -97,8 +99,7 @@ export class KafkaBroker implements Broker {
       logCreator: () => ({ level, log }) => {
         if (level === logLevel.ERROR || level === logLevel.WARN) notify(o.onClientLog, { level: level === logLevel.ERROR ? 'error' as const : 'warn' as const, message: errorText(log.message) });
       },
-      ...(o.socketFactory ? { socketFactory: o.socketFactory } : {}),
-    });
+    };
   }
 
   // ---- publish ----
@@ -109,13 +110,7 @@ export class KafkaBroker implements Broker {
     await this.send(topic, key, value);
   }
 
-  /** TEST and tooling: stores arbitrary bytes. */
-  async publishRaw(topic: string, key: string | null, value: Buffer | null): Promise<void> {
-    this.assertOpen();
-    await this.send(topic, key, value);
-  }
-
-  private send(topic: string, key: string | null, value: Buffer | null): Promise<void> {
+  protected send(topic: string, key: string | null, value: Buffer | null): Promise<void> {
     const run = async () => {
       this.assertOpen();
       const slot = (this.slot ??= this.newProducer());

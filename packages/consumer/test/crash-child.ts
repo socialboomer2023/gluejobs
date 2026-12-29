@@ -5,7 +5,7 @@
 import { createTransportPool } from '@gp/db';
 import type { Broker } from '@gp/broker';
 import { OutboxRelay } from '@gp/outbox-relay';
-import { testKafka, withTopicPrefix } from '@gp/broker/test/kafka-env';
+import { testKafka, withTopicPrefix } from '@gp/broker/testing/kafka-env';
 import { consume } from '../src/index';
 import { TOPIC, activityHandlers } from './activity-consumer';
 

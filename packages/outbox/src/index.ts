@@ -117,10 +117,11 @@ interface BatchResult {
   failure?: { error: unknown };
 }
 
-/** Publishes rows in order and stops at the first failure or at the deadline. Rows already published stay marked. */
-async function publishRows(c: Queryable, publisher: Publisher, rows: any[], deadline = Infinity): Promise<BatchResult> {
+/** Publishes rows in order and stops at the first failure, at the deadline, or when told to. Rows already published stay marked. */
+async function publishRows(c: Queryable, publisher: Publisher, rows: any[], deadline = Infinity, signal?: AbortSignal): Promise<BatchResult> {
   const published: PublishedRef[] = [];
   for (const r of rows) {
+    if (signal?.aborted) break;
     if (published.length > 0 && Date.now() >= deadline) break;
     const message = toMessage(r);
     try {
@@ -169,6 +170,8 @@ export interface DrainExclusiveOptions {
    * time one publish can take. Default 60 000.
    */
   idleTimeoutMs?: number;
+  /** Once aborted, no further event is started. What was published before is committed as published. */
+  signal?: AbortSignal;
 }
 
 export interface ExclusiveDrain {
@@ -195,7 +198,7 @@ export interface ExclusiveDrain {
  * A failed publish is reported in `failure`; database errors are thrown.
  */
 export async function drainExclusive(pool: Pool, publisher: Publisher, opts: DrainExclusiveOptions = {}): Promise<ExclusiveDrain> {
-  const { batch = 100, maxBatchMs = 10_000, idleTimeoutMs = 60_000 } = opts;
+  const { batch = 100, maxBatchMs = 10_000, idleTimeoutMs = 60_000, signal } = opts;
   return withTx(pool, async (c) => {
     await c.query("select set_config('idle_in_transaction_session_timeout', $1, true)", [String(idleTimeoutMs)]);
     // A statement of its own: the select below must take its snapshot after the lock, to see what the last holder committed.
@@ -203,7 +206,7 @@ export async function drainExclusive(pool: Pool, publisher: Publisher, opts: Dra
     if (!lock.rows[0].held) return { leader: false, published: [], more: false };
     // Not `skip locked`: if someone runs a plain drain, waiting for its rows keeps the order.
     const { rows } = await c.query(`select ${COLUMNS} from outbox where published_at is null order by id limit $1 for update`, [batch]);
-    const result = await publishRows(c, publisher, rows, Date.now() + maxBatchMs);
+    const result = await publishRows(c, publisher, rows, Date.now() + maxBatchMs, signal);
     return { leader: true, more: rows.length === batch || result.published.length < rows.length, ...result };
   });
 }

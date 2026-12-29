@@ -3,7 +3,7 @@ import { createTestDatabase, type Pool, type TestDatabase } from '@gp/db';
 import { outboxLag, outboxMigrations } from '@gp/outbox';
 import { OutboxRelay } from '@gp/outbox-relay';
 import type { Broker, BrokerMessage } from '@gp/broker';
-import { until } from '@gp/broker/src/testing';
+import { until } from '@gp/broker/testing';
 import { ErrorCode, PlatformError, type PostEntryRequest } from '@gp/contracts';
 import { HttpLedgerClient } from '@gp/ledger-client';
 import { buildLedgerApp, ledgerMigrations } from '@gp/ledger';

@@ -84,7 +84,10 @@ export class OutboxRelay {
     this.loop ??= this.run();
   }
 
-  /** Finishes the batch in hand, then ends. Waits are cut short. Idempotent. */
+  /**
+   * Finishes the event in hand, marks what was published, then ends. Waits are cut short. Idempotent. Takes at most
+   * `publishTimeoutMs`, plus the query timeout of the pool if the database does not answer.
+   */
   async stop(): Promise<void> {
     this.abort.abort();
     await this.loop;
@@ -116,7 +119,7 @@ export class OutboxRelay {
     const publish = async (m: OutboxMessage) => { current = m; await this.publish(m); };
     try {
       // The database may end the transaction only after a publish must have ended.
-      const r = await drainExclusive(pool, { publish }, { batch, maxBatchMs, idleTimeoutMs: publishTimeoutMs * 2 });
+      const r = await drainExclusive(pool, { publish }, { batch, maxBatchMs, idleTimeoutMs: publishTimeoutMs * 2, signal: this.abort.signal });
       this.leader = r.leader;
       this.lastPassAt = new Date();
       if (r.published.length > 0) {

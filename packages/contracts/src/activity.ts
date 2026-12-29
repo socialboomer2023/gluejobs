@@ -18,7 +18,7 @@ export interface PlayerActivity {
   paidOut: bigint;
   /** Credited to `cash` by `deposit` entries. */
   deposited: bigint;
-  /** Entries of any kind that touch an account of the player. */
+  /** Entries of any kind that touch an account of the player, `bonus` included. No amount above counts the bonus account. */
   entries: number;
   /** The same entries by kind, sorted by kind. */
   byKind: { kind: string; entries: number }[];

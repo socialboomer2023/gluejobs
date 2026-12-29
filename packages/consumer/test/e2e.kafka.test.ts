@@ -2,9 +2,9 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Broker } from '@gp/broker';
-import { until } from '@gp/broker/src/testing';
+import { until } from '@gp/broker/testing';
 import { outboxLag } from '@gp/outbox';
-import { CAN_KILL_KAFKA, HAS_KAFKA, kafkaControl, testKafka, withTopicPrefix } from '@gp/broker/test/kafka-env';
+import { CAN_KILL_KAFKA, HAS_KAFKA, kafkaControl, testKafka, withTopicPrefix } from '@gp/broker/testing/kafka-env';
 import {
   TOPIC, TOTAL_ENTRIES, closeBets, createWorld, expectCountersEqualLedger, faulty, fund, killPublishingRelay, openBets, settled, startConsumer, startRelay, type World,
 } from './e2e';

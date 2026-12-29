@@ -1,11 +1,12 @@
+import { readFileSync } from 'node:fs';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { PoolConfigurationError, createPool, createTestDatabase, type PoolClient, type TestDatabase } from '@gp/db';
 import { freezableProxy } from '@gp/db/src/testing';
 import { ErrorCode, PlatformError, type EventEnvelope } from '@gp/contracts';
-import { InMemoryBroker, type Broker } from '@gp/broker';
-import { deferred, until } from '@gp/broker/src/testing';
+import type { Broker } from '@gp/broker';
+import { TestBroker, deferred, until } from '@gp/broker/testing';
 import {
-  NonRetryableError, TransactionControlError, TransientError, consume, consumerMigrations, replayDeadLetters,
+  NonRetryableError, TransactionControlError, TransientError, consume, consumerMigrations, replayDeadLetters, pruneProcessedEvents, PRUNE_PROCESSED_EVENTS_SQL,
   type ConsumeOptions, type Consumer, type DeadLetterInfo, type EventHandler, type RetryInfo, type Tx,
 } from './index';
 
@@ -16,9 +17,9 @@ beforeAll(async () => {
 });
 afterAll(async () => { await db.drop(); });
 
-let broker: InMemoryBroker;
+let broker: TestBroker;
 let started: Consumer[] = [];
-beforeEach(async () => { broker = new InMemoryBroker(); await broker.createTopics([{ topic: 'player', partitions: 2 }]); });
+beforeEach(async () => { broker = new TestBroker(); await broker.createTopics([{ topic: 'player', partitions: 2 }]); });
 afterEach(async () => {
   await Promise.all(started.map((c) => c.stop()));
   started = [];
@@ -116,7 +117,7 @@ describe('consume', () => {
     const gate = deferred();
     let inside = 0;
     const slow: Handler = async (ev, tx) => { inside++; await gate.promise; await record(ev, tx); };
-    const other = new InMemoryBroker();
+    const other = new TestBroker();
     await other.createTopics([{ topic: 'player', partitions: 1 }]);
     await send(e);
     await other.publish('player', e.key, e);
@@ -259,6 +260,42 @@ describe('consume', () => {
     expect(await effects()).toEqual(['commit; rollback!', 'x']);
   });
 
+  it('a hidden or replaced transient error counts as an outage, not against the event', async () => {
+    await db.pool.query('create table if not exists busy (id int primary key)');
+    await db.pool.query('insert into busy values (1) on conflict do nothing');
+    const attempts: Handler[] = [
+      async (e, tx) => { await record(e, tx); await tx.query('select * from busy for update').catch(() => undefined); }, // hides it
+      async (e, tx) => { await tx.query('select * from busy for update').catch(() => undefined); await record(e, tx); }, // and goes on: 25P02
+      async (_e, tx) => { await tx.query('select * from busy for update').catch(() => { throw new Error('cannot do it'); }); }, // replaces it
+    ];
+    for (const attempt of attempts) {
+      const holder = await db.pool.connect();
+      try {
+        await holder.query('begin; select * from busy for update');
+        await send(event('x'));
+        const { retries, letters: told, consumer } = await start(async (e, tx) => { await tx.query("set local lock_timeout = '5ms'"); await attempt(e, tx); }, { maxAttempts: 1 });
+        await until(() => retries.length >= 3, 'attempts');
+        expect(retries.every((r) => r.transient)).toBe(true);
+        expect(told).toEqual([]);
+        await holder.query('rollback');
+        await caughtUp();
+        expect(consumer.status()).toMatchObject({ processed: 1, deadLettered: 0 });
+        await consumer.stop();
+      } finally {
+        await holder.query('rollback');
+        holder.release();
+      }
+    }
+    expect(await effects()).toEqual(['x', 'x']);
+  });
+
+  it('a NonRetryableError is final even after a transient failure', async () => {
+    await send(event('x'));
+    const { letters: told } = await start(async (_e, tx) => { await tx.query("set local statement_timeout = '1ms'; select pg_sleep(1)").catch(() => { throw new NonRetryableError('no'); }); });
+    await caughtUp();
+    expect(told).toMatchObject([{ error: 'no', attempts: 1 }]);
+  });
+
   it('rolls back a handler that takes too long, keeps it off the connection, and tries again', async () => {
     const gate = deferred();
     let late: Promise<unknown> | undefined;
@@ -393,12 +430,12 @@ describe('replayDeadLetters', () => {
 
   it('applies dead letters once the cause is gone, and marks them', async () => {
     const ids = await withLetters();
-    expect(await replayDeadLetters({ pool: db.pool, group: 'g', handlers, ids: [ids[1]!] })).toEqual({ resolved: [ids[1]], failed: [] });
-    expect(await replayDeadLetters({ pool: db.pool, group: 'g', handlers })).toEqual({ resolved: [ids[0]], failed: [] });
-    expect(await replayDeadLetters({ pool: db.pool, group: 'g', handlers })).toEqual({ resolved: [], failed: [] });
+    expect(await replayDeadLetters({ pool: db.pool, group: 'g', handlers, ids: [ids[1]!] })).toEqual({ resolved: [ids[1]], failed: [], skipped: [] });
+    expect(await replayDeadLetters({ pool: db.pool, group: 'g', handlers })).toEqual({ resolved: [ids[0]], failed: [], skipped: [] });
+    expect(await replayDeadLetters({ pool: db.pool, group: 'g', handlers })).toEqual({ resolved: [], failed: [], skipped: [] });
     expect(await effects()).toEqual(['b', 'c', 'a']);
     expect((await letters()).every((l) => l.resolved_at !== null)).toBe(true);
-    expect(await replayDeadLetters({ pool: db.pool, group: 'other', handlers })).toEqual({ resolved: [], failed: [] });
+    expect(await replayDeadLetters({ pool: db.pool, group: 'other', handlers })).toEqual({ resolved: [], failed: [], skipped: [] });
   });
 
   it('keeps what still fails, without any effect', async () => {
@@ -421,6 +458,48 @@ describe('replayDeadLetters', () => {
     expect((await effects()).sort()).toEqual(['a', 'b', 'c']);
   });
 
+  it('leaves resolved dead letters alone, even when asked for by id and the mark is gone', async () => {
+    const ids = await withLetters();
+    await db.pool.query('update dead_letters set resolved_at = now() where id = $1', [ids[0]]);
+    await db.pool.query('truncate processed_events');
+    expect(await replayDeadLetters({ pool: db.pool, group: 'g', handlers, ids: [ids[0]!] })).toEqual({ resolved: [], failed: [], skipped: [] });
+    expect(await replayDeadLetters({ pool: db.pool, group: 'g', handlers, limit: 1 }), 'nor do they use up the limit').toEqual({ resolved: [ids[1]], failed: [], skipped: [] });
+    expect(await effects()).toEqual(['b', 'c']);
+  });
+
+  it('leaves alone what is resolved while the replay runs', async () => {
+    const ids = await withLetters();
+    const resolving: Handler = async (e, tx) => { await record(e, tx); await db.pool.query('update dead_letters set resolved_at = now() where id = $1', [ids[1]]); };
+    expect(await replayDeadLetters({ pool: db.pool, group: 'g', handlers: { 'player.status_changed@1': resolving } })).toEqual({ resolved: [ids[0]], failed: [], skipped: [] });
+    expect(await effects()).toEqual(['b', 'a']);
+  });
+
+  it('rows that keep failing do not block newer ones for ever: they are skipped, reported, and still replayed when named', async () => {
+    const KEEPS = 5;
+    for (let i = 0; i < KEEPS; i++) await send(event(`bad${i}`));
+    await send(event('good'));
+    const { consumer } = await start(async () => { throw new NonRetryableError('bug'); });
+    await caughtUp();
+    await consumer.stop();
+    let cured = false;
+    const picky: Handler = async (e, tx) => { if (!cured && e.payload.reason.startsWith('bad')) throw new Error('still'); await record(e, tx); };
+    const replay = (over = {}) => replayDeadLetters({ pool: db.pool, group: 'g', handlers: { 'player.status_changed@1': picky }, limit: KEEPS, maxReplayAttempts: 3, ...over });
+    const bad = (await letters()).filter((l) => JSON.parse(l.raw).payload.reason !== 'good').map((l) => l.id as string).sort((a, b) => Number(a) - Number(b));
+    for (let i = 0; i < 3; i++) expect(await replay()).toMatchObject({ resolved: [], failed: expect.objectContaining({ length: KEEPS }), skipped: i < 2 ? [] : bad });
+    expect((await letters()).filter((l) => l.replay_attempts === 3)).toHaveLength(KEEPS);
+    expect(await replay()).toMatchObject({ resolved: [expect.any(String)], failed: [], skipped: bad });
+    expect(await effects()).toEqual(['good']);
+    cured = true;
+    expect(await replay({ ids: [bad[0]!] })).toMatchObject({ resolved: [bad[0]] });
+    expect(await replay({ maxReplayAttempts: 10 })).toMatchObject({ resolved: bad.slice(1), skipped: [] });
+  });
+
+  it('replays the oldest first, by the time they were stored', async () => {
+    const ids = await withLetters();
+    await db.pool.query("update dead_letters set created_at = now() - interval '1 day' where id = $1", [ids[1]]);
+    expect((await replayDeadLetters({ pool: db.pool, group: 'g', handlers, limit: 1 })).resolved).toEqual([ids[1]]);
+  });
+
   it('does not apply an event again that was applied in the meantime', async () => {
     const e = event('late');
     await send(e);
@@ -432,5 +511,33 @@ describe('replayDeadLetters', () => {
     await caughtUp();
     expect((await replayDeadLetters({ pool: db.pool, group: 'g', handlers })).resolved).toHaveLength(1);
     expect(await effects()).toEqual(['late']);
+  });
+});
+
+describe('pruneProcessedEvents', () => {
+  it('keeps the mark of an event with an open dead letter, or a replay would apply it twice', async () => {
+    const [applied, plain, recent] = [event('applied'), event('plain'), event('recent')];
+    await send(applied);
+    const { consumer } = await start(async () => { throw new NonRetryableError('bug'); });
+    await caughtUp();
+    await consumer.stop();
+    await send(applied, plain, recent); // `applied` again, as after a lost acknowledgement
+    await start(record);
+    await caughtUp();
+    await db.pool.query("update processed_events set processed_at = now() - interval '61 days' where event_id <> $1", [recent.id]);
+    await db.pool.query("insert into processed_events (consumer, event_id, fingerprint, processed_at) values ('other', 'player:1', 'x', now() - interval '61 days')");
+    const prune = () => pruneProcessedEvents(db.pool, 'g', 60 * 86_400_000);
+    expect(await prune()).toBe(1);
+    expect((await db.pool.query('select event_id from processed_events order by processed_at')).rows.map((r) => r.event_id).sort()).toEqual(['player:1', applied.id, recent.id].sort());
+    expect((await replayDeadLetters({ pool: db.pool, group: 'g', handlers: { 'player.status_changed@1': record } })).resolved).toHaveLength(1);
+    expect(await effects()).toEqual(['applied', 'plain', 'recent']);
+    expect(await prune(), 'once the dead letter is resolved, the mark goes too').toBe(1);
+    for (const bad of [0, -1, 1.5]) await expect(pruneProcessedEvents(db.pool, 'g', bad)).rejects.toThrow(/olderThanMs/);
+  });
+
+  it('the statement in the runbook is the one that is tested here', () => {
+    const squeeze = (s: string) => s.replace(/--.*$/gm, '').replace(/\s+/g, ' ');
+    const runbook = squeeze(readFileSync(new URL('../../../docs/runbooks/transport-operations.md', import.meta.url), 'utf8'));
+    expect(runbook).toContain(squeeze(PRUNE_PROCESSED_EVENTS_SQL).replace('$1', "'rules-counters'").replace("$2 * interval '1 millisecond'", "interval '60 days'").trim());
   });
 });

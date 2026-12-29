@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
-import { InMemoryBroker, type Broker } from '@gp/broker';
-import { until } from '@gp/broker/src/testing';
+import type { Broker } from '@gp/broker';
+import { TestBroker, until } from '@gp/broker/testing';
 import type { EventEnvelope } from '@gp/contracts';
 import { NonRetryableError, RebuildRefusedError, consume, consumerMigrations, rebuildConsumer, replayDeadLetters, type EventHandler, type RebuildOptions } from './index';
 import { runRebuildCli } from './rebuild-cli';
@@ -20,8 +20,8 @@ const event = (reason = 'r'): EventEnvelope => ({
   payload: { playerId: KEY, from: 'active', to: 'blocked', reason, actor: 'a', selfExcludedUntil: null },
 });
 
-let broker: InMemoryBroker;
-beforeEach(async () => { broker = new InMemoryBroker(); await broker.createTopics([{ topic: 'player', partitions: 2 }]); });
+let broker: TestBroker;
+beforeEach(async () => { broker = new TestBroker(); await broker.createTopics([{ topic: 'player', partitions: 2 }]); });
 afterEach(async () => {
   await broker.close();
   await db.pool.query('truncate counters, processed_events, dead_letters');

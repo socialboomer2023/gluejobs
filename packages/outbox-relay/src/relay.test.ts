@@ -2,8 +2,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { PoolConfigurationError, createPool, createTestDatabase, createTransportPool, withTx, type TestDatabase } from '@gp/db';
 import { freezableProxy } from '@gp/db/src/testing';
 import { enqueue, outboxLag, outboxMigrations } from '@gp/outbox';
-import { InMemoryBroker, type Broker } from '@gp/broker';
-import { deferred, until } from '@gp/broker/src/testing';
+import type { Broker } from '@gp/broker';
+import { TestBroker, deferred, until } from '@gp/broker/testing';
 import { EVENT_TOPICS, parseEvent, type EventEnvelope } from '@gp/contracts';
 import { OutboxRelay, type RelayError, type RelayOptions } from './index';
 
@@ -18,7 +18,7 @@ afterEach(async () => {
   await db.pool.query('truncate outbox');
 });
 
-const newBroker = async () => { const b = new InMemoryBroker(); await b.createTopics(EVENT_TOPICS.map((topic) => ({ topic }))); return b; };
+const newBroker = async () => { const b = new TestBroker(); await b.createTopics(EVENT_TOPICS.map((topic) => ({ topic }))); return b; };
 const relay = (broker: Broker, opts: Partial<RelayOptions> = {}): { relay: OutboxRelay; errors: RelayError[] } => {
   const errors: RelayError[] = [];
   const r = new OutboxRelay({ pool: db.pool, broker, producer: 'player', pollIntervalMs: 5, backoff: { baseMs: 2, maxMs: 20 }, ...opts, hooks: { onError: (e) => { errors.push(e); }, ...opts.hooks } });
@@ -36,9 +36,9 @@ const add = async (count: number): Promise<void> => {
   });
 };
 const drained = async () => (await outboxLag(db.pool)).unpublished === 0;
-const stored = (b: InMemoryBroker) => b.messages('player').map((m) => JSON.parse(m.value!.toString()) as EventEnvelope<{ reason: string }>);
+const stored = (b: TestBroker) => b.messages('player').map((m) => JSON.parse(m.value!.toString()) as EventEnvelope<{ reason: string }>);
 /** Checks that the topic holds the last `count` events: none missing, and first occurrences in order for every key. */
-const expectComplete = (b: InMemoryBroker, count: number) => {
+const expectComplete = (b: TestBroker, count: number) => {
   for (const key of PLAYERS) {
     const numbers = stored(b).filter((e) => e.key === key).map((e) => Number(e.payload.reason));
     const want = Array.from({ length: count }, (_, i) => n - count + i).filter((i) => PLAYERS[i % PLAYERS.length] === key);
@@ -46,7 +46,7 @@ const expectComplete = (b: InMemoryBroker, count: number) => {
   }
 };
 /** A broker whose publish goes through `before`. */
-const wrap = (inner: InMemoryBroker, before: (e: EventEnvelope) => Promise<void> | void): Broker => ({
+const wrap = (inner: TestBroker, before: (e: EventEnvelope) => Promise<void> | void): Broker => ({
   createTopics: (t) => inner.createTopics(t), subscribe: (o) => inner.subscribe(o), lag: (g, t) => inner.lag(g, t), resetOffsets: (g, t, o) => inner.resetOffsets(g, t, o), close: () => inner.close(),
   publish: async (topic, key, e) => { await before(e); await inner.publish(topic, key, e); },
 });
@@ -159,6 +159,22 @@ describe('OutboxRelay', () => {
     }
   });
 
+  it('has the database end its transaction after twice the publish timeout', async () => {
+    const b = await newBroker();
+    const limits: unknown[] = [];
+    const spied = createTransportPool(db.url);
+    spied.on('connect', (c) => {
+      const query = c.query.bind(c) as (...args: unknown[]) => unknown;
+      c.query = ((...args: unknown[]) => { if (String(args[0]).includes('idle_in_transaction_session_timeout')) limits.push((args[1] as unknown[])[0]); return query(...args); }) as typeof c.query;
+    });
+    const { relay: r } = relay(b, { pool: spied, publishTimeoutMs: 1234 });
+    r.start();
+    await until(() => r.status().lastPassAt !== null, 'a pass');
+    await r.stop();
+    await spied.end();
+    expect(new Set(limits)).toEqual(new Set(['2468']));
+  });
+
   it('refuses a pool without a client-side query timeout', async () => {
     const b = await newBroker();
     for (const pool of [createPool(db.url), createPool(db.url, { queryTimeoutMs: 0 })]) {
@@ -201,19 +217,37 @@ describe('OutboxRelay', () => {
     expectComplete(b, 3);
   });
 
-  it('stop() finishes the batch in hand and publishes nothing afterwards', async () => {
+  it('stop() finishes only the event in hand, and keeps what was published marked', async () => {
     const b = await newBroker();
-    const gate = deferred();
+    let gate = deferred();
     let calls = 0;
-    const { relay: r } = relay(wrap(b, async () => { calls++; await gate.promise; }), { batch: 4 });
-    await add(10);
+    const { relay: r } = relay(wrap(b, async () => { calls++; await gate.promise; }), { batch: 100 });
+    await add(100);
     r.start();
     await until(() => calls === 1, 'the first publish');
+    const first = gate;
+    gate = deferred();
+    first.resolve();
+    await until(() => calls === 2, 'the second publish');
     const stopping = Promise.all([r.stop(), r.stop()]);
     gate.resolve();
     await stopping;
-    expect(stored(b)).toHaveLength(4);
-    expect((await outboxLag(db.pool)).unpublished).toBe(6);
+    expect(calls, 'no publish was started after stop()').toBe(2);
+    expect(stored(b)).toHaveLength(2);
+    expect((await outboxLag(db.pool)).unpublished).toBe(98);
+  });
+
+  it('stop() returns within the time of one publish, however large the batch', async () => {
+    const b = await newBroker();
+    let calls = 0;
+    const { relay: r } = relay(wrap(b, async () => { calls++; await new Promise((ok) => setTimeout(ok, 200)); }), { batch: 100, maxBatchMs: 60_000 });
+    await add(100); // 20 s for the whole batch
+    r.start();
+    await until(() => calls === 1, 'the first publish');
+    const started = Date.now();
+    await r.stop();
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect((await outboxLag(db.pool)).unpublished).toBe(99);
   });
 
   it('stop() ends a backoff and an idle wait at once', async () => {

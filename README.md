@@ -39,7 +39,7 @@ The body limit of 64 KiB and empty JSON bodies apply to `rng` only; the others k
 - Rules check when a bet is retried.
 - Player id case normalisation, and a wallet check that the player exists.
 - Service entry points, and schedulers for the reaper, reconciliation and audit. The relay and consumers are libraries that these entry points start.
-- Transport: pruning of `outbox` and `processed_events`; publishing in batches if one event per round trip becomes the limit.
+- Transport: a scheduler for pruning `outbox` and `processed_events` (statements in the runbook); publishing in batches if one event per round trip becomes the limit.
 - `settleRound`: detect duplicate and omitted bets.
 - Reaper: verify the contents of the reserve entry it finds, not only that it exists.
 - Restricted database role for each service.
@@ -76,6 +76,7 @@ Services write events to an outbox in the same transaction as the state change. 
 - Plan and design decisions: `docs/superpowers/plans/2026-12-29-transport-prerequisites.md`
 - [Operations](docs/runbooks/transport-operations.md): event contracts, versioning, alerts, dead letters, replay, ordering limits
 - [Broker setup](infra/kafka/README.md)
+- [Decision: Kafka client](docs/decisions/0001-kafka-client.md)
 
 ## RNG service
 

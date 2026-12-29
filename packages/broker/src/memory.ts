@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { EventEnvelope } from '@gp/contracts';
 import {
   BrokerError, checkGroupTopics, checkSubscribe, checkTopicSpec, encodeEnvelope,
-  type Broker, type BrokerMessage, type OffsetReset, type ResetOptions, type SubscribeOptions, type Subscription, type TopicSpec,
+  type Broker, type OffsetReset, type ResetOptions, type SubscribeOptions, type Subscription, type TopicSpec,
 } from './types';
 import { errorText, fullJitter, notify, sleep, type BackoffOptions } from './util';
 
@@ -12,16 +12,11 @@ export interface InMemoryBrokerOptions {
   redelivery?: BackoffOptions;
 }
 
-export interface InMemorySubscription extends Subscription {
-  /** TEST: the member vanishes as if its process had been killed. The message in hand is never committed and goes to another member. */
-  crash(): void;
-}
-
-interface Stored { key: string | null; value: Buffer | null }
-interface Member { options: SubscribeOptions; stop: AbortController; crashed: boolean }
+export interface Stored { key: string | null; value: Buffer | null }
+export interface Member { options: SubscribeOptions; stop: AbortController }
 /** One partition being worked on. `abandoned` when its member crashed: it may finish its handler but no longer commits. */
-interface Worker { member: Member; abandoned: boolean; done: Promise<void> }
-interface Group { committed: Map<string, number>; members: Member[]; workers: Map<string, Worker>; attempts: Map<string, number> }
+export interface Worker { member: Member; abandoned: boolean; done: Promise<void> }
+export interface Group { committed: Map<string, number>; members: Member[]; workers: Map<string, Worker>; attempts: Map<string, number> }
 
 const slot = (topic: string, partition: number) => `${topic}/${partition}`;
 
@@ -29,47 +24,21 @@ const slot = (topic: string, partition: number) => `${topic}/${partition}`;
  * A broker for tests and single-process use that keeps the promises of Kafka that code relies on, and breaks the ones Kafka
  * does not make: order only within a partition, groups with their own offsets, members sharing partitions, re-delivery after a
  * failure or crash. Messages are stored as bytes, so nothing is shared by reference between producer and consumer.
+ *
+ * `TestBroker` in `@gp/broker/testing` adds faults to it.
  */
 export class InMemoryBroker implements Broker {
-  private readonly topics = new Map<string, Stored[][]>();
-  private readonly groups = new Map<string, Group>();
-  private readonly subscriptions = new Set<InMemorySubscription>();
+  protected readonly topics = new Map<string, Stored[][]>();
+  protected readonly groups = new Map<string, Group>();
+  private readonly subscriptions = new Set<Subscription>();
   private readonly defaultPartitions: number;
   private readonly redelivery: BackoffOptions;
-  private available = true;
-  private ackLost = false;
+  protected available = true;
   private closed = false;
 
   constructor(opts: InMemoryBrokerOptions = {}) {
     this.defaultPartitions = opts.partitions ?? 4;
     this.redelivery = opts.redelivery ?? { baseMs: 2, maxMs: 50 };
-  }
-
-  // ---- faults, for tests ----
-
-  /** False: publishing fails and nothing is delivered or committed, as in a broker outage. Stored messages survive. */
-  setAvailable(available: boolean): void {
-    this.available = available;
-    if (available) for (const g of this.groups.values()) this.pump(g);
-  }
-
-  /** The next publish stores the message but reports a failure, as when the acknowledgement is lost. */
-  loseNextAck(): void {
-    this.ackLost = true;
-  }
-
-  /** Stores arbitrary bytes, as a faulty or foreign producer could. */
-  publishRaw(topic: string, key: string | null, value: Buffer | null): void {
-    const partitions = this.topics.get(topic);
-    if (!partitions) throw new BrokerError('UNKNOWN_TOPIC', `unknown topic ${topic}`);
-    const p = key === null ? 0 : createHash('sha1').update(key).digest().readUInt32BE(0) % partitions.length;
-    partitions[p]!.push({ key, value: value === null ? null : Buffer.from(value) });
-    for (const g of this.groups.values()) this.pump(g);
-  }
-
-  /** Every stored message of a topic, partition by partition. */
-  messages(topic: string): BrokerMessage[] {
-    return (this.topics.get(topic) ?? []).flatMap((list, partition) => list.map((m, i) => ({ topic, partition, offset: String(i), ...m })));
   }
 
   // ---- Broker ----
@@ -88,14 +57,14 @@ export class InMemoryBroker implements Broker {
 
   async publish(topic: string, key: string, envelope: EventEnvelope): Promise<void> {
     this.assertUsable();
-    this.publishRaw(topic, key, encodeEnvelope(key, envelope));
-    if (this.ackLost) {
-      this.ackLost = false;
-      throw new BrokerError('UNAVAILABLE', 'acknowledgement lost');
-    }
+    this.store(topic, key, encodeEnvelope(key, envelope));
   }
 
-  async subscribe(options: SubscribeOptions): Promise<InMemorySubscription> {
+  async subscribe(options: SubscribeOptions): Promise<Subscription> {
+    return this.join(options).subscription;
+  }
+
+  protected join(options: SubscribeOptions): { subscription: Subscription; group: Group; member: Member } {
     if (this.closed) throw new BrokerError('CLOSED', 'broker is closed');
     checkSubscribe(options);
     for (const t of options.topics) if (!this.topics.has(t)) throw new BrokerError('UNKNOWN_TOPIC', `unknown topic ${t}`);
@@ -106,30 +75,25 @@ export class InMemoryBroker implements Broker {
         this.topics.get(t)!.forEach((list, p) => { if (!group.committed.has(slot(t, p))) group.committed.set(slot(t, p), list.length); });
       }
     }
-    const member: Member = { options, stop: new AbortController(), crashed: false };
+    const member: Member = { options, stop: new AbortController() };
     group.members.push(member);
     this.pump(group);
-    const leave = () => { group.members = group.members.filter((m) => m !== member); };
-    const subscription: InMemorySubscription = {
+    const subscription: Subscription = {
       ready: async () => undefined,
       stop: async () => {
         member.stop.abort();
         await Promise.all([...group.workers.values()].filter((w) => w.member === member).map((w) => w.done));
-        leave();
-        this.subscriptions.delete(subscription);
-        this.pump(group);
-      },
-      crash: () => {
-        member.crashed = true;
-        member.stop.abort();
-        leave();
-        for (const [key, w] of group.workers) if (w.member === member) { w.abandoned = true; group.workers.delete(key); }
-        this.subscriptions.delete(subscription);
-        this.pump(group);
+        this.leave(group, member, subscription);
       },
     };
     this.subscriptions.add(subscription);
-    return subscription;
+    return { subscription, group, member };
+  }
+
+  protected leave(group: Group, member: Member, subscription: Subscription): void {
+    group.members = group.members.filter((m) => m !== member);
+    this.subscriptions.delete(subscription);
+    this.pump(group);
   }
 
   async lag(group: string, topics: string[]): Promise<bigint> {
@@ -164,6 +128,14 @@ export class InMemoryBroker implements Broker {
 
   // ---- delivery ----
 
+  protected store(topic: string, key: string | null, value: Buffer | null): void {
+    const partitions = this.topics.get(topic);
+    if (!partitions) throw new BrokerError('UNKNOWN_TOPIC', `unknown topic ${topic}`);
+    const p = key === null ? 0 : createHash('sha1').update(key).digest().readUInt32BE(0) % partitions.length;
+    partitions[p]!.push({ key, value: value === null ? null : Buffer.from(value) });
+    for (const g of this.groups.values()) this.pump(g);
+  }
+
   private assertUsable(): void {
     if (this.closed) throw new BrokerError('CLOSED', 'broker is closed');
     if (!this.available) throw new BrokerError('UNAVAILABLE', 'broker is not available');
@@ -175,7 +147,7 @@ export class InMemoryBroker implements Broker {
   }
 
   /** Starts a worker for every partition that has something to deliver, an owner, and nobody working on it. */
-  private pump(group: Group): void {
+  protected pump(group: Group): void {
     for (const topic of new Set(group.members.flatMap((m) => m.options.topics))) {
       this.topics.get(topic)!.forEach((list, partition) => {
         const key = slot(topic, partition);
