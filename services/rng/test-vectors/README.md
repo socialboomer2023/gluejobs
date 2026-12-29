@@ -5,6 +5,8 @@
 | `hmac-drbg-sha256-nist.json` | NIST CAVP known-answer vectors for HMAC_DRBG (third-party data, see below) |
 | `hmac_drbg_reference.py` | independent Python implementation of HMAC_DRBG; checks itself against the NIST file and prints the reseed and personalization values pinned in `src/drbg.test.ts` |
 | `fair_reference.py` | independent Python implementation of the provably-fair protocol; prints the vectors pinned in `src/fair.test.ts` |
+| `gen_special_functions.py` | reference values for `src/special.test.ts` and `src/stats.test.ts` (needs mpmath and SciPy) |
+| `gen_sp800_22_reference.py` | independent implementation of the SP 800-22 tests; prints the p-values pinned in `src/nist80022.test.ts` (needs NumPy, SciPy and mpmath) |
 
 ## hmac-drbg-sha256-nist.json
 

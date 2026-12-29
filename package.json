@@ -8,6 +8,7 @@
   ],
   "scripts": {
     "test": "vitest run",
+    "test:slow": "vitest run --config vitest.slow.config.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "db:up": "docker compose up -d --wait postgres"
   },
