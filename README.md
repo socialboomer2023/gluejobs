@@ -48,6 +48,8 @@ The body limit of 64 KiB and empty JSON bodies apply to `rng` only; the others k
 - RNG: rotation of the seal key, with a key id stored with each round.
 - RNG: a script or migration that creates the restricted database role of the service (rights listed in its runbook), and separate roles for operators and auditors.
 - RNG: include the state changes of a round (client seed, close, reveal) in a hash chain.
+- RNG: the service does not enforce contiguous `drawSeq` or a registered draw plan, so after the client seed is set an operator can evaluate other labels and show only the one it likes (`docs/fairness/provably-fair-v1.md`, section 6). Register the draw plan at commit time, or return the round's complete draw list at reveal and have the verifier check it.
+- RNG: record when the client seed was set (`client_seed_at`, done) and put round state changes in a hash chain (listed above), so the order commit → client seed is not only a recorded time.
 - RNG: the 7 remaining SP 800-22 tests; compare the published example values in the validation report, which are from memory, with the NIST PDF.
 - Wallet `deposit`/`reserve`: a `CURRENCY_INACTIVE` answer to a retry after an earlier ambiguous `LEDGER_UNAVAILABLE` is not final (the first attempt may still land); retry with the same key/ids once the currency is active, or query the ledger entry.
 

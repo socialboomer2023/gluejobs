@@ -15,7 +15,7 @@ The draw service MUST follow this lifecycle:
 | 1. Commit | The server generates a random 32-byte server seed and stores it sealed. It returns only the commitment `SHA-256(server seed)` (64 lowercase hex characters). The request cannot contain a client seed; one is refused. | `POST /v1/rounds/:roundId/commit`, no body → `{ commitment }` |
 | 2. Publish | The operator shows the commitment to the player. | |
 | 3. Client seed | The player supplies a client seed, after having seen the commitment. It is stored once and is final. | `POST /v1/rounds/:roundId/client-seed`, `{ clientSeed }` → `{ clientSeed }` |
-| 4. Play | Every fair draw in the round is derived from the server seed, the client seed, the round id, the draw's `purpose` and a per-round draw sequence number `drawSeq`. Fair draws are refused until the client seed is set. | `POST /v1/draws`, `mode: "fair"` |
+| 4. Play | Every fair draw in the round is derived from the server seed, the client seed, the round id, the draw's `purpose` and a draw sequence number `drawSeq`, unique per (round, purpose); the service does not enforce that the numbers are contiguous. Fair draws are refused until the client seed is set. | `POST /v1/draws`, `mode: "fair"` |
 | 5. Close | No further draws are made with this seed. | `POST /v1/rounds/:roundId/close`, no body → `{ state }` |
 | 6. Reveal | Only after the round is closed, the server seed is revealed (64 hex characters). The player checks that `SHA-256(revealed seed)` equals the commitment received in step 2, then recomputes each draw. | `POST /v1/rounds/:roundId/reveal`, no body → `{ serverSeed, commitment, clientSeed }` |
 
@@ -39,7 +39,7 @@ The draw service MUST follow this lifecycle:
 | client seed | `^[A-Za-z0-9_.:=+/-]{1,128}$` |
 | roundId | `^[A-Za-z0-9_.:-]{1,100}$` |
 | purpose | `^[A-Za-z0-9_.:-]{1,100}$` |
-| drawSeq | integer, 0 to 1,000,000 inclusive |
+| drawSeq | integer, 0 to 1,000,000 inclusive; unique per (round, purpose); the service does not enforce contiguity (see section 6) |
 
 Inputs outside these constraints, including a `null` client seed, are rejected; the verifier returns "not verified".
 
@@ -140,7 +140,23 @@ The draw service MUST satisfy the following.
 - Each round MUST use its own server seed; a revealed seed MUST never be reused for later rounds.
 - Standard (non-fair) mode draws are **not** player-verifiable. They MUST be recorded in the audit log and reviewed through that mechanism.
 
-**What a player has to trust.** For a fair draw: only that the commitment they noted before supplying their client seed is the one they compare with after the reveal. Everything else can be recomputed. For a standard draw: the operator, including everyone who can write to the operator's database. The log of section 7 does not remove that trust; see "What the chains do not prove".
+- The game layer MUST fix, in **published game rules and before the client seed is requested**: the `roundId`, each `purpose`, each draw's spec, the **order** of the draws and the starting `drawSeq` (0, contiguous per purpose). The service does not enforce contiguity and has no registered draw plan today (see "What the player can and cannot rely on").
+
+### What the player can and cannot rely on
+
+*Can rely on* (for a fair draw, after the reveal):
+
+- the server seed was fixed before the client seed existed, so the server could not search for a seed that suits the client seed;
+- every fair value for a given (client seed, round id, purpose, drawSeq, spec) is fully determined and can be recomputed by the player;
+- `SHA-256(revealed seed)` equals the commitment the player noted.
+
+*Cannot rely on, and must check or leave to the published rules:* which `purpose`, `drawSeq` and spec a value is shown under. Once the client seed is set, the operator can evaluate the round for **any** `purpose`, `drawSeq` or spec and present whichever label suits it. Reproduced through the API alone: draw an int 0..36 with purpose `spin` for `drawSeq` 0, 1, 2, … until 13 appears (24 draws); after close and reveal, `verifyFairDraw` is true for that draw and the audit is ok. An operator holding the seal key and database read access could also search offline and log only the chosen draw. The operator can also abandon a round after seeing the client seed. The extra draws are visible only in the operator's own log, which the player does not see. The commitment alone therefore does not make a game fair; "everything else can be recomputed" is true only of a value under a label the rules fixed in advance.
+
+The player, or an auditor, MUST therefore treat each of these as a failure: a gap in `drawSeq` for a purpose, extra draws for the round, a spec that the rules do not allow, and a round that was never closed and revealed. The ORDER of draws and the starting `drawSeq` must be fixed by the published rules.
+
+The service does not enforce contiguity, and a draw plan is not registered at commit time today. Planned: register the plan at commit time, or return the round's complete draw list at reveal and have the verifier check it. Not implemented.
+
+For a standard draw the player trusts the operator, including everyone who can write to the operator's database. The log of section 7 does not remove that trust; see "What the chains do not prove".
 
 ## 7. What the server logs
 
