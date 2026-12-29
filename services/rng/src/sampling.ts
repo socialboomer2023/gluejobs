@@ -1,6 +1,17 @@
 /** Returns exactly n fresh random bytes. */
 export type ByteSource = (n: number) => Uint8Array;
 
+/** A legitimate source rejects each sample with probability < 1/2, so 128 in a row has probability < 2^-128: the source is broken. */
+export const MAX_CONSECUTIVE_REJECTIONS = 128;
+const MAX_ITEMS = 100_000;
+
+/** Reads n bytes and enforces the ByteSource contract: a Uint8Array of exactly n bytes. */
+function readExact(read: ByteSource, n: number): Uint8Array {
+  const out: unknown = read(n);
+  if (!(out instanceof Uint8Array) || out.length !== n) throw new Error('byte source contract violated: expected n bytes');
+  return out;
+}
+
 const isBound = (n: number): boolean => Number.isSafeInteger(n) && n >= 1;
 
 /**
@@ -15,12 +26,13 @@ export function uniformBelow(bound: number, read: ByteSource): number {
   const nBytes = Math.ceil(bits / 8);
   const mask = (1n << BigInt(bits)) - 1n;
   const limit = BigInt(bound);
-  for (;;) {
+  for (let rejected = 0; rejected < MAX_CONSECUTIVE_REJECTIONS; rejected++) {
     let x = 0n;
-    for (const b of read(nBytes)) x = (x << 8n) | BigInt(b);
+    for (const b of readExact(read, nBytes)) x = (x << 8n) | BigInt(b);
     x &= mask;
     if (x < limit) return Number(x);
   }
+  throw new Error('byte source produced too many rejected samples; the source is broken');
 }
 
 /** Uniform integer in [min, max], both inclusive. */
@@ -33,7 +45,7 @@ export function drawInt(min: number, max: number, read: ByteSource): number {
 
 /** A uniformly random permutation of 0..n-1 (Fisher-Yates, from the top down). */
 export function shuffle(n: number, read: ByteSource): number[] {
-  if (!Number.isSafeInteger(n) || n < 1) throw new RangeError(`n must be a positive integer, got ${n}`);
+  if (!Number.isSafeInteger(n) || n < 1 || n > MAX_ITEMS) throw new RangeError(`n must be an integer in 1..${MAX_ITEMS}, got ${n}`);
   const a = Array.from({ length: n }, (_, i) => i);
   for (let i = n - 1; i > 0; i--) {
     const j = uniformBelow(i + 1, read);
@@ -45,6 +57,7 @@ export function shuffle(n: number, read: ByteSource): number[] {
 /** Index chosen with probability weight[i] / sum(weights). Weights are positive integers, so there is no float rounding. */
 export function weightedIndex(weights: number[], read: ByteSource): number {
   if (weights.length === 0) throw new RangeError('weights must not be empty');
+  if (weights.length > MAX_ITEMS) throw new RangeError(`at most ${MAX_ITEMS} weights are supported`);
   let total = 0;
   for (const w of weights) {
     if (!isBound(w)) throw new RangeError(`weights must be positive safe integers, got ${w}`);
@@ -61,5 +74,5 @@ export function weightedIndex(weights: number[], read: ByteSource): number {
 
 export function bytesOf(n: number, read: ByteSource): Uint8Array {
   if (!Number.isSafeInteger(n) || n < 1) throw new RangeError(`n must be a positive integer, got ${n}`);
-  return read(n);
+  return readExact(read, n);
 }
