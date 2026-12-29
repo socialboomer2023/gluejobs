@@ -65,3 +65,79 @@ describe('createApp typed errors', () => {
     expect(z.json().error.code).toBe('VALIDATION');
   });
 });
+
+describe('createApp router-level errors and options', () => {
+  const build = (opts: CreateAppOptions = {}) => {
+    const app = createApp(opts);
+    app.get('/items/:id', async (req) => ({ id: (req.params as { id: string }).id }));
+    app.post('/echo', async (req) => ({ body: req.body === undefined ? 'undefined' : req.body }));
+    app.get('/audit', async () => ({ ran: true }));
+    app.get('/retry/:flag', async (req) => {
+      throw new PlatformError(ErrorCode.RNG_UNAVAILABLE, 'x', { retryable: (req.params as { flag: string }).flag === 'yes' });
+    });
+    app.get('/other503', async () => { throw new PlatformError(ErrorCode.RNG_UNAVAILABLE, 'x'); });
+    app.get('/conflict', async () => { throw new PlatformError(ErrorCode.INSUFFICIENT_FUNDS, 'x', { retryable: true }); });
+    return app;
+  };
+
+  it('bad percent-encoding -> typed 400', async () => {
+    for (const url of ['/items/%', '/items/%zz']) {
+      const res = await build().inject({ method: 'GET', url });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ error: { code: 'VALIDATION', message: expect.any(String), detail: { reason: 'FST_ERR_BAD_URL' } } });
+    }
+  });
+
+  it('over-long path param -> typed 414', async () => {
+    const res = await build().inject({ method: 'GET', url: `/items/${'a'.repeat(201)}` });
+    expect(res.statusCode).toBe(414);
+    expect(res.json()).toEqual({ error: { code: 'VALIDATION', message: expect.any(String), detail: { reason: 'FST_ERR_MAX_PARAM_LENGTH' } } });
+    expect((await build().inject({ method: 'GET', url: `/items/${'a'.repeat(200)}` })).statusCode).toBe(200);
+  });
+
+  it('unknown route stays typed 404', async () => {
+    const res = await build().inject({ method: 'GET', url: '/nope' });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error.code).toBe('NOT_FOUND');
+  });
+
+  it('HEAD of a GET route is a typed 404 and does not run the handler', async () => {
+    const res = await build().inject({ method: 'HEAD', url: '/audit' });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it('empty JSON body: rejected by default, undefined with allowEmptyJsonBody', async () => {
+    const h = { 'content-type': 'application/json' };
+    const def = await build().inject({ method: 'POST', url: '/echo', headers: h, payload: '' });
+    expect(def.statusCode).toBe(400);
+    expect(def.json().error.code).toBe('VALIDATION');
+    const app = build({ allowEmptyJsonBody: true });
+    const empty = await app.inject({ method: 'POST', url: '/echo', headers: h, payload: '' });
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json()).toEqual({ body: 'undefined' });
+    expect((await app.inject({ method: 'POST', url: '/echo', headers: h, payload: '{"a":1}' })).json()).toEqual({ body: { a: 1 } });
+    expect((await app.inject({ method: 'POST', url: '/echo', headers: h, payload: 'null' })).json()).toEqual({ body: null });
+    const bad = await app.inject({ method: 'POST', url: '/echo', headers: h, payload: '{bad' });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json().error.code).toBe('VALIDATION');
+    for (const payload of ['{"__proto__":{"x":1}}', '{"constructor":{"prototype":{"x":1}}}']) {
+      const p = await app.inject({ method: 'POST', url: '/echo', headers: h, payload });
+      expect(p.statusCode).toBe(400);
+      expect(p.json().error.code).toBe('VALIDATION');
+    }
+  });
+
+  it('Retry-After: 1 only for a retryable 503', async () => {
+    const app = build();
+    const yes = await app.inject({ method: 'GET', url: '/retry/yes' });
+    expect(yes.statusCode).toBe(503);
+    expect(yes.headers['retry-after']).toBe('1');
+    const no = await app.inject({ method: 'GET', url: '/retry/no' });
+    expect(no.statusCode).toBe(503);
+    expect(no.headers['retry-after']).toBeUndefined();
+    expect((await app.inject({ method: 'GET', url: '/other503' })).headers['retry-after']).toBeUndefined();
+    const c = await app.inject({ method: 'GET', url: '/conflict' });
+    expect(c.statusCode).toBe(409);
+    expect(c.headers['retry-after']).toBeUndefined();
+  });
+});

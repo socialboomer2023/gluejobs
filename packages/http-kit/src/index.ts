@@ -10,7 +10,16 @@ export interface CreateAppOptions {
    * are recorded only when this is set. Default false.
    */
   logger?: FastifyServerOptions['logger'];
+  /**
+   * When true, a request with `content-type: application/json` and an EMPTY body is parsed as `undefined` instead of failing
+   * with FST_ERR_CTP_EMPTY_JSON_BODY. Malformed JSON stays a typed 400 and `__proto__`/`constructor` poisoning stays rejected.
+   * Default false (unchanged behaviour).
+   */
+  allowEmptyJsonBody?: boolean;
 }
+
+/** Longest accepted path parameter (Fastify's default is 100; ids here are short, 200 leaves headroom). Longer -> typed 414. */
+export const MAX_PARAM_LENGTH = 200;
 
 const clientStatus = (err: unknown): number | null => {
   const s = (err as { statusCode?: unknown } | null)?.statusCode;
@@ -19,10 +28,34 @@ const clientStatus = (err: unknown): number | null => {
 
 /** A Fastify app whose errors always come back as { error: { code, message, detail } }. */
 export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
-  const app = Fastify({ logger: opts.logger ?? false, ...(opts.bodyLimit !== undefined ? { bodyLimit: opts.bodyLimit } : {}) });
+  const app = Fastify({
+    logger: opts.logger ?? false,
+    routerOptions: { maxParamLength: MAX_PARAM_LENGTH },
+    // HEAD of a GET route must not run the handler (e.g. a full audit scan): it is a typed 404.
+    exposeHeadRoutes: false,
+    ...(opts.bodyLimit !== undefined ? { bodyLimit: opts.bodyLimit } : {}),
+    // Router-level failures (bad percent-encoding, over-long param) never reach setErrorHandler; type them here.
+    frameworkErrors: (err, _req, reply) => {
+      const status = clientStatus(err) ?? 400;
+      const fcode = (err as { code?: unknown }).code;
+      const payload: unknown = { error: { code: ErrorCode.VALIDATION, message: err.message || 'bad request', detail: typeof fcode === 'string' ? { reason: fcode } : {} } };
+      return (reply as unknown as { status(n: number): { send(p: unknown): unknown } }).status(status).send(payload);
+    },
+  });
+  if (opts.allowEmptyJsonBody === true) {
+    const secureParse = app.getDefaultJsonParser('error', 'error');
+    app.removeContentTypeParser('application/json');
+    app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
+      if (body === '') return done(null, undefined);
+      return secureParse(req, body as string, done);
+    });
+  }
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof PlatformError) {
-      return reply.status(httpStatusFor(err.code)).send({ error: { code: err.code, message: err.message, detail: err.detail } });
+      const status = httpStatusFor(err.code);
+      // A retryable outage tells well-behaved clients when to come back.
+      if (status === 503 && (err.detail as { retryable?: unknown } | undefined)?.retryable === true) reply.header('Retry-After', '1');
+      return reply.status(status).send({ error: { code: err.code, message: err.message, detail: err.detail } });
     }
     if (err instanceof ZodError) {
       return reply.status(400).send({ error: { code: ErrorCode.VALIDATION, message: 'invalid request', detail: { issues: err.issues } } });
