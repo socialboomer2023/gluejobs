@@ -26,6 +26,17 @@ const MIN_DISTINCT_SEED_BYTES = 8;
 /** Largest single `bytes(n)` request; the contracts cap draws far lower, this protects other callers. */
 export const MAX_BYTES_REQUEST = 1_048_576;
 
+/** What made the engine fail: the entropy source threw, its output was rejected, or `onReseed` could not record the seed. */
+export type EngineFailureKind = 'seed_source' | 'seed_health' | 'reseed_hook';
+
+/** The engine has failed closed, or just did. `cause` is the original error; `kind` is safe to show to callers. */
+export class EngineFailureError extends Error {
+  constructor(message: string, readonly kind: EngineFailureKind, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'EngineFailureError';
+  }
+}
+
 const toError = (e: unknown): Error => (e instanceof Error ? e : new Error(String(e)));
 
 /**
@@ -48,7 +59,7 @@ function checkSeed(seed: unknown): asserts seed is Uint8Array {
  * Fail-closed: every seed (initial and reseed) must pass the entropy-source health checks (exactly 48 Uint8Array bytes,
  * not constant, at least 8 distinct byte values, different from the previous seed) before the DRBG sees it. If a seed
  * source throws (wrapped as `seed source failed: <message>`, original kept as `cause`), returns a bad seed, or `onReseed`
- * throws, the engine enters a failed state and every later operation rejects with that error; it never falls back to
+ * throws, the engine enters a failed state and every later operation rejects with that EngineFailureError; it never falls back to
  * weaker randomness. The failed state is permanent for the lifetime of the object: restart the process or construct a
  * new engine. Source error messages are passed through (wrapped), so sources must not put secrets in them.
  */
@@ -56,7 +67,7 @@ export class RngEngine {
   private drbg!: HmacDrbg;
   private opsSinceReseed = 0;
   private tail: Promise<unknown> = Promise.resolve();
-  private failed: Error | undefined;
+  private failed: EngineFailureError | undefined;
   private lastCommitment: string | undefined;
 
   private constructor(private readonly opts: Required<Pick<EngineOptions, 'seedSource' | 'reseedEveryOps'>> & EngineOptions) {}
@@ -74,12 +85,13 @@ export class RngEngine {
 
   /** Obtains, health-checks and applies a seed. Any failure latches the engine as failed and leaves the DRBG untouched. */
   private async seed(reason: ReseedEvent['reason']): Promise<void> {
+    let step: EngineFailureKind = 'seed_health';
     try {
       let raw: unknown;
       try {
         raw = await this.opts.seedSource.getSeed(SEED_BYTES);
       } catch (e) {
-        throw new Error(`seed source failed: ${toError(e).message}`, { cause: e });
+        throw new EngineFailureError(`seed source failed: ${toError(e).message}`, 'seed_source', { cause: e });
       }
       checkSeed(raw);
       const material = Uint8Array.from(raw); // our own copy: the caller's array is never modified
@@ -94,12 +106,13 @@ export class RngEngine {
         this.lastCommitment = commitment;
         this.opsSinceReseed = 0;
         material.fill(0);
+        step = 'reseed_hook';
         await this.opts.onReseed?.({ reason, commitment });
       } finally {
         material.fill(0);
       }
     } catch (e) {
-      this.failed = toError(e);
+      this.failed = e instanceof EngineFailureError ? e : new EngineFailureError(toError(e).message, step, { cause: e });
       throw this.failed;
     }
   }

@@ -3,7 +3,7 @@ import { ZodError } from 'zod';
 import { withClient, withTx, type Pool } from '@gp/db';
 import { fingerprint } from '@gp/idempotency';
 import { DrawRequestSchema, ErrorCode, PlatformError, RNG_ID_RE, type DrawRequest, type DrawResult, type DrawSpec, type DrawValue } from '@gp/contracts';
-import { RngEngine, type ReseedEvent } from './engine';
+import { EngineFailureError, RngEngine, type ReseedEvent } from './engine';
 import { CLIENT_SEED_RE, evaluateSpec, fairByteSource, open, seal, sha256Hex } from './fair';
 import type { SeedSource } from './seed';
 
@@ -60,6 +60,55 @@ const rowToResult = (r: any): DrawResult => ({
 });
 
 const validation = (message: string, detail: Record<string, unknown> = {}): PlatformError => new PlatformError(ErrorCode.VALIDATION, message, detail);
+
+/** Postgres and socket errors that mean "the database is busy or unreachable": nothing was logged, or a retry replays it. */
+const RETRYABLE_CODES = new Set([
+  '55P03', '57014', '40P01', '40001', '53300', // lock timeout, statement timeout, deadlock, serialization failure, too many connections
+  '57P01', '57P02', '57P03', '08000', '08001', '08003', '08004', '08006', // server shutdown or restart, connection failures
+  'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EPIPE',
+]);
+
+/** pg reports pool exhaustion and connections that died between two statements as plain errors without a code. */
+const RETRYABLE_MESSAGES: [RegExp, string][] = [
+  [/timeout exceeded when trying to connect|^timeout expired$|terminated due to connection timeout/, 'CONNECT_TIMEOUT'],
+  [/^Connection terminated|^Client (has encountered a connection error|was closed) and is not queryable/, 'CONNECTION_LOST'],
+];
+
+function retryableCause(e: unknown): string | undefined {
+  if (!(e instanceof Error)) return undefined;
+  const code = (e as { code?: unknown }).code;
+  if (typeof code === 'string') return RETRYABLE_CODES.has(code) ? code : undefined;
+  return RETRYABLE_MESSAGES.find(([re]) => re.test(e.message))?.[1];
+}
+
+/**
+ * The one place where failures of this service get their public type. A failed generator needs an operator (not retryable);
+ * a busy or unreachable database is retryable, and always with the same key: a draw whose commit was in doubt is replayed.
+ * Anything unknown is returned as it is, so a bug stays a 500. Only codes go into `detail`, which callers can see; the
+ * original error is kept as `cause` for the service's own logs.
+ */
+export function toPlatformError(e: unknown): unknown {
+  if (e instanceof PlatformError) return e;
+  if (e instanceof ZodError) return validation('invalid draw request', { issues: e.issues });
+  const unavailable = (message: string, detail: Record<string, unknown>): PlatformError => {
+    const err = new PlatformError(ErrorCode.RNG_UNAVAILABLE, message, detail);
+    Object.defineProperty(err, 'cause', { value: e, enumerable: false, configurable: true, writable: true });
+    return err;
+  };
+  if (e instanceof EngineFailureError) return unavailable('random number generator unavailable', { retryable: false, cause: e.kind });
+  const cause = retryableCause(e);
+  if (cause !== undefined) return unavailable('random number generator busy or unavailable', { retryable: true, cause });
+  return e;
+}
+
+const typed = async <T>(op: () => Promise<T>): Promise<T> => {
+  try {
+    return await op();
+  } catch (e) {
+    throw toPlatformError(e);
+  }
+};
+
 const seedMismatch = (roundId: string): PlatformError => new PlatformError(ErrorCode.INTERNAL, 'round seed failed its integrity check', { roundId });
 
 /**
@@ -93,14 +142,12 @@ export class DrawService {
   // ---- draws ----
 
   /** Idempotent per (roundId, purpose, drawSeq): a retry returns the stored value and never draws again. */
-  async draw(raw: DrawRequest): Promise<DrawResult> {
-    let req: DrawRequest;
-    try {
-      req = DrawRequestSchema.parse(raw) as DrawRequest;
-    } catch (e) {
-      if (e instanceof ZodError) throw validation('invalid draw request', { issues: e.issues });
-      throw e;
-    }
+  draw(raw: DrawRequest): Promise<DrawResult> {
+    return typed(() => this.drawTx(raw));
+  }
+
+  private async drawTx(raw: DrawRequest): Promise<DrawResult> {
+    const req: DrawRequest = DrawRequestSchema.parse(raw);
     const mode = req.mode ?? 'standard';
     const requestHash = fingerprint({ roundId: req.roundId, drawSeq: req.drawSeq, spec: req.spec, mode });
 
@@ -154,7 +201,11 @@ export class DrawService {
   }
 
   /** Creates the round's server seed and returns only its SHA-256 commitment. Idempotent for the same client seed. */
-  async commit(roundId: string, clientSeed: string): Promise<{ commitment: string }> {
+  commit(roundId: string, clientSeed: string): Promise<{ commitment: string }> {
+    return typed(() => this.commitTx(roundId, clientSeed));
+  }
+
+  private async commitTx(roundId: string, clientSeed: string): Promise<{ commitment: string }> {
     if (!RNG_ID_RE.test(roundId)) throw validation('invalid round id');
     if (!CLIENT_SEED_RE.test(clientSeed)) throw validation('invalid client seed');
     for (let attempt = 0; ; attempt++) {
@@ -182,7 +233,11 @@ export class DrawService {
   }
 
   /** Stops new fair draws for the round; required before the seed can be revealed. Idempotent. */
-  async close(roundId: string): Promise<{ state: 'CLOSED' | 'REVEALED' }> {
+  close(roundId: string): Promise<{ state: 'CLOSED' | 'REVEALED' }> {
+    return typed(() => this.closeTx(roundId));
+  }
+
+  private async closeTx(roundId: string): Promise<{ state: 'CLOSED' | 'REVEALED' }> {
     return withTx(this.pool, async (c) => {
       const r = (await c.query('select state from rounds where round_id = $1 for update', [roundId])).rows[0];
       if (!r) throw new PlatformError(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
@@ -192,7 +247,11 @@ export class DrawService {
   }
 
   /** Publishes the server seed of a closed round so every fair draw can be re-derived. Idempotent. */
-  async reveal(roundId: string): Promise<{ serverSeed: string; commitment: string; clientSeed: string }> {
+  reveal(roundId: string): Promise<{ serverSeed: string; commitment: string; clientSeed: string }> {
+    return typed(() => this.revealTx(roundId));
+  }
+
+  private async revealTx(roundId: string): Promise<{ serverSeed: string; commitment: string; clientSeed: string }> {
     return withTx(this.pool, async (c) => {
       const r = (await c.query('select * from rounds where round_id = $1 for update', [roundId])).rows[0];
       if (!r) throw new PlatformError(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
@@ -208,7 +267,11 @@ export class DrawService {
   // ---- audit ----
 
   /** Re-verifies the whole chain against its head, and every revealed fair round, in one REPEATABLE READ snapshot. */
-  async audit(): Promise<AuditReport> {
+  audit(): Promise<AuditReport> {
+    return typed(() => this.auditTx());
+  }
+
+  private async auditTx(): Promise<AuditReport> {
     return withClient(this.pool, async (c, discard) => {
       try {
         await c.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');

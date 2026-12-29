@@ -2,8 +2,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createPool, createTestDatabase, type Pool, type TestDatabase } from '@gp/db';
 import { ErrorCode, PlatformError, type DrawSpec } from '@gp/contracts';
 import { createDrawService, type DrawService } from './draws';
+import type { RngEngine } from './engine';
 import { seal, sha256Hex, verifyFairDraw } from './fair';
 import { rngMigrations } from './migrations';
+import type { SeedSource } from './seed';
 import { DeterministicSeedSource } from './testing';
 
 let db: TestDatabase;
@@ -310,8 +312,9 @@ describe('reseed persistence', () => {
       try {
         await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel });
         await t.pool.query('drop table reseed_log');
-        await expect(s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })).rejects.toThrow();
-        await expect(s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })).rejects.toThrow();
+        const unavailable = { code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: false, cause: 'reseed_hook' } };
+        await expect(s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })).rejects.toMatchObject(unavailable);
+        await expect(s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })).rejects.toMatchObject(unavailable);
         expect((await t.pool.query('select count(*)::int as c from draw_log')).rows[0].c).toBe(1);
       } finally { await s.shutdown(); await reseedPool.end(); }
     });
@@ -468,5 +471,123 @@ describe('a sealed seed that does not match its commitment', () => {
       expect((await t.pool.query('select state, revealed_seed from rounds')).rows).toEqual([{ state: 'CLOSED', revealed_seed: null }]);
       await s.shutdown();
     });
+  });
+});
+
+describe('typed, fail-closed errors', () => {
+  const engineOf = (s: DrawService) => (s as unknown as { engine: RngEngine }).engine;
+  const busy = { code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: true } };
+  /** Kills the connection that is inside a transaction and returns how many were killed. */
+  const killOpenTransactions = async (pool: Pool) => (await pool.query(
+    "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and state = 'idle in transaction'")).rowCount;
+
+  it('reports a failed generator as RNG_UNAVAILABLE without leaking details, writes nothing and releases the chain head', async () => {
+    await withDb('rng_failed', async (t) => {
+      const good = new DeterministicSeedSource('failed');
+      let calls = 0;
+      const seedSource: SeedSource = { getSeed: async (n) => { if (++calls > 1) throw new Error('hsm-secret-detail'); return good.getSeed(n); } };
+      const s = await createDrawService({ pool: t.pool, seedSource, sealKey, reseedEveryOps: 1 });
+      const other = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('other'), sealKey });
+      try {
+        await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel });
+        for (const op of [() => s.draw({ roundId: 'r', drawSeq: 1, spec: wheel }), () => s.commit('c', 'cs'), () => s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })]) {
+          const e = await op().catch((x: unknown) => x) as PlatformError;
+          expect(e).toBeInstanceOf(PlatformError);
+          expect(e).toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE, message: 'random number generator unavailable', detail: { retryable: false, cause: 'seed_source' } });
+          expect(`${e.message} ${JSON.stringify(e)}`).not.toContain('hsm-secret-detail');
+        }
+        expect((await t.pool.query('select (select count(*) from draw_log)::int as draws, (select count(*) from rounds)::int as rounds')).rows).toEqual([{ draws: 1, rounds: 0 }]);
+        await t.pool.query('select * from chain_head where id = 1 for update nowait');
+        expect((await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel })).seq).toBe(1); // replays need no randomness
+        await other.draw({ roundId: 'r', drawSeq: 1, spec: wheel });
+        expect((await s.audit()).chainOk).toBe(true);
+      } finally { await s.shutdown(); await other.shutdown(); }
+    });
+  });
+
+  it('reports a held chain head as retryable once lock_timeout expires', async () => {
+    await withDb('rng_lock', async (t) => {
+      const pool = quietPool(t.url, { lockTimeoutMs: 300 });
+      const s = await createDrawService({ pool, seedSource: new DeterministicSeedSource('lock'), sealKey });
+      const holder = await t.pool.connect();
+      try {
+        await holder.query('begin');
+        await holder.query('select * from chain_head for update');
+        await expect(s.draw({ roundId: 'r', drawSeq: 0, spec: wheel })).rejects.toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE, message: 'random number generator busy or unavailable', detail: { retryable: true, cause: '55P03' } });
+        await holder.query('rollback');
+        await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel });
+      } finally { holder.release(true); await s.shutdown(); await pool.end(); }
+    });
+  });
+
+  it('reports a held round as retryable from commit, close and reveal', async () => {
+    await withDb('rng_roundlock', async (t) => {
+      const pool = quietPool(t.url, { lockTimeoutMs: 100 });
+      const s = await createDrawService({ pool, seedSource: new DeterministicSeedSource('roundlock'), sealKey });
+      await s.commit('r', 'cs');
+      const holder = await t.pool.connect();
+      try {
+        await holder.query('begin');
+        await holder.query('select * from rounds for update');
+        for (const op of [() => s.commit('r', 'cs'), () => s.close('r'), () => s.reveal('r'), () => s.draw({ roundId: 'r', drawSeq: 0, spec: wheel, mode: 'fair' })]) {
+          await expect(op()).rejects.toMatchObject(busy);
+        }
+      } finally { holder.release(true); await s.shutdown(); await pool.end(); }
+    });
+  });
+
+  it('reports a connection killed mid-draw as retryable, and the retry succeeds', async () => {
+    await withDb('rng_killed', async (t) => {
+      const pool = quietPool(t.url);
+      const s = await createDrawService({ pool, seedSource: new DeterministicSeedSource('killed'), sealKey });
+      const engine = engineOf(s);
+      const evaluate = engine.evaluate.bind(engine);
+      try {
+        // 1: the connection dies while the generator is running, so the next statement finds it closed.
+        engine.evaluate = async (spec) => { expect(await killOpenTransactions(t.pool)).toBe(1); await sleep(100); return evaluate(spec); };
+        await expect(s.draw({ roundId: 'r', drawSeq: 0, spec: wheel })).rejects.toMatchObject(busy);
+        engine.evaluate = evaluate;
+        // 2: it dies while a statement is running (here: waiting for the chain head).
+        const holder = await t.pool.connect();
+        await holder.query('begin');
+        await holder.query('select * from chain_head for update');
+        const waiting = s.draw({ roundId: 'r', drawSeq: 0, spec: wheel }).catch((e: unknown) => e);
+        await sleep(200);
+        expect((await t.pool.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'")).rowCount).toBe(1);
+        expect(await waiting).toMatchObject({ ...busy, detail: { retryable: true, cause: '57P01' } });
+        await holder.query('rollback');
+        holder.release();
+
+        const drawn = await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel });
+        expect(await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel })).toEqual(drawn);
+        expect((await s.audit())).toMatchObject({ chainOk: true, entries: 1 });
+      } finally { engine.evaluate = evaluate; await s.shutdown(); await pool.end(); }
+    });
+  });
+
+  it('reports an unreachable database and an exhausted pool as retryable', async () => {
+    await withDb('rng_exhausted', async (t) => {
+      const pool = createPool(t.url, { onError: () => undefined, connectionTimeoutMs: 200 });
+      const s = await createDrawService({ pool, seedSource: new DeterministicSeedSource('exhausted'), sealKey });
+      const held = await Promise.all(Array.from({ length: 10 }, () => pool.connect()));
+      try {
+        await expect(s.draw({ roundId: 'r', drawSeq: 0, spec: wheel })).rejects.toMatchObject({ ...busy, detail: { retryable: true, cause: 'CONNECT_TIMEOUT' } });
+        await expect(s.audit()).rejects.toMatchObject(busy);
+      } finally { for (const c of held) c.release(); }
+      const nowhere = createPool('postgres://postgres@127.0.0.1:1/none', () => undefined);
+      const lost = await createDrawService({ pool: nowhere, reseedPool: t.pool, seedSource: new DeterministicSeedSource('nowhere'), sealKey });
+      await expect(lost.draw({ roundId: 'r', drawSeq: 0, spec: wheel })).rejects.toMatchObject({ ...busy, detail: { retryable: true, cause: 'ECONNREFUSED' } });
+      await s.shutdown(); await pool.end(); await nowhere.end();
+    });
+  });
+
+  it('leaves programming errors untyped', async () => {
+    const engine = engineOf(svc);
+    const evaluate = engine.evaluate;
+    const bug = new TypeError('x is not a function');
+    engine.evaluate = async () => { throw bug; };
+    try {
+      expect(await svc.draw({ roundId: round(), drawSeq: 0, spec: wheel }).catch((e: unknown) => e)).toBe(bug);
+    } finally { engine.evaluate = evaluate; }
   });
 });

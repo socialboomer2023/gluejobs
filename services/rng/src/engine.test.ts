@@ -1,8 +1,16 @@
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
-import { RngEngine, type ReseedEvent } from './engine';
+import { EngineFailureError, RngEngine, type ReseedEvent } from './engine';
 import { OsEntropySeedSource, type SeedSource } from './seed';
 import { DeterministicSeedSource } from './testing';
+
+/** The operation must reject with the typed engine failure, carrying the expected message. */
+const expectFailure = async (p: Promise<unknown>, message: string | RegExp): Promise<EngineFailureError> => {
+  const e = await p.then(() => undefined, (x: unknown) => x);
+  expect(e).toBeInstanceOf(EngineFailureError);
+  expect(() => { throw e; }).toThrow(message);
+  return e as EngineFailureError;
+};
 
 describe('RngEngine', () => {
   it('is reproducible from the same seed source and different for another', async () => {
@@ -48,8 +56,8 @@ describe('RngEngine', () => {
     const flaky = { getSeed: async (n: number) => { if (++calls > 1) throw new Error('entropy source down'); return good.getSeed(n); } };
     const e = await RngEngine.create({ seedSource: flaky, reseedEveryOps: 1 });
     await e.int(0, 9);
-    await expect(e.int(0, 9)).rejects.toThrow('seed source failed: entropy source down');
-    await expect(e.int(0, 9)).rejects.toThrow('seed source failed: entropy source down');
+    await expectFailure(e.int(0, 9), 'seed source failed: entropy source down');
+    await expectFailure(e.int(0, 9), 'seed source failed: entropy source down');
   });
 
   it('works with real OS entropy', async () => {
@@ -94,7 +102,7 @@ describe('RngEngine seed health checks', () => {
   ];
 
   it.each(bad)('rejects %s at init', async (_n, seed, msg) => {
-    await expect(RngEngine.create({ seedSource: scripted([seed]) })).rejects.toThrow(msg);
+    await expectFailure(RngEngine.create({ seedSource: scripted([seed]) }), msg);
   });
 
   it('accepts exactly eight distinct values', async () => {
@@ -105,34 +113,35 @@ describe('RngEngine seed health checks', () => {
   it.each(bad)('fails closed on a reseed returning %s', async (_n, seed, msg) => {
     const e = await RngEngine.create({ seedSource: scripted([await goodSeed('h', 0), seed]) });
     await e.int(0, 9);
-    await expect(e.reseed()).rejects.toThrow(msg);
-    await expect(e.int(0, 9)).rejects.toThrow(msg);
-    await expect(e.bytes(4)).rejects.toThrow(msg);
-    await expect(e.reseed()).rejects.toThrow(msg);
+    await expectFailure(e.reseed(), msg);
+    await expectFailure(e.int(0, 9), msg);
+    await expectFailure(e.bytes(4), msg);
+    await expectFailure(e.reseed(), msg);
   });
 
   it('fails closed on a scheduled reseed with a bad seed', async () => {
     const e = await RngEngine.create({ seedSource: scripted([await goodSeed('h', 0), new Uint8Array(48)]), reseedEveryOps: 1 });
     await e.int(0, 9);
-    await expect(e.int(0, 9)).rejects.toThrow(/constant/);
-    await expect(e.int(0, 9)).rejects.toThrow(/constant/);
+    await expectFailure(e.int(0, 9), /constant/);
+    await expectFailure(e.int(0, 9), /constant/);
   });
 
   it('rejects a reseed identical to the previous seed', async () => {
     const s = await goodSeed('same', 0);
     const e = await RngEngine.create({ seedSource: scripted([s, Uint8Array.from(s)]) });
-    await expect(e.reseed()).rejects.toThrow(/identical to the previous/);
-    await expect(e.int(0, 9)).rejects.toThrow(/identical to the previous/);
+    expect((await expectFailure(e.reseed(), /identical to the previous/)).kind).toBe('seed_health');
+    await expectFailure(e.int(0, 9), /identical to the previous/);
   });
 
   it('wraps a throwing source, keeps the cause, and fails closed', async () => {
     const boom = new Error('hsm offline');
-    await expect(RngEngine.create({ seedSource: scripted([() => { throw boom; }]) })).rejects.toThrow('seed source failed: hsm offline');
+    await expectFailure(RngEngine.create({ seedSource: scripted([() => { throw boom; }]) }), 'seed source failed: hsm offline');
     const e = await RngEngine.create({ seedSource: scripted([await goodSeed('t', 0), () => { throw boom; }]) });
     const err = await e.reseed().catch((x: unknown) => x) as Error;
     expect(err.message).toBe('seed source failed: hsm offline');
     expect(err.cause).toBe(boom);
-    await expect(e.int(0, 1)).rejects.toThrow('seed source failed: hsm offline');
+    expect(err).toMatchObject({ name: 'EngineFailureError', kind: 'seed_source' });
+    await expectFailure(e.int(0, 1), 'seed source failed: hsm offline');
   });
 
   it('accepts seeds from the deterministic and OS sources', async () => {
@@ -147,7 +156,7 @@ describe('RngEngine seed health checks', () => {
     const twin = await RngEngine.create({ seedSource: scripted([Uint8Array.from(s0)]) });
     const before = (await a.bytes(8)).toString('hex');
     expect(before).toBe((await twin.bytes(8)).toString('hex'));
-    await expect(a.reseed()).rejects.toThrow();
+    await expectFailure(a.reseed(), /distinct|constant/);
     // internal DRBG of a: next generate must equal twin's next output
     const internal = (a as unknown as { drbg: { generate(n: number): Buffer } }).drbg;
     expect(internal.generate(16).toString('hex')).toBe((await twin.bytes(16)).toString('hex'));
@@ -247,14 +256,15 @@ describe('RngEngine edge cases', () => {
     let n = 0;
     const e = await mk('hook', { reseedEveryOps: 1, onReseed: () => { if (++n === 2) throw new Error('persist failed'); } });
     await e.int(0, 9);
-    await expect(e.int(0, 9)).rejects.toThrow('persist failed');
-    await expect(e.int(0, 9)).rejects.toThrow('persist failed');
-    await expect(e.reseed()).rejects.toThrow('persist failed');
+    await expectFailure(e.int(0, 9), 'persist failed');
+    await expectFailure(e.int(0, 9), 'persist failed');
+    const err = await expectFailure(e.reseed(), 'persist failed');
+    expect(err).toMatchObject({ kind: 'reseed_hook', cause: { message: 'persist failed' } });
   });
 
   it('rejects create() when onReseed throws during init', async () => {
-    await expect(mk('hook2', { onReseed: () => { throw new Error('no persist'); } })).rejects.toThrow('no persist');
-    await expect(mk('hook3', { onReseed: async () => { throw new Error('async no persist'); } })).rejects.toThrow('async no persist');
+    await expectFailure(mk('hook2', { onReseed: () => { throw new Error('no persist'); } }), 'no persist');
+    await expectFailure(mk('hook3', { onReseed: async () => { throw new Error('async no persist'); } }), 'async no persist');
   });
 
   it('never leaves an unhandled rejection after a failed reseed followed by more ops', async () => {
@@ -264,9 +274,9 @@ describe('RngEngine edge cases', () => {
     try {
       const e = await RngEngine.create({ seedSource: scripted([await goodSeed('u', 0), () => { throw new Error('down'); }]) });
       const p = e.reseed();
-      await expect(p).rejects.toThrow('down');
-      await expect(e.int(0, 1)).rejects.toThrow('down');
-      await expect(e.reseed()).rejects.toThrow('down');
+      await expectFailure(p, 'down');
+      await expectFailure(e.int(0, 1), 'down');
+      await expectFailure(e.reseed(), 'down');
       await new Promise((r) => setTimeout(r, 20));
       await e.bytes(1).catch(() => undefined);
       await new Promise((r) => setImmediate(r));
