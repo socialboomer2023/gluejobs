@@ -196,6 +196,17 @@ const describe = (e: z.ZodError): string =>
   e.issues.slice(0, 5).map((i) => `${i.path.join('.') || '(root)'}: ${i.code === 'custom' ? i.message : i.code}`).join('; ').slice(0, 500);
 
 /**
+ * What a producer checks before it stores an event: the rules that `parseEvent` applies to the same payload later. `payload` is
+ * the JSON form. Never throws; `error` never contains values. On success gives the partition key that belongs to the payload.
+ */
+export function checkEvent(e: { type: string; version: number; producer: string; payload: unknown }): { ok: true; partitionKey: string } | { ok: false; error: string } {
+  const def = eventDefinition(e.type, e.version);
+  if (def?.producer !== e.producer) return { ok: false, error: 'not a registered event of this producer' };
+  const payload = def.payload.safeParse(e.payload);
+  return payload.success ? { ok: true, partitionKey: def.key(payload.data) } : { ok: false, error: `payload: ${describe(payload.error)}` };
+}
+
+/**
  * Checks a message received from the broker. Never throws. `source` is where the message was found: an event on a topic or
  * under a key that is not its own is refused, because its order relative to other events cannot be trusted.
  */

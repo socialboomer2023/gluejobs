@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from '@gp/db';
 import { withTx } from '@gp/db';
-import { enqueue } from '@gp/outbox';
+import { enqueueEvent } from '@gp/outbox';
 import {
   ErrorCode, EXTERNAL_DEPOSITS, HOUSE_PAYOUTS, HOUSE_WAGERS, PLAYER_ID_RE, PlatformError, playerAccount,
   type CurrencyKind, type LedgerClient, type PostEntryRequest, type PostingInput,
@@ -465,11 +465,12 @@ export class Wallet {
       [r.betId, to, extra.payout === undefined ? null : extra.payout.toString(), extra.unconfirmed ? new Date(now.getTime() + this.recheckWindowMs) : null, extra.unconfirmed ? now : null],
     );
     const next = toReservation(updated.rows[0]);
-    await enqueue(c, `wallet.reservation.${to.toLowerCase()}`, r.betId, {
+    const payload = {
       betId: r.betId, roundId: r.roundId, playerId: r.playerId, currency: r.currency, amount: r.amount, payout: next.payout, state: to,
       // Only on `expired`: true when a close entry returned the stake, false when the wallet merely gave up.
       ...(to === 'EXPIRED' ? { stakeReturned: !extra.unconfirmed } : {}),
-    }, { version: 1, partitionKey: r.playerId });
+    };
+    await enqueueEvent(c, { type: `wallet.reservation.${to.toLowerCase()}`, version: 1, key: r.betId, payload, producer: 'wallet' });
     return next;
   }
 }

@@ -21,7 +21,7 @@ export interface PoolOptions {
   /**
    * How long the client waits for the answer to a query, in ms (default: no limit). Unlike the two server-side timeouts it
    * also ends the wait on a connection that has frozen without closing. Set it above `statementTimeoutMs`, so that the
-   * server gives up first and the outcome is known. A long-running loop (relay, consumer) should always set it.
+   * server gives up first and the outcome is known. A relay and a consumer refuse a pool without it: see `createTransportPool`.
    */
   queryTimeoutMs?: number;
 }
@@ -48,7 +48,7 @@ const timeoutMs = (value: number | undefined, fallback: number, name: string): n
  * two whenever the ledger's timeouts are raised.
  *
  * TCP keepalive finds connections whose other end has vanished without closing them. It does not find a server that still
- * acknowledges packets but never answers: that needs `queryTimeoutMs`, which is off by default.
+ * acknowledges packets but never answers: that needs `queryTimeoutMs`, which is off by default (`createTransportPool` sets it).
  */
 export const createPool = (url: string, onErrorOrOptions: ((err: Error) => void) | PoolOptions = {}): pg.Pool => {
   const opts: PoolOptions = typeof onErrorOrOptions === 'function' ? { onError: onErrorOrOptions } : onErrorOrOptions;
@@ -66,6 +66,28 @@ export const createPool = (url: string, onErrorOrOptions: ((err: Error) => void)
   pool.on('error', opts.onError ?? ((err) => console.error('pg pool idle client error:', err.message)));
   return pool;
 };
+
+/** Above the statement timeout, so that the server normally gives up first and the outcome is known. */
+export const DEFAULT_TRANSPORT_QUERY_TIMEOUT_MS = 15_000;
+
+/** A pool for a relay or a consumer: like `createPool`, but always with a client-side query timeout (default 15 000 ms). */
+export const createTransportPool = (url: string, opts: PoolOptions = {}): pg.Pool => {
+  const queryTimeoutMs = opts.queryTimeoutMs ?? DEFAULT_TRANSPORT_QUERY_TIMEOUT_MS;
+  if (queryTimeoutMs === 0) throw new Error('queryTimeoutMs must not be 0 for a transport pool');
+  return createPool(url, { ...opts, queryTimeoutMs });
+};
+
+export class PoolConfigurationError extends Error {
+  override name = 'PoolConfigurationError';
+}
+
+/** Throws unless the pool has a client-side query timeout. Without it, one connection that freezes without closing stops a loop for good. */
+export function assertQueryTimeout(pool: pg.Pool, who: string): void {
+  const ms = (pool.options as { query_timeout?: unknown } | undefined)?.query_timeout;
+  if (!(typeof ms === 'number' && ms > 0)) {
+    throw new PoolConfigurationError(`${who}: the pool has no query timeout, so a frozen connection would never be noticed; use createTransportPool, or createPool with queryTimeoutMs`);
+  }
+}
 
 const toError = (e: unknown): Error => (e instanceof Error ? e : new Error(String(e)));
 
@@ -128,17 +150,18 @@ export interface MigrationSource {
 }
 
 const MIGRATION_LOCK_KEY = 727274;
+const unlimited = (text: string, values?: unknown[]) => ({ text, values, query_timeout: 2_147_483_647 }); // pg takes 0 for "not set"
 
 /**
  * Safe under concurrent runs (e.g. several service replicas booting): a session-level advisory lock serialises them.
  * The pool's service timeouts are lifted here: waiting for another replica and running a long migration are both normal.
- * `lock_timeout` stays in force inside each migration, so DDL cannot queue behind live traffic indefinitely.
+ * That includes the client-side query timeout. `lock_timeout` stays in force inside each migration, so DDL cannot queue behind live traffic indefinitely.
  */
 export async function migrate(pool: pg.Pool, sources: MigrationSource[]): Promise<string[]> {
   return withClient(pool, async (lock, discard) => {
     try {
       await lock.query('set statement_timeout = 0; set lock_timeout = 0');
-      await lock.query('select pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]);
+      await lock.query(unlimited('select pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]));
       await lock.query('create table if not exists schema_migrations (name text primary key, applied_at timestamptz not null default now())');
       const applied: string[] = [];
       for (const source of sources) {
@@ -149,7 +172,7 @@ export async function migrate(pool: pg.Pool, sources: MigrationSource[]): Promis
           if (done.rowCount) continue;
           await withTx(pool, async (c) => {
             await c.query('set local statement_timeout = 0');
-            await c.query(readFileSync(join(source.dir, file), 'utf8'));
+            await c.query(unlimited(readFileSync(join(source.dir, file), 'utf8')));
             await c.query('insert into schema_migrations(name) values ($1)', [key]);
           });
           applied.push(key);
@@ -186,7 +209,7 @@ export async function createTestDatabase(label: string, sources: MigrationSource
   try {
     await admin.query(`create database ${name}`);
     // drop() uses (force), which can terminate idle backends while the pool is closing; that late FATAL is expected.
-    const pool = createPool(url.toString(), () => undefined);
+    const pool = createTransportPool(url.toString(), { onError: () => undefined });
     try {
       await migrate(pool, sources);
     } catch (err) {

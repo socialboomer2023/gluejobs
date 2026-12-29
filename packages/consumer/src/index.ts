@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { transientDbCause, withClient, type MigrationSource, type Pool, type PoolClient } from '@gp/db';
+import { assertQueryTimeout, transientDbCause, withClient, type MigrationSource, type Pool, type PoolClient } from '@gp/db';
 import { fingerprint } from '@gp/idempotency';
 import { PlatformError, eventsOnTopic, httpStatusFor, isEventName, parseEvent, type EventEnvelope, type EventName, type EventOf } from '@gp/contracts';
 import { NonRetryableError, TransientError } from './errors';
@@ -56,7 +56,7 @@ export interface ConsumerHooks {
 export interface ConsumeOptions {
   /**
    * The consumer's own database, with `consumerMigrations` applied. Needs a connection for every partition worked on at the same
-   * time. Give it `queryTimeoutMs` (@gp/db), or a connection that freezes without closing stops its partition for good.
+   * time. From `createTransportPool` (@gp/db): a pool without a client-side query timeout is refused.
    */
   pool: Pool;
   broker: Broker;
@@ -223,6 +223,7 @@ function checkHandlers({ group, topics, handlers, ignore = [] }: ConsumeOptions)
  */
 export async function consume(options: ConsumeOptions): Promise<Consumer> {
   checkHandlers(options);
+  assertQueryTimeout(options.pool, `consumer ${options.group}`);
   const { pool, broker, group, topics, hooks = {}, maxAttempts = 5, backoff = { baseMs: 100, maxMs: 5_000 }, handlerTimeoutMs = 30_000 } = options;
   if (!Number.isInteger(maxAttempts) || maxAttempts < 1) throw new Error('maxAttempts must be a positive integer');
   if (!Number.isInteger(handlerTimeoutMs) || handlerTimeoutMs < 1) throw new Error('handlerTimeoutMs must be a positive integer'); // 0 would switch the database's limit off

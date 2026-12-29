@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool } from '@gp/db';
 import { withTx } from '@gp/db';
-import { enqueue } from '@gp/outbox';
-import { ErrorCode, PLAYER_STATUSES, PlatformError, type PlayerStatus } from '@gp/contracts';
+import { enqueueEvent } from '@gp/outbox';
+import { ErrorCode, MAX_ISO_INSTANT, PLAYER_STATUSES, PlatformError, type PlayerStatus } from '@gp/contracts';
 
 export interface Player {
   id: string;
@@ -14,19 +14,28 @@ export interface Player {
   selfExcludedUntil: string | null;
 }
 
-const toPlayer = (r: any): Player => ({ id: r.id, externalRef: r.external_ref, jurisdiction: r.jurisdiction, kycLevel: r.kyc_level, status: r.status, selfExcludedUntil: r.self_excluded_until ? new Date(r.self_excluded_until).toISOString() : null });
+/** The stored marker. One beyond the last instant an event can carry (`infinity` included) counts as that instant: no player is let back in before it. */
+const markerOf = (r: any): Date | null => (r.self_excluded_until === null ? null : new Date(Math.min(Number(r.self_excluded_until), MAX_ISO_INSTANT.getTime())));
+
+const toPlayer = (r: any): Player => ({ id: r.id, externalRef: r.external_ref, jurisdiction: r.jurisdiction, kycLevel: r.kyc_level, status: r.status, selfExcludedUntil: markerOf(r)?.toISOString() ?? null });
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const notFound = () => new PlatformError(ErrorCode.NOT_FOUND, 'player not found');
 const bad = (m: string) => new PlatformError(ErrorCode.VALIDATION, m);
+/** False for a surrogate without its partner: a string that no UTF-8 text corresponds to. */
+const isWellFormed = (s: string): boolean => !/\p{Surrogate}/u.test(s);
 const text = (v: unknown, name: string, max: number): string => {
   if (typeof v !== 'string' || !v.trim() || v.trim().length > max) throw bad(`${name} must be a non-empty string of at most ${max} characters`);
+  // Postgres can store neither, and would fail the statement.
+  if (!isWellFormed(v) || v.includes('\0')) throw bad(`${name} contains characters that are not valid text`);
   return v.trim();
 };
 
 export interface PlayerServiceOptions {
   /** Minimum self-exclusion period in ms. Placeholder default 24h: set per licence/jurisdiction. */
   minSelfExclusionMs?: number;
+  /** Longest self-exclusion that can be asked for, from now, in ms. Default 100 years, which stands for "for life". */
+  maxSelfExclusionMs?: number;
   now?: () => Date;
 }
 
@@ -42,9 +51,14 @@ export interface PlayerServiceOptions {
  */
 export class PlayerService {
   private readonly minSelfExclusionMs: number;
+  private readonly maxSelfExclusionMs: number;
   private readonly now: () => Date;
   constructor(private readonly pool: Pool, opts: PlayerServiceOptions = {}) {
     this.minSelfExclusionMs = opts.minSelfExclusionMs ?? 24 * 3600_000;
+    this.maxSelfExclusionMs = opts.maxSelfExclusionMs ?? 100 * 365.25 * 24 * 3600_000;
+    if (!Number.isSafeInteger(this.maxSelfExclusionMs) || this.maxSelfExclusionMs <= 0 || this.maxSelfExclusionMs < this.minSelfExclusionMs) {
+      throw new Error('maxSelfExclusionMs must be a positive integer of at least minSelfExclusionMs');
+    }
     this.now = opts.now ?? (() => new Date());
   }
 
@@ -56,7 +70,7 @@ export class PlayerService {
     try {
       return await withTx(this.pool, async (c) => {
         const r = await c.query('insert into players (id, external_ref, jurisdiction, kyc_level) values ($1,$2,$3,$4) returning *', [id, externalRef, input.jurisdiction, input.kycLevel ?? 0]);
-        await enqueue(c, 'player.created', id, { playerId: id, jurisdiction: input.jurisdiction }, { version: 1, partitionKey: id });
+        await enqueueEvent(c, { type: 'player.created', version: 1, key: id, payload: { playerId: id, jurisdiction: input.jurisdiction }, producer: 'player' });
         return toPlayer(r.rows[0]);
       });
     } catch (e: any) {
@@ -75,6 +89,7 @@ export class PlayerService {
   /**
    * Change a player's status. Same-status calls are no-ops (no history row, no event, no marker change), except that
    * `self_excluded` with an `opts.until` later than the current marker extends the exclusion, with a history row and event.
+   * An `opts.until` more than maxSelfExclusionMs ahead, or after the year 9999, is a VALIDATION error.
    * Self-exclusion rules (RULE_VIOLATION, nothing written):
    * - into `self_excluded`: `opts.until` is required unless a marker exists; the effective until
    *   (the later of marker and `until`) must be >= now + minSelfExclusionMs. The marker only ever extends.
@@ -88,13 +103,14 @@ export class PlayerService {
     const why = text(reason, 'reason', 300);
     const who = text(actor, 'actor', 100);
     if (opts.until !== undefined && !(opts.until instanceof Date && !Number.isNaN(opts.until.getTime()))) throw bad('until must be a valid date');
+    if (opts.until !== undefined && (opts.until > MAX_ISO_INSTANT || opts.until.getTime() - this.now().getTime() > this.maxSelfExclusionMs)) throw bad('until is too far in the future');
     if (!UUID_RE.test(id)) throw notFound();
     return withTx(this.pool, async (c) => {
       const cur = await c.query('select * from players where id = $1::uuid for update', [id]);
       if (!cur.rowCount) throw notFound();
       const from = cur.rows[0].status as PlayerStatus;
       const now = this.now();
-      const marker: Date | null = cur.rows[0].self_excluded_until ? new Date(cur.rows[0].self_excluded_until) : null;
+      const marker: Date | null = markerOf(cur.rows[0]);
       const extendsMarker = to === 'self_excluded' && !!opts.until && (!marker || opts.until > marker);
       if (from === to && !extendsMarker) return toPlayer(cur.rows[0]);
       const running = from === 'self_excluded' && !!marker && marker > now;
@@ -117,7 +133,10 @@ export class PlayerService {
       await c.query('insert into player_status_history (player_id, from_status, to_status, reason, actor) values ($1::uuid,$2,$3,$4,$5)', [id, from, to, why, who]);
       const player = toPlayer(updated.rows[0]);
       // `player.id` is the id as stored: the caller may have written the UUID in capitals, which would be another partition key.
-      await enqueue(c, 'player.status_changed', player.id, { playerId: player.id, from, to, reason: why, actor: who, selfExcludedUntil: player.selfExcludedUntil }, { version: 1, partitionKey: player.id });
+      await enqueueEvent(c, {
+        type: 'player.status_changed', version: 1, key: player.id, producer: 'player',
+        payload: { playerId: player.id, from, to, reason: why, actor: who, selfExcludedUntil: player.selfExcludedUntil },
+      });
       return player;
     });
   }

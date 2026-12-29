@@ -403,6 +403,37 @@ describe('ledger.entry.posted event', () => {
     }
   });
 
+  it('emits a valid event for entries of every shape: no player, one, several, every account type, and the largest amounts', async () => {
+    const own = await fresh('ledger_shapes');
+    try {
+      const max = 9223372036854775807n;
+      const long = (n: number, c = 'x') => c.repeat(n);
+      const shapes: Record<string, [string, bigint][]> = {
+        none: [['house:wagers', -max], ['external:withdrawals', max]],
+        fund1: [['external:deposits', -max], ['player:big:cash', max]],
+        one: [['player:big:cash', -max], ['player:big:reserved', max]],
+        bonus: [['house:bonus_liability', -5n], [`player:${long(64)}:bonus`, 5n]],
+        fund2: [['house:payouts', -30n], ['player:a:cash', 10n], ['player:b:cash', 20n]],
+        two: [['player:a:cash', -1n], ['player:b:bonus', 1n]],
+        pot: [['player:a:cash', -2n], ['player:b:cash', -2n], [`pot:${long(64)}`, 4n]],
+        many: [['house:jackpot:j-1', -48n], ...Array.from({ length: 48 }, (_, i): [string, bigint] => [`player:m${i}:cash`, 1n])],
+      };
+      for (const [name, postings] of Object.entries(shapes)) {
+        await postEntry(own.pool, { client: long(64), idempotencyKey: name.padEnd(200, '@'), kind: name.padEnd(64, '/'), ref: long(200, '='), currency: 'USD', postings: postings.map(([accountId, amount]) => ({ accountId, amount })) });
+      }
+      const keys: string[] = [];
+      await drain(own.pool, { publish: async (m) => {
+        const r = parseEvent(JSON.stringify(envelopeOf('ledger', m)), { topic: 'ledger.entry', key: m.partitionKey });
+        expect(r).toMatchObject({ ok: true });
+        const p = m.payload as { id: string };
+        keys.push(m.partitionKey === p.id ? '(entry)' : m.partitionKey);
+      } });
+      expect(keys).toEqual(['(entry)', 'big', 'big', long(64), '(entry)', '(entry)', '(entry)', '(entry)']);
+    } finally {
+      await own.drop();
+    }
+  });
+
   it('every event this file has caused satisfies its contract', async () => {
     let count = 0;
     while (await drain(db.pool, { publish: async (m) => { expect(parseEvent(JSON.stringify(envelopeOf('ledger', m)))).toMatchObject({ ok: true }); count++; } }));

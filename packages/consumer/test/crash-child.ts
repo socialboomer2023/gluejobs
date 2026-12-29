@@ -2,7 +2,7 @@
  * A relay or a consumer in a process of its own that kills itself with SIGKILL at the worst moment: no handler, no flush, no
  * goodbye to the broker or the database. Started by e2e.kafka.test.ts.
  */
-import { createPool } from '@gp/db';
+import { createTransportPool } from '@gp/db';
 import type { Broker } from '@gp/broker';
 import { OutboxRelay } from '@gp/outbox-relay';
 import { testKafka, withTopicPrefix } from '@gp/broker/test/kafka-env';
@@ -10,7 +10,7 @@ import { consume } from '../src/index';
 import { TOPIC, activityHandlers } from './activity-consumer';
 
 const { CHILD_ROLE, CHILD_DB, CHILD_PREFIX, CHILD_DIE_AFTER } = process.env as Record<string, string>;
-const pool = createPool(CHILD_DB!);
+const pool = createTransportPool(CHILD_DB!);
 const broker = withTopicPrefix(testKafka(), CHILD_PREFIX!);
 let left = Number(CHILD_DIE_AFTER);
 const die = () => { if (--left === 0) process.kill(process.pid, 'SIGKILL'); };

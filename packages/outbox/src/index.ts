@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import type { Pool } from 'pg';
 import { withTx, type MigrationSource } from '@gp/db';
+import { ErrorCode, PlatformError, checkEvent } from '@gp/contracts';
 
 /** Add this to a service's migration sources to get the outbox table. */
 export const outboxMigrations: MigrationSource = {
@@ -52,6 +53,9 @@ const checkText = (what: string, v: string, max: number): void => {
  *
  * An event that no broker could accept is refused here, which rolls the state change back too: once committed, it would block
  * the relay, and with it every later event of this database.
+ *
+ * @deprecated for events of the registry in `@gp/contracts`: use `enqueueEvent`. This function does not check the payload, so an
+ * event that breaks its contract is noticed only by the consumers, after the state change has been committed.
  */
 export async function enqueue(db: Queryable, topic: string, key: string, payload: unknown, opts: EnqueueOptions = {}): Promise<void> {
   const { version = 1, partitionKey } = opts;
@@ -65,6 +69,36 @@ export async function enqueue(db: Queryable, topic: string, key: string, payload
   await db.query('insert into outbox(topic, msg_key, payload, version, partition_key) values ($1, $2, $3::jsonb, $4, $5)', [
     topic, key, json, version, partitionKey ?? null,
   ]);
+}
+
+export interface NewEvent {
+  /** Name and version as in the event registry, for example `wallet.reservation.settled` and 1. */
+  type: string;
+  version: number;
+  /** What the outbox row is about, to find it again (the bet, the entry). The partition key is not given: the registry derives it from the payload. */
+  key: string;
+  payload: unknown;
+  /** The service that emits the event, as in the registry. */
+  producer: string;
+}
+
+/**
+ * Stores an event of the registry. Call inside the transaction of the state change.
+ *
+ * Checks it exactly as consumers will. A breach of the contract throws PlatformError(INTERNAL), so the request fails and nothing
+ * is committed. The message names the event and the fields, never their values.
+ */
+export async function enqueueEvent(db: Queryable, { type, version, key, payload, producer }: NewEvent): Promise<void> {
+  const breach = (why: string) => new PlatformError(ErrorCode.INTERNAL, `event ${type}@${version} breaks its contract: ${why}`);
+  let json: unknown;
+  try {
+    json = JSON.parse(JSON.stringify(payload, bigintSafe)); // what will be delivered, not what the caller holds
+  } catch {
+    throw breach('payload is not JSON');
+  }
+  const checked = checkEvent({ type, version, producer, payload: json });
+  if (!checked.ok) throw breach(checked.error);
+  await enqueue(db, type, key, json, { version, partitionKey: checked.partitionKey });
 }
 
 const COLUMNS = 'id, topic, msg_key, payload, version, partition_key, created_at';

@@ -40,6 +40,8 @@ Envelope: `{ id, type, version, key, occurredAt, producer, payload }`. `id` is `
 
 `wallet.reservation.expired` can come twice for one bet: first with `stakeReturned: false`, later with `true`. These are two different events.
 
+Producers store events with `enqueueEvent`, which applies the contract before the insert. A breach fails the request with `INTERNAL` and rolls its state change back, instead of surfacing later as a dead letter. An alert on `breaks its contract` in the service logs finds the bug.
+
 ### Versioning
 
 Payloads are strict: an unknown field is an error. So every change of a payload is a new version, an added optional field too.
@@ -47,7 +49,7 @@ Payloads are strict: an unknown field is an error. So every change of a payload 
 1. Add `'<type>@2'` to `EVENTS`, beside version 1, with tests. Never edit a version that has been published.
 2. Add a handler for version 2 to every consumer of the topic. They refuse to start without one, or without an entry in `ignore`. **Deploy all consumers first.**
 3. Deploy the relay of the producing service: it halts at versions it does not know.
-4. Let the producer emit version 2 (`enqueue(..., { version: 2 })`) instead of version 1.
+4. Let the producer emit version 2 (`enqueueEvent(..., { version: 2, ... })`) instead of version 1.
 5. Remove version 1 when no topic, outbox or dead letter holds it any more.
 
 If step 4 comes too early, consumers dead-letter the events as `unknown_event`. Nothing is lost: deploy the consumers and replay.
@@ -57,7 +59,7 @@ Changing the envelope itself, or moving an event to another topic, affects every
 ## Relay
 
 ```ts
-const pool = createPool(url, { queryTimeoutMs: 15_000 });
+const pool = createTransportPool(url); // createPool with a client-side query timeout of 15 s
 const broker = new KafkaBroker({ ...kafkaConfigFromEnv(process.env, 'ledger-relay'), sasl });
 await broker.createTopics([{ topic: 'ledger.entry', partitions: 12 }]);
 const relay = new OutboxRelay({ pool, broker, producer: 'ledger', hooks });
@@ -67,7 +69,7 @@ relay.start();
 
 - Run two instances per database for failover. A Postgres advisory lock lets one publish at a time; if it dies, the other goes on with the first unpublished event. More instances do not add throughput.
 - If the holder hangs with an open connection, Postgres ends its transaction after twice `publishTimeoutMs` (40 s by default).
-- Set `queryTimeoutMs`. Without it, a connection that freezes without closing stops that instance until it is restarted.
+- The relay and `consume` refuse a pool without a client-side query timeout, because a connection that freezes without closing would stop them until a restart. `createTransportPool` sets 15 s; keep it above the statement timeout (10 s), so that the server gives up first and the outcome is known.
 - Do not run plain `drain` beside a relay: it does not keep the order.
 - Throughput: one event per broker round trip. If the backlog grows while the broker is healthy, this is the limit.
 
@@ -96,6 +98,7 @@ Hooks and errors carry ids, topics, offsets and error messages, never payloads. 
 ## Consumer
 
 ```ts
+const pool = createTransportPool(url);
 const consumer = await consume({
   pool, broker, group: 'rules-counters', topics: ['ledger.entry'],
   handlers: { 'ledger.entry.posted@1': async (event, tx) => { await tx.query('...'); } },

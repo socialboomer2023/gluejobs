@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from '@gp/db';
 import { withClient, withTx } from '@gp/db';
-import { enqueue } from '@gp/outbox';
+import { enqueueEvent } from '@gp/outbox';
 import { fingerprint } from '@gp/idempotency';
 import { isCurrencyCode } from '@gp/money';
 import {
@@ -93,12 +93,11 @@ async function postInTx(c: PoolClient, req: PostEntryRequest, requestHash: strin
   await c.query('update chain_heads set last_hash = $2, last_seq = $3 where currency = $1', [req.currency, hash, seq]);
 
   const entry: LedgerEntry = { id, seq, client: req.client, idempotencyKey: req.idempotencyKey, kind: req.kind, ref, currency: req.currency, postings: req.postings, prevHash: head.last_hash, hash, createdAt };
-  const playerId = solePlayerIdOf(req.postings);
   const event: EventPayload<'ledger.entry.posted@1'> = {
-    id, seq, client: req.client, idempotencyKey: req.idempotencyKey, kind: req.kind, ref, currency: req.currency, playerId, createdAt: createdAt.toISOString(),
+    id, seq, client: req.client, idempotencyKey: req.idempotencyKey, kind: req.kind, ref, currency: req.currency, playerId: solePlayerIdOf(req.postings), createdAt: createdAt.toISOString(),
     postings: req.postings.map((p) => ({ accountId: p.accountId, amount: p.amount.toString() })),
   };
-  await enqueue(c, 'ledger.entry.posted', id, event, { version: 1, partitionKey: playerId ?? id });
+  await enqueueEvent(c, { type: 'ledger.entry.posted', version: 1, key: id, payload: event, producer: 'ledger' });
   return { entry, replayed: false };
 }
 

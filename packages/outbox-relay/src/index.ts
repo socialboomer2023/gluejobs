@@ -1,4 +1,4 @@
-import type { Pool } from '@gp/db';
+import { assertQueryTimeout, type Pool } from '@gp/db';
 import { EVENTS, EVENT_NAMES, envelopeOf, eventDefinition } from '@gp/contracts';
 import { drainExclusive, outboxLag, type OutboxLag, type OutboxMessage } from '@gp/outbox';
 import { errorText, fullJitter, notify, sleep, withTimeout, type BackoffOptions, type Broker } from '@gp/broker';
@@ -27,7 +27,7 @@ export interface RelayHooks {
 }
 
 export interface RelayOptions {
-  /** Give it `queryTimeoutMs` (@gp/db), or a connection that freezes without closing stops the relay for good. */
+  /** From `createTransportPool` (@gp/db). A pool without a client-side query timeout is refused. */
   pool: Pool;
   broker: Broker;
   /** The service whose database this is, as named in the event registry. */
@@ -74,6 +74,7 @@ export class OutboxRelay {
 
   constructor(options: RelayOptions) {
     if (!EVENT_NAMES.some((name) => EVENTS[name].producer === options.producer)) throw new Error(`relay: "${options.producer}" is not a producer in the event registry`);
+    assertQueryTimeout(options.pool, 'relay');
     this.opts = { batch: 100, pollIntervalMs: 250, publishTimeoutMs: 20_000, maxBatchMs: 10_000, backoff: { baseMs: 200, maxMs: 30_000 }, ...options };
   }
 

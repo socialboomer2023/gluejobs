@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { audit } from '@gp/ledger';
 import { createPool } from '@gp/db';
-import { ErrorCode, envelopeOf, parseEvent } from '@gp/contracts';
+import { ErrorCode, envelopeOf, parseEvent, type LedgerClient } from '@gp/contracts';
 import { drain } from '@gp/outbox';
 import { HttpLedgerClient } from '@gp/ledger-client';
 import { Wallet } from './wallet';
@@ -637,6 +637,56 @@ describe('rules check and events', () => {
     } finally {
       await own.stop();
     }
+  });
+
+  it('every state with the largest amounts and the longest ids gives a valid event', async () => {
+    const own = await startHarness();
+    try {
+      const max = 9223372036854775807n;
+      const id = (s: string) => s.padEnd(100, ':');
+      const player = (s: string) => s.padEnd(64, '_');
+      const rich = player('rich');
+      // One player and one deposit: the house and deposit accounts are limited to 64 bits as well.
+      await own.wallet.deposit({ playerId: rich, currency: 'USD', amount: max, idempotencyKey: 'd' });
+      const reserve = (name: string, playerId = rich) => own.wallet.reserve({ betId: id(name), roundId: id(`round-${name}`), playerId, currency: 'USD', amount: max, ttlMs: 1000 });
+      const expire = async () => { own.clock.now = new Date(own.clock.now.getTime() + 2 * GRACE); await own.wallet.expireStale(); };
+
+      await expect(reserve('rejected', player('poor'))).rejects.toMatchObject({ code: ErrorCode.INSUFFICIENT_FUNDS });
+      await reserve('refunded');
+      await own.wallet.refundBet(id('refunded'));
+      await reserve('expired');
+      await expire();
+      own.ledger.delayNextPost = true;
+      await expect(reserve('late')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+      await expire(); // the wallet gives up
+      await own.ledger.deliverDelayed(`reserve:${id('late')}`);
+      await expire(); // and returns the stake that arrived after all
+      await reserve('settled');
+      await own.wallet.settleBet(id('settled'), max);
+
+      const states = (await own.walletDb.pool.query('select bet_id, state from reservations')).rows.map((r) => [r.bet_id.replace(/:+$/, ''), r.state]);
+      expect(Object.fromEntries(states)).toEqual({ rejected: 'REJECTED', refunded: 'REFUNDED', expired: 'EXPIRED', late: 'EXPIRED', settled: 'SETTLED' });
+      const names = new Map<string, number>();
+      while (await drain(own.walletDb.pool, { publish: async (m) => {
+        const r = parseEvent(JSON.stringify(envelopeOf('wallet', m)), { topic: 'wallet.reservation', key: m.partitionKey });
+        expect(r).toMatchObject({ ok: true });
+        if (r.ok) names.set(r.name, (names.get(r.name) ?? 0) + 1);
+      } }));
+      expect(Object.fromEntries(names)).toEqual({ 'wallet.reservation.reserved@1': 3, 'wallet.reservation.settled@1': 1, 'wallet.reservation.refunded@1': 1, 'wallet.reservation.expired@1': 3, 'wallet.reservation.rejected@1': 1 });
+    } finally {
+      await own.stop();
+    }
+  });
+
+  it('a change whose event would break its contract fails, and the reservation stays as it was', async () => {
+    await h.walletDb.pool.query("insert into currencies (code, kind, exponent, cashout_allowed) values ('not a code', 'virtual', 2, false)");
+    const ledger: LedgerClient = { post: async () => ({}) as never, find: async () => null, balance: async () => 0n, balances: async () => [] };
+    const wallet = new Wallet({ pool: h.walletDb.pool, ledger, rules: allowAllRules });
+    await expect(wallet.reserve({ betId: 'contract', roundId: 'r', playerId: 'p', currency: 'not a code', amount: 1n }))
+      .rejects.toMatchObject({ code: ErrorCode.INTERNAL, message: expect.stringContaining('wallet.reservation.reserved@1') });
+    expect((await h.wallet.getReservation('contract'))!.state).toBe('PENDING');
+    await h.walletDb.pool.query("delete from reservations where bet_id = 'contract'");
+    await h.walletDb.pool.query("delete from currencies where code = 'not a code'");
   });
 
   it('every event this file has caused satisfies its contract and is keyed by its player', async () => {

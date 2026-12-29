@@ -1,6 +1,7 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDatabase, withTx, type TestDatabase } from '@gp/db';
-import { MAX_PAYLOAD_BYTES, drain, drainExclusive, enqueue, outboxLag, outboxMigrations, type OutboxMessage } from './index';
+import { ErrorCode } from '@gp/contracts';
+import { MAX_PAYLOAD_BYTES, drain, drainExclusive, enqueue, enqueueEvent, outboxLag, outboxMigrations, type OutboxMessage } from './index';
 
 let db: TestDatabase | undefined;
 beforeAll(async () => { db = await createTestDatabase('outbox', [outboxMigrations]); });
@@ -211,5 +212,38 @@ describe('events with version and partition key', () => {
     expect(lag.unpublished).toBe(2);
     expect(lag.oldestAgeMs).toBeGreaterThanOrEqual(3_600_000);
     await drain(pool(), collect());
+  });
+});
+
+describe('enqueueEvent', () => {
+  const ID = 'aaaaaaaa-0000-4000-8000-000000000000';
+  const reserved = { betId: 'b1', roundId: 'r1', playerId: 'p1', currency: 'USD', amount: 9223372036854775807n, payout: null, state: 'RESERVED' };
+  const wallet = { type: 'wallet.reservation.reserved', version: 1, key: 'b1', producer: 'wallet' };
+  const rows = async () => (await db!.pool.query('select topic, msg_key, partition_key, version, payload from outbox order by id')).rows;
+  beforeEach(async () => { await db!.pool.query('truncate outbox'); });
+
+  it('stores a valid event under the partition key that its contract prescribes', async () => {
+    await enqueueEvent(db!.pool, { ...wallet, payload: reserved });
+    expect(await rows()).toEqual([{ topic: 'wallet.reservation.reserved', msg_key: 'b1', partition_key: 'p1', version: 1, payload: { ...reserved, amount: '9223372036854775807' } }]);
+  });
+
+  it('refuses what consumers would refuse, before anything is written, without quoting the payload', async () => {
+    const created = { type: 'player.created', version: 1, key: ID, producer: 'player' };
+    const cases: [string, Parameters<typeof enqueueEvent>[1], RegExp][] = [
+      ['wrong value', { ...wallet, payload: { ...reserved, currency: 'secret' } }, /wallet\.reservation\.reserved@1.*currency/],
+      ['missing field', { ...wallet, payload: { ...reserved, roundId: undefined } }, /roundId/],
+      ['extra field', { ...wallet, payload: { ...reserved, note: 'secret' } }, /unrecognized/],
+      ['no payload', { ...wallet, payload: undefined }, /payload/],
+      ['circular', { ...wallet, payload: (() => { const o: Record<string, unknown> = {}; o.o = o; return o; })() }, /payload/],
+      ['unknown version', { ...created, version: 9, payload: { playerId: ID, jurisdiction: 'MT' } }, /player\.created@9.*registered/],
+      ['unknown type', { ...created, type: 'player.vanished', payload: {} }, /registered/],
+      ['event of another service', { ...created, producer: 'wallet', payload: { playerId: ID, jurisdiction: 'MT' } }, /registered/],
+    ];
+    for (const [name, event, message] of cases) {
+      const e: any = await enqueueEvent(db!.pool, event).catch((x: unknown) => x);
+      expect(e, name).toMatchObject({ name: 'PlatformError', code: ErrorCode.INTERNAL, message: expect.stringMatching(message) });
+      expect(JSON.stringify([e.message, e.detail]), name).not.toContain('secret');
+    }
+    expect(await rows()).toEqual([]);
   });
 });

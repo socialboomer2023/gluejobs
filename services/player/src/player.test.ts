@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { drain, outboxMigrations } from '@gp/outbox';
-import { ErrorCode, envelopeOf, parseEvent } from '@gp/contracts';
+import { ErrorCode, PLAYER_STATUSES, envelopeOf, parseEvent } from '@gp/contracts';
 import { buildPlayerApp } from './app';
 import { playerMigrations } from './migrations';
 import { PlayerService } from './player';
@@ -250,7 +250,88 @@ describe('PlayerService', () => {
   });
 });
 
+describe('limits of what a status change may contain', () => {
+  const invalid = { code: ErrorCode.VALIDATION };
+  const YEARS = 365.25 * 24 * H;
+
+  it('bounds a self-exclusion, so that its event can always be delivered', async () => {
+    const p = await players.create({ jurisdiction: 'MT' });
+    const exclude = (service: PlayerService, until: Date) => service.setStatus(p.id, 'self_excluded', 'r', 'player', { until });
+    const longest = new Date(clock.getTime() + 100 * YEARS);
+    await expect(exclude(players, new Date(longest.getTime() + 1))).rejects.toMatchObject(invalid);
+    const endless = new PlayerService(db.pool, { now: () => clock, maxSelfExclusionMs: 20_000 * YEARS });
+    for (const until of [new Date('+010000-01-01T00:00:00.000Z'), new Date(8.64e15)]) await expect(exclude(endless, until)).rejects.toMatchObject(invalid);
+    expect((await players.get(p.id)).status).toBe('active');
+    expect((await exclude(players, longest)).selfExcludedUntil).toBe(longest.toISOString());
+    const last = '9999-12-31T23:59:59.999Z';
+    expect((await exclude(endless, new Date(last))).selfExcludedUntil).toBe(last);
+    const short = new PlayerService(db.pool, { now: () => clock, maxSelfExclusionMs: 48 * H });
+    await expect(exclude(short, at(49))).rejects.toMatchObject(invalid);
+    for (const maxSelfExclusionMs of [0, -1, NaN, 1.5, 23 * H]) expect(() => new PlayerService(db.pool, { maxSelfExclusionMs })).toThrow(/maxSelfExclusionMs/);
+  });
+
+  it('can still block a player whose stored exclusion is later than any event can say', async () => {
+    for (const stored of ['infinity', '20000-01-01T00:00:00Z']) {
+      const p = await players.create({ jurisdiction: 'MT' });
+      await db.pool.query("update players set status = 'self_excluded', self_excluded_until = $2 where id = $1", [p.id, stored]);
+      expect((await players.get(p.id)).selfExcludedUntil).toBe('9999-12-31T23:59:59.999Z');
+      expect(await players.setStatus(p.id, 'blocked', 'fraud', 'ops')).toMatchObject({ status: 'blocked', selfExcludedUntil: '9999-12-31T23:59:59.999Z' });
+      await expect(players.setStatus(p.id, 'active', 'r', 'a')).rejects.toMatchObject({ code: ErrorCode.RULE_VIOLATION });
+    }
+  });
+
+  it('refuses text that the database or an event cannot hold, and accepts any other', async () => {
+    const p = await players.create({ jurisdiction: 'MT' });
+    for (const broken of ['a\ud800', '\udc00b', 'x\ude00\ud83dx', 'nul\0']) {
+      await expect(players.setStatus(p.id, 'blocked', broken, 'a')).rejects.toMatchObject(invalid);
+      await expect(players.setStatus(p.id, 'blocked', 'r', broken)).rejects.toMatchObject(invalid);
+      await expect(players.create({ jurisdiction: 'MT', externalRef: broken })).rejects.toMatchObject(invalid);
+    }
+    const app = buildPlayerApp(players);
+    const res = await app.inject({ method: 'PUT', url: `/v1/players/${p.id}/status`, headers: { 'content-type': 'application/json' }, payload: '{"status":"blocked","reason":"\\ud800","actor":"a"}' });
+    expect(res.statusCode).toBe(400);
+    await app.close();
+    await players.setStatus(p.id, 'blocked', 'проверка 😀 "q" \n \\', '客服');
+    expect((await players.history(p.id))[0]).toMatchObject({ reason: 'проверка 😀 "q" \n \\', actor: '客服' });
+  });
+});
+
 describe('player events', () => {
+  it('a change whose event would break its contract fails and leaves nothing behind', async () => {
+    const p = await players.create({ jurisdiction: 'MT' });
+    // Statuses are constrained in the database and in the contract. Widen only the database, as a migration without a new event version would.
+    await db.pool.query('alter table players drop constraint players_status_check');
+    try {
+      await db.pool.query("update players set status = 'dormant' where id = $1", [p.id]);
+      await db.pool.query('alter table player_status_history drop constraint player_status_history_from_status_check');
+      await expect(players.setStatus(p.id, 'blocked', 'r', 'a')).rejects.toMatchObject({ code: ErrorCode.INTERNAL, message: expect.stringContaining('player.status_changed@1') });
+      expect((await players.get(p.id)).status).toBe('dormant');
+      expect(await players.history(p.id)).toEqual([]);
+    } finally {
+      await db.pool.query("update players set status = 'active' where status = 'dormant'");
+      await db.pool.query("alter table players add constraint players_status_check check (status in ('active', 'suspended', 'blocked', 'self_excluded'))");
+      await db.pool.query("alter table player_status_history add constraint player_status_history_from_status_check check (from_status in ('active', 'suspended', 'blocked', 'self_excluded'))");
+    }
+  });
+
+  it('every transition between statuses gives an event that satisfies the contract', async () => {
+    await db.pool.query('truncate outbox');
+    let expected = 0;
+    for (const from of PLAYER_STATUSES) {
+      for (const to of PLAYER_STATUSES) {
+        const p = await players.create({ jurisdiction: 'US-NJ' });
+        expected++;
+        if (from !== 'active') { await players.setStatus(p.id, from, 'x'.repeat(300), 'y'.repeat(100), { until: at(48) }); expected++; }
+        clock = at(72);
+        await players.setStatus(p.id, to, '😀'.repeat(150), 'a', { until: at(200) });
+        if (from !== to || to === 'self_excluded') expected++;
+      }
+    }
+    let valid = 0;
+    while (await drain(db.pool, { publish: async (m) => { expect(parseEvent(JSON.stringify(envelopeOf('player', m)), { topic: 'player', key: m.partitionKey })).toMatchObject({ ok: true }); valid++; } }));
+    expect(valid).toBe(expected);
+  });
+
   it('keeps one key per player, however the caller writes the id', async () => {
     const p = await players.create({ jurisdiction: 'MT' });
     await players.setStatus(p.id.toUpperCase(), 'blocked', 'fraud review', 'agent-1');

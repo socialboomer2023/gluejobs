@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { createPool, createTestDatabase, withTx, type TestDatabase } from '@gp/db';
+import { PoolConfigurationError, createPool, createTestDatabase, createTransportPool, withTx, type TestDatabase } from '@gp/db';
 import { freezableProxy } from '@gp/db/src/testing';
 import { enqueue, outboxLag, outboxMigrations } from '@gp/outbox';
 import { InMemoryBroker, type Broker } from '@gp/broker';
@@ -154,6 +154,34 @@ describe('OutboxRelay', () => {
       expectComplete(b, 6);
     } finally {
       await r.stop();
+      await pool.end();
+      await proxy.close();
+    }
+  });
+
+  it('refuses a pool without a client-side query timeout', async () => {
+    const b = await newBroker();
+    for (const pool of [createPool(db.url), createPool(db.url, { queryTimeoutMs: 0 })]) {
+      expect(() => new OutboxRelay({ pool, broker: b, producer: 'player' })).toThrow(PoolConfigurationError);
+      await pool.end();
+    }
+  });
+
+  it('stop() returns in bounded time while its database connection is frozen', async () => {
+    const proxy = await freezableProxy(db.url);
+    const pool = createTransportPool(proxy.url, { onError: () => undefined, queryTimeoutMs: 300 });
+    const b = await newBroker();
+    // Frozen in the middle of a batch: the event is published and cannot be marked.
+    const { relay: r } = relay(wrap(b, () => { proxy.freeze(); }), { pool });
+    try {
+      await add(1);
+      r.start();
+      await until(() => stored(b).length === 1, 'the publish');
+      const started = Date.now();
+      await r.stop();
+      expect(Date.now() - started, 'the update and the rollback each give up after 300 ms').toBeLessThan(2_000);
+      expect(r.status()).toMatchObject({ state: 'stopped', lastError: 'Query read timeout' });
+    } finally {
       await pool.end();
       await proxy.close();
     }

@@ -46,7 +46,7 @@ The body limit of 64 KiB and empty JSON bodies apply to `rng` only; the others k
 - Upgrade to zod 4.6.6 or later and to a current vitest: `npm audit` reports advisories for the versions in use. The one for zod (memory use when an oversized array is validated) is worked around for the weights of a draw only; other array schemas rely on the body limit.
 - Pagination for reconciliation and audit, and an external anchor for the ledger chain heads.
 - Authorisation of the `actor` on player status changes.
-- Maximum self-exclusion length.
+- Self-exclusion limits per jurisdiction: `minSelfExclusionMs` (24 hours) and `maxSelfExclusionMs` (100 years) are one setting for all players.
 - RNG (next plan): a keyed MAC for every draw and reseed log entry, with a key held outside the database, checked on replay and in the audit; publication of round commitments and chain heads to an external append-only store.
 - RNG: rotation of the seal key, with a key id stored with each round.
 - RNG: a script or migration that creates the restricted database role of the service (rights listed in its runbook), and separate roles for operators and auditors.

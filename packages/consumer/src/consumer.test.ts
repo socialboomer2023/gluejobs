@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { createPool, createTestDatabase, type PoolClient, type TestDatabase } from '@gp/db';
+import { PoolConfigurationError, createPool, createTestDatabase, type PoolClient, type TestDatabase } from '@gp/db';
 import { freezableProxy } from '@gp/db/src/testing';
 import { ErrorCode, PlatformError, type EventEnvelope } from '@gp/contracts';
 import { InMemoryBroker, type Broker } from '@gp/broker';
@@ -363,6 +363,12 @@ describe('consume', () => {
       [{ handlers: h, ignore: ['player.created@1'], handlerTimeoutMs: 0 }, /handlerTimeoutMs/],
     ];
     for (const [over, message] of cases) await expect(consume({ ...base, handlers: {}, ...over })).rejects.toThrow(message);
+  });
+
+  it('refuses a pool without a client-side query timeout', async () => {
+    const pool = createPool(db.url);
+    await expect(start(record, { pool })).rejects.toBeInstanceOf(PoolConfigurationError);
+    await pool.end();
   });
 
   it('skips ignored events without a trace', async () => {

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import pg from 'pg';
-import { TransactionAbortedError, createPool, createTestDatabase, migrate, withClient, withTx, type TestDatabase } from './index';
+import { PoolConfigurationError, TransactionAbortedError, assertQueryTimeout, createPool, createTransportPool, createTestDatabase, migrate, withClient, withTx, type TestDatabase } from './index';
 import { freezableProxy } from './testing';
 
 const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? 'postgres://postgres:postgres@localhost:5432/postgres';
@@ -50,11 +50,12 @@ describe('migrate', () => {
   });
 });
 
+const settings = async (pool: pg.Pool) => {
+  const { rows } = await pool.query("select current_setting('statement_timeout') as statement, current_setting('lock_timeout') as lock");
+  return rows[0];
+};
+
 describe('createPool timeouts', () => {
-  const settings = async (pool: pg.Pool) => {
-    const { rows } = await pool.query("select current_setting('statement_timeout') as statement, current_setting('lock_timeout') as lock");
-    return rows[0];
-  };
   const withPool = async (pool: pg.Pool, fn: (pool: pg.Pool) => Promise<void>) => { try { await fn(pool); } finally { await pool.end(); } };
 
   it('bounds statements and lock waits by default, with or without an onError argument', async () => {
@@ -127,6 +128,36 @@ describe('queryTimeoutMs', () => {
     const pool = createPool(adminUrl);
     expect((pool as any).options.query_timeout).toBeUndefined();
     expect(() => createPool(adminUrl, { queryTimeoutMs: -1 })).toThrow('queryTimeoutMs');
+  });
+});
+
+describe('createTransportPool', () => {
+  it('always has a client-side query timeout, by default above the statement timeout', async () => {
+    const pools = [createTransportPool(adminUrl), createTransportPool(adminUrl, { queryTimeoutMs: 20_000, lockTimeoutMs: 100 })];
+    expect(pools.map((p) => (p as any).options.query_timeout)).toEqual([15_000, 20_000]);
+    expect(await settings(pools[1]!)).toEqual({ statement: '10s', lock: '100ms' });
+    await Promise.all(pools.map((p) => p.end()));
+    for (const queryTimeoutMs of [0, -1, 1.5]) expect(() => createTransportPool(adminUrl, { queryTimeoutMs })).toThrow(/queryTimeoutMs/);
+  });
+
+  it('assertQueryTimeout names what is missing', async () => {
+    const pools = [createPool(adminUrl), createPool(adminUrl, { queryTimeoutMs: 0 }), createTransportPool(adminUrl)];
+    for (const p of [pools[0]!, pools[1]!, {} as pg.Pool]) expect(() => assertQueryTimeout(p, 'relay')).toThrow(PoolConfigurationError);
+    expect(() => assertQueryTimeout(pools[0]!, 'relay')).toThrow(/^relay: .*createTransportPool/);
+    expect(() => assertQueryTimeout(pools[2]!, 'relay')).not.toThrow();
+    await Promise.all(pools.map((p) => p.end()));
+  });
+
+  it('does not cut migrations short', async () => {
+    await withFreshDb(async (pool) => {
+      const dir = mkdtempSync(join(tmpdir(), 'gp-slow-'));
+      writeFileSync(join(dir, '001.sql'), 'select pg_sleep(0.4);');
+      const short = createTransportPool(pool.options.connectionString!, { onError: () => undefined, queryTimeoutMs: 200 });
+      try {
+        const runs = await Promise.all([migrate(short, [{ name: 'slow', dir }]), migrate(short, [{ name: 'slow', dir }])]);
+        expect(runs.flat()).toEqual(['slow/001.sql']);
+      } finally { await short.end(); }
+    });
   });
 });
 
