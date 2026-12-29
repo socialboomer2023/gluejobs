@@ -30,6 +30,7 @@ All service APIs (`ledger`, `wallet`, `player`) are unauthenticated. They are fo
 - Lint rule that bans `Math.random`.
 - Authorisation of the `actor` on player status changes.
 - Maximum self-exclusion length.
+- Wallet `deposit`/`reserve`: a `CURRENCY_INACTIVE` answer to a retry after an earlier ambiguous `LEDGER_UNAVAILABLE` is not final (the first attempt may still land); retry with the same key/ids once the currency is active, or query the ledger entry.
 
 ## Running the tests
 

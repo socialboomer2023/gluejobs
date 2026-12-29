@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { audit } from '@gp/ledger';
+import { createPool } from '@gp/db';
 import { ErrorCode } from '@gp/contracts';
 import { HttpLedgerClient } from '@gp/ledger-client';
 import { Wallet } from './wallet';
@@ -345,10 +346,47 @@ describe('reaper', () => {
   });
 });
 
+describe('wallet busy', () => {
+  it('maps a lock timeout to a retryable LEDGER_UNAVAILABLE before any ledger call, and succeeds after the lock is released', async () => {
+    const i = await funded();
+    await h.wallet.reserve({ betId: i.bet, roundId: i.round, playerId: i.player, currency: 'USD', amount: 100n });
+    const pool = createPool(h.walletDb.url, { lockTimeoutMs: 300, onError: () => undefined });
+    const impatient = new Wallet({ pool, ledger: h.ledger, rules: allowAllRules, now: () => h.clock.now });
+    const holder = await h.walletDb.pool.connect();
+    try {
+      await holder.query('begin');
+      await holder.query('select * from reservations where bet_id = $1 for update', [i.bet]);
+      const err = await impatient.settleBet(i.bet, 50n).catch((e) => e);
+      expect(err).toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE, detail: { retryable: true, cause: '55P03' } });
+      expect(await h.ledger.find('wallet', `close:${i.bet}`)).toBeNull();
+      await holder.query('rollback');
+    } finally {
+      holder.release();
+    }
+    expect(await impatient.settleBet(i.bet, 50n)).toMatchObject({ state: 'SETTLED', payout: 50n });
+    await pool.end();
+  });
+
+  it('maps a connection-acquire timeout the same way', async () => {
+    const pool = createPool(h.walletDb.url, { connectionTimeoutMs: 200, onError: () => undefined });
+    const busy = new Wallet({ pool, ledger: h.ledger, rules: allowAllRules, now: () => h.clock.now });
+    const held = await Promise.all(Array.from({ length: 10 }, () => pool.connect()));
+    try {
+      await expect(busy.getReservation('nobody')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE, detail: { retryable: true } });
+      await expect(busy.settleBet('nobody', 1n)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE, detail: { retryable: true } });
+    } finally {
+      held.forEach((c) => c.release());
+      await pool.end();
+    }
+  });
+});
+
 describe('a reserve that lands after the wallet gave up on it', () => {
   const row = async (bet: string) => (await h.walletDb.pool.query('select state, reserve_unconfirmed_until as until from reservations where bet_id = $1', [bet])).rows[0];
   const expiredEvents = async (bet: string) =>
     (await h.walletDb.pool.query("select count(*)::int as n from outbox where msg_key = $1 and topic = 'wallet.reservation.expired'", [bet])).rows[0].n;
+  const expiredPayloads = async (bet: string) =>
+    (await h.walletDb.pool.query("select payload from outbox where msg_key = $1 and topic = 'wallet.reservation.expired' order by id", [bet])).rows.map((r) => r.payload.stakeReturned);
   const reserveReq = (i: { bet: string; round: string; player: string }, amount: bigint, ttlMs = 1000) =>
     ({ betId: i.bet, roundId: i.round, playerId: i.player, currency: 'USD', amount, ttlMs });
   const recovered = async (i: { bet: string; player: string }, cash: bigint) => {
@@ -393,6 +431,7 @@ describe('a reserve that lands after the wallet gave up on it', () => {
     expect(await passAfter(6000 + GRACE)).toEqual([i.bet]);
     await recovered(i, 1000n);
     expect(await expiredEvents(i.bet)).toBe(2); // gave up, then returned the stake
+    expect(await expiredPayloads(i.bet)).toEqual([false, true]); // consumers must be idempotent per betId
     expect(await passAfter(7000 + GRACE)).toEqual([]);
   });
 
@@ -409,6 +448,7 @@ describe('a reserve that lands after the wallet gave up on it', () => {
     expect(await passAfter(1000)).toEqual([i.bet]);
     await recovered(i, 600n);
     expect(await expiredEvents(i.bet)).toBe(1);
+    expect(await expiredPayloads(i.bet)).toEqual([true]);
   });
 
   it('keeps re-checking until the window passes, then makes one last check before giving up for good', async () => {
@@ -442,11 +482,34 @@ describe('a reserve that lands after the wallet gave up on it', () => {
     h.ledger.failFindFor.add(`reserve:${bad.bet}`);
     const total = (await h.walletDb.pool.query('select count(*)::int as n from reservations where reserve_unconfirmed_until is not null')).rows[0].n;
     const found: string[] = [];
-    for (let k = 0; k < total; k++) found.push(...(await local.recheckUnconfirmed(1)).map((r) => r.betId)); // one row per pass
+    for (let k = 0; k < total; k++) h.clock.now = new Date(h.clock.now.getTime() + 1000), found.push(...(await local.recheckUnconfirmed(1)).map((r) => r.betId)); // one row per pass
     expect(found).toEqual([landed.bet]);
     expect(errors).toEqual([bad.bet]);
     expect((await row(bad.bet)).until).not.toBeNull();
     await recovered(landed, 110n);
+  });
+
+  it('re-checks an older unconfirmed row even when new rejections fill every pass', async () => {
+    const limit = 3;
+    const s0 = await funded(100n);
+    const stranded = { ...s0, bet: `zz-stranded-${s0.bet}` };
+    h.ledger.delayNextPost = true;
+    await expect(h.wallet.reserve(reserveReq(stranded, 400n, 3_600_000))).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    await expect(h.wallet.reserve(reserveReq(stranded, 400n, 3_600_000))).rejects.toMatchObject({ code: ErrorCode.INSUFFICIENT_FUNDS });
+    await h.wallet.deposit({ playerId: stranded.player, currency: 'USD', amount: 500n, idempotencyKey: `late-${stranded.player}` });
+    await h.ledger.deliverDelayed(`reserve:${stranded.bet}`);
+    const base = h.clock.now.getTime();
+    const found: string[] = [];
+    for (let pass = 1; pass <= 10; pass++) {
+      h.clock.now = new Date(base + pass * 1000);
+      for (let k = 0; k < limit; k++) {
+        const j = await funded(10n);
+        await expect(h.wallet.reserve(reserveReq({ ...j, bet: `a-new-${j.bet}` }, 40n, 3_600_000))).rejects.toMatchObject({ code: ErrorCode.INSUFFICIENT_FUNDS });
+      }
+      found.push(...(await h.wallet.recheckUnconfirmed(limit)).map((r) => r.betId));
+    }
+    expect(found).toEqual([stranded.bet]);
+    await recovered(stranded, 600n);
   });
 
   it('never marks a confirmed reservation', async () => {

@@ -1,6 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildWalletApp } from './app';
-import type { Wallet } from './wallet';
+import { createPool } from '@gp/db';
+import { ErrorCode } from '@gp/contracts';
+import { allowAllRules } from './rules';
+import { Wallet } from './wallet';
 import { startHarness, type Harness } from './testkit';
 
 let h: Harness;
@@ -33,6 +36,26 @@ describe('wallet HTTP', () => {
     const missing = await post('/v1/reservations/nope/settle', { payout: '0' });
     expect(missing.statusCode).toBe(404);
     expect(missing.json().error.code).toBe('NOT_FOUND');
+  });
+
+  it('answers 503 LEDGER_UNAVAILABLE with retryable when the wallet is busy', async () => {
+    await post('/v1/deposits', { playerId: 'wb', currency: 'USD', amount: '100', idempotencyKey: 'wbd' });
+    await post('/v1/reservations', { betId: 'wb1', roundId: 'wbr', playerId: 'wb', currency: 'USD', amount: '10' });
+    const pool = createPool(h.walletDb.url, { lockTimeoutMs: 300, onError: () => undefined });
+    const busyApp = buildWalletApp(new Wallet({ pool, ledger: h.ledger, rules: allowAllRules }));
+    const holder = await h.walletDb.pool.connect();
+    try {
+      await holder.query('begin');
+      await holder.query("select * from reservations where bet_id = 'wb1' for update");
+      const res = await busyApp.inject({ method: 'POST', url: '/v1/reservations/wb1/settle', payload: { payout: '0' } });
+      expect(res.statusCode).toBe(503);
+      expect(res.json().error).toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE, detail: { retryable: true } });
+      await holder.query('rollback');
+    } finally {
+      holder.release();
+      await busyApp.close();
+      await pool.end();
+    }
   });
 
   it('forwards app options, so unexpected errors reach an injected logger', async () => {

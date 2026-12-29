@@ -26,7 +26,8 @@ create table reservations (
   -- Set when the wallet gave up on a reserve (EXPIRED/REJECTED) that the ledger had not confirmed. A late ledger post may
   -- still land, so the reaper keeps looking for it until a check made after this time finds nothing.
   reserve_unconfirmed_until timestamptz check (reserve_unconfirmed_until is null or state in ('EXPIRED', 'REJECTED')),
-  -- When the reaper last looked; the least recently checked rows go first, so no row starves.
+  -- When the reaper last looked, or when the wallet gave up on the row (never null once marked). The least recently checked
+-- rows go first and newly marked rows join the back, so every unconfirmed row is re-checked within ceil(queue/limit) passes.
   reserve_checked_at        timestamptz
 );
 create index reservations_round_idx on reservations (round_id);

@@ -81,6 +81,24 @@ const fail = (code: ErrorCode, message: string, detail: Record<string, unknown> 
   throw new PlatformError(code, message, detail);
 };
 
+/**
+ * Postgres lock_timeout (55P03), statement_timeout (57014) and pg-pool connection-acquire timeouts mean the wallet's own
+ * database was busy. They surface as a retryable LEDGER_UNAVAILABLE: "retry the same request with the same ids". That is
+ * safe because the wait normally ends before any ledger call, and every ledger post is idempotent under its own key.
+ */
+const busyCause = (e: unknown): string | null => {
+  if (e instanceof PlatformError || typeof e !== 'object' || e === null) return null;
+  const { code, message } = e as { code?: unknown; message?: unknown };
+  if (code === '55P03' || code === '57014' || code === 'ETIMEDOUT') return code;
+  if (typeof message === 'string' && message.includes('timeout exceeded when trying to connect')) return 'POOL_TIMEOUT';
+  return null;
+};
+
+const mapBusy = (e: unknown): unknown => {
+  const cause = busyCause(e);
+  return cause === null ? e : new PlatformError(ErrorCode.LEDGER_UNAVAILABLE, 'wallet busy, retry the same request', { retryable: true, cause });
+};
+
 /** Same accounts with the same amounts, in any order. An entry never lists an account twice. */
 const samePostings = (a: PostingInput[], b: PostingInput[]): boolean =>
   a.length === b.length && a.every((p) => b.some((q) => q.accountId === p.accountId && q.amount === p.amount));
@@ -110,6 +128,15 @@ export class Wallet {
     this.onError = deps.onError ?? ((betId, err) => console.error(`wallet reaper failed for bet ${betId}: ${err instanceof Error ? err.message : String(err)}`));
   }
 
+  /** The wallet database's entry point for plain queries; timeouts become retryable LEDGER_UNAVAILABLE. */
+  private async query(sql: string, params: unknown[]): Promise<{ rows: any[]; rowCount: number | null }> {
+    try {
+      return await this.pool.query(sql, params);
+    } catch (e) {
+      throw mapBusy(e);
+    }
+  }
+
   private checkId(value: string, what: string): void {
     if (typeof value !== 'string' || !ID_RE.test(value)) fail(ErrorCode.VALIDATION, `${what} must be 1-100 chars of [A-Za-z0-9_.:-]`);
   }
@@ -121,7 +148,7 @@ export class Wallet {
   }
 
   private async activeCurrency(code: string): Promise<{ kind: CurrencyKind }> {
-    const r = await this.pool.query('select kind, active from currencies where code = $1', [code]);
+    const r = await this.query('select kind, active from currencies where code = $1', [code]);
     if (!r.rowCount) return fail(ErrorCode.NOT_FOUND, `unknown currency ${code}`);
     if (!r.rows[0].active) return fail(ErrorCode.CURRENCY_INACTIVE, `currency ${code} is not active`);
     return { kind: r.rows[0].kind };
@@ -133,7 +160,12 @@ export class Wallet {
 
   /**
    * Credits a player. A replay returns the original result even if the currency was deactivated since; only a new deposit
-   * needs an active currency. After LEDGER_UNAVAILABLE, retry with the same idempotencyKey.
+   * needs an active currency. After LEDGER_UNAVAILABLE (also raised for a busy wallet database, with
+   * `detail.retryable`), retry with the same idempotencyKey.
+   *
+   * A CURRENCY_INACTIVE answer to a RETRY after an earlier ambiguous result (LEDGER_UNAVAILABLE) is NOT final: the first
+   * attempt may still land. Callers must resolve by retrying with the same key once the currency is active, or by
+   * querying the ledger entry (`deposit:<idempotencyKey>`).
    */
   async deposit(req: { playerId: string; currency: string; amount: bigint; idempotencyKey: string }): Promise<{ replayed: boolean }> {
     this.checkPlayer(req.playerId);
@@ -165,12 +197,20 @@ export class Wallet {
   }
 
   async getReservation(betId: string): Promise<Reservation | null> {
-    const r = await this.pool.query('select * from reservations where bet_id = $1', [betId]);
+    const r = await this.query('select * from reservations where bet_id = $1', [betId]);
     return r.rowCount ? toReservation(r.rows[0]) : null;
   }
 
   // ---- reserve ----
 
+  /**
+   * Reserves a stake. LEDGER_UNAVAILABLE from any wallet operation means "retry with the same ids"; it may carry
+   * `detail.retryable = true` when the wallet's database was busy and nothing was attempted.
+   *
+   * A CURRENCY_INACTIVE answer to a RETRY after an earlier ambiguous result (LEDGER_UNAVAILABLE) is NOT final: the first
+   * attempt may still land. Callers must resolve by retrying with the same betId once the currency is active, or by
+   * querying the ledger entry (`reserve:<betId>`).
+   */
   async reserve(req: ReserveRequest): Promise<Reservation> {
     this.checkPlayer(req.playerId);
     this.checkId(req.betId, 'betId');
@@ -187,7 +227,7 @@ export class Wallet {
       const verdict = await this.rules.checkBet({ playerId: req.playerId, currency: req.currency, currencyKind: currency.kind, roundId: req.roundId, amount: req.amount });
       if (!verdict.allowed) return fail(ErrorCode.RULE_VIOLATION, verdict.reason, { rule: verdict.rule });
       const expiresAt = new Date(this.now().getTime() + (req.ttlMs ?? this.defaultTtlMs));
-      await this.pool.query(
+      await this.query(
         `insert into reservations (bet_id, round_id, player_id, currency, amount, state, expires_at)
          values ($1,$2,$3,$4,$5,'PENDING',$6) on conflict (bet_id) do nothing`,
         [req.betId, req.roundId, req.playerId, req.currency, req.amount.toString(), expiresAt],
@@ -263,7 +303,7 @@ export class Wallet {
   }
 
   async refundRound(roundId: string): Promise<Reservation[]> {
-    const open = await this.pool.query("select bet_id from reservations where round_id = $1 and state = 'RESERVED' order by created_at", [roundId]);
+    const open = await this.query("select bet_id from reservations where round_id = $1 and state = 'RESERVED' order by created_at", [roundId]);
     const out: Reservation[] = [];
     for (const row of open.rows) out.push(await this.refundBet(row.bet_id));
     return out;
@@ -322,11 +362,15 @@ export class Wallet {
    * PENDING reservations get `pendingGraceMs` on top of their TTL. If the ledger has no entry even then, the row becomes
    * EXPIRED but "no entry seen" is not final: each pass first runs `recheckUnconfirmed`. Returns the reservations this
    * pass moved to EXPIRED or whose late stake it returned. `limit` applies to each of the two steps.
+   *
+   * Events: every move to EXPIRED emits `wallet.reservation.expired` with `stakeReturned` (false: the wallet only gave up,
+   * no ledger movement; true: a close entry returned the stake). A bet that is given up and later recovered emits two, so
+   * consumers must be idempotent per betId.
    */
   async expireStale(limit = 100): Promise<Reservation[]> {
     const recovered = await this.recheckUnconfirmed(limit);
     const now = this.now().getTime();
-    const due = await this.pool.query(
+    const due = await this.query(
       `select bet_id from reservations
        where (state = 'RESERVED' and expires_at < $1) or (state = 'PENDING' and expires_at < $2)
        order by expires_at, bet_id limit $3`,
@@ -349,10 +393,14 @@ export class Wallet {
    * row is checked again on later passes, until a check made after `reserve_unconfirmed_until` finds nothing. That final
    * check always happens, so a reaper outage longer than the window loses nothing. Failures are isolated as in
    * `expireStale`, which calls this on every pass. Returns the reservations whose stake was returned.
+   *
+   * Fairness: rows are claimed oldest-check first, and a row newly marked unconfirmed is stamped with the current time, so
+   * every unconfirmed row is re-checked within ceil(queue / limit) passes. The recovery emits `expired` with
+   * `stakeReturned: true`, a second `expired` event for a bet already EXPIRED: consumers must be idempotent per betId.
    */
   async recheckUnconfirmed(limit = 100): Promise<Reservation[]> {
     // Stamping on claim (not on success) rotates failing and unresolved rows to the back of the queue.
-    const claimed = await this.pool.query(
+    const claimed = await this.query(
       `update reservations set reserve_checked_at = $1 where bet_id in (
          select bet_id from reservations where reserve_unconfirmed_until is not null
          order by reserve_checked_at nulls first, bet_id limit $2 for update skip locked
@@ -392,26 +440,35 @@ export class Wallet {
 
   /** Row-locks one reservation for the duration of fn, so settle, refund, expire and reserve cannot interleave. */
   private async locked<T>(betId: string, fn: LockedFn<T>): Promise<T> {
-    return withTx(this.pool, async (c) => {
-      const row = await c.query('select * from reservations where bet_id = $1 for update', [betId]);
-      if (!row.rowCount) return fail(ErrorCode.NOT_FOUND, `unknown bet ${betId}`);
-      return fn(c, toReservation(row.rows[0]), row.rows[0].reserve_unconfirmed_until);
-    });
+    try {
+      return await withTx(this.pool, async (c) => {
+        const row = await c.query('select * from reservations where bet_id = $1 for update', [betId]);
+        if (!row.rowCount) return fail(ErrorCode.NOT_FOUND, `unknown bet ${betId}`);
+        return fn(c, toReservation(row.rows[0]), row.rows[0].reserve_unconfirmed_until);
+      });
+    } catch (e) {
+      throw mapBusy(e);
+    }
   }
 
   /**
    * `unconfirmed` marks a row given up on without ledger confirmation; every other transition clears the mark, because it
-   * rests on a ledger entry.
+   * rests on a ledger entry. A newly marked row is stamped `reserve_checked_at = now()` (the injected clock) so it joins the
+   * BACK of the recheck queue instead of jumping ahead of rows that are already waiting.
    */
   private async transition(c: PoolClient, r: Reservation, to: ReservationState, extra: { payout?: bigint; unconfirmed?: boolean } = {}): Promise<Reservation> {
+    const now = this.now();
     const updated = await c.query(
-      `update reservations set state = $2, payout = coalesce($3, payout), reserve_unconfirmed_until = $4, updated_at = now()
+      `update reservations set state = $2, payout = coalesce($3, payout), reserve_unconfirmed_until = $4, reserve_checked_at = $5,
+         updated_at = now()
        where bet_id = $1 returning *`,
-      [r.betId, to, extra.payout === undefined ? null : extra.payout.toString(), extra.unconfirmed ? new Date(this.now().getTime() + this.recheckWindowMs) : null],
+      [r.betId, to, extra.payout === undefined ? null : extra.payout.toString(), extra.unconfirmed ? new Date(now.getTime() + this.recheckWindowMs) : null, extra.unconfirmed ? now : null],
     );
     const next = toReservation(updated.rows[0]);
     await enqueue(c, `wallet.reservation.${to.toLowerCase()}`, r.betId, {
       betId: r.betId, roundId: r.roundId, playerId: r.playerId, currency: r.currency, amount: r.amount, payout: next.payout, state: to,
+      // Only on `expired`: true when a close entry returned the stake, false when the wallet merely gave up.
+      ...(to === 'EXPIRED' ? { stakeReturned: !extra.unconfirmed } : {}),
     });
     return next;
   }
