@@ -177,3 +177,33 @@ describe('retry of an ambiguous post', () => {
     } finally { await new Promise<void>((ok) => proxy.close(() => ok())); }
   });
 });
+
+describe('activity', () => {
+  const q = { playerId: 'p', currency: 'USD', from: new Date('2026-01-01T00:00:00Z'), to: new Date('2026-01-02T00:00:00Z') };
+  const good = {
+    playerId: 'p', currency: 'USD', from: '2026-01-01T00:00:00.000Z', to: '2026-01-02T00:00:00.000Z', staked: '5', refunded: '0', paidOut: '0', deposited: '0',
+    entries: 1, byKind: [{ kind: 'reserve', entries: 1 }], firstAt: '2026-01-01T10:00:00.000Z', lastAt: '2026-01-01T10:00:00.000Z',
+  };
+  const ask = (body: string, status = 200) => { handler = reply(status, body); return new HttpLedgerClient(base).activity(q); };
+
+  it('returns a valid answer with bigint amounts and dates', async () => {
+    let url = '';
+    handler = (r, s) => { url = r.url!; reply(200, JSON.stringify(good))(r, s); };
+    expect(await new HttpLedgerClient(base).activity(q)).toMatchObject({ staked: 5n, from: q.from, firstAt: new Date('2026-01-01T10:00:00Z') });
+    expect(new URL(url, base).searchParams.get('from')).toBe('2026-01-01T00:00:00.000Z');
+  });
+
+  it('fails closed on malformed answers, on answers to another question, and on outages', async () => {
+    const other: object[] = [{ playerId: 'q' }, { currency: 'EUR' }, { from: '2025-12-31T00:00:00.000Z' }, { to: '2026-01-03T00:00:00.000Z' }, { staked: 5 }, { entries: 2 }, { extra: 1 }];
+    for (const o of other) await expect(ask(JSON.stringify({ ...good, ...o })), JSON.stringify(o)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    for (const [body, status] of [['', 200], ['{}', 200], ['null', 200], ['x', 500], ['{"error":{"code":"NOT_FOUND"}}', 404]] as const) {
+      await expect(ask(body, status)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    }
+    await expect(new HttpLedgerClient('http://127.0.0.1:1', 500).activity(q)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+  });
+
+  it('passes a refusal through and rejects invalid dates before sending anything', async () => {
+    await expect(ask('{"error":{"code":"VALIDATION","message":"invalid player id"}}', 400)).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+    await expect(new HttpLedgerClient(base).activity({ ...q, from: new Date('x') })).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+  });
+});

@@ -1,7 +1,8 @@
 import type { Pool } from '@gp/db';
 import { createApp, type CreateAppOptions, type FastifyInstance } from '@gp/http-kit';
-import { ErrorCode, PlatformError, PostEntryBody, entryToJson, isLedgerText, isValidAccountId, ledgerTextRule } from '@gp/contracts';
+import { ErrorCode, PlatformError, PostEntryBody, activityToJson, entryToJson, isLedgerText, isValidAccountId, ledgerTextRule } from '@gp/contracts';
 import { isCurrencyCode } from '@gp/money';
+import { getActivity, parseActivityQuery } from './activity';
 import { audit, findEntry, getBalance, listBalances, postEntry } from './ledger';
 
 const bad = (msg: string) => new PlatformError(ErrorCode.VALIDATION, msg);
@@ -40,6 +41,12 @@ export function buildLedgerApp(pool: Pool, opts: CreateAppOptions = {}): Fastify
     if (typeof prefix !== 'string' || prefix.length > 100) throw bad('invalid prefix');
     const rows = await listBalances(pool, currency, prefix);
     return { balances: rows.map((r) => ({ accountId: r.accountId, balance: r.balance.toString() })) };
+  });
+
+  app.get('/v1/players/:playerId/activity', async (req) => {
+    const { playerId } = req.params as { playerId: string };
+    const { currency, from, to } = req.query as Record<string, unknown>;
+    return activityToJson(await getActivity(pool, parseActivityQuery({ playerId, currency, from, to })));
   });
 
   app.get('/v1/audit/:currency', async (req) => {

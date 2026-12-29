@@ -1,6 +1,6 @@
 import {
-  ErrorCode, PlatformError, entryFromJson, requestToJson,
-  type AccountBalance, type LedgerClient, type LedgerEntry, type LedgerEntryJson, type PostEntryRequest, type PostResult,
+  ErrorCode, PlatformError, PlayerActivityJsonSchema, entryFromJson, requestToJson,
+  type AccountBalance, type ActivityQuery, type LedgerActivityReader, type LedgerClient, type LedgerEntry, type LedgerEntryJson, type PlayerActivity, type PostEntryRequest, type PostResult,
 } from '@gp/contracts';
 
 const unavailable = (msg: string, detail: Record<string, unknown> = {}) => new PlatformError(ErrorCode.LEDGER_UNAVAILABLE, msg, detail);
@@ -33,7 +33,7 @@ const failure = ({ status, json }: RawResponse): PlatformError => {
  * ledger replays the original entry) or call `find` before treating the operation as not done.
  * Never mint a new key for the same intent.
  */
-export class HttpLedgerClient implements LedgerClient {
+export class HttpLedgerClient implements LedgerClient, LedgerActivityReader {
   constructor(private readonly baseUrl: string, private readonly timeoutMs = 5000) {}
 
   private async request(method: string, path: string, body?: unknown): Promise<RawResponse> {
@@ -91,6 +91,19 @@ export class HttpLedgerClient implements LedgerClient {
       if (!isObj(b) || typeof b.accountId !== 'string' || typeof b.balance !== 'string' || !INT_RE.test(b.balance)) throw unavailable('malformed ledger response');
       return { accountId: b.accountId, balance: BigInt(b.balance) };
     });
+  }
+
+  /** Refuses an answer that is malformed, contradicts itself, or is about another player, currency or window. */
+  async activity({ playerId, currency, from, to }: ActivityQuery): Promise<PlayerActivity> {
+    for (const d of [from, to]) if (!(d instanceof Date) || Number.isNaN(d.getTime())) throw new PlatformError(ErrorCode.VALIDATION, 'from and to must be valid dates');
+    const query = new URLSearchParams({ currency, from: from.toISOString(), to: to.toISOString() });
+    const parsed = PlayerActivityJsonSchema.safeParse(this.unwrap(await this.request('GET', `/v1/players/${encodeURIComponent(playerId)}/activity?${query}`)));
+    if (!parsed.success) throw unavailable('malformed ledger response');
+    const a = parsed.data;
+    if (a.playerId !== playerId || a.currency !== currency || a.from.getTime() !== from.getTime() || a.to.getTime() !== to.getTime()) {
+      throw unavailable('ledger answered a different activity query');
+    }
+    return a;
   }
 
   private parseEntry(raw: Record<string, unknown>): LedgerEntry {
