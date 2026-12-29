@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import pg from 'pg';
 import { createPool, createTestDatabase, migrate, withClient, withTx, type TestDatabase } from './index';
+import { freezableProxy } from './testing';
 
 const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? 'postgres://postgres:postgres@localhost:5432/postgres';
 
@@ -104,6 +105,28 @@ describe('createPool timeouts', () => {
         for (const c of checks) expect(c).toEqual({ statement: '200ms', lock: '100ms' });
       } finally { await short.end(); }
     });
+  });
+});
+
+describe('queryTimeoutMs', () => {
+  it('fails the query on a connection that froze without closing, and replaces the connection', async () => {
+    const proxy = await freezableProxy(adminUrl);
+    const pool = createPool(proxy.url, { onError: () => undefined, queryTimeoutMs: 300 });
+    try {
+      await pool.query('select 1');
+      proxy.freeze();
+      await expect(withTx(pool, (c) => c.query('select 1'))).rejects.toThrow('Query read timeout');
+      expect((await pool.query('select 2 as n')).rows[0].n).toBe(2);
+    } finally {
+      await pool.end();
+      await proxy.close();
+    }
+  });
+
+  it('is off by default and must be a valid number', () => {
+    const pool = createPool(adminUrl);
+    expect((pool as any).options.query_timeout).toBeUndefined();
+    expect(() => createPool(adminUrl, { queryTimeoutMs: -1 })).toThrow('queryTimeoutMs');
   });
 });
 

@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import pg from 'pg';
 
 export type { Pool, PoolClient } from 'pg';
+export * from './errors';
 
 // Return Postgres bigint (int8) as string so callers convert with BigInt(); never lose precision.
 pg.types.setTypeParser(20, (v: string) => v);
@@ -17,6 +18,12 @@ export interface PoolOptions {
   lockTimeoutMs?: number;
   /** How long to wait for a connection, whether new or from an exhausted pool, in ms (0 = forever). Default 5 000. */
   connectionTimeoutMs?: number;
+  /**
+   * How long the client waits for the answer to a query, in ms (default: no limit). Unlike the two server-side timeouts it
+   * also ends the wait on a connection that has frozen without closing. Set it above `statementTimeoutMs`, so that the
+   * server gives up first and the outcome is known. A long-running loop (relay, consumer) should always set it.
+   */
+  queryTimeoutMs?: number;
 }
 
 export const DEFAULT_STATEMENT_TIMEOUT_MS = 10_000;
@@ -41,7 +48,7 @@ const timeoutMs = (value: number | undefined, fallback: number, name: string): n
  * two whenever the ledger's timeouts are raised.
  *
  * TCP keepalive finds connections whose other end has vanished without closing them. It does not find a server that still
- * acknowledges packets but never answers: that needs pg's `query_timeout`, which is not set here.
+ * acknowledges packets but never answers: that needs `queryTimeoutMs`, which is off by default.
  */
 export const createPool = (url: string, onErrorOrOptions: ((err: Error) => void) | PoolOptions = {}): pg.Pool => {
   const opts: PoolOptions = typeof onErrorOrOptions === 'function' ? { onError: onErrorOrOptions } : onErrorOrOptions;
@@ -54,6 +61,7 @@ export const createPool = (url: string, onErrorOrOptions: ((err: Error) => void)
     statement_timeout: timeoutMs(opts.statementTimeoutMs, DEFAULT_STATEMENT_TIMEOUT_MS, 'statementTimeoutMs'),
     lock_timeout: timeoutMs(opts.lockTimeoutMs, DEFAULT_LOCK_TIMEOUT_MS, 'lockTimeoutMs'),
     connectionTimeoutMillis: timeoutMs(opts.connectionTimeoutMs, DEFAULT_CONNECTION_TIMEOUT_MS, 'connectionTimeoutMs'),
+    ...(opts.queryTimeoutMs === undefined ? {} : { query_timeout: timeoutMs(opts.queryTimeoutMs, 0, 'queryTimeoutMs') }),
   });
   pool.on('error', opts.onError ?? ((err) => console.error('pg pool idle client error:', err.message)));
   return pool;
