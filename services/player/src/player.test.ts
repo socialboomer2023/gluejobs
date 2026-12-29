@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { outboxMigrations } from '@gp/outbox';
 import { ErrorCode } from '@gp/contracts';
@@ -8,7 +8,11 @@ import { PlayerService } from './player';
 
 let db: TestDatabase;
 let players: PlayerService;
-beforeAll(async () => { db = await createTestDatabase('player', [outboxMigrations, playerMigrations]); players = new PlayerService(db.pool); });
+let clock = new Date('2030-01-01T00:00:00Z');
+const H = 3600_000;
+const at = (h: number) => new Date(clock.getTime() + h * H);
+beforeAll(async () => { db = await createTestDatabase('player', [outboxMigrations, playerMigrations]); players = new PlayerService(db.pool, { now: () => clock }); });
+beforeEach(() => { clock = new Date('2030-01-01T00:00:00Z'); });
 afterAll(async () => { await db.drop(); });
 
 describe('PlayerService', () => {
@@ -21,7 +25,8 @@ describe('PlayerService', () => {
 
   it('records every status change with reason and actor, and emits an event', async () => {
     const p = await players.create({ jurisdiction: 'US-NJ' });
-    await players.setStatus(p.id, 'self_excluded', 'player request', 'player');
+    await players.setStatus(p.id, 'self_excluded', 'player request', 'player', { until: new Date('2030-01-03T00:00:00Z') });
+    clock = at(49);
     await players.setStatus(p.id, 'active', 'cool-off ended, verified by support', 'agent-7');
     expect((await players.get(p.id)).status).toBe('active');
     expect(await players.history(p.id)).toEqual([
@@ -30,6 +35,8 @@ describe('PlayerService', () => {
     ]);
     const events = await db.pool.query("select topic from outbox where msg_key = $1 order by id", [p.id]);
     expect(events.rows.map((r) => r.topic)).toEqual(['player.created', 'player.status_changed', 'player.status_changed']);
+    const payloads = await db.pool.query("select payload from outbox where msg_key = $1 and topic = 'player.status_changed' order by id", [p.id]);
+    expect(payloads.rows[0].payload).toMatchObject({ from: 'active', to: 'self_excluded', reason: 'player request', actor: 'player', selfExcludedUntil: '2030-01-03T00:00:00.000Z' });
   });
 
   it('requires a reason and actor, and reports unknown players', async () => {
@@ -64,6 +71,11 @@ describe('PlayerService', () => {
     expect(h).toHaveLength(2);
     expect(h[0].from).toBe('active');
     expect(h[1].from).toBe(h[0].to);
+    expect((await players.get(p.id)).status).toBe(h[1].to);
+    const ev = await db.pool.query("select payload from outbox where msg_key = $1 and topic = 'player.status_changed' order by id", [p.id]);
+    expect(ev.rows).toHaveLength(2);
+    expect(ev.rows[0].payload).toMatchObject({ from: 'active', to: h[0].to });
+    expect(ev.rows[1].payload).toMatchObject({ from: h[0].to, to: h[1].to });
   });
 
   it('returns typed errors over HTTP', async () => {
@@ -75,5 +87,125 @@ describe('PlayerService', () => {
     expect(nf.statusCode).toBe(404);
     expect(nf.json().error.code).toBe('NOT_FOUND');
     await app.close();
+  });
+
+  const count = async (id: string) => ({
+    h: (await db.pool.query('select count(*)::int n from player_status_history where player_id = $1', [id])).rows[0].n,
+    e: (await db.pool.query("select count(*)::int n from outbox where msg_key = $1 and topic = 'player.status_changed'", [id])).rows[0].n,
+  });
+
+  it('treats same-status changes as no-ops', async () => {
+    const p = await players.create({ jurisdiction: 'MT' });
+    await players.setStatus(p.id, 'active', 'r', 'a');
+    expect(await count(p.id)).toEqual({ h: 0, e: 0 });
+  });
+
+  it('allows several players with null externalRef', async () => {
+    await players.create({ jurisdiction: 'MT' });
+    await expect(players.create({ jurisdiction: 'MT' })).resolves.toMatchObject({ externalRef: null });
+  });
+
+  it('validates reason, actor, kycLevel and externalRef', async () => {
+    const p = await players.create({ jurisdiction: 'MT' });
+    const v = { code: ErrorCode.VALIDATION };
+    await expect(players.setStatus(p.id, 'blocked', '   ', 'a')).rejects.toMatchObject(v);
+    await expect(players.setStatus(p.id, 'blocked', 'x'.repeat(301), 'a')).rejects.toMatchObject(v);
+    await expect(players.setStatus(p.id, 'blocked', 'r', '  ')).rejects.toMatchObject(v);
+    await expect(players.setStatus(p.id, 'blocked', 'r', 'a'.repeat(101))).rejects.toMatchObject(v);
+    await expect(players.create({ jurisdiction: 'MT', kycLevel: 6 })).rejects.toMatchObject(v);
+    await expect(players.create({ jurisdiction: 'MT', kycLevel: -1 })).rejects.toMatchObject(v);
+    await expect(players.create({ jurisdiction: 'MT', kycLevel: 1.5 })).rejects.toMatchObject(v);
+    await expect(players.create({ jurisdiction: 'MT', externalRef: '  ' })).rejects.toMatchObject(v);
+    await expect(players.create({ jurisdiction: 'MT', externalRef: 'x'.repeat(101) })).rejects.toMatchObject(v);
+    await expect(players.create({ jurisdiction: 'MT', kycLevel: 5 })).resolves.toMatchObject({ kycLevel: 5 });
+  });
+
+  describe('self-exclusion', () => {
+    const rule = (rule: string) => ({ code: ErrorCode.RULE_VIOLATION, detail: expect.objectContaining({ rule }) });
+
+    it('rejects an exclusion shorter than the minimum period, or without until', async () => {
+      const p = await players.create({ jurisdiction: 'MT' });
+      await expect(players.setStatus(p.id, 'self_excluded', 'r', 'a', { until: at(1) })).rejects.toMatchObject(rule('self_exclusion_minimum_period'));
+      await expect(players.setStatus(p.id, 'self_excluded', 'r', 'a')).rejects.toMatchObject(rule('self_exclusion_minimum_period'));
+      expect(await count(p.id)).toEqual({ h: 0, e: 0 });
+      expect((await players.get(p.id)).status).toBe('active');
+    });
+
+    it('honours a configured minimum period', async () => {
+      const strict = new PlayerService(db.pool, { now: () => clock, minSelfExclusionMs: 1000 * H });
+      const p = await strict.create({ jurisdiction: 'MT' });
+      await expect(strict.setStatus(p.id, 'self_excluded', 'r', 'a', { until: at(48) })).rejects.toMatchObject(rule('self_exclusion_minimum_period'));
+    });
+
+    it('cannot be lifted early, nor laundered through blocked/suspended', async () => {
+      const p = await players.create({ jurisdiction: 'MT' });
+      const until = at(48);
+      const ex = await players.setStatus(p.id, 'self_excluded', 'r', 'player', { until });
+      expect(ex.selfExcludedUntil).toBe(until.toISOString());
+      await expect(players.setStatus(p.id, 'active', 'r', 'a')).rejects.toMatchObject(rule('self_exclusion_active'));
+      await expect(players.setStatus(p.id, 'active', 'r', 'a', { until: at(100) })).rejects.toMatchObject(rule('self_exclusion_active'));
+      expect(await count(p.id)).toEqual({ h: 1, e: 1 });
+      const blocked = await players.setStatus(p.id, 'blocked', 'fraud', 'ops');
+      expect(blocked.status).toBe('blocked');
+      expect(blocked.selfExcludedUntil).toBe(until.toISOString());
+      await expect(players.setStatus(p.id, 'active', 'r', 'a')).rejects.toMatchObject(rule('self_exclusion_active'));
+      const susp = await players.setStatus(p.id, 'suspended', 'r', 'ops');
+      expect(susp.selfExcludedUntil).toBe(until.toISOString());
+      await expect(players.setStatus(p.id, 'active', 'r', 'a')).rejects.toMatchObject(rule('self_exclusion_active'));
+      clock = at(49);
+      const back = await players.setStatus(p.id, 'active', 'cool-off over', 'a');
+      expect(back).toMatchObject({ status: 'active', selfExcludedUntil: null });
+      expect((await players.get(p.id)).selfExcludedUntil).toBeNull();
+    });
+
+    it('only ever extends an exclusion, and allows excluding a blocked player', async () => {
+      const p = await players.create({ jurisdiction: 'MT' });
+      await players.setStatus(p.id, 'blocked', 'r', 'ops');
+      const long = at(100);
+      await players.setStatus(p.id, 'self_excluded', 'r', 'player', { until: long });
+      await players.setStatus(p.id, 'blocked', 'r', 'ops');
+      const again = await players.setStatus(p.id, 'self_excluded', 'r', 'player', { until: at(30) });
+      expect(again.selfExcludedUntil).toBe(long.toISOString());
+      const ext = await players.setStatus(p.id, 'blocked', 'r', 'ops');
+      expect(ext.selfExcludedUntil).toBe(long.toISOString());
+      const later = at(200);
+      expect((await players.setStatus(p.id, 'self_excluded', 'r', 'player', { until: later })).selfExcludedUntil).toBe(later.toISOString());
+    });
+
+    it('re-excluding with an existing marker needs no until', async () => {
+      const p = await players.create({ jurisdiction: 'MT' });
+      await players.setStatus(p.id, 'self_excluded', 'r', 'player', { until: at(48) });
+      await players.setStatus(p.id, 'blocked', 'r', 'ops');
+      clock = at(47);
+      // marker still in future but less than the minimum remaining: marker alone does not satisfy the minimum
+      await expect(players.setStatus(p.id, 'self_excluded', 'r', 'player')).rejects.toMatchObject(rule('self_exclusion_minimum_period'));
+    });
+
+    it('is enforced over HTTP', async () => {
+      const app = buildPlayerApp(players);
+      const id = (await app.inject({ method: 'POST', url: '/v1/players', payload: { jurisdiction: 'GB' } })).json().id;
+      const put = (payload: object) => app.inject({ method: 'PUT', url: `/v1/players/${id}/status`, payload });
+      const short = await put({ status: 'self_excluded', reason: 'r', actor: 'a', until: at(1).toISOString() });
+      expect(short.statusCode).toBe(403);
+      expect(short.json().error.code).toBe('RULE_VIOLATION');
+      expect(short.json().error.detail.rule).toBe('self_exclusion_minimum_period');
+      expect((await put({ status: 'self_excluded', reason: 'r', actor: 'a', until: 'garbage' })).statusCode).toBe(400);
+      const ok = await put({ status: 'self_excluded', reason: 'r', actor: 'a', until: at(48).toISOString() });
+      expect(ok.statusCode).toBe(200);
+      expect(ok.json().selfExcludedUntil).toBe(at(48).toISOString());
+      const early = await put({ status: 'active', reason: 'r', actor: 'a' });
+      expect(early.statusCode).toBe(403);
+      expect(early.json().error.detail.rule).toBe('self_exclusion_active');
+      await app.close();
+    });
+
+    it('keeps status history append-only and constrained at the database', async () => {
+      const p = await players.create({ jurisdiction: 'MT' });
+      await players.setStatus(p.id, 'blocked', 'r', 'a');
+      await expect(db.pool.query('update player_status_history set reason = $2 where player_id = $1', [p.id, 'x'])).rejects.toMatchObject({ code: '55000' });
+      await expect(db.pool.query('delete from player_status_history where player_id = $1', [p.id])).rejects.toMatchObject({ code: '55000' });
+      await expect(db.pool.query("insert into player_status_history (player_id, from_status, to_status, reason, actor) values ($1,'active','bogus','r','a')", [p.id])).rejects.toMatchObject({ code: '23514' });
+      await expect(db.pool.query('update players set kyc_level = 9 where id = $1', [p.id])).rejects.toMatchObject({ code: '23514' });
+    });
   });
 });
