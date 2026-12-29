@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { until } from '@gp/broker/testing';
 import { consumerMigrations } from '@gp/consumer';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { drain, outboxMigrations } from '@gp/outbox';
@@ -127,6 +128,21 @@ describe('raising', () => {
     const applied = await Promise.all(Array.from({ length: 6 }, applyDue));
     expect(applied.reduce((a, c) => a + c, 0)).toBe(1);
     expect((await history()).filter((h) => h.startsWith('raise_applied'))).toHaveLength(1);
+  });
+  it('a raise that is replaced while the applier waits for it is not applied early', async () => {
+    await set(100n); await set(200n);
+    later(24 * HOUR);
+    const holder = await db.pool.connect();
+    try {
+      await holder.query('begin');
+      await holder.query('select 1 from player_state where player_id = $1 for update', [player]);
+      const waiting = applyDue();
+      await until(async () => (await db.pool.query(`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)).rowCount! > 0, 'the applier to wait');
+      await holder.query('update pending_limit_changes set amount = 900, requested_at = $2, apply_after = $3 where player_id = $1', [player, now, new Date(now.getTime() + 24 * HOUR)]);
+      await holder.query('commit');
+      expect(await waiting).toBe(0);
+      expect(await state()).toEqual(['100', '900']);
+    } finally { holder.release(); }
   });
   it('a lowering that races with the applier always wins or comes second, and the raise never survives it', async () => {
     for (let i = 0; i < 8; i++) {

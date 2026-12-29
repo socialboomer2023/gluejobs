@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { until } from '@gp/broker/testing';
 import { createPool, createTestDatabase, createTransportPool, type Pool, type TestDatabase } from '@gp/db';
 import { freezableProxy } from '@gp/db/src/testing';
 import { consumerMigrations } from '@gp/consumer';
@@ -159,6 +160,11 @@ describe('periods', () => {
       now = new Date('2026-06-10T12:00:00Z');
       const used = async () => { await checks.checkBet(bet(`x${++n}`, { amount: 1n })); return (await db.pool.query('select inputs from decisions where player_id = $1 order by id desc limit 1', [player])).rows[0].inputs.used.wager; };
       expect(await used()).toEqual({ day: '1000', week: '1100', month: '1110' });
+      await put('2026-06-29T00:00:00Z', 7); // Monday
+      now = new Date('2026-07-02T12:00:00Z'); // the week began before the month
+      expect(await used()).toEqual({ day: '0', week: '7', month: '0' });
+      now = new Date('2026-06-10T12:00:00Z');
+      await db.pool.query(`delete from player_counters where player_id = $1 and bucket_start > '2026-06-20'`, [player]);
       await configs.create({ scope: 'jurisdiction', scopeKey: 'NZ', version: 1, rules: { utcOffsetMinutes: 720 }, createdBy: 'ops' });
       await seedPlayer(db.pool, player, { jurisdiction: 'NZ' }); // it is 11 June there, 00:00; the month began on 31 May, 12:00 UTC
       expect(await used()).toEqual({ day: '0', week: '1100', month: '1111' });
@@ -286,13 +292,13 @@ describe('no verdict, and nothing stored', () => {
       expect((await frozen.checkBet(bet('a'))).verdict).toBe('allow'); // on a new connection
     } finally { await proxy.close(); await pool.end(); }
   });
-  /** A pool whose connections do something extra right before the audit row is written. */
-  const sabotaged = (sabotage: (query: (sql: string) => Promise<unknown>) => Promise<void>): Pool => {
+  /** A pool whose connections do something extra right before the statement that contains `at`. */
+  const sabotaged = (sabotage: (query: (sql: string) => Promise<unknown>) => Promise<unknown>, at = 'insert into decisions'): Pool => {
     const pool = createTransportPool(db.url, { onError: () => undefined });
     pool.on('connect', (client) => {
       const query = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>;
       (client as { query: unknown }).query = async (...a: unknown[]) => {
-        if (typeof a[0] === 'string' && a[0].includes('insert into decisions')) await sabotage((sql) => query(sql));
+        if (typeof a[0] === 'string' && a[0].includes(at)) await sabotage((sql) => query(sql));
         return query(...a);
       };
     });
@@ -303,6 +309,11 @@ describe('no verdict, and nothing stored', () => {
     try { await expect(build(pool).checkBet(bet('a'))).rejects.toMatchObject({ code: ErrorCode.RULES_UNAVAILABLE, detail: { retryable: true } }); } finally { await pool.end(); }
     expect(await decisions()).toBe(0);
     expect((await checks.checkBet(bet('a'))).replayed).toBe(false);
+  });
+  it('when a rebuild begins in the middle of a check: the counters are not read without the flag', async () => {
+    const pool = sabotaged(() => forceServing(db.pool, false), 'left join player_counters');
+    try { await expect(build(pool).checkBet(bet('a'))).rejects.toMatchObject(unavailable('not_serving')); } finally { await pool.end(); await forceServing(db.pool); }
+    expect(await decisions()).toBe(0);
   });
   it('when the transaction was aborted without a sign', async () => {
     const pool = createTransportPool(db.url);
@@ -323,6 +334,21 @@ describe('no verdict, and nothing stored', () => {
     expect(() => build(pool)).toThrow(/query timeout/);
     void pool.end();
   });
+});
+
+it('a check that had to wait decides by the time at which its turn comes', async () => {
+  await seedPlayer(db.pool, player, { until: new Date(now.getTime() + 1000) });
+  await db.pool.query('insert into player_state (player_id, currency) values ($1, $2)', [player, 'USD']);
+  const holder = await db.pool.connect();
+  try {
+    await holder.query('begin');
+    await holder.query('select 1 from player_state where player_id = $1 for update', [player]);
+    const waiting = checks.checkBet(bet('w'));
+    await until(async () => (await count(`select count(*) as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)) > 0, 'the check to wait');
+    later(1000); // the exclusion ends meanwhile
+    await holder.query('commit');
+    expect((await waiting).verdict).toBe('allow');
+  } finally { holder.release(); }
 });
 
 it('more checks at once than the pool has connections do not deadlock', async () => {

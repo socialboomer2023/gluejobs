@@ -75,6 +75,8 @@ export interface RuntimeOptions extends Omit<RulesServiceOptions, 'lag' | 'block
   onLag?: (l: { group: string; lag: bigint }) => unknown;
   /** Called one after the other at the end of `stop`, for example `[() => broker.close(), () => pool.end()]`. */
   closeAfterStop?: (() => Promise<unknown>)[];
+  /** Longest wait for each of them. Then it is reported, and the next one has its turn. Default 15 000. */
+  closeTimeoutMs?: number;
 }
 
 export interface RuntimeStatus {
@@ -147,7 +149,7 @@ export class RulesRuntime {
       await this.starting?.catch(() => undefined);
       await Promise.all([...this.loops.map((l) => l.stop()), this.consumers?.counters.stop(), this.consumers?.eligibility.stop()]);
       for (const close of this.o.closeAfterStop ?? []) {
-        try { await close(); } catch (e) { this.service.guard.report('stop', e); }
+        try { await withTimeout((async () => close())(), this.o.closeTimeoutMs ?? 15_000, () => new Error('closing took too long')); } catch (e) { this.service.guard.report('stop', e); }
       }
     })());
   }

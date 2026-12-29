@@ -172,6 +172,15 @@ describe('RulesRuntime', () => {
     await expect(r.start()).rejects.toThrow(/once/);
   });
 
+  it('something that does not close cannot hold up the rest', async () => {
+    const ended: string[] = [];
+    const failures: string[] = [];
+    const r = await start({ closeTimeoutMs: 5, onFailure: (f) => { failures.push(`${f.operation}: ${f.causeMessage}`); }, closeAfterStop: [() => new Promise(() => undefined), async () => { ended.push('next'); }] });
+    await r.stop();
+    expect(ended).toEqual(['next']);
+    expect(failures).toContain('stop: closing took too long');
+  });
+
   it('a start that fails leaves nothing running', async () => {
     const bad = new TestBroker();
     await bad.createTopics([{ topic: 'ledger.entry' }]); // the topic of the second consumer is missing

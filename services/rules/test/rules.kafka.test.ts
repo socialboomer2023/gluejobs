@@ -1,9 +1,10 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { Broker } from '@gp/broker';
+import { withTimeout, type Broker } from '@gp/broker';
 import { until } from '@gp/broker/testing';
-import { CAN_KILL_KAFKA, HAS_KAFKA, kafkaControl, testKafka, withTopicPrefix } from '@gp/broker/testing/kafka-env';
+import { CAN_KILL_KAFKA, HAS_KAFKA, testKafka, withTopicPrefix } from '@gp/broker/testing/kafka-env';
 import { ErrorCode } from '@gp/contracts';
 import { World, retrying, type Instance } from './world';
 
@@ -16,6 +17,9 @@ const runChild = (dbUrl: string, prefix: string, dieAfter: number): Promise<stri
   child.on('error', reject);
   child.on('exit', (_code, signal) => { clearTimeout(timer); resolve(signal); });
 });
+
+/** Does not block the event loop: starting the broker takes seconds, in which the query timeouts of the services would run out. */
+const kafkaControl = (command: 'kill' | 'start') => promisify(execFile)(process.env.KAFKA_CONTROL!, [command], { timeout: 90_000 });
 
 const LIMIT = 1000n;
 const STAKE = 70n;
@@ -33,7 +37,11 @@ describe.skipIf(!HAS_KAFKA)('rules over real Kafka', () => {
     rules = await w.startRules({ maxEventLagMs: 3_000 });
     await w.open(rules);
   });
-  afterEach(async () => { await rules?.stop(); await w?.stop(); await broker?.close(); });
+  afterEach(async () => {
+    // Each with its own limit, so that a shutdown that hangs says where.
+    const steps: [string, () => Promise<unknown> | undefined][] = [['rules', () => rules?.stop()], ['world', () => w?.stop()], ['broker', () => broker?.close()]];
+    for (const [name, step] of steps) await withTimeout(Promise.resolve(step()), 19_000, () => new Error(`${name} did not stop`));
+  });
 
   const load = async (players: string[], bets: number, onAccepted: () => void = () => undefined) => {
     const wallet = w.wallet(rules);
@@ -70,12 +78,11 @@ describe.skipIf(!HAS_KAFKA)('rules over real Kafka', () => {
     const children = Promise.all([runChild(w.dbs.rules.url, prefix, 5), runChild(w.dbs.rules.url, prefix, 9)]);
     let done = false;
     const loading = load(ids, 30).then(() => { done = true; });
-    // Deposits of other players keep events coming until both children have died.
+    // Deposits of ever new players keep events coming on every partition until both children have died.
     const wallet = w.wallet(rules);
-    const extra = await w.player();
     let dead = false;
     void children.then(() => { dead = true; });
-    for (let i = 0; !dead; i++) await retrying(() => wallet.deposit({ playerId: extra, currency: 'USD', amount: 1n, idempotencyKey: `extra-${i}` })).then(() => w.player());
+    while (!dead) { const playerId = await w.player(); await retrying(() => wallet.deposit({ playerId, currency: 'USD', amount: 1n, idempotencyKey: `extra-${playerId}` })); }
     expect(await children).toEqual(['SIGKILL', 'SIGKILL']);
     await loading;
     expect(done).toBe(true);
@@ -87,16 +94,16 @@ describe.skipIf(!HAS_KAFKA)('rules over real Kafka', () => {
   it.skipIf(!CAN_KILL_KAFKA)('Kafka killed under load: no bets once player data is stale, and nothing is lost', async () => {
     const ids = await players(8);
     let accepted = 0;
-    let wasDown = false;
-    const loading = load(ids, 30, () => { if (++accepted === 20) { kafkaControl('kill'); wasDown = true; } });
-    await until(() => wasDown, 'the broker to be killed');
+    const loading = load(ids, 30, () => { accepted++; });
+    await until(() => accepted >= 20, 'bets to flow');
+    await kafkaControl('kill');
     await until(() => rules.runtime.service.blocked() === 'stale_player_data', 'the service to refuse');
     const p = ids[0]!;
     await expect(w.wallet(rules).reserve({ betId: `${p}-late`, roundId: 'r', playerId: p, currency: 'USD', amount: 1n })).rejects.toMatchObject({ code: ErrorCode.RULES_UNAVAILABLE });
-    kafkaControl('start');
+    await kafkaControl('start');
     await until(() => rules.runtime.service.blocked() === null, 'the service to recover', 60_000);
     await loading;
     await expectExactlyTheLimit(ids);
-    console.log(`kafka killed after ${20} bets, ${accepted} accepted in the end, ${(await rules.runtime.status()).consumers.counters.duplicates} duplicates recognised`);
+    console.log(`kafka killed under load: ${accepted} accepted in the end, ${(await rules.runtime.status()).consumers.counters.duplicates} duplicates recognised`);
   });
 });

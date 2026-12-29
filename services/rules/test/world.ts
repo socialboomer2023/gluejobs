@@ -37,6 +37,8 @@ export class World {
       createTestDatabase(`${label}_l`, [outboxMigrations, ledgerMigrations]), createTestDatabase(`${label}_w`, [outboxMigrations, walletMigrations]),
       createTestDatabase(`${label}_p`, [outboxMigrations, playerMigrations]), createTestDatabase(`${label}_r`, [outboxMigrations, consumerMigrations, rulesMigrations]),
     ]);
+    // Several files run at once, and the server has 100 connections.
+    for (const d of [ledger, wallet, player, rules]) (d.pool.options as { max: number }).max = 6;
     await broker.createTopics([...COUNTERS_TOPICS, ...ELIGIBILITY_TOPICS].map((topic) => ({ topic, partitions: 4 })));
     const app = buildLedgerApp(ledger.pool);
     const url = await app.listen({ port: 0, host: '127.0.0.1' });
@@ -52,6 +54,7 @@ export class World {
 
   async startRules(o: Partial<RuntimeOptions> = {}, port = 0): Promise<Instance> {
     const pool = createTransportPool(this.dbs.rules.url, { onError: () => undefined });
+    (pool.options as { max: number }).max = 8;
     const runtime = new RulesRuntime({
       pool, broker: this.broker, ledger: this.ledger, now: this.now, closeAfterStop: [() => pool.end()],
       sweepIntervalMs: 20, applyIntervalMs: 20, freshnessIntervalMs: 10, ...o,

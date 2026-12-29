@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { until } from '@gp/broker/testing';
 import { NonRetryableError } from '@gp/consumer';
 import { createTestDatabase, withTx, type TestDatabase } from '@gp/db';
 import { solePlayerIdOf, type EventOf } from '@gp/contracts';
@@ -74,6 +75,21 @@ describe('counters', () => {
     expect(await buckets(other)).toEqual([row({ deposited: 20 })]);
   });
 
+  it('an entry of two players locks them in sorted order, so that two such entries cannot block each other', async () => {
+    const [a, z] = [`${p}-a`, `${p}-z`];
+    for (const x of [a, z]) await db.pool.query(`insert into player_state (player_id, currency) values ($1, 'USD')`, [x]);
+    const holder = await db.pool.connect();
+    try {
+      await holder.query('begin');
+      await holder.query('select 1 from player_state where player_id = $1 for update', [a]);
+      const waiting = apply(entry('transfer', `t:${p}`, [[`player:${z}:cash`, -5], [`player:${a}:cash`, 5]]));
+      await until(async () => (await db.pool.query(`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)).rowCount! > 0, 'the entry to wait');
+      expect((await holder.query('select 1 from player_state where player_id = $1 for update skip locked', [z])).rowCount, 'z is not locked before a').toBe(1);
+      await holder.query('commit');
+      await waiting;
+    } finally { holder.release(); }
+  });
+
   it('entries of no player change nothing', async () => {
     const before = (await db.pool.query('select count(*) as n from player_counters')).rows;
     await apply(entry('fee', `f:${p}`, [['house:rake', 5], ['house:wagers', -5]]));
@@ -142,6 +158,7 @@ describe('eligibility', () => {
     await created();
     await status(9, 'self_excluded', '2030-01-01T00:00:00.000Z');
     await status(5, 'active');
+    expect((await read()).status).toBe('self_excluded');
     await status(10, 'blocked', '2030-01-01T00:00:00.000Z');
     await kyc(7, 4);
     await kyc(6, 1);
