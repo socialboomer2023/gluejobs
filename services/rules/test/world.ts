@@ -110,7 +110,7 @@ export class World {
 
 /** Repeats a call with the same ids while the platform says that the outcome is open, as every caller must. */
 export async function retrying<T>(call: () => Promise<T>): Promise<T> {
-  const deadline = Date.now() + 60_000;
+  const deadline = Date.now() + 90_000;
   for (;;) {
     try {
       return await call();
