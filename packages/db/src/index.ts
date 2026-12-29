@@ -54,26 +54,45 @@ export const createPool = (url: string, onErrorOrOptions: ((err: Error) => void)
   return pool;
 };
 
-export async function withTx<T>(pool: pg.Pool, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+const toError = (e: unknown): Error => (e instanceof Error ? e : new Error(String(e)));
+
+/**
+ * Checks a client out for the duration of fn and always gives it back. Use this instead of `pool.connect()`.
+ *
+ * pg-pool removes its own error listener at checkout, so a connection that dies while no query is running (failover, admin
+ * terminate) would raise an uncaught 'error' event and crash the process. The listener attached here prevents that: later
+ * queries on the client reject, and the dead client is destroyed instead of returned to the pool. fn can also call
+ * `discard` when it leaves the connection in an unknown state.
+ */
+export async function withClient<T>(pool: pg.Pool, fn: (client: pg.PoolClient, discard: (err: unknown) => void) => Promise<T>): Promise<T> {
   const client = await pool.connect();
-  let destroy: Error | undefined;
+  let broken: Error | undefined;
+  const discard = (err: unknown): void => { broken ??= toError(err); };
+  client.on('error', discard);
   try {
-    await client.query('BEGIN');
-    const result = await fn(client);
-    await client.query('COMMIT');
-    return result;
-  } catch (err) {
-    try {
-      await client.query('ROLLBACK');
-    } catch (rollbackErr) {
-      // Connection is in an unknown state: have pg destroy it instead of returning it to the pool.
-      destroy = rollbackErr instanceof Error ? rollbackErr : new Error(String(rollbackErr));
-    }
-    throw err;
+    return await fn(client, discard);
   } finally {
-    if (destroy) client.release(destroy);
-    else client.release();
+    if (broken) {
+      client.release(broken); // destroyed; the listener stays for any error its teardown still emits
+    } else {
+      client.release(); // the pool's idle listener is attached again before ours goes
+      client.removeListener('error', discard);
+    }
   }
+}
+
+export async function withTx<T>(pool: pg.Pool, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+  return withClient(pool, async (client, discard) => {
+    try {
+      await client.query('BEGIN');
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(discard); // the original error is what the caller needs
+      throw err;
+    }
+  });
 }
 
 export interface MigrationSource {
@@ -90,38 +109,36 @@ const MIGRATION_LOCK_KEY = 727274;
  * `lock_timeout` stays in force inside each migration, so DDL cannot queue behind live traffic indefinitely.
  */
 export async function migrate(pool: pg.Pool, sources: MigrationSource[]): Promise<string[]> {
-  const lock = await pool.connect();
-  try {
-    await lock.query('set statement_timeout = 0; set lock_timeout = 0');
-    await lock.query('select pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]);
-    await lock.query('create table if not exists schema_migrations (name text primary key, applied_at timestamptz not null default now())');
-    const applied: string[] = [];
-    for (const source of sources) {
-      const files = readdirSync(source.dir).filter((f) => f.endsWith('.sql')).sort();
-      for (const file of files) {
-        const key = `${source.name}/${file}`;
-        const done = await lock.query('select 1 from schema_migrations where name = $1', [key]);
-        if (done.rowCount) continue;
-        await withTx(pool, async (c) => {
-          await c.query('set local statement_timeout = 0');
-          await c.query(readFileSync(join(source.dir, file), 'utf8'));
-          await c.query('insert into schema_migrations(name) values ($1)', [key]);
-        });
-        applied.push(key);
+  return withClient(pool, async (lock, discard) => {
+    try {
+      await lock.query('set statement_timeout = 0; set lock_timeout = 0');
+      await lock.query('select pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]);
+      await lock.query('create table if not exists schema_migrations (name text primary key, applied_at timestamptz not null default now())');
+      const applied: string[] = [];
+      for (const source of sources) {
+        const files = readdirSync(source.dir).filter((f) => f.endsWith('.sql')).sort();
+        for (const file of files) {
+          const key = `${source.name}/${file}`;
+          const done = await lock.query('select 1 from schema_migrations where name = $1', [key]);
+          if (done.rowCount) continue;
+          await withTx(pool, async (c) => {
+            await c.query('set local statement_timeout = 0');
+            await c.query(readFileSync(join(source.dir, file), 'utf8'));
+            await c.query('insert into schema_migrations(name) values ($1)', [key]);
+          });
+          applied.push(key);
+        }
+      }
+      return applied;
+    } finally {
+      try {
+        await lock.query('select pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]);
+        await lock.query('reset statement_timeout; reset lock_timeout'); // back to the pool's own values
+      } catch (e) {
+        discard(e); // destroying the connection also releases the session lock
       }
     }
-    return applied;
-  } finally {
-    let unlockErr: Error | undefined;
-    try {
-      await lock.query('select pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]);
-      await lock.query('reset statement_timeout; reset lock_timeout'); // back to the pool's own values
-    } catch (e) {
-      unlockErr = e instanceof Error ? e : new Error(String(e));
-    }
-    // If unlock failed, destroy the connection: that also releases the session lock.
-    lock.release(unlockErr);
-  }
+  });
 }
 
 export interface TestDatabase {

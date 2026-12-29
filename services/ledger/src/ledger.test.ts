@@ -135,6 +135,26 @@ const unlock = async (pool: TestDatabase['pool']) => {
   await pool.query('alter table postings disable trigger postings_immutable');
 };
 
+describe('audit connection handling', () => {
+  it('checks its client out through withClient, so a lost connection cannot crash the process', async () => {
+    const t = await fresh('ledger_auditconn');
+    try {
+      await postEntry(t.pool, deposit('c', 1n));
+      const listeners: number[] = [];
+      const connect = t.pool.connect.bind(t.pool);
+      t.pool.connect = (async () => {
+        const c = await connect();
+        const query = c.query.bind(c) as (...a: unknown[]) => unknown;
+        c.query = ((...a: unknown[]) => { listeners.push(c.listenerCount('error')); return query(...a); }) as typeof c.query;
+        return c;
+      }) as typeof t.pool.connect;
+      expect((await audit(t.pool, 'USD')).chainOk).toBe(true);
+      expect(listeners.length).toBeGreaterThan(3);
+      expect(listeners.every((n) => n === 1)).toBe(true);
+    } finally { await t.drop(); }
+  });
+});
+
 describe('audit tamper detection', () => {
   const setup = async (name: string) => {
     const t = await fresh(name);

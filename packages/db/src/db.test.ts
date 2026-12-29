@@ -3,8 +3,9 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import pg from 'pg';
-import { createPool, createTestDatabase, migrate, withTx, type TestDatabase } from './index';
+import { createPool, createTestDatabase, migrate, withClient, withTx, type TestDatabase } from './index';
 
 const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? 'postgres://postgres:postgres@localhost:5432/postgres';
 
@@ -105,13 +106,13 @@ describe('createPool timeouts', () => {
 describe('withTx', () => {
   const fakePool = (rollbackFails: boolean) => {
     const releases: unknown[][] = [];
-    const client = {
+    const client = Object.assign(new EventEmitter(), {
       query: async (text: string) => {
         if (text === 'ROLLBACK' && rollbackFails) throw new Error('rollback failed');
         return { rows: [], rowCount: 0 };
       },
       release: (...args: unknown[]) => { releases.push(args); },
-    };
+    });
     return { pool: { connect: async () => client } as unknown as pg.Pool, releases };
   };
 
@@ -129,6 +130,63 @@ describe('withTx', () => {
     const failed = fakePool(false);
     await expect(withTx(failed.pool, async () => { throw new Error('x'); })).rejects.toThrow('x');
     expect(failed.releases[0]![0]).toBeFalsy();
+  });
+});
+
+describe('a connection lost while checked out', () => {
+  const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
+  /** Runs fn while recording uncaught exceptions, which would crash a real process. */
+  const uncaughtDuring = async (fn: () => Promise<void>): Promise<unknown[]> => {
+    const seen: unknown[] = [];
+    const others = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    process.on('uncaughtException', (e) => seen.push(e));
+    try { await fn(); await sleep(20); } finally {
+      process.removeAllListeners('uncaughtException');
+      for (const l of others) process.on('uncaughtException', l);
+    }
+    return seen;
+  };
+  const killBackend = async (c: pg.PoolClient) => {
+    const { pid } = (await c.query('select pg_backend_pid() as pid')).rows[0];
+    const admin = new pg.Client({ connectionString: adminUrl });
+    await admin.connect();
+    await admin.query('select pg_terminate_backend($1)', [pid]);
+    await admin.end();
+    await sleep(100); // the callback is busy elsewhere (no query running) when the connection dies
+  };
+  const usable = async (pool: pg.Pool) => {
+    expect((await pool.query('select 1 as one')).rows).toEqual([{ one: 1 }]);
+    expect(pool.totalCount).toBe(1); // the dead client was destroyed, not returned
+  };
+
+  it('withClient: does not crash, discards the client and keeps the pool usable', async () => {
+    await withFreshDb(async (pool) => {
+      const uncaught = await uncaughtDuring(async () => {
+        expect(await withClient(pool, async (c) => { await killBackend(c); return 'finished'; })).toBe('finished');
+        await expect(withClient(pool, async (c) => { await killBackend(c); await c.query('select 1'); })).rejects.toBeInstanceOf(Error);
+      });
+      expect(uncaught).toEqual([]);
+      await usable(pool);
+    });
+  });
+
+  it('withTx: rejects because the commit cannot succeed', async () => {
+    await withFreshDb(async (pool) => {
+      const uncaught = await uncaughtDuring(async () => {
+        await expect(withTx(pool, killBackend)).rejects.toBeInstanceOf(Error);
+      });
+      expect(uncaught).toEqual([]);
+      await usable(pool);
+    });
+  });
+
+  it('leaves no listeners behind on a healthy client', async () => {
+    await withFreshDb(async (pool) => {
+      const counts: number[] = [];
+      for (let i = 0; i < 3; i++) await withClient(pool, async (c) => { counts.push(c.listenerCount('error')); });
+      expect(counts).toEqual([1, 1, 1]);
+    });
   });
 });
 

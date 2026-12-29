@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from '@gp/db';
-import { withTx } from '@gp/db';
+import { withClient, withTx } from '@gp/db';
 import { enqueue } from '@gp/outbox';
 import { fingerprint } from '@gp/idempotency';
 import { isCurrencyCode } from '@gp/money';
@@ -156,63 +156,62 @@ const AUDIT_PAGE = 500;
  * and checks the currency nets to zero. Everything is read in one REPEATABLE READ snapshot.
  */
 export async function audit(pool: Pool, currency: string): Promise<AuditReport> {
-  const c = await pool.connect();
-  try {
-    await c.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    await c.query('set local statement_timeout = 0'); // full scans of a large ledger may outlast the service timeout; nothing is locked
-    let prev = GENESIS_HASH;
-    let lastSeq = 0;
-    let count = 0;
-    let brokenAtSeq: number | null = null;
-    for (;;) {
-      const page = await c.query('select * from journal_entries where currency = $1 and seq > $2 order by seq limit $3', [currency, lastSeq, AUDIT_PAGE]);
-      if (!page.rowCount) break;
-      const seqs = page.rows.map((r) => r.seq);
-      const ps = await c.query('select entry_seq, account_id, amount from postings where entry_seq = any($1::bigint[]) order by entry_seq, id', [seqs]);
-      const bySeq = new Map<string, { accountId: string; amount: bigint }[]>();
-      for (const p of ps.rows) {
-        const k = String(p.entry_seq);
-        if (!bySeq.has(k)) bySeq.set(k, []);
-        bySeq.get(k)!.push({ accountId: p.account_id, amount: BigInt(p.amount) });
+  return withClient(pool, async (c, discard) => {
+    try {
+      await c.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      await c.query('set local statement_timeout = 0'); // full scans of a large ledger may outlast the service timeout; nothing is locked
+      let prev = GENESIS_HASH;
+      let lastSeq = 0;
+      let count = 0;
+      let brokenAtSeq: number | null = null;
+      for (;;) {
+        const page = await c.query('select * from journal_entries where currency = $1 and seq > $2 order by seq limit $3', [currency, lastSeq, AUDIT_PAGE]);
+        if (!page.rowCount) break;
+        const seqs = page.rows.map((r) => r.seq);
+        const ps = await c.query('select entry_seq, account_id, amount from postings where entry_seq = any($1::bigint[]) order by entry_seq, id', [seqs]);
+        const bySeq = new Map<string, { accountId: string; amount: bigint }[]>();
+        for (const p of ps.rows) {
+          const k = String(p.entry_seq);
+          if (!bySeq.has(k)) bySeq.set(k, []);
+          bySeq.get(k)!.push({ accountId: p.account_id, amount: BigInt(p.amount) });
+        }
+        for (const row of page.rows) {
+          const expected = computeHash({
+            prevHash: prev, id: row.id, client: row.client, idempotencyKey: row.idempotency_key, kind: row.kind, ref: row.ref,
+            currency: row.currency, postings: bySeq.get(String(row.seq)) ?? [], createdAt: row.created_at,
+          });
+          if (row.prev_hash !== prev || row.hash !== expected) { brokenAtSeq = Number(row.seq); break; }
+          prev = row.hash;
+          lastSeq = Number(row.seq);
+          count++;
+        }
+        if (brokenAtSeq !== null || page.rowCount < AUDIT_PAGE) break;
       }
-      for (const row of page.rows) {
-        const expected = computeHash({
-          prevHash: prev, id: row.id, client: row.client, idempotencyKey: row.idempotency_key, kind: row.kind, ref: row.ref,
-          currency: row.currency, postings: bySeq.get(String(row.seq)) ?? [], createdAt: row.created_at,
-        });
-        if (row.prev_hash !== prev || row.hash !== expected) { brokenAtSeq = Number(row.seq); break; }
-        prev = row.hash;
-        lastSeq = Number(row.seq);
-        count++;
+
+      const headRow = (await c.query('select last_hash, last_seq from chain_heads where currency = $1', [currency])).rows[0];
+      let headMatches: boolean;
+      if (brokenAtSeq !== null) headMatches = false;
+      else if (count === 0) headMatches = !headRow || (Number(headRow.last_seq) === 0 && headRow.last_hash === GENESIS_HASH);
+      else headMatches = !!headRow && Number(headRow.last_seq) === lastSeq && headRow.last_hash === prev;
+
+      const rebuilt = await c.query('select account_id, sum(amount)::text as total from postings where currency = $1 group by account_id', [currency]);
+      const cached = await c.query('select account_id, balance from balances where currency = $1', [currency]);
+      await c.query('COMMIT');
+      const expectedMap = new Map(rebuilt.rows.map((r) => [r.account_id as string, BigInt(r.total)]));
+      const actualMap = new Map(cached.rows.map((r) => [r.account_id as string, BigInt(r.balance)]));
+      const mismatches: AuditReport['balanceMismatches'] = [];
+      for (const id of new Set([...expectedMap.keys(), ...actualMap.keys()])) {
+        const expected = expectedMap.get(id) ?? 0n;
+        const actual = actualMap.get(id) ?? 0n;
+        if (expected !== actual) mismatches.push({ accountId: id, expected, actual });
       }
-      if (brokenAtSeq !== null || page.rowCount < AUDIT_PAGE) break;
+      const net = [...expectedMap.values()].reduce((a, b) => a + b, 0n);
+      return { currency, entries: count, chainOk: brokenAtSeq === null && headMatches, headMatches, brokenAtSeq, balanceMismatches: mismatches, currencyNetZero: net === 0n };
+    } catch (e) {
+      await c.query('ROLLBACK').catch(discard);
+      throw e;
     }
-
-    const headRow = (await c.query('select last_hash, last_seq from chain_heads where currency = $1', [currency])).rows[0];
-    let headMatches: boolean;
-    if (brokenAtSeq !== null) headMatches = false;
-    else if (count === 0) headMatches = !headRow || (Number(headRow.last_seq) === 0 && headRow.last_hash === GENESIS_HASH);
-    else headMatches = !!headRow && Number(headRow.last_seq) === lastSeq && headRow.last_hash === prev;
-
-    const rebuilt = await c.query('select account_id, sum(amount)::text as total from postings where currency = $1 group by account_id', [currency]);
-    const cached = await c.query('select account_id, balance from balances where currency = $1', [currency]);
-    await c.query('COMMIT');
-    const expectedMap = new Map(rebuilt.rows.map((r) => [r.account_id as string, BigInt(r.total)]));
-    const actualMap = new Map(cached.rows.map((r) => [r.account_id as string, BigInt(r.balance)]));
-    const mismatches: AuditReport['balanceMismatches'] = [];
-    for (const id of new Set([...expectedMap.keys(), ...actualMap.keys()])) {
-      const expected = expectedMap.get(id) ?? 0n;
-      const actual = actualMap.get(id) ?? 0n;
-      if (expected !== actual) mismatches.push({ accountId: id, expected, actual });
-    }
-    const net = [...expectedMap.values()].reduce((a, b) => a + b, 0n);
-    return { currency, entries: count, chainOk: brokenAtSeq === null && headMatches, headMatches, brokenAtSeq, balanceMismatches: mismatches, currencyNetZero: net === 0n };
-  } catch (e) {
-    await c.query('ROLLBACK').catch(() => {});
-    throw e;
-  } finally {
-    c.release();
-  }
+  });
 }
 
 export type { PostingInput };
