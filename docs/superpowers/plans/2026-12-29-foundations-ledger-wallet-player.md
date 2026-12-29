@@ -1,5 +1,16 @@
 # Foundations, Ledger, Wallet and Player Implementation Plan
 
+> **STATUS: EXECUTED. The repository is authoritative.** This plan was executed with subagents, each task followed by independent review, and a final whole-branch review. Review rounds hardened the code beyond what the code blocks below show. Treat the code blocks as the *starting point*, not the final state; read the repo for the final code. The sections that changed most:
+> - **Task 3 (idempotency):** `canonicalJson` now throws on non-plain values (Date, Map, Set, undefined, NaN, cycles, the reserved `$bigint` key) instead of colliding.
+> - **Task 4 (contracts):** canonical, int64-bounded `AmountString`; `accountAllowsNegative` fails closed; `PostEntryBody` validates account ids, currency, duplicates and zero-sum; `LedgerEntryJsonSchema` validates ledger responses; entry text fields are restricted to `^[A-Za-z0-9_.:@/=+-]+$`.
+> - **Task 5 (db/outbox):** advisory-locked migrations, `withClient`/`withTx` destroy broken clients and survive a lost connection, pool statement/lock/connect timeouts, hardened `createTestDatabase`.
+> - **Task 6 (ledger):** audit is anchored to `chain_heads` and runs in one `REPEATABLE READ` snapshot with keyset paging; hash material is a JSON array; `balances.allow_negative` CHECK backstop; currency-match trigger.
+> - **Task 8 (HTTP/client):** typed 4xx errors, fail-closed client with strict response validation, every ambiguous failure is `LEDGER_UNAVAILABLE`.
+> - **Task 9 (wallet):** **one closing ledger key per bet, `close:<betId>`** (kind `settle`/`refund`/`expire`), with the wallet adopting whatever the ledger recorded, replaces the separate `settle:`/`refund:`/`expire:` keys shown below, which could double-close after a crash. Added: reaper failure isolation, a recovery queue for reserves that land after the reaper gave up (`reserve_unconfirmed_until`), PENDING grace, replays that do not depend on the currency being active.
+> - **Task 11 (player):** self-exclusion cool-off marker with a configurable minimum period, indexed UUID lookups, append-only status history.
+>
+> Final state: 13 test files, all passing, `tsc --noEmit` clean. See the "Known follow-ups" section of `README.md` for what is deliberately left for later plans.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build the financial core of the gaming platform: shared packages, an append-only double-entry ledger service, a seamless-wallet service (reserve, settle, refund, reaper, reconciliation) and a minimal player service, all multi-currency.
@@ -2782,7 +2793,7 @@ git commit -m "feat(player): player accounts with audited status changes"
 - [ ] **Step 1: Run the whole suite**
 
 Run: `npm test`
-Expected: PASS — 10 test files, 64 tests (money 10, idempotency 5, contracts 4, outbox 3, ledger 11 + 1 property + 4 HTTP, wallet 20 + 2 HTTP, player 4).
+Expected: PASS — all test files green. (When the plan was written: 10 files, 64 tests. After review hardening the repo has 13 files and over 200 tests; use the repo's own count.)
 
 - [ ] **Step 2: Typecheck**
 
@@ -2825,4 +2836,4 @@ git push -u origin HEAD
 
 **Placeholder scan:** every step carries complete code or an exact command. No TBD or "similar to" references.
 
-**Type consistency:** `LedgerClient`, `PostEntryRequest`, `PlatformError`, `Wallet`, `Reservation`, `RulesClient` and the migration sources use the same names and signatures in every task that mentions them. The code in this plan was run against PostgreSQL 16 before it was written down: 64 tests pass and `tsc --noEmit` is clean.
+**Type consistency:** `LedgerClient`, `PostEntryRequest`, `PlatformError`, `Wallet`, `Reservation`, `RulesClient` and the migration sources use the same names and signatures in every task that mentions them. The code blocks in this plan were run against PostgreSQL 16 before they were written down (64 tests at the time). After execution and review the repo has grown well beyond them: see the status banner at the top.

@@ -80,7 +80,7 @@ Cashier/PSP, KYC/AML providers, bonus and jackpot engines, back-office UI and re
   - `pot:{round_id}`
   - `external:deposits`, `external:withdrawals`
 - Idempotency key is unique per `(client, key)`.
-- Balances are derived. `balance_snapshot` is a rebuildable cache.
+- Balances are derived. The `balances` table is a rebuildable cache (audited against postings). Reconciliation and audit exist as functions; schedulers are a later plan.
 - A scheduled reconciliation job compares wallet balances with ledger postings per currency and alerts on any mismatch. It never auto-corrects.
 
 ## 6. Wallet service
@@ -94,7 +94,7 @@ Operations, all idempotent and tied to `round_id`:
 | `refund(round_id)` | Returns `reserved` to `cash` for voided or failed rounds |
 | `transfer(...)` | Tournaments and pots, e.g. poker rake |
 
-Reservation state machine: `RESERVED -> SETTLED | REFUNDED | EXPIRED`. The reaper refunds reservations whose rounds never settle after a timeout and logs each one.
+Reservation state machine: `RESERVED -> SETTLED | REFUNDED | EXPIRED` (the implemented machine has extra internal states and an unconfirmed-recovery path; see section 14). The reaper refunds reservations whose rounds never settle after a timeout and logs each one.
 
 Currency `kind` controls whether cash-out is allowed, which limits apply and whether the `bonus` sub-account is used. The ledger treats all currencies identically and never mixes currencies in one balance check.
 
@@ -198,3 +198,8 @@ Recorded in `docs/superpowers/plans/2026-12-29-foundations-ledger-wallet-player.
 - The first plan builds deposit, reserve, settle and refund. `transfer` (pots and rake) comes with the poker plan and withdrawals with the cashier plan.
 - The message broker is added with the first consumer; until then the outbox publishes through a `Publisher` interface.
 - Service-to-service authentication is not part of the first plan; services are internal-network only until the cloud details are known.
+- Each bet is closed in the ledger under one key, `close:<betId>`, whose `kind` is `settle`, `refund` or `expire`. The ledger fingerprints the kind and postings, so a second, different closing operation is rejected with `IDEMPOTENCY_CONFLICT`; the wallet then adopts the state the ledger recorded. This makes a lost response after an applied close recoverable without double movement.
+- A reservation whose ledger post never confirmed is given up as `EXPIRED` or `REJECTED` but stays in a recovery queue (`reserve_unconfirmed_until`) so a late-landing reserve is detected and returned. `wallet.reservation.expired` can therefore be emitted twice for one bet (`stakeReturned` false, then true); consumers must be idempotent per bet.
+- The round engine must settle or refund a bet before its reservation TTL; an expired reservation is returned to cash and can no longer be settled.
+- Self-exclusion has a `self_excluded_until` marker with a configurable minimum period. The marker, not the status, governs: no move to `active` is possible before it passes, and moves to `blocked` or `suspended` keep it. Authorisation of who may change status belongs to the gateway/rules plan.
+- All service APIs are unauthenticated and for internal networks only until the gateway/auth plan.
