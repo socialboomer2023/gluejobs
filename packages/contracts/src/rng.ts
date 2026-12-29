@@ -75,14 +75,25 @@ const DrawSpecBase = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('bytes'), purpose: id, n: z.number().int().min(1).max(1_024) }).strict(),
 ]);
 
+const isSafeInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v);
+
+/**
+ * Cross-field checks. zod v3 runs a ZodEffects refinement even when the inner schema is only "dirty"
+ * (e.g. an `.int()` check failed), so every value is re-validated here and the refinement simply returns
+ * when it is malformed: the base schema has already recorded the issue, and safeParse must never throw.
+ */
 export const DrawSpecSchema = DrawSpecBase.superRefine((spec, ctx) => {
+  if (spec === null || typeof spec !== 'object') return;
   if (spec.kind === 'int') {
+    if (!isSafeInt(spec.min) || !isSafeInt(spec.max)) return;
     const width = BigInt(spec.max) - BigInt(spec.min);
     if (width < 0n) ctx.addIssue({ code: 'custom', path: ['max'], message: 'max must be >= min' });
     else if (width > MAX_SAFE - 1n)
       ctx.addIssue({ code: 'custom', path: ['max'], message: 'max - min must not exceed MAX_SAFE_INTEGER - 1' });
   } else if (spec.kind === 'weighted') {
-    const sum = spec.weights.reduce((a, w) => a + BigInt(w), 0n);
+    const weights: unknown = spec.weights;
+    if (!Array.isArray(weights) || !weights.every(isSafeInt)) return;
+    const sum = weights.reduce((a: bigint, w: number) => a + BigInt(w), 0n);
     if (sum > MAX_SAFE)
       ctx.addIssue({ code: 'custom', path: ['weights'], message: 'weights must sum to at most MAX_SAFE_INTEGER' });
   }
