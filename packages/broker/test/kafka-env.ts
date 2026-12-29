@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { KafkaBroker, kafkaConfigFromEnv, type KafkaBrokerOptions } from '../src/index';
+import { KafkaBroker, kafkaConfigFromEnv, type Broker, type KafkaBrokerOptions } from '../src/index';
 
 /** Set to run the tests against a real broker. */
 export const HAS_KAFKA = Boolean(process.env.KAFKA_BROKERS);
@@ -15,3 +15,15 @@ export const testKafka = (overrides: Partial<KafkaBrokerOptions> = {}): KafkaBro
   redelivery: { baseMs: 5, maxMs: 100 }, reconnect: { baseMs: 50, maxMs: 1_000 },
   ...overrides,
 });
+
+/** The same broker under topic names of its own, so that a test never reads what earlier runs have left in the cluster. */
+export function withTopicPrefix(inner: Broker, prefix: string): Broker {
+  const add = (t: string) => `${prefix}.${t}`;
+  return {
+    createTopics: (topics) => inner.createTopics(topics.map((t) => ({ ...t, topic: add(t.topic) }))),
+    publish: (topic, key, e) => inner.publish(add(topic), key, e),
+    subscribe: (o) => inner.subscribe({ ...o, group: add(o.group), topics: o.topics.map(add), handler: (m) => o.handler({ ...m, topic: m.topic.slice(prefix.length + 1) }) }),
+    lag: (group, topics) => inner.lag(add(group), topics.map(add)),
+    close: () => inner.close(),
+  };
+}
