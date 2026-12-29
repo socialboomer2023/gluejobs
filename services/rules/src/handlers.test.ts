@@ -1,0 +1,164 @@
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { NonRetryableError } from '@gp/consumer';
+import { createTestDatabase, withTx, type TestDatabase } from '@gp/db';
+import { solePlayerIdOf, type EventOf } from '@gp/contracts';
+import { counterHandlers, eligibilityHandlers } from './handlers';
+import { rulesMigrations } from './migrations';
+import { readEligibility } from './store';
+
+let db: TestDatabase;
+beforeAll(async () => { db = await createTestDatabase('rules_handlers', [rulesMigrations]); });
+afterAll(async () => { await db?.drop(); });
+
+type Entry = EventOf<'ledger.entry.posted@1'>;
+let seq = 0;
+let p = '';
+beforeEach(() => { p = `h${++seq}`; });
+const DAY1 = '2026-06-10T23:59:00.000Z';
+const DAY2 = '2026-06-11T00:01:00.000Z';
+const entry = (kind: string, key: string, postings: [string, number][], createdAt = DAY1, o: Partial<Entry['payload']> = {}): Entry => {
+  const list = postings.map(([accountId, amount]) => ({ accountId, amount: String(amount) }));
+  const payload = { id: randomUUID(), seq: ++seq, client: 'wallet', idempotencyKey: key, kind, ref: null, currency: 'USD', playerId: solePlayerIdOf(list), createdAt, postings: list, ...o };
+  return { id: `ledger:${seq}`, type: 'ledger.entry.posted', version: 1, key: payload.playerId ?? payload.id, occurredAt: createdAt, producer: 'ledger', payload };
+};
+const cash = () => `player:${p}:cash`;
+const reserved = () => `player:${p}:reserved`;
+const reserve = (bet: string, n: number, at = DAY1) => entry('reserve', `reserve:${p}-${bet}`, [[cash(), -n], [reserved(), n]], at);
+const giveBack = (bet: string, n: number, at = DAY1, kind = 'refund') => entry(kind, `close:${p}-${bet}`, [[reserved(), -n], [cash(), n]], at);
+const settle = (bet: string, n: number, payout: number, at = DAY1) =>
+  entry('settle', `close:${p}-${bet}`, [[reserved(), -n], ['house:wagers', n], ...(payout ? [['house:payouts', -payout], [cash(), payout]] as [string, number][] : [])], at);
+const deposit = (id: string, n: number) => entry('deposit', `deposit:${p}-${id}`, [['external:deposits', -n], [cash(), n]]);
+const apply = async (...events: Entry[]) => { for (const e of events) await withTx(db.pool, (c) => counterHandlers['ledger.entry.posted@1']!(e, c)); };
+const buckets = async (player = p) => (await db.pool.query(
+  `select to_char(bucket_start at time zone 'UTC', 'DD HH24:MI') as at, staked::int, refunded::int, returned::int, paid_out::int, deposited::int, entries, wagered::int, net_loss::int from player_counters where player_id = $1 order by bucket_start`, [player])).rows;
+const row = (o: object) => ({ at: '10 23:45', staked: 0, refunded: 0, returned: 0, paid_out: 0, deposited: 0, entries: 1, wagered: 0, net_loss: 0, ...o });
+
+describe('counters', () => {
+  it('reserve, settle, refund, expire and deposit', async () => {
+    await apply(reserve('a', 100));
+    expect(await buckets()).toEqual([row({ staked: 100, wagered: 100, net_loss: 100 })]);
+    await apply(settle('a', 100, 250));
+    expect(await buckets()).toEqual([row({ staked: 100, wagered: 100, paid_out: 250, net_loss: -150, entries: 2 })]);
+    await apply(reserve('b', 40), giveBack('b', 40), reserve('c', 7), giveBack('c', 7, DAY1, 'expire'), reserve('d', 1), settle('d', 1, 0), deposit('x', 500));
+    expect(await buckets()).toEqual([row({ staked: 148, refunded: 47, returned: 47, wagered: 101, paid_out: 250, net_loss: -149, deposited: 500, entries: 9 })]);
+  });
+
+  it('a refund after midnight counts as refunded today and lowers what was wagered yesterday', async () => {
+    await apply(reserve('a', 100), giveBack('a', 100, DAY2));
+    expect(await buckets()).toEqual([row({ staked: 100, returned: 100 }), row({ at: '11 00:00', refunded: 100 })]);
+  });
+
+  it('winnings count when they are paid', async () => {
+    await apply(reserve('a', 100), settle('a', 100, 30, DAY2));
+    expect(await buckets()).toEqual([row({ staked: 100, wagered: 100, net_loss: 100 }), row({ at: '11 00:00', paid_out: 30, net_loss: -30 })]);
+  });
+
+  it('a refund without its stake gives nothing back until the stake arrives, late; then both orders give the same', async () => {
+    const late = reserve('a', 100);
+    await apply(giveBack('a', 100, DAY2));
+    expect(await buckets()).toEqual([row({ at: '11 00:00', refunded: 100 })]);
+    await apply(late);
+    expect(await buckets()).toEqual([row({ staked: 100, returned: 100 }), row({ at: '11 00:00', refunded: 100 })]);
+  });
+
+  it('nothing is given back beyond the stake', async () => {
+    await apply(reserve('a', 100), giveBack('a', 130));
+    expect(await buckets()).toEqual([row({ staked: 100, returned: 100, refunded: 130, entries: 2 })]);
+  });
+
+  it('an entry of two players counts for both, and one that touches only the bonus account only as an entry', async () => {
+    const other = `${p}-2`;
+    await apply(entry('deposit', `m:${p}`, [['external:deposits', -30], [cash(), 10], [`player:${other}:cash`, 20]]), entry('bonus', `n:${p}`, [['house:bonus', -5], [`player:${p}:bonus`, 5]]));
+    expect(await buckets()).toEqual([row({ deposited: 10, entries: 2 })]);
+    expect(await buckets(other)).toEqual([row({ deposited: 20 })]);
+  });
+
+  it('entries of no player change nothing', async () => {
+    const before = (await db.pool.query('select count(*) as n from player_counters')).rows;
+    await apply(entry('fee', `f:${p}`, [['house:rake', 5], ['house:wagers', -5]]));
+    expect((await db.pool.query('select count(*) as n from player_counters')).rows).toEqual(before);
+  });
+
+  it('one entry under two event ids counts once; two entries under one key are a fault', async () => {
+    const e = reserve('a', 100);
+    await apply(e, { ...e, id: 'ledger:999999' });
+    expect(await buckets()).toEqual([row({ staked: 100, wagered: 100, net_loss: 100 })]);
+    await expect(apply(reserve('a', 100))).rejects.toThrow(NonRetryableError);
+  });
+
+  it('sums beyond 64 bits are exact', async () => {
+    const max = '9223372036854775807';
+    const big = (k: string) => { const e = reserve(k, 1); e.payload.postings = [{ accountId: cash(), amount: `-${max}` }, { accountId: reserved(), amount: max }]; return e; };
+    await apply(big('a'), big('b'));
+    expect((await db.pool.query('select net_loss from player_counters where player_id = $1', [p])).rows).toEqual([{ net_loss: '18446744073709551614' }]);
+  });
+});
+
+describe('authorizations', () => {
+  const authorize = (table: string, id: string, state = 'null, null') => db.pool.query(
+    `insert into ${table} (${table === 'authorizations' ? 'bet_id' : 'deposit_id'}, request_hash, player_id, currency, amount, verdict, config_version, reality_check_due, ttl_ms, created_at, expires_at, released_at, release_reason)
+     values ($1, 'h', $2, 'USD', 100, 'allow', 'v', false, 1, now(), now(), ${state})`, [`${p}-${id}`, p]);
+  const states = async (table: string) => (await db.pool.query(`select release_reason as r from ${table} where player_id = $1 order by 1`, [p])).rows.map((x) => x.r);
+
+  it('are released by the entry they stand for, and only by that', async () => {
+    for (const t of ['authorizations', 'deposit_authorizations']) { await authorize(t, 'a'); await authorize(t, 'b'); }
+    await apply(settle('b', 100, 0), { ...reserve('b', 100), payload: { ...reserve('b', 100).payload, client: 'someone-else' } });
+    expect(await states('authorizations')).toEqual([null, null]);
+    await apply(reserve('a', 100));
+    expect(await states('authorizations')).toEqual(['posted', null]);
+    expect(await states('deposit_authorizations')).toEqual([null, null]);
+    await apply(deposit('a', 100));
+    expect(await states('deposit_authorizations')).toEqual(['posted', null]);
+  });
+
+  it('that had expired are still counted when the entry comes after all, and then stay closed', async () => {
+    await authorize('authorizations', 'a', `now(), 'expired'`);
+    await apply(reserve('a', 100));
+    expect(await states('authorizations')).toEqual(['posted']);
+    expect((await buckets())[0]).toMatchObject({ wagered: 100 });
+  });
+});
+
+describe('eligibility', () => {
+  const id = () => p;
+  const event = <N extends 'player.created@1' | 'player.status_changed@1' | 'player.kyc_level_set@1'>(name: N, n: number, payload: object) => ({ id: `player:${n}`, type: name.slice(0, -2), version: 1, key: id(), occurredAt: DAY1, producer: 'player', payload: { playerId: id(), ...payload } }) as unknown as EventOf<N>;
+  const created = (n = 1) => withTx(db.pool, (c) => eligibilityHandlers['player.created@1']!(event('player.created@1', n, { jurisdiction: 'MT' }), c));
+  const status = (n: number, to: string, until: string | null = null) => withTx(db.pool, (c) => eligibilityHandlers['player.status_changed@1']!(event('player.status_changed@1', n, { from: 'active', to, reason: 'r', actor: 'a', selfExcludedUntil: until }), c));
+  const kyc = (n: number, level: number) => withTx(db.pool, (c) => eligibilityHandlers['player.kyc_level_set@1']!(event('player.kyc_level_set@1', n, { level }), c));
+  const read = () => readEligibility(db.pool, id());
+
+  it('registration, level, self-exclusion and return', async () => {
+    await created();
+    expect(await read()).toEqual({ jurisdiction: 'MT', kycLevel: 0, status: 'active', selfExcludedUntil: null });
+    await kyc(2, 3);
+    await status(3, 'self_excluded', '2030-01-01T00:00:00.000Z');
+    expect(await read()).toEqual({ jurisdiction: 'MT', kycLevel: 3, status: 'self_excluded', selfExcludedUntil: new Date('2030-01-01T00:00:00Z') });
+    await status(4, 'active');
+    expect(await read()).toEqual({ jurisdiction: 'MT', kycLevel: 3, status: 'active', selfExcludedUntil: null });
+  });
+
+  it('an older event that is replayed late changes nothing', async () => {
+    await created();
+    await status(9, 'self_excluded', '2030-01-01T00:00:00.000Z');
+    await status(5, 'active');
+    await status(10, 'blocked', '2030-01-01T00:00:00.000Z');
+    await kyc(7, 4);
+    await kyc(6, 1);
+    await created(1);
+    expect(await read()).toEqual({ jurisdiction: 'MT', kycLevel: 4, status: 'blocked', selfExcludedUntil: new Date('2030-01-01T00:00:00Z') });
+  });
+
+  it('a self-exclusion that arrives before the registration is kept, and the player is refused until then', async () => {
+    await status(2, 'self_excluded', '2030-01-01T00:00:00.000Z');
+    await expect(read()).rejects.toMatchObject({ detail: { cause: 'player_unknown' } });
+    await created(1);
+    expect(await read()).toMatchObject({ status: 'self_excluded', selfExcludedUntil: new Date('2030-01-01T00:00:00Z') });
+  });
+
+  it('a stored date beyond the range of JavaScript counts as for ever', async () => {
+    await created();
+    await db.pool.query(`update player_eligibility set self_excluded_until = 'infinity' where player_id = $1`, [p]);
+    expect((await read()).selfExcludedUntil! > new Date('9999-01-01T00:00:00Z')).toBe(true);
+  });
+});

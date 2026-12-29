@@ -80,7 +80,7 @@ create table player_counters (
 );
 
 -- Every counted ledger entry. Makes the effect idempotent per entry, also if one entry arrives under two event ids, and finds the
--- stake that a refund belongs to.
+-- stake that a refund belongs to, in whichever order the two arrive.
 create table applied_entries (
   client          text        not null,
   idempotency_key text        not null,
@@ -88,8 +88,9 @@ create table applied_entries (
   entry_id        uuid        not null,
   kind            text        not null,
   currency        text        not null,
-  -- The stake of a reserve entry, else 0.
+  -- Zero for other kinds of entries.
   staked          numeric     not null,
+  refunded        numeric     not null default 0,
   created_at      timestamptz not null,
   primary key (client, idempotency_key, player_id)
 );
