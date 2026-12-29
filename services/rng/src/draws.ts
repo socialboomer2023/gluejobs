@@ -3,9 +3,9 @@ import { ZodError } from 'zod';
 import { withClient, withTx, type Pool, type PoolClient } from '@gp/db';
 import { fingerprint } from '@gp/idempotency';
 import { DrawRequestSchema, DrawSpecSchema, ErrorCode, PlatformError, RNG_ID_RE, type DrawRequest, type DrawResult, type DrawValue } from '@gp/contracts';
-import { EngineFailureError, RngEngine, type ReseedEvent } from './engine';
+import { EngineFailureError, EngineUnavailableError, RngEngine, SeedReusedError, type ReseedEvent } from './engine';
 import { CLIENT_SEED_RE, evaluateSpec, fairByteSource, open, seal, sha256Hex } from './fair';
-import { retryableCause } from './infrastructure';
+import { isRetryableInfrastructureError, retryableCause } from './infrastructure';
 import type { SeedSource } from './seed';
 
 /*
@@ -33,6 +33,8 @@ export interface HashInput {
   /** Fair draws: the round's published commitment and client seed. Standard draws: null. */
   roundCommitment: string | null;
   clientSeed: string | null;
+  /** Standard draws: `event_id` of the reseed the value was drawn under. Fair draws: null. */
+  reseedEventId: string | null;
   createdAt: Date;
 }
 
@@ -41,11 +43,12 @@ export interface HashInput {
  * documented in docs/fairness/provably-fair-v1.md, section 7; changing it invalidates every existing chain.
  */
 export function computeHash(i: HashInput): string {
-  return sha256Hex(JSON.stringify([i.prevHash, i.drawId, i.roundId, i.purpose, i.drawSeq, i.mode, i.requestHash, i.value, i.roundCommitment, i.clientSeed, i.createdAt.toISOString()]));
+  return sha256Hex(JSON.stringify([i.prevHash, i.drawId, i.roundId, i.purpose, i.drawSeq, i.mode, i.requestHash, i.value, i.roundCommitment, i.clientSeed, i.reseedEventId, i.createdAt.toISOString()]));
 }
 
 export interface ReseedHashInput {
   prevHash: string;
+  eventId: string;
   reason: ReseedEvent['reason'];
   commitment: string;
   createdAt: Date;
@@ -53,7 +56,7 @@ export interface ReseedHashInput {
 
 /** The same construction for `reseed_log`. */
 export function computeReseedHash(i: ReseedHashInput): string {
-  return sha256Hex(JSON.stringify([i.prevHash, i.reason, i.commitment, i.createdAt.toISOString()]));
+  return sha256Hex(JSON.stringify([i.prevHash, i.eventId, i.reason, i.commitment, i.createdAt.toISOString()]));
 }
 
 const drawRequestHash = (roundId: string, drawSeq: number, spec: unknown, mode: string): string => fingerprint({ roundId, drawSeq, spec, mode });
@@ -85,6 +88,8 @@ export interface AuditReport {
   fairMismatches: { roundId: string; seq: number | null; problem: string }[];
   /** Rounds not revealed yet whose sealed seed could not be revealed honestly. */
   roundProblems: { roundId: string; problem: string }[];
+  /** Standard draws whose seed was never recorded. The generator refuses to make such draws. */
+  seedProblems: { seq: number; problem: string }[];
   reseedChainOk: boolean;
   reseedBrokenAtId: number | null;
 }
@@ -99,7 +104,7 @@ const validation = (message: string, detail: Record<string, unknown> = {}): Plat
 
 /**
  * The one place where failures of this service get their public type. A failed generator needs an operator (not retryable);
- * a busy or unreachable database is retryable, and always with the same key: a draw whose commit was in doubt is replayed.
+ * a reseed that waits to be recorded, or a busy or unreachable database, is retryable, and always with the same key: a draw whose commit was in doubt is replayed.
  * Anything unknown is returned as it is, so a bug stays a 500. Only codes go into `detail`, which callers can see; the
  * original error is kept as `cause` for the service's own logs.
  */
@@ -112,6 +117,7 @@ export function toPlatformError(e: unknown): unknown {
     return err;
   };
   if (e instanceof EngineFailureError) return unavailable('random number generator unavailable', { retryable: false, cause: e.kind });
+  if (e instanceof EngineUnavailableError) return unavailable('random number generator busy or unavailable', { retryable: true, cause: 'reseed_pending' });
   const cause = retryableCause(e);
   if (cause !== undefined) return unavailable('random number generator busy or unavailable', { retryable: true, cause });
   return e;
@@ -183,6 +189,7 @@ export class DrawService {
       let value: DrawValue;
       let roundCommitment: string | null = null;
       let clientSeed: string | null = null;
+      let reseedEventId: string | null = null;
       try {
         if (mode === 'fair') {
           const round = (await c.query('select * from rounds where round_id = $1 for share', [req.roundId])).rows[0];
@@ -193,7 +200,7 @@ export class DrawService {
           clientSeed = round.client_seed as string;
           value = evaluateSpec(req.spec, fairByteSource(seed, clientSeed, req.roundId, req.spec.purpose, req.drawSeq));
         } else {
-          value = await this.engine.evaluate(req.spec);
+          value = await this.engine.evaluate(req.spec, (e) => { reseedEventId = e.eventId; });
         }
       } catch (e) {
         if (e instanceof RangeError) throw validation(e.message);
@@ -202,11 +209,11 @@ export class DrawService {
 
       const drawId = randomUUID();
       const createdAt = this.now();
-      const hash = computeHash({ prevHash: head.last_hash, drawId, roundId: req.roundId, purpose: req.spec.purpose, drawSeq: req.drawSeq, mode, requestHash, value, roundCommitment, clientSeed, createdAt });
+      const hash = computeHash({ prevHash: head.last_hash, drawId, roundId: req.roundId, purpose: req.spec.purpose, drawSeq: req.drawSeq, mode, requestHash, value, roundCommitment, clientSeed, reseedEventId, createdAt });
       const ins = await c.query(
-        `insert into draw_log (draw_id, round_id, purpose, draw_seq, mode, request_hash, request, value, round_commitment, client_seed, prev_hash, hash, created_at)
-         values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13) returning seq`,
-        [drawId, req.roundId, req.spec.purpose, req.drawSeq, mode, requestHash, JSON.stringify(req.spec), JSON.stringify(value), roundCommitment, clientSeed, head.last_hash, hash, createdAt],
+        `insert into draw_log (draw_id, round_id, purpose, draw_seq, mode, request_hash, request, value, round_commitment, client_seed, reseed_event_id, prev_hash, hash, created_at)
+         values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14) returning seq`,
+        [drawId, req.roundId, req.spec.purpose, req.drawSeq, mode, requestHash, JSON.stringify(req.spec), JSON.stringify(value), roundCommitment, clientSeed, reseedEventId, head.last_hash, hash, createdAt],
       );
       const seq = Number(ins.rows[0].seq);
       await c.query('update chain_head set last_hash = $1, last_seq = $2 where id = 1', [hash, seq]);
@@ -309,7 +316,7 @@ export class DrawService {
         const fairMismatches = [...rounds.fairMismatches, ...draws.fairMismatches];
         const reseedChainOk = reseedBrokenAtId === null;
         return {
-          ok: draws.chainOk && fairMismatches.length === 0 && rounds.roundProblems.length === 0 && reseedChainOk,
+          ok: draws.chainOk && fairMismatches.length === 0 && rounds.roundProblems.length === 0 && draws.seedProblems.length === 0 && reseedChainOk,
           ...draws, fairMismatches, roundProblems: rounds.roundProblems, reseedChainOk, reseedBrokenAtId,
         };
       } catch (e) {
@@ -348,8 +355,9 @@ export class DrawService {
     return { fairMismatches, roundProblems };
   }
 
-  private async auditDraws(c: PoolClient): Promise<Pick<AuditReport, 'entries' | 'chainOk' | 'headMatches' | 'brokenAtSeq' | 'brokenReason' | 'fairMismatches'>> {
+  private async auditDraws(c: PoolClient): Promise<Pick<AuditReport, 'entries' | 'chainOk' | 'headMatches' | 'brokenAtSeq' | 'brokenReason' | 'fairMismatches' | 'seedProblems'>> {
     const fairMismatches: AuditReport['fairMismatches'] = [];
+    const seedProblems: AuditReport['seedProblems'] = [];
     let prev = GENESIS_HASH;
     let lastSeq = 0;
     let entries = 0;
@@ -359,11 +367,15 @@ export class DrawService {
       if (ids.length) {
         for (const r of (await c.query('select round_id, state, commitment, client_seed, revealed_seed from rounds where round_id = any($1)', [ids])).rows) rounds.set(r.round_id, r);
       }
+      const events = [...new Set(page.filter((r) => r.reseed_event_id !== null).map((r) => r.reseed_event_id))];
+      const recorded = new Set((await c.query('select event_id from reseed_log where event_id = any($1)', [events])).rows.map((r) => r.event_id));
       for (const row of page) {
         const brokenReason = drawEntryProblem(row, prev);
-        if (brokenReason !== null) return { entries, chainOk: false, headMatches: false, brokenAtSeq: Number(row.seq), brokenReason, fairMismatches };
+        if (brokenReason !== null) return { entries, chainOk: false, headMatches: false, brokenAtSeq: Number(row.seq), brokenReason, fairMismatches, seedProblems };
         if (row.mode === 'fair') {
           for (const problem of fairDrawProblems(row, rounds.get(row.round_id))) fairMismatches.push({ roundId: row.round_id, seq: Number(row.seq), problem });
+        } else if (!recorded.has(row.reseed_event_id)) {
+          seedProblems.push({ seq: Number(row.seq), problem: 'drawn under a reseed that is not in the reseed log' });
         }
         prev = row.hash;
         lastSeq = Number(row.seq);
@@ -372,7 +384,7 @@ export class DrawService {
     }
     const head = (await c.query('select last_hash, last_seq from chain_head where id = 1')).rows[0];
     const headMatches = head !== undefined && Number(head.last_seq) === lastSeq && head.last_hash === prev;
-    return { entries, chainOk: headMatches, headMatches, brokenAtSeq: null, ...(headMatches ? {} : { brokenReason: 'chain head does not match the last entry' }), fairMismatches };
+    return { entries, chainOk: headMatches, headMatches, brokenAtSeq: null, ...(headMatches ? {} : { brokenReason: 'chain head does not match the last entry' }), fairMismatches, seedProblems };
   }
 
   /** Returns the id of the first reseed entry that breaks the chain, or null. */
@@ -380,7 +392,7 @@ export class DrawService {
     let prev = GENESIS_HASH;
     for await (const page of this.pages(c, 'reseed_log', 'id', 0)) {
       for (const r of page) {
-        if (!holds(() => r.prev_hash === prev && r.hash === computeReseedHash({ prevHash: prev, reason: r.reason, commitment: r.commitment, createdAt: r.created_at }))) return Number(r.id);
+        if (!holds(() => r.prev_hash === prev && r.hash === computeReseedHash({ prevHash: prev, eventId: r.event_id, reason: r.reason, commitment: r.commitment, createdAt: r.created_at }))) return Number(r.id);
         prev = r.hash;
       }
     }
@@ -403,7 +415,7 @@ function drawEntryProblem(row: any, prev: string): string | null {
     if (row.prev_hash !== prev) return 'entry does not link to the previous hash';
     const expected = computeHash({
       prevHash: prev, drawId: row.draw_id, roundId: row.round_id, purpose: row.purpose, drawSeq: row.draw_seq, mode: row.mode,
-      requestHash: row.request_hash, value: row.value, roundCommitment: row.round_commitment, clientSeed: row.client_seed, createdAt: row.created_at,
+      requestHash: row.request_hash, value: row.value, roundCommitment: row.round_commitment, clientSeed: row.client_seed, reseedEventId: row.reseed_event_id, createdAt: row.created_at,
     });
     if (row.hash !== expected) return 'entry does not match its hash';
     // The hash covers `request` only through `request_hash`, so the stored request is checked against that.
@@ -436,16 +448,26 @@ function fairDrawProblems(row: any, round: any): string[] {
 const RESEED_LOCK_KEY = 727275;
 
 const RESEED_RETRY_DELAYS_MS = [50, 100, 200];
+/** No new attempt after this long: the draw being served holds the chain head, and every other draw waits for it. */
+const RESEED_RETRY_BUDGET_MS = 1000;
+/** Longest wait for a reseed connection, for the same reason. */
+const RESEED_CONNECT_TIMEOUT_MS = 2000;
 
 /**
  * A small pool with the same settings as `pool`, used only to store reseed commitments. A reseed happens inside a draw, which
  * holds a connection of `pool` and the chain head lock; under load every other connection of `pool` belongs to a draw waiting
- * for that lock, so storing the commitment through `pool` would deadlock until the connection timeout and fail the generator.
+ * for that lock, so storing the commitment through `pool` would deadlock until the connection timeout.
+ *
+ * One connection stays open for good (`min` 1, no idle timeout, TCP keepalive), so a reseed after a quiet period does not
+ * depend on the server having a free connection slot at that moment.
  */
 function createReseedPool(pool: Pool): Pool {
   const PoolClass = pool.constructor as new (options: Pool['options']) => Pool;
   // pg makes `password` non-enumerable, so the spread does not carry it.
-  const sibling = new PoolClass({ ...pool.options, password: pool.options.password, max: 2, min: 0 });
+  const sibling = new PoolClass({
+    ...pool.options, password: pool.options.password, max: 2, min: 1, idleTimeoutMillis: 0, keepAlive: true,
+    connectionTimeoutMillis: Math.min(pool.options.connectionTimeoutMillis || RESEED_CONNECT_TIMEOUT_MS, RESEED_CONNECT_TIMEOUT_MS), // 0 = wait forever
+  });
   // An idle connection killed by the server must not crash the process: hand it to whoever handles it for the main pool.
   sibling.on('error', (err, client) => {
     if (pool.listenerCount('error') > 0) pool.emit('error', err, client);
@@ -455,40 +477,54 @@ function createReseedPool(pool: Pool): Pool {
 }
 
 /**
- * Appends one reseed event. Safe to repeat with the same arguments: when an earlier attempt was stored although its answer was
- * lost, the row is recognised and kept. The same commitment from any other event means a seed is being reused (for example a
- * cloned machine or a broken entropy source), which must stop the generator.
+ * Appends one reseed event. Safe to repeat: when an earlier attempt was stored although its answer was lost, the row with this
+ * event id is already there. The same commitment under another event id means a seed is being reused, which must stop the
+ * generator; the unique constraint on `commitment` makes sure that of two simultaneous events only one is stored.
  */
-async function insertReseed(pool: Pool, event: ReseedEvent, createdAt: Date): Promise<void> {
-  await withTx(pool, async (c) => {
-    await c.query('select pg_advisory_xact_lock($1)', [RESEED_LOCK_KEY]);
-    const prevHash = (await c.query('select hash from reseed_log order by id desc limit 1')).rows[0]?.hash ?? GENESIS_HASH;
-    const hash = computeReseedHash({ prevHash, reason: event.reason, commitment: event.commitment, createdAt });
-    const ins = await c.query(
-      'insert into reseed_log (reason, commitment, prev_hash, hash, created_at) values ($1, $2, $3, $4, $5) on conflict (commitment) do nothing',
-      [event.reason, event.commitment, prevHash, hash, createdAt],
-    );
-    if (ins.rowCount) return;
-    const stored = (await c.query('select reason, created_at from reseed_log where commitment = $1', [event.commitment])).rows[0];
-    if (stored?.reason !== event.reason || stored.created_at.getTime() !== createdAt.getTime()) throw new Error('seed rejected: already used by an earlier (re)seed');
-  });
+async function insertReseed(pool: Pool, event: ReseedEvent): Promise<void> {
+  try {
+    await withTx(pool, async (c) => {
+      await c.query('select pg_advisory_xact_lock($1)', [RESEED_LOCK_KEY]);
+      const prevHash = (await c.query('select hash from reseed_log order by id desc limit 1')).rows[0]?.hash ?? GENESIS_HASH;
+      const hash = computeReseedHash({ ...event, prevHash });
+      await c.query(
+        'insert into reseed_log (event_id, reason, commitment, prev_hash, hash, created_at) values ($1, $2, $3, $4, $5, $6) on conflict (event_id) do nothing',
+        [event.eventId, event.reason, event.commitment, prevHash, hash, event.createdAt],
+      );
+    });
+  } catch (e) {
+    const { code, constraint } = e as { code?: unknown; constraint?: unknown };
+    if (code === '23505' && constraint === 'reseed_log_commitment_key') throw new SeedReusedError();
+    throw e;
+  }
 }
 
-async function recordReseed(pool: Pool, event: ReseedEvent, createdAt: Date): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await insertReseed(pool, event, createdAt);
-    } catch (e) {
-      const delay = RESEED_RETRY_DELAYS_MS[attempt];
-      if (delay === undefined) throw e;
-      await new Promise((ok) => { setTimeout(ok, delay); });
+/**
+ * The engine's `onReseed`. The first report of an event is attempted up to four times. When the engine reports it again after a
+ * retryable failure, one more such failure is enough to give up: the engine keeps the event and the caller's next draw retries.
+ */
+function reseedRecorder(pool: Pool): (event: ReseedEvent) => Promise<void> {
+  let reported: string | undefined;
+  return async (event) => {
+    const again = reported === event.eventId;
+    reported = event.eventId;
+    const started = performance.now();
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await insertReseed(pool, event);
+      } catch (e) {
+        const delay = RESEED_RETRY_DELAYS_MS[attempt];
+        if (delay === undefined || e instanceof SeedReusedError) throw e;
+        if (isRetryableInfrastructureError(e) && (again || performance.now() - started > RESEED_RETRY_BUDGET_MS)) throw e;
+        await new Promise((ok) => { setTimeout(ok, delay); });
+      }
     }
-  }
+  };
 }
 
 export interface CreateDrawServiceOptions {
   pool: Pool;
-  /** Stores reseed commitments. Must not be `pool` (see createReseedPool). Default: a pool of 2 with the settings of `pool`. */
+  /** Stores reseed commitments. Must not be `pool` (see createReseedPool). Default: a pool of 2 with the settings of `pool`, one connection always open. */
   reseedPool?: Pool;
   seedSource: SeedSource;
   sealKey: Uint8Array;
@@ -507,7 +543,8 @@ export async function createDrawService(opts: CreateDrawServiceOptions): Promise
     const engine = await RngEngine.create({
       seedSource: opts.seedSource,
       ...(opts.reseedEveryOps !== undefined ? { reseedEveryOps: opts.reseedEveryOps } : {}),
-      onReseed: (e) => recordReseed(reseedPool, e, now()),
+      now,
+      onReseed: reseedRecorder(reseedPool),
     });
     return new DrawService({ pool: opts.pool, engine, sealKey: opts.sealKey, now, ownedPools, ...(opts.auditPageSize !== undefined ? { auditPageSize: opts.auditPageSize } : {}) });
   } catch (e) {

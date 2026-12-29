@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { connect, createServer, type Socket } from 'node:net';
 import { fingerprint } from '@gp/idempotency';
 import { createPool, createTestDatabase, type Pool, type TestDatabase } from '@gp/db';
 import { ErrorCode, PlatformError, type DrawSpec } from '@gp/contracts';
 import { AUDIT_PAGE_SIZE, computeHash, createDrawService, GENESIS_HASH, toPlatformError, type CreateDrawServiceOptions, type DrawService } from './draws';
-import type { RngEngine } from './engine';
+import { EngineFailureError, type RngEngine } from './engine';
 import { seal, sha256Hex, verifyFairDraw } from './fair';
 import { rngMigrations } from './migrations';
 import type { SeedSource } from './seed';
@@ -234,11 +235,11 @@ const reseedCount = async (pool: Pool): Promise<number> => (await pool.query('se
 
 type AnyFn = (...args: any[]) => any;
 /** Pool whose clients pass every query through `around(sql, run)`: lets a test delay, fail or observe single statements. */
-function interceptedPool(url: string, around: (sql: string, run: () => Promise<any>) => Promise<any>): Pool {
+function interceptedPool(url: string, around: (sql: string, run: () => Promise<any>, params: unknown[]) => Promise<any>): Pool {
   const pool = quietPool(url);
   pool.on('connect', (client) => {
     const run = client.query.bind(client) as AnyFn;
-    (client as { query: AnyFn }).query = (...args) => around(String(args[0]?.text ?? args[0]), () => run(...args));
+    (client as { query: AnyFn }).query = (...args) => around(String(args[0]?.text ?? args[0]), () => run(...args), args[1] ?? []);
   });
   return pool;
 }
@@ -335,6 +336,266 @@ describe('reseed persistence', () => {
       expect(await connections()).toBe(before - 1);
       expect((await reseedPool.query('select 1 as one')).rows).toEqual([{ one: 1 }]);
       await reseedPool.end();
+    });
+  });
+});
+
+/** A TCP proxy in front of Postgres that can be switched off: an outage as the service sees it, while the test keeps its own access. */
+async function flakyDatabase(url: string) {
+  const target = new URL(url);
+  const sockets = new Set<Socket>();
+  let up = true;
+  const server = createServer((inbound) => {
+    if (!up) { inbound.destroy(); return; }
+    const outbound = connect(Number(target.port), target.hostname);
+    for (const [a, b] of [[inbound, outbound], [outbound, inbound]] as const) {
+      sockets.add(a);
+      a.on('error', () => undefined).on('close', () => { sockets.delete(a); b.destroy(); });
+      a.pipe(b);
+    }
+  });
+  await new Promise<void>((ok) => { server.listen(0, '127.0.0.1', ok); });
+  const proxied = new URL(url);
+  proxied.hostname = '127.0.0.1';
+  proxied.port = String((server.address() as { port: number }).port);
+  const down = () => { up = false; for (const s of sockets) s.destroy(); };
+  return { url: proxied.toString(), down, up: () => { up = true; }, close: async () => { down(); await new Promise((ok) => { server.close(ok); }); } };
+}
+
+describe('an outage while a reseed must be recorded', () => {
+  const pending = { code: ErrorCode.RNG_UNAVAILABLE, message: 'random number generator busy or unavailable', detail: { retryable: true, cause: 'reseed_pending' } };
+  const drawCount = async (pool: Pool): Promise<number> => (await pool.query('select count(*)::int as c from draw_log')).rows[0].c;
+  /** Draw pool that checks, at the moment a draw is logged, that the reseed it was drawn under is already committed. */
+  const checkedPool = (t: TestDatabase, url: string, unrecorded: unknown[]) => interceptedPool(url, async (sql, run, params) => {
+    if (/insert into draw_log/.test(sql)) {
+      const id = params.find((p) => typeof p === 'string' && /^[0-9a-f]{32}$/.test(p));
+      if (!(await t.pool.query('select 1 from reseed_log where event_id = $1', [id])).rowCount) unrecorded.push(params);
+    }
+    return run();
+  });
+
+  it('refuses draws while the reseed pool is exhausted and its connections are killed, then resumes by itself', async () => {
+    await withDb('rng_shortage', async (t) => {
+      const reseedPool = createPool(t.url, { onError: () => undefined, connectionTimeoutMs: 100 });
+      const s = await createDrawService({ pool: t.pool, reseedPool, seedSource: new DeterministicSeedSource('shortage'), sealKey, reseedEveryOps: 2 });
+      try {
+        for (let i = 0; i < 2; i++) await s.draw({ roundId: 'r', drawSeq: i, spec: wheel });
+        const held = await Promise.all(Array.from({ length: reseedPool.options.max }, async () => { const c = await reseedPool.connect(); c.on('error', () => undefined); return c; }));
+        const until = performance.now() + 1000;
+        let refused = 0;
+        while (performance.now() < until) {
+          await expect(s.draw({ roundId: 'r', drawSeq: 2, spec: wheel })).rejects.toMatchObject(pending);
+          await expect(s.commit('c', 'cs')).rejects.toMatchObject(pending);
+          refused++;
+        }
+        expect(refused).toBeGreaterThan(0);
+        expect([await drawCount(t.pool), await reseedCount(t.pool)]).toEqual([2, 1]);
+        for (const c of held) await t.pool.query('select pg_terminate_backend($1)', [(c as unknown as { processID: number }).processID]);
+        await sleep(50);
+        for (const c of held) c.release(true);
+        for (let i = 2; i < 5; i++) await s.draw({ roundId: 'r', drawSeq: i, spec: wheel });
+        expect(await reseedCount(t.pool)).toBe(3); // init, before op 3, before op 5
+        expect(await s.audit()).toMatchObject({ ok: true, entries: 5 });
+      } finally { await s.shutdown(); await reseedPool.end(); }
+    });
+  });
+
+  it('recognises its own event when the answer to COMMIT was lost and the database stayed away', async () => {
+    await withDb('rng_lostcommit', async (t) => {
+      let down = false;
+      const lost = () => Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+      const reseedPool = interceptedPool(t.url, async (sql, run) => {
+        if (down && /^begin$/i.test(sql)) throw lost();
+        const res = await run();
+        if (armed && /^commit$/i.test(sql)) { armed = false; down = true; throw lost(); }
+        return res;
+      });
+      let armed = false;
+      const s = await createDrawService({ pool: t.pool, reseedPool, seedSource: new DeterministicSeedSource('lostcommit'), sealKey, reseedEveryOps: 1 });
+      try {
+        await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel });
+        armed = true;
+        await expect(s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })).rejects.toMatchObject(pending);
+        expect(await reseedCount(t.pool)).toBe(2); // stored, although the generator cannot know it yet
+        down = false;
+        await s.draw({ roundId: 'r', drawSeq: 1, spec: wheel });
+        expect(await reseedCount(t.pool)).toBe(2);
+        expect(await s.audit()).toMatchObject({ ok: true, entries: 2 });
+      } finally { await s.shutdown(); await reseedPool.end(); }
+    });
+  });
+
+  it('stays failed when the table refuses the event, even after the cause is gone', async () => {
+    await withDb('rng_refused', async (t) => {
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('refused'), sealKey, reseedEveryOps: 1 });
+      try {
+        await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel });
+        await t.pool.query('alter table reseed_log rename to gone');
+        const failed = { code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: false, cause: 'reseed_hook' } };
+        await expect(s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })).rejects.toMatchObject(failed);
+        await t.pool.query('alter table gone rename to reseed_log');
+        await expect(s.draw({ roundId: 'r', drawSeq: 1, spec: wheel })).rejects.toMatchObject(failed);
+        await expect(s.commit('c', 'cs')).rejects.toMatchObject(failed);
+        expect([await drawCount(t.pool), await reseedCount(t.pool)]).toEqual([1, 1]);
+      } finally { await s.shutdown(); }
+    });
+  });
+
+  it('20 workers never get a value from an unrecorded seed', async () => {
+    await withDb('rng_workers', async (t) => {
+      const proxy = await flakyDatabase(t.url);
+      const unrecorded: unknown[] = [];
+      const pool = checkedPool(t, t.url, unrecorded);
+      const reseedPool = quietPool(proxy.url);
+      const s = await createDrawService({ pool, reseedPool, seedSource: new DeterministicSeedSource('workers'), sealKey, reseedEveryOps: 5 });
+      try {
+        let refused = 0;
+        let stop = false;
+        const worker = async (w: number) => {
+          let served = 0;
+          while (!stop) {
+            try { await s.draw({ roundId: `w-${w}`, drawSeq: served, spec: wheel }); served++; } catch (e) { expect(e).toMatchObject(pending); refused++; await sleep(10); }
+          }
+          return served;
+        };
+        const workers = Array.from({ length: 20 }, (_, w) => worker(w));
+        await sleep(200);
+        proxy.down();
+        await sleep(500);
+        const during = await drawCount(t.pool);
+        const refusedBefore = refused;
+        await sleep(500);
+        expect(await drawCount(t.pool)).toBe(during); // the seed ran out and nothing more was drawn
+        expect(refused).toBeGreaterThan(refusedBefore);
+        proxy.up();
+        await sleep(300);
+        stop = true;
+        const served = (await Promise.all(workers)).reduce((a, b) => a + b, 0);
+        expect(served).toBeGreaterThan(during);
+        expect(await drawCount(t.pool)).toBe(served);
+        expect(unrecorded).toEqual([]);
+        // At most 5 draws per recorded seed, none before the reseed it was drawn under.
+        const rows = (await t.pool.query('select r.id, count(*)::int as n, bool_and(d.created_at >= r.created_at) as after from draw_log d left join reseed_log r on r.event_id = d.reseed_event_id group by r.id')).rows;
+        for (const r of rows) { expect(r.id).not.toBeNull(); expect(r.n).toBeLessThanOrEqual(5); expect(r.after).toBe(true); }
+        expect(await s.audit()).toMatchObject({ ok: true, entries: served });
+      } finally { await s.shutdown(); await pool.end(); await reseedPool.end(); await proxy.close(); }
+    });
+  });
+
+  it('survives 24 outages of one second', async () => {
+    await withDb('rng_outages', async (t) => {
+      const drawPath = await flakyDatabase(t.url);
+      const reseedPath = await flakyDatabase(t.url);
+      const unrecorded: unknown[] = [];
+      const pool = checkedPool(t, drawPath.url, unrecorded);
+      const reseedPool = quietPool(reseedPath.url);
+      const s = await createDrawService({ pool, reseedPool, seedSource: new DeterministicSeedSource('outages'), sealKey, reseedEveryOps: 10 });
+      try {
+        const causes = new Map<string, number>();
+        let served = 0;
+        let stop = false;
+        const worker = async (w: number) => {
+          for (let i = 0; !stop;) {
+            try {
+              await s.draw({ roundId: `o-${w}`, drawSeq: i, spec: wheel });
+              i++; served++;
+              await sleep(5);
+            } catch (e) {
+              expect(e).toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: true } });
+              const cause = String((e as PlatformError).detail.cause);
+              causes.set(cause, (causes.get(cause) ?? 0) + 1);
+              await sleep(20);
+            }
+          }
+        };
+        const workers = Promise.all(Array.from({ length: 4 }, (_, w) => worker(w)));
+        for (let outage = 0; outage < 24; outage++) {
+          const before = served;
+          await expect.poll(() => served, { timeout: 5000 }).toBeGreaterThan(before + 10); // working again, and past a reseed
+          const reseedOnly = outage % 2 === 0;
+          const waited = causes.get('reseed_pending') ?? 0;
+          reseedPath.down();
+          if (!reseedOnly) drawPath.down();
+          await sleep(1000);
+          if (reseedOnly) expect(causes.get('reseed_pending') ?? 0).toBeGreaterThan(waited);
+          drawPath.up();
+          reseedPath.up();
+        }
+        const last = served;
+        await expect.poll(() => served, { timeout: 5000 }).toBeGreaterThan(last + 10);
+        stop = true;
+        await workers;
+        expect(unrecorded).toEqual([]);
+        expect(await drawCount(t.pool)).toBe(served);
+        expect(await s.audit()).toMatchObject({ ok: true, entries: served });
+      } finally { await s.shutdown(); await pool.end(); await reseedPool.end(); await drawPath.close(); await reseedPath.close(); }
+    });
+  }, 120_000);
+
+  it('accepts a seed exactly once when two generators record it at the same moment (50 times)', async () => {
+    await withDb('rng_samerace', async (t) => {
+      const now = () => new Date(1_800_000_000_000); // same time and reason: only the event id tells the two apart
+      for (let i = 0; i < 50; i++) {
+        const before = await reseedCount(t.pool);
+        const starting = await Promise.allSettled([0, 1].map(() => createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource(`init-${i}`), sealKey, now })));
+        for (const o of starting) if (o.status === 'fulfilled') await o.value.shutdown();
+        const lost = starting.filter((o) => o.status === 'rejected');
+        expect(lost).toHaveLength(1);
+        expect(lost[0]!.reason).toBeInstanceOf(EngineFailureError);
+        expect(lost[0]!.reason).toMatchObject({ kind: 'seed_reuse' });
+        expect(await reseedCount(t.pool)).toBe(before + 1);
+
+        const shared = new DeterministicSeedSource(`shared-${i}`);
+        const seed = await shared.getSeed(48);
+        const [a, b] = await Promise.all([0, 1].map((k) => {
+          const own = new DeterministicSeedSource(`own-${i}-${k}`);
+          let calls = 0;
+          return createDrawService({ pool: t.pool, seedSource: { getSeed: async (n) => (++calls === 2 ? seed : own.getSeed(n)) }, sealKey, now, reseedEveryOps: 1 });
+        })) as [DrawService, DrawService];
+        await a.commit(`a-${i}`, 'cs'); await b.commit(`b-${i}`, 'cs');
+        const again = () => Promise.allSettled([a.commit(`a2-${i}`, 'cs'), b.commit(`b2-${i}`, 'cs')]);
+        const first = await again();
+        const loser = first.findIndex((o) => o.status === 'rejected');
+        expect(first.filter((o) => o.status === 'rejected')).toHaveLength(1);
+        for (const o of [first[loser], (await again())[loser]]) {
+          expect(o).toMatchObject({ status: 'rejected', reason: { code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: false, cause: 'seed_reuse' } } });
+        }
+        await a.shutdown(); await b.shutdown();
+      }
+      expect((await t.pool.query('select count(*)::int as c from (select commitment from reseed_log group by commitment having count(*) > 1) x')).rows[0].c).toBe(0);
+    });
+  }, 60_000);
+
+  it('keeps one reseed connection open however long the generator is idle', async () => {
+    await withDb('rng_warm', async (t) => {
+      const pool = quietPool(t.url);
+      pool.options.idleTimeoutMillis = 50; // what the sibling pool would inherit
+      const connections = async (): Promise<number[]> => (await t.pool.query('select pid from pg_stat_activity where datname = current_database()')).rows.map((r) => r.pid);
+      const others = await connections();
+      const s = await createDrawService({ pool, seedSource: new DeterministicSeedSource('warm'), sealKey, reseedEveryOps: 1 });
+      const pids = async () => (await connections()).filter((pid) => !others.includes(pid));
+      try {
+        await sleep(300);
+        const warm = await pids();
+        expect(warm).toHaveLength(1);
+        await s.commit('a', 'cs');
+        await s.commit('b', 'cs');
+        await sleep(300);
+        expect(await pids()).toEqual(warm);
+      } finally { await s.shutdown(); await pool.end(); }
+    });
+  });
+
+  it('the audit reports a draw whose reseed is not in the log', async () => {
+    await withDb('rng_noseed', async (t) => {
+      const s = await createDrawService({ pool: t.pool, seedSource: new DeterministicSeedSource('noseed'), sealKey, reseedEveryOps: 1 });
+      try {
+        for (let i = 0; i < 3; i++) await s.draw({ roundId: 'r', drawSeq: i, spec: wheel });
+        expect(await s.audit()).toMatchObject({ ok: true, seedProblems: [] });
+        await t.pool.query('alter table reseed_log disable trigger user');
+        await t.pool.query('delete from reseed_log where id = (select max(id) from reseed_log)');
+        expect(await s.audit()).toMatchObject({ ok: false, chainOk: true, seedProblems: [{ seq: 3, problem: 'drawn under a reseed that is not in the reseed log' }] });
+      } finally { await s.shutdown(); }
     });
   });
 });
@@ -673,7 +934,7 @@ describe('audit', () => {
       await s.close('closed');
       await s.close('revealed'); await s.reveal('revealed');
       expect(await s.audit()).toEqual({
-        ok: true, entries: 7, chainOk: true, headMatches: true, brokenAtSeq: null, fairMismatches: [], roundProblems: [], reseedChainOk: true, reseedBrokenAtId: null,
+        ok: true, entries: 7, chainOk: true, headMatches: true, brokenAtSeq: null, fairMismatches: [], roundProblems: [], seedProblems: [], reseedChainOk: true, reseedBrokenAtId: null,
       });
       for (const table of ['draw_log', 'rounds', 'reseed_log']) await t.pool.query(`alter table ${table} disable trigger user`);
       await body(s, t.pool);
@@ -687,12 +948,13 @@ describe('audit', () => {
       for (const r of rows) {
         const fair = r.mode === 'fair';
         expect([r.round_commitment, r.client_seed]).toEqual(fair ? [r.commitment, `seed-${r.round_id}`] : [null, null]);
+        expect(r.reseed_event_id).toEqual(fair ? null : expect.stringMatching(/^[0-9a-f]{32}$/));
         expect(r.request_hash).toBe(fingerprint({ roundId: r.round_id, drawSeq: r.draw_seq, spec: r.request, mode: r.mode }));
-        const material = [prevHash, r.draw_id, r.round_id, r.purpose, r.draw_seq, r.mode, r.request_hash, r.value, r.round_commitment, r.client_seed, r.created_at.toISOString()];
+        const material = [prevHash, r.draw_id, r.round_id, r.purpose, r.draw_seq, r.mode, r.request_hash, r.value, r.round_commitment, r.client_seed, r.reseed_event_id, r.created_at.toISOString()];
         expect(r.hash).toBe(sha256Hex(JSON.stringify(material)));
         expect(r.hash).toBe(computeHash({
           prevHash, drawId: r.draw_id, roundId: r.round_id, purpose: r.purpose, drawSeq: r.draw_seq, mode: r.mode, requestHash: r.request_hash,
-          value: r.value, roundCommitment: r.round_commitment, clientSeed: r.client_seed, createdAt: r.created_at,
+          value: r.value, roundCommitment: r.round_commitment, clientSeed: r.client_seed, reseedEventId: r.reseed_event_id, createdAt: r.created_at,
         }));
         prevHash = r.hash;
       }
@@ -702,6 +964,10 @@ describe('audit', () => {
         expect(await s.audit()).toMatchObject({ ok: false, chainOk: false, brokenAtSeq: 3 });
         await pool.query('update draw_log set round_commitment = $1, client_seed = $2 where seq = 3', [before.round_commitment, before.client_seed]);
       }
+      const { reseed_event_id } = (await pool.query("update draw_log set reseed_event_id = (select event_id from reseed_log where id = 1) where seq = 1 returning (select reseed_event_id from draw_log where seq = 1)")).rows[0];
+      expect(await s.audit()).toMatchObject({ ok: false, chainOk: false, brokenAtSeq: 1 });
+      await pool.query('update draw_log set reseed_event_id = $1 where seq = 1', [reseed_event_id]);
+      await expect(pool.query("update draw_log set reseed_event_id = repeat('a', 32) where seq = 3")).rejects.toMatchObject({ code: '23514' });
       await expect(pool.query("update draw_log set client_seed = 'x' where seq = 1")).rejects.toMatchObject({ code: '23514' });
       expect((await s.audit()).ok).toBe(true);
     });
@@ -786,16 +1052,16 @@ describe('audit', () => {
       let prev = GENESIS_HASH;
       for (const r of rows) {
         expect(r.prev_hash).toBe(prev);
-        expect(r.hash).toBe(sha256Hex(JSON.stringify([prev, r.reason, r.commitment, r.created_at.toISOString()])));
+        expect(r.hash).toBe(sha256Hex(JSON.stringify([prev, r.event_id, r.reason, r.commitment, r.created_at.toISOString()])));
         prev = r.hash;
       }
       const id = Number(rows[2].id);
       const broken = (at: number) => ({ ok: false, chainOk: true, reseedChainOk: false, reseedBrokenAtId: at });
-      for (const change of ["commitment = repeat('a', 64)", "reason = 'manual'", "created_at = created_at + interval '1 second'", "hash = repeat('b', 64)", "prev_hash = repeat('b', 64)"]) {
+      for (const change of ["commitment = repeat('a', 64)", "event_id = repeat('a', 32)", "reason = 'manual'", "created_at = created_at + interval '1 second'", "hash = repeat('b', 64)", "prev_hash = repeat('b', 64)"]) {
         await pool.query(`update reseed_log set ${change} where id = $1`, [id]);
         expect(await s.audit(), change).toMatchObject(broken(id));
-        await pool.query('update reseed_log set reason = $2, commitment = $3, created_at = $4, prev_hash = $5, hash = $6 where id = $1',
-          [id, rows[2].reason, rows[2].commitment, rows[2].created_at, rows[2].prev_hash, rows[2].hash]);
+        await pool.query('update reseed_log set reason = $2, commitment = $3, created_at = $4, prev_hash = $5, hash = $6, event_id = $7 where id = $1',
+          [id, rows[2].reason, rows[2].commitment, rows[2].created_at, rows[2].prev_hash, rows[2].hash, rows[2].event_id]);
       }
       expect((await s.audit()).ok).toBe(true);
       await pool.query('delete from reseed_log where id = $1', [id]);

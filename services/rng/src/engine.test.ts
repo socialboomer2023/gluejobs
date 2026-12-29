@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
-import { EngineFailureError, RngEngine, type ReseedEvent } from './engine';
+import { EngineFailureError, EngineUnavailableError, RngEngine, SeedReusedError, type ReseedEvent } from './engine';
 import { OsEntropySeedSource, type SeedSource } from './seed';
 import { DeterministicSeedSource } from './testing';
 
@@ -283,6 +283,105 @@ describe('RngEngine edge cases', () => {
       expect(seen).toEqual([]);
       expect(await (e as unknown as { tail: Promise<unknown> }).tail).toBeUndefined();
     } finally { process.off('unhandledRejection', h); }
+  });
+});
+
+describe('RngEngine when a reseed cannot be recorded', () => {
+  const offline = () => Object.assign(new Error('connect ECONNREFUSED 10.0.0.7'), { code: 'ECONNREFUSED' });
+  /** An engine that reseeds after every `every` operations and whose record hook throws whatever `fault.error` holds. */
+  const setup = async (label: string, every = 1) => {
+    const events: ReseedEvent[] = [];
+    const fault: { error?: unknown } = {};
+    const source = new DeterministicSeedSource(label);
+    let seeds = 0;
+    const engine = await RngEngine.create({
+      seedSource: { getSeed: (n) => { seeds++; return source.getSeed(n); } },
+      reseedEveryOps: every,
+      onReseed: async (e) => { events.push(e); if (fault.error) throw fault.error; },
+    });
+    return { engine, events, fault, seedCount: () => seeds };
+  };
+  const expectUnavailable = async (p: Promise<unknown>): Promise<void> => {
+    const e = await p.then(() => 'resolved', (x: unknown) => x);
+    expect(e).toBeInstanceOf(EngineUnavailableError);
+    expect(e).not.toBeInstanceOf(EngineFailureError);
+  };
+
+  it('refuses every operation while the event is pending, re-sends the same event, then continues with the same seed', async () => {
+    const { engine, events, fault, seedCount } = await setup('pending');
+    const twin = await RngEngine.create({ seedSource: new DeterministicSeedSource('pending'), reseedEveryOps: 1 });
+    expect(await engine.bytes(16)).toEqual(await twin.bytes(16));
+    fault.error = offline();
+    const ops: (() => Promise<unknown>)[] = [
+      () => engine.bytes(4), () => engine.below(9), () => engine.int(0, 9), () => engine.shuffle(5), () => engine.weighted([1, 2]),
+      () => engine.evaluate({ kind: 'int', purpose: 'p', min: 0, max: 9 }), () => engine.reseed(),
+    ];
+    for (const op of ops) await expectUnavailable(op());
+    expect(seedCount()).toBe(2); // no new seed is taken while one waits to be recorded
+    expect(events).toHaveLength(1 + ops.length);
+    for (const e of events.slice(1)) expect(e).toEqual(events[1]);
+    fault.error = undefined;
+    expect(await engine.bytes(16)).toEqual(await twin.bytes(16)); // the refused operations consumed nothing
+    expect(events.at(-1)).toEqual(events[1]);
+    expect(await engine.bytes(16)).toEqual(await twin.bytes(16));
+    expect(seedCount()).toBe(3);
+  });
+
+  it('refuses all queued operations during an outage and serves them in order afterwards', async () => {
+    const { engine, fault } = await setup('queued', 3);
+    for (let i = 0; i < 3; i++) await engine.int(0, 9);
+    fault.error = offline();
+    for (const o of await Promise.allSettled(Array.from({ length: 20 }, () => engine.int(0, 9)))) {
+      expect(o).toMatchObject({ status: 'rejected', reason: expect.any(EngineUnavailableError) });
+    }
+    fault.error = undefined;
+    await Promise.all(Array.from({ length: 20 }, () => engine.int(0, 9)));
+  });
+
+  it('fails permanently when the pending event is finally refused for a reason that a retry cannot cure', async () => {
+    const { engine, events, fault } = await setup('refused');
+    await engine.int(0, 9);
+    fault.error = offline();
+    await expectUnavailable(engine.int(0, 9));
+    fault.error = Object.assign(new Error('relation does not exist'), { code: '42P01' });
+    expect((await expectFailure(engine.int(0, 9), 'relation does not exist')).kind).toBe('reseed_hook');
+    fault.error = undefined;
+    await expectFailure(engine.int(0, 9), 'relation does not exist');
+    expect(events).toHaveLength(3); // a failed engine does not even try to record
+  });
+
+  it('fails permanently, with its own kind, when the seed turns out to be in use elsewhere', async () => {
+    const { engine, fault } = await setup('elsewhere');
+    await engine.int(0, 9);
+    fault.error = new SeedReusedError();
+    expect((await expectFailure(engine.int(0, 9), /already used/)).kind).toBe('seed_reuse');
+    fault.error = undefined;
+    expect((await expectFailure(engine.reseed(), /already used/)).kind).toBe('seed_reuse');
+  });
+
+  it('fails permanently when the seed source itself reports a network error', async () => {
+    const e = await RngEngine.create({ seedSource: scripted([await goodSeed('net', 0), () => { throw offline(); }]) });
+    expect((await expectFailure(e.reseed(), /seed source failed/)).kind).toBe('seed_source');
+    await expectFailure(e.int(0, 1), /seed source failed/);
+  });
+
+  it('rejects create() with the retryable class when the first event cannot be recorded', async () => {
+    await expectUnavailable(RngEngine.create({ seedSource: new DeterministicSeedSource('init'), onReseed: () => { throw offline(); } }));
+  });
+
+  it('gives every event a random 128-bit id and the time of the reseed, and tells which event a value was drawn under', async () => {
+    const events: ReseedEvent[] = [];
+    let ms = 0;
+    const mk = () => RngEngine.create({ seedSource: new DeterministicSeedSource('ids'), reseedEveryOps: 2, now: () => new Date(++ms), onReseed: (e) => { events.push(e); } });
+    const e = await mk();
+    const under: string[] = [];
+    for (let i = 0; i < 4; i++) await e.evaluate({ kind: 'int', purpose: 'p', min: 0, max: 9 }, (ev) => { under.push(ev.eventId); });
+    expect(under).toEqual([events[0], events[0], events[1], events[1]].map((x) => x!.eventId));
+    await mk(); // same seed, another event
+    expect(events[2]!.commitment).toBe(events[0]!.commitment);
+    expect(new Set(events.map((x) => x.eventId)).size).toBe(3);
+    for (const x of events) expect(x.eventId).toMatch(/^[0-9a-f]{32}$/);
+    expect(events.map((x) => x.createdAt.getTime())).toEqual([1, 2, 3]);
   });
 });
 

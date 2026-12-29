@@ -130,17 +130,20 @@ Every draw, standard or fair, is appended to a hash-chained log that the databas
 | `requestHash` | SHA-256 of the canonical JSON (sorted keys, no whitespace) of `{drawSeq, mode, roundId, spec}`; the request `spec` itself is stored next to it |
 | `value` | the drawn value |
 | `roundCommitment`, `clientSeed` | fair draws: the round's published commitment and client seed, copied when the draw was made; standard draws: `null` |
+| `reseedEventId` | standard draws: the id of the reseed (below) the value was drawn under; fair draws: `null` |
 | `createdAt` | UTC time, ISO 8601 with milliseconds |
 | `prevHash`, `hash` | the chain |
 
 ```
 hash = SHA-256( UTF-8( JSON array [ prevHash, drawId, roundId, purpose, drawSeq, mode, requestHash, value,
-                                    roundCommitment, clientSeed, createdAt ] ))
+                                    roundCommitment, clientSeed, reseedEventId, createdAt ] ))
 ```
 
 The array is written compactly, as in section 3. `prevHash` is the `hash` of the entry before it, and 64 zeros for the first. Because the commitment and the client seed are part of the hash, changing them on the round after a draw was made is detected by the audit.
 
-Every (re)seed of the standard-mode generator is logged in a second chain, as the SHA-256 commitment of the seed: `hash = SHA-256(JSON [prevHash, reason, commitment, createdAt])`.
+Every (re)seed of the standard-mode generator is logged in a second chain, as the SHA-256 commitment of the seed: `hash = SHA-256(JSON [prevHash, eventId, reason, commitment, createdAt])`. `eventId` is a random 128-bit id, one per reseed; `createdAt` is when the seed was applied. After a database outage an event can be stored later than that, so `createdAt` is not always increasing along the chain.
+
+A reseed is recorded before the first value is drawn from the new seed. While it cannot be recorded, the generator refuses to draw. Because every standard draw names its reseed, the audit reports any draw whose reseed is not in the log.
 
 ### Gaps in `seq` are normal
 

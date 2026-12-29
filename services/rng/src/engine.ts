@@ -1,14 +1,19 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { HmacDrbg, MAX_BYTES_PER_REQUEST } from './drbg';
 import type { DrawSpec, DrawValue } from '@gp/contracts';
 import { evaluateSpec } from './fair';
+import { isRetryableInfrastructureError } from './infrastructure';
 import { bytesOf, drawInt, shuffle, uniformBelow, weightedIndex, type ByteSource } from './sampling';
 import type { SeedSource } from './seed';
 
 export interface ReseedEvent {
+  /** Random 128-bit id (hex) of this event. The same event may be reported more than once; it is stored once. */
+  eventId: string;
   reason: 'init' | 'schedule' | 'manual';
   /** SHA-256 of the seed material: proves which seed was used without revealing it. */
   commitment: string;
+  /** When the seed was applied. */
+  createdAt: Date;
 }
 
 export interface EngineOptions {
@@ -16,7 +21,12 @@ export interface EngineOptions {
   /** Reseed after this many draw operations (default 1000). */
   reseedEveryOps?: number;
   personalization?: string;
-  /** Called (and awaited) for every reseed, including the first. Persist the commitment here. */
+  now?: () => Date;
+  /**
+   * Called (and awaited) for every reseed, including the first. Persist the commitment here, durably and idempotently per
+   * `eventId`: after a retryable infrastructure error it is called again with the same event. No output is produced from the
+   * new seed until it has succeeded. Throw SeedReusedError when the commitment already belongs to another event.
+   */
   onReseed?: (event: ReseedEvent) => void | Promise<void>;
 }
 
@@ -26,14 +36,33 @@ const MIN_DISTINCT_SEED_BYTES = 8;
 /** Largest single `bytes(n)` request; the contracts cap draws far lower, this protects other callers. */
 export const MAX_BYTES_REQUEST = 1_048_576;
 
-/** What made the engine fail: the entropy source threw, its output was rejected, or `onReseed` could not record the seed. */
-export type EngineFailureKind = 'seed_source' | 'seed_health' | 'reseed_hook';
+/**
+ * What made the engine fail: the entropy source threw, its output was rejected, the seed is already in use by another reseed
+ * event, or `onReseed` refused to record it.
+ */
+export type EngineFailureKind = 'seed_source' | 'seed_health' | 'seed_reuse' | 'reseed_hook';
 
 /** The engine has failed closed, or just did. `cause` is the original error; `kind` is safe to show to callers. */
 export class EngineFailureError extends Error {
   constructor(message: string, readonly kind: EngineFailureKind, options?: { cause?: unknown }) {
     super(message, options);
     this.name = 'EngineFailureError';
+  }
+}
+
+/** The engine cannot be used right now: its latest reseed is not recorded yet. Any later operation tries again. */
+export class EngineUnavailableError extends Error {
+  constructor(options?: { cause?: unknown }) {
+    super('the latest reseed has not been recorded yet', options);
+    this.name = 'EngineUnavailableError';
+  }
+}
+
+/** Thrown by `onReseed` when the seed was already used by another event (a cloned machine, a broken entropy source). */
+export class SeedReusedError extends Error {
+  constructor() {
+    super('seed rejected: already used by an earlier (re)seed');
+    this.name = 'SeedReusedError';
   }
 }
 
@@ -59,9 +88,13 @@ function checkSeed(seed: unknown): asserts seed is Uint8Array {
  * Fail-closed: every seed (initial and reseed) must pass the entropy-source health checks (exactly 48 Uint8Array bytes,
  * not constant, at least 8 distinct byte values, different from the previous seed) before the DRBG sees it. If a seed
  * source throws (wrapped as `seed source failed: <message>`, original kept as `cause`), returns a bad seed, or `onReseed`
- * throws, the engine enters a failed state and every later operation rejects with that EngineFailureError; it never falls back to
- * weaker randomness. The failed state is permanent for the lifetime of the object: restart the process or construct a
- * new engine. Source error messages are passed through (wrapped), so sources must not put secrets in them.
+ * refuses the event, the engine enters a failed state and every later operation rejects with that EngineFailureError; it never
+ * falls back to weaker randomness. The failed state is permanent for the lifetime of the object: restart the process or
+ * construct a new engine. Source error messages are passed through (wrapped), so sources must not put secrets in them.
+ *
+ * One failure is not permanent: when `onReseed` fails with a retryable infrastructure error, the event stays pending. Every
+ * operation then first reports the same event again, and rejects with EngineUnavailableError until that succeeds. So a short
+ * database outage does not stop the generator for good, and still nothing is ever drawn from a seed that is not recorded.
  */
 export class RngEngine {
   private drbg!: HmacDrbg;
@@ -69,6 +102,10 @@ export class RngEngine {
   private tail: Promise<unknown> = Promise.resolve();
   private failed: EngineFailureError | undefined;
   private lastCommitment: string | undefined;
+  /** The event of the seed that the DRBG now holds. */
+  private current!: ReseedEvent;
+  /** `current` while it has not been recorded. */
+  private pendingRecord: ReseedEvent | undefined;
 
   private constructor(private readonly opts: Required<Pick<EngineOptions, 'seedSource' | 'reseedEveryOps'>> & EngineOptions) {}
 
@@ -83,9 +120,13 @@ export class RngEngine {
     return engine;
   }
 
-  /** Obtains, health-checks and applies a seed. Any failure latches the engine as failed and leaves the DRBG untouched. */
+  private fail(e: unknown, kind: EngineFailureKind): EngineFailureError {
+    this.failed = e instanceof EngineFailureError ? e : new EngineFailureError(toError(e).message, kind, { cause: e });
+    return this.failed;
+  }
+
+  /** Obtains, health-checks and applies a seed, then records it. A failure before the record leaves the DRBG untouched and is permanent. */
   private async seed(reason: ReseedEvent['reason']): Promise<void> {
-    let step: EngineFailureKind = 'seed_health';
     try {
       let raw: unknown;
       try {
@@ -98,26 +139,45 @@ export class RngEngine {
       try {
         const commitment = createHash('sha256').update(material).digest('hex');
         if (commitment === this.lastCommitment) throw new Error('seed rejected: identical to the previous seed');
+        const event: ReseedEvent = Object.freeze({ eventId: randomBytes(16).toString('hex'), reason, commitment, createdAt: (this.opts.now ?? (() => new Date()))() });
+        this.pendingRecord = event; // set before the DRBG changes, so there is no moment at which the new state is usable
         if (this.drbg === undefined) {
           this.drbg = new HmacDrbg(material, Buffer.from(this.opts.personalization ?? 'gp-rng'));
         } else {
           this.drbg.reseed(material);
         }
+        this.current = event;
         this.lastCommitment = commitment;
         this.opsSinceReseed = 0;
-        material.fill(0);
-        step = 'reseed_hook';
-        await this.opts.onReseed?.({ reason, commitment });
       } finally {
         material.fill(0);
       }
     } catch (e) {
-      this.failed = e instanceof EngineFailureError ? e : new EngineFailureError(toError(e).message, step, { cause: e });
-      throw this.failed;
+      throw this.fail(e, 'seed_health');
     }
+    await this.recordPending();
+  }
+
+  /** Reports the pending event, if there is one. Rejects, with the event still pending or the engine failed, unless it is recorded. */
+  private async recordPending(): Promise<void> {
+    if (!this.pendingRecord) return;
+    try {
+      await this.opts.onReseed?.(this.pendingRecord);
+    } catch (e) {
+      if (isRetryableInfrastructureError(e)) throw new EngineUnavailableError({ cause: e });
+      throw this.fail(e, e instanceof SeedReusedError ? 'seed_reuse' : 'reseed_hook');
+    }
+    this.pendingRecord = undefined;
+  }
+
+  /** What every operation does first. */
+  private async ready(): Promise<void> {
+    if (this.failed) throw this.failed;
+    await this.recordPending();
   }
 
   private readonly read: ByteSource = (n) => {
+    if (this.pendingRecord) throw new Error('refusing to draw from a seed that is not recorded'); // unreachable: see ready()
     if (n <= MAX_BYTES_PER_REQUEST) return this.drbg.generate(n);
     const parts: Buffer[] = [];
     for (let left = n; left > 0; left -= MAX_BYTES_PER_REQUEST) parts.push(this.drbg.generate(Math.min(left, MAX_BYTES_PER_REQUEST)));
@@ -130,7 +190,7 @@ export class RngEngine {
    */
   private run<T>(op: (read: ByteSource) => T): Promise<T> {
     const result = this.tail.then(async () => {
-      if (this.failed) throw this.failed;
+      await this.ready();
       if (this.opsSinceReseed >= this.opts.reseedEveryOps) await this.seed('schedule');
       const value = op(this.read);
       this.opsSinceReseed += 1;
@@ -142,7 +202,7 @@ export class RngEngine {
 
   async reseed(): Promise<void> {
     const result = this.tail.then(async () => {
-      if (this.failed) throw this.failed;
+      await this.ready();
       await this.seed('manual');
     });
     this.tail = result.catch(() => undefined);
@@ -159,6 +219,15 @@ export class RngEngine {
       return Buffer.from(bytesOf(n, r));
     });
   }
-  /** Evaluates any draw spec; the same mapping the fair-draw verifier uses. */
-  evaluate(spec: DrawSpec): Promise<DrawValue> { return this.run((r) => evaluateSpec(spec, r)); }
+  /**
+   * Evaluates any draw spec; the same mapping the fair-draw verifier uses. `drawnUnder` receives the reseed event of the seed
+   * that produced the value.
+   */
+  evaluate(spec: DrawSpec, drawnUnder?: (event: ReseedEvent) => void): Promise<DrawValue> {
+    return this.run((r) => {
+      const value = evaluateSpec(spec, r);
+      drawnUnder?.(this.current);
+      return value;
+    });
+  }
 }
