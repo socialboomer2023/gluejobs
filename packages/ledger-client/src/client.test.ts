@@ -95,6 +95,38 @@ describe('HttpLedgerClient fails closed', () => {
     });
   }
 
+  const typed = (status: number, code: string, detail: object = {}) => reply(status, JSON.stringify({ error: { code, message: 'm', detail } }));
+  const everyCall = (c: HttpLedgerClient): Array<[string, () => Promise<unknown>]> => [
+    ['post', () => c.post(req)], ['find', () => c.find('c', 'k')], ['balance', () => c.balance('USD', 'house:wagers')], ['balances', () => c.balances('USD', '')],
+  ];
+
+  it('every 5xx is LEDGER_UNAVAILABLE, whatever typed code it carries', async () => {
+    for (const [status, code] of [[500, 'INTERNAL'], [500, 'INSUFFICIENT_FUNDS'], [502, 'VALIDATION'], [503, 'NOT_FOUND']] as const) {
+      handler = typed(status, code, { resource: 'entry' });
+      for (const [name, call] of everyCall(new HttpLedgerClient(base))) {
+        await expect(call(), `${name} ${status} ${code}`).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE, detail: { status, code } });
+      }
+    }
+  });
+
+  it('NOT_FOUND on post/balance/balances is LEDGER_UNAVAILABLE, even one that names an entry', async () => {
+    for (const detail of [{}, { resource: 'entry' }]) {
+      handler = typed(404, 'NOT_FOUND', detail);
+      for (const [name, call] of everyCall(new HttpLedgerClient(base)).filter(([n]) => n !== 'find')) {
+        await expect(call(), name).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+      }
+    }
+  });
+
+  it('passes through the 4xx codes callers act on, and no others', async () => {
+    for (const [status, code] of [[400, 'VALIDATION'], [409, 'INSUFFICIENT_FUNDS'], [409, 'IDEMPOTENCY_CONFLICT']] as const) {
+      handler = typed(status, code);
+      await expect(new HttpLedgerClient(base).post(req)).rejects.toMatchObject({ code });
+    }
+    handler = typed(400, 'INTERNAL');
+    await expect(new HttpLedgerClient(base).post(req)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+  });
+
   it('known error code is preserved', async () => {
     handler = reply(409, JSON.stringify({ error: { code: 'INSUFFICIENT_FUNDS', message: 'm', detail: {} } }));
     await expect(new HttpLedgerClient(base).post(req)).rejects.toMatchObject({ code: ErrorCode.INSUFFICIENT_FUNDS });

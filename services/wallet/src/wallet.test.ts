@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { audit } from '@gp/ledger';
 import { ErrorCode } from '@gp/contracts';
@@ -135,6 +137,19 @@ describe('refund', () => {
 });
 
 describe('failure handling', () => {
+  it('reports an internal ledger error as LEDGER_UNAVAILABLE and keeps the bet PENDING', async () => {
+    const i = await funded();
+    const broken = createServer((_q, r) => { r.writeHead(500, { 'content-type': 'application/json' }); r.end('{"error":{"code":"INTERNAL","message":"internal error","detail":{}}}'); });
+    await new Promise<void>((ok) => broken.listen(0, '127.0.0.1', ok));
+    try {
+      const w = new Wallet({ pool: h.walletDb.pool, ledger: new HttpLedgerClient(`http://127.0.0.1:${(broken.address() as AddressInfo).port}`), rules: allowAllRules });
+      await expect(w.deposit({ playerId: i.player, currency: 'USD', amount: 1n, idempotencyKey: `5xx-${i.player}` })).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+      await expect(w.balance(i.player, 'USD')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+      await expect(w.reserve({ betId: i.bet, roundId: i.round, playerId: i.player, currency: 'USD', amount: 1n })).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+      expect((await w.getReservation(i.bet))!.state).toBe('PENDING');
+    } finally { await new Promise<void>((ok) => { broken.close(() => ok()); broken.closeAllConnections(); }); }
+  });
+
   it('recovers when the ledger applied a settle but the response was lost', async () => {
     const i = await funded();
     await h.wallet.reserve({ betId: i.bet, roundId: i.round, playerId: i.player, currency: 'USD', amount: 100n });
