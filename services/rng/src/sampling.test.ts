@@ -101,6 +101,16 @@ describe('bytesOf', () => {
     expect(Array.from(bytesOf(3, scripted(1, 2, 3)))).toEqual([1, 2, 3]);
     expect(() => bytesOf(0, scripted())).toThrow(RangeError);
   });
+
+  it('returns a copy: neither the caller nor a source that reuses its buffer can change the other', () => {
+    const shared = Uint8Array.of(1, 2, 3);
+    const first = bytesOf(3, () => shared);
+    first.fill(0);
+    expect(Array.from(shared)).toEqual([1, 2, 3]);
+    const second = bytesOf(3, () => shared);
+    shared.fill(9);
+    expect(Array.from(second)).toEqual([1, 2, 3]);
+  });
 });
 
 describe('broken byte sources fail loudly', () => {
@@ -117,6 +127,19 @@ describe('broken byte sources fail loudly', () => {
   it('does not trip when the 128th sample is accepted', () => {
     const vals = [...Array(MAX_CONSECUTIVE_REJECTIONS - 1).fill(0xff), 0x02];
     expect(uniformBelow(5, scripted(...vals))).toBe(2);
+  });
+
+  it('counts rejections per sample, not per shuffle', () => {
+    for (const [n, rejections] of [[20, MAX_CONSECUTIVE_REJECTIONS - 1], [100, 100]] as const) {
+      const script: number[] = [];
+      for (let bound = n; bound >= 2; bound--) {
+        const powerOfTwo = (bound & (bound - 1)) === 0; // no sample can be rejected
+        if (!powerOfTwo) script.push(...new Array<number>(rejections).fill(0xff));
+        script.push(0x00);
+      }
+      expect(script.length).toBeGreaterThan(10 * MAX_CONSECUTIVE_REJECTIONS);
+      expect(shuffle(n, scripted(...script))).toEqual(shuffle(n, (k) => new Uint8Array(k)));
+    }
   });
 
   const violations: Array<[string, unknown]> = [

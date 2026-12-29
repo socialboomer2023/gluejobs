@@ -22,8 +22,10 @@ class Stream:
         self.args = (server_seed, client_seed, round_id, purpose, draw_seq)
         self.buf = b''
         self.block = 0
+        self.reads = 0
 
     def read(self, n):
+        self.reads += 1
         seed, c, r, p, d = self.args
         while len(self.buf) < n:
             self.buf += hmac.new(seed, message(c, r, p, d, self.block), hashlib.sha256).digest()
@@ -83,6 +85,13 @@ VECTORS = [
     dict(name='weighted-wide', clientSeed='wide-seed', roundId='round_2', purpose='tier', drawSeq=7,
          spec=dict(kind='weighted', purpose='tier', weights=[100, 100, 100, 100])),
 ]
+# Draws whose first sample is rejected, so that they need a second read of the stream (see `reads` in the output).
+for kind, seqs, spec in (
+        ('int-rejected', (95, 34, 104), dict(kind='int', purpose='lotto', min=0, max=1000)),
+        ('weighted-rejected', (2, 9, 10), dict(kind='weighted', purpose='tier', weights=[100, 100, 100, 100])),
+        ('negative-rejected', (35, 41), dict(kind='int', purpose='offset', min=-500, max=500))):
+    VECTORS += [dict(name=f'{kind}-{seq}', clientSeed='wide-seed', roundId='round_2', purpose=spec['purpose'], drawSeq=seq,
+                     spec=spec) for seq in seqs]
 
 
 def evaluate(spec, read):
@@ -103,8 +112,9 @@ if __name__ == '__main__':
     for v in VECTORS:
         args = (SEED, v['clientSeed'], v['roundId'], v['purpose'], v['drawSeq'])
         first64 = Stream(*args).read(64).hex()
-        result = evaluate(v['spec'], Stream(*args).read)
+        stream = Stream(*args)
+        result = evaluate(v['spec'], stream.read)
         out.append(dict(v, serverSeedHex=SEED.hex(), commitment=hashlib.sha256(SEED).hexdigest(),
                         message=message(v['clientSeed'], v['roundId'], v['purpose'], v['drawSeq'], 0).decode(),
-                        first64=first64, result=result))
+                        first64=first64, result=result, reads=stream.reads))
     print(json.dumps(out, indent=1))

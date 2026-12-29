@@ -58,6 +58,8 @@ More vectors and an independent reference implementation: `services/rng/test-vec
 
 **Uniform integer below `bound` (mask-and-reject).** If `bound` is 1 the result is 0 and no bytes are consumed. Otherwise: `bits = bit_length(bound - 1)`, `nBytes = ceil(bits / 8)`, `mask = 2^bits - 1`. Repeat: read `nBytes` bytes, interpret them as a big-endian unsigned integer, AND with `mask`; if the value is `< bound` return it, otherwise discard it and read again. This has no modulo bias.
 
+If 128 consecutive samples of one integer are rejected, the draw is aborted with an error; it is never derived again in another way. Each sample is rejected with probability below 1/2, so this has a probability below 2^-128 and in practice means that the source is broken.
+
 **`int` (min, max inclusive).** `min + uniform_below(max - min + 1)`.
 
 **`shuffle` (n).** Start with `a = [0, 1, …, n-1]`. For `i` from `n-1` down to `1`: `j = uniform_below(i + 1)`; swap `a[i]` and `a[j]`. The result is `a`.
@@ -65,6 +67,8 @@ More vectors and an independent reference implementation: `services/rng/test-vec
 **`weighted` (positive integer weights).** `r = uniform_below(sum(weights))`. For each index `k` in order: if `r < weights[k]` return `k`, else `r -= weights[k]`. Integer arithmetic only.
 
 **`bytes` (n).** The next `n` bytes of the stream, hex-encoded in lowercase.
+
+**Limits.** A request outside these limits is refused before anything is derived, and the verifier returns "not verified": `shuffle` n from 1 to 10,000; `weighted` 1 to 1,000 weights, each a positive integer, with a sum of at most 2^53 − 1; `bytes` n from 1 to 1,024.
 
 ## 5. Verifying a draw (Python 3, standard library)
 

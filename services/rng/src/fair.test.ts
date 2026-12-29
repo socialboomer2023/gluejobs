@@ -26,6 +26,24 @@ const PINNED = [
     first64: 'c23fe1addeeb6604b1cab3565f830e68416782756c056cdb4b86da9b9555d5fd21d7286b98f1d485790f41a1a9ce4d3b0175406ed22fa62bdf9ba671af0b3af7', result: 75 },
   { name: 'weighted-wide', clientSeed: 'wide-seed', roundId: 'round_2', purpose: 'tier', drawSeq: 7, spec: { kind: 'weighted', purpose: 'tier', weights: [100, 100, 100, 100] } as DrawSpec,
     first64: 'f326424b6d5fc528f631720e5d2dddc4a720882d0b23ba236f62581cadf9599965ce94762492b4cc87a707e5d8b3a2f32085de9bf3ccc66aaf427779118fa51b', result: 2 },
+  // In the next draws the first sample is rejected, so each needs 2 reads of the stream. They fail for an implementation that
+  // reduces a sample modulo the bound, or restarts the stream after a rejection.
+  { name: 'int-rejected-95', clientSeed: 'wide-seed', roundId: 'round_2', purpose: 'lotto', drawSeq: 95, spec: { kind: 'int', purpose: 'lotto', min: 0, max: 1000 } as DrawSpec,
+    first64: '43fdbecac3c306271bc639636fac2935033309a347c1ce94073093a4c858794446cd0fadacdbdf60db436e257be8a79d80f415e73526fffa3ab6127426a92540', result: 714, reads: 2 },
+  { name: 'int-rejected-34', clientSeed: 'wide-seed', roundId: 'round_2', purpose: 'lotto', drawSeq: 34, spec: { kind: 'int', purpose: 'lotto', min: 0, max: 1000 } as DrawSpec,
+    first64: '87eb6c05b4c77912dfc80ba68a6bf11fab954fe6f2079e84b04b940aac245794ddf550e2b2823ae332aa3cb7880cd083a531f30842cae440737f6c5561b3a1a5', result: 5, reads: 2 },
+  { name: 'int-rejected-104', clientSeed: 'wide-seed', roundId: 'round_2', purpose: 'lotto', drawSeq: 104, spec: { kind: 'int', purpose: 'lotto', min: 0, max: 1000 } as DrawSpec,
+    first64: '7ff4552bdac995e633657648eb45791af76256c73a51f491bcd617d2c8a07a1e35e9bbcdd61b08d1370bf456ee03f103ce80c755c17cc452e6175c1aa8ae2a23', result: 299, reads: 2 },
+  { name: 'weighted-rejected-2', clientSeed: 'wide-seed', roundId: 'round_2', purpose: 'tier', drawSeq: 2, spec: { kind: 'weighted', purpose: 'tier', weights: [100, 100, 100, 100] } as DrawSpec,
+    first64: '139a381e1dba857325ff7f5f96587fd70593eaab702f2c663bd27222685a794c71730d3616f39a2e7ebf4fb32add5c49ba3e87a258a4ef5988669c9d5c50686a', result: 0, reads: 2 },
+  { name: 'weighted-rejected-9', clientSeed: 'wide-seed', roundId: 'round_2', purpose: 'tier', drawSeq: 9, spec: { kind: 'weighted', purpose: 'tier', weights: [100, 100, 100, 100] } as DrawSpec,
+    first64: '4bed7eaf47ee217391a683c75cc9609b569212813b9d52ea11dd0b82bce27ab536fb23a1cc3fc2fb0854a168db728f54a50d8c06400282f51bc2b205869f6ed0', result: 1, reads: 2 },
+  { name: 'weighted-rejected-10', clientSeed: 'wide-seed', roundId: 'round_2', purpose: 'tier', drawSeq: 10, spec: { kind: 'weighted', purpose: 'tier', weights: [100, 100, 100, 100] } as DrawSpec,
+    first64: 'ad99b2b4612f6d08f37a37834b26a5a16051f6be028b7ee825e60f2f16f21d33549ef61a94cd4b564d0b79200ca2daa8ba5e6aea9ec3aac1bf051f971efa9847', result: 1, reads: 2 },
+  { name: 'negative-rejected-35', clientSeed: 'wide-seed', roundId: 'round_2', purpose: 'offset', drawSeq: 35, spec: { kind: 'int', purpose: 'offset', min: -500, max: 500 } as DrawSpec,
+    first64: 'aff1466629db8f2729e0bc847cd19fef10a22028c377bd84604d69f387f56a7ccfc512edcd14aaca0b16efce1775d3c8c15752adedd96ea1c2096f0065b906d9', result: 114, reads: 2 },
+  { name: 'negative-rejected-41', clientSeed: 'wide-seed', roundId: 'round_2', purpose: 'offset', drawSeq: 41, spec: { kind: 'int', purpose: 'offset', min: -500, max: 500 } as DrawSpec,
+    first64: '73f4583c50285256446710e19b8bba541ebcd64639d03fe20a6cc6b240a03610a1582eb24a09f54d6b9362131fdf46787fb0d5934007ca048fef7fd68c5f224b', result: -440, reads: 2 },
 ];
 const REF_COMMITMENT = '630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd';
 
@@ -44,6 +62,16 @@ describe('pinned known-answer vectors (Python reference)', () => {
       expect(verifyFairDraw({ serverSeedHex: refSeed.toString('hex'), commitment: REF_COMMITMENT, clientSeed: v.clientSeed, roundId: v.roundId, drawSeq: v.drawSeq, spec: v.spec, claimed: v.result })).toBe(true);
     });
   }
+  it('the vectors marked with `reads` really contain a rejected sample', () => {
+    const marked = PINNED.filter((v) => 'reads' in v);
+    expect(marked).toHaveLength(8);
+    for (const v of marked) {
+      const source = fairByteSource(refSeed, v.clientSeed, v.roundId, v.purpose, v.drawSeq);
+      let reads = 0;
+      evaluateSpec(v.spec, (n) => { reads++; return source(n); });
+      expect(reads, v.name).toBe(v.reads);
+    }
+  });
 });
 
 describe('fair draws', () => {

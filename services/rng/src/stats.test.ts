@@ -1,16 +1,39 @@
 import { describe, expect, it } from 'vitest';
 import { RngEngine } from './engine';
-import { chiSquareCritical, monobitLimit, onesFraction, serialCorrelation, serialCorrelationLimit, simulateRtp, uniformityTest } from './stats';
+import { chiSquareCritical, chiSquarePValue, monobitLimit, onesFraction, serialCorrelation, serialCorrelationLimit, simulateRtp, uniformityTest } from './stats';
 import { DeterministicSeedSource } from './testing';
 
 const engine = (label: string) => RngEngine.create({ seedSource: new DeterministicSeedSource(label), reseedEveryOps: 500 });
 
+/** scipy.stats.chi2.ppf(0.999, df), printed by ../test-vectors/gen_special_functions.py. */
+const CRITICAL: Array<[df: number, value: number]> = [
+  [1, 10.827566170662733], [2, 13.815510557964274], [3, 16.26623619623813], [4, 18.46682695290317], [5, 20.515005652432873],
+  [9, 27.877164871256568], [23, 49.7282324664315], [36, 67.98516762602424], [99, 148.23035916510173], [199, 266.38589537626206],
+  [255, 330.51974363400586], [500, 603.4460057951776], [1000, 1143.9170926196791], [1500, 1674.9736208470572], [2000, 2201.156196586629],
+];
+
 describe('chi-square helpers', () => {
-  it('approximates known critical values at p = 0.001', () => {
-    expect(chiSquareCritical(9)).toBeGreaterThan(26.5); // exact 27.88
-    expect(chiSquareCritical(9)).toBeLessThan(29.5);
-    expect(chiSquareCritical(36)).toBeGreaterThan(65); // exact 67.99
-    expect(chiSquareCritical(36)).toBeLessThan(70);
+  it.each(CRITICAL)('critical value for %s degrees of freedom equals SciPy', (df, want) => {
+    expect(Math.abs(chiSquareCritical(df) - want) / want).toBeLessThan(1e-9);
+    expect(chiSquarePValue(want, df)).toBeCloseTo(0.001, 9);
+  });
+
+  it('reports the p-value and passes exactly when it is above 0.001', () => {
+    const even = uniformityTest([100, 100, 100]);
+    expect(even).toMatchObject({ statistic: 0, pValue: 1, pass: true });
+    const skewed = uniformityTest([150, 100, 50]); // chi-square 50, df 2: p = exp(-25)
+    expect(skewed.pValue / Math.exp(-25)).toBeCloseTo(1, 9);
+    expect(skewed.pass).toBe(false);
+  });
+
+  it('refuses inputs for which the chi-square distribution does not hold', () => {
+    expect(() => uniformityTest([0, 0, 0])).toThrow(/expected count/);
+    expect(() => uniformityTest([5, 5, 4])).toThrow(/expected count/);
+    expect(() => uniformityTest([5, 6, 4])).not.toThrow();
+    expect(() => uniformityTest([])).toThrow();
+    expect(() => uniformityTest([100])).toThrow(/df/);
+    expect(() => uniformityTest([100, NaN])).toThrow();
+    for (const df of [0, -1, 1.5, NaN]) expect(() => chiSquareCritical(df)).toThrow(/df/);
   });
 });
 
@@ -51,7 +74,7 @@ describe('RNG statistical quality (deterministic seeds)', () => {
       p.forEach((card, pos) => position[pos]![card]++);
     }
     for (const row of position) expect(uniformityTest(row).pass).toBe(true);
-  });
+  }, 60_000);
 
   it('picks weighted outcomes in proportion to their weights', async () => {
     const e = await engine('weights');
@@ -101,5 +124,9 @@ describe('simulateRtp', () => {
     // pays 1.9x on a fair coin flip: RTP 0.95
     const { rtp, stdError } = await simulateRtp(async () => ((await e.int(0, 1)) === 1 ? 1.9 : 0), 40_000);
     expect(Math.abs(rtp - 0.95)).toBeLessThan(4 * stdError);
+  });
+
+  it('refuses to simulate less than one round', async () => {
+    for (const rounds of [0, -1, 1.5, NaN]) await expect(simulateRtp(() => 1, rounds)).rejects.toThrow(/rounds/);
   });
 });

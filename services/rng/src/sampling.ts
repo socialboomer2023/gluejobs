@@ -72,7 +72,8 @@ export function weightedIndex(weights: number[], read: ByteSource): number {
   throw new Error('unreachable: r is below the total weight');
 }
 
+/** n random bytes, as a copy: the source may reuse its buffer. */
 export function bytesOf(n: number, read: ByteSource): Uint8Array {
   if (!Number.isSafeInteger(n) || n < 1) throw new RangeError(`n must be a positive integer, got ${n}`);
-  return readExact(read, n);
+  return Uint8Array.from(readExact(read, n));
 }
