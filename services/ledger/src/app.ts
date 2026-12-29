@@ -1,5 +1,5 @@
 import type { Pool } from '@gp/db';
-import { createApp, type FastifyInstance } from '@gp/http-kit';
+import { createApp, type CreateAppOptions, type FastifyInstance } from '@gp/http-kit';
 import { ErrorCode, PlatformError, PostEntryBody, entryToJson, isLedgerText, isValidAccountId, ledgerTextRule } from '@gp/contracts';
 import { isCurrencyCode } from '@gp/money';
 import { audit, findEntry, getBalance, listBalances, postEntry } from './ledger';
@@ -8,8 +8,8 @@ const bad = (msg: string) => new PlatformError(ErrorCode.VALIDATION, msg);
 const requireCurrency = (c: string) => { if (!isCurrencyCode(c)) throw bad('invalid currency'); };
 
 /** Internal API: reachable only from other platform services, never from players. */
-export function buildLedgerApp(pool: Pool): FastifyInstance {
-  const app = createApp();
+export function buildLedgerApp(pool: Pool, opts: CreateAppOptions = {}): FastifyInstance {
+  const app = createApp(opts);
 
   app.post('/v1/entries', async (req, reply) => {
     const body = PostEntryBody.parse(req.body);

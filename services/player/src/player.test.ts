@@ -89,6 +89,17 @@ describe('PlayerService', () => {
     await app.close();
   });
 
+  it('forwards app options, so unexpected errors reach an injected logger', async () => {
+    const lines: string[] = [];
+    const broken = buildPlayerApp({ get: async () => { throw new Error('db is down'); } } as unknown as PlayerService, { logger: { level: 'error', stream: { write: (l: string) => { lines.push(l); } } } });
+    try {
+      const res = await broken.inject({ method: 'GET', url: '/v1/players/x' });
+      expect(res.statusCode).toBe(500);
+      expect(res.body).not.toContain('db is down');
+      expect(lines.join('')).toContain('db is down');
+    } finally { await broken.close(); }
+  });
+
   const count = async (id: string) => ({
     h: (await db.pool.query('select count(*)::int n from player_status_history where player_id = $1', [id])).rows[0].n,
     e: (await db.pool.query("select count(*)::int n from outbox where msg_key = $1 and topic = 'player.status_changed'", [id])).rows[0].n,
@@ -170,6 +181,35 @@ describe('PlayerService', () => {
       expect(ext.selfExcludedUntil).toBe(long.toISOString());
       const later = at(200);
       expect((await players.setStatus(p.id, 'self_excluded', 'r', 'player', { until: later })).selfExcludedUntil).toBe(later.toISOString());
+    });
+
+    it('extends a running exclusion on a same-status call with a later until, whatever the remaining time', async () => {
+      const p = await players.create({ jurisdiction: 'MT' });
+      await players.setStatus(p.id, 'self_excluded', 'first', 'player', { until: at(48) });
+      const extended = await players.setStatus(p.id, 'self_excluded', 'longer please', 'agent-7', { until: at(100) });
+      expect(extended).toMatchObject({ status: 'self_excluded', selfExcludedUntil: at(100).toISOString() });
+      expect((await players.history(p.id))[1]).toEqual({ from: 'self_excluded', to: 'self_excluded', reason: 'longer please', actor: 'agent-7' });
+      const ev = await db.pool.query("select payload from outbox where msg_key = $1 and topic = 'player.status_changed' order by id desc limit 1", [p.id]);
+      expect(ev.rows[0].payload).toEqual({ playerId: p.id, from: 'self_excluded', to: 'self_excluded', reason: 'longer please', actor: 'agent-7', selfExcludedUntil: at(100).toISOString() });
+
+      for (const until of [at(100), at(50), undefined]) { // equal, earlier, absent: no-op
+        expect((await players.setStatus(p.id, 'self_excluded', 'r', 'a', { until })).selfExcludedUntil).toBe(at(100).toISOString());
+      }
+      expect(await count(p.id)).toEqual({ h: 2, e: 2 });
+
+      const slightlyLater = at(101);
+      clock = at(99); // 1h left: adding 1h is shorter than the minimum period from now, but still protects the player for longer
+      expect((await players.setStatus(p.id, 'self_excluded', 'r', 'player', { until: slightlyLater })).selfExcludedUntil).toBe(slightlyLater.toISOString());
+      await expect(players.setStatus(p.id, 'active', 'r', 'a')).rejects.toMatchObject(rule('self_exclusion_active'));
+    });
+
+    it('treats a later until after the exclusion ended as a new exclusion with the minimum period', async () => {
+      const p = await players.create({ jurisdiction: 'MT' });
+      await players.setStatus(p.id, 'self_excluded', 'r', 'player', { until: at(48) });
+      clock = at(49);
+      await expect(players.setStatus(p.id, 'self_excluded', 'r', 'player', { until: at(1) })).rejects.toMatchObject(rule('self_exclusion_minimum_period'));
+      const until = at(30);
+      expect((await players.setStatus(p.id, 'self_excluded', 'r', 'player', { until })).selfExcludedUntil).toBe(until.toISOString());
     });
 
     it('re-excluding with an existing marker needs no until', async () => {

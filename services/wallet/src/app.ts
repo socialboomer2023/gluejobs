@@ -1,9 +1,11 @@
 import { z } from 'zod';
-import { createApp, type FastifyInstance } from '@gp/http-kit';
+import { createApp, type CreateAppOptions, type FastifyInstance } from '@gp/http-kit';
+import { AmountString } from '@gp/contracts';
 import type { Reservation, Wallet } from './wallet';
 
-const amount = z.string().regex(/^[1-9]\d*$/).transform((s) => BigInt(s));
-const payout = z.string().regex(/^\d+$/).transform((s) => BigInt(s));
+// zod runs refinements even on a string AmountString already rejected, so these compare text and never parse it.
+const amount = AmountString.refine((s) => s !== '0' && !s.startsWith('-'), 'amount must be positive').transform((s) => BigInt(s));
+const payout = AmountString.refine((s) => !s.startsWith('-'), 'payout must not be negative').transform((s) => BigInt(s));
 
 const DepositBody = z.object({ playerId: z.string(), currency: z.string(), amount, idempotencyKey: z.string().min(1).max(100) });
 const ReserveBody = z.object({ betId: z.string().min(1).max(100), roundId: z.string().min(1).max(100), playerId: z.string(), currency: z.string(), amount, ttlMs: z.number().int().positive().optional() });
@@ -16,8 +18,8 @@ const view = (r: Reservation) => ({
 });
 
 /** Internal API for the game engine and other platform services. Players never call this directly. */
-export function buildWalletApp(wallet: Wallet): FastifyInstance {
-  const app = createApp();
+export function buildWalletApp(wallet: Wallet, opts: CreateAppOptions = {}): FastifyInstance {
+  const app = createApp(opts);
 
   app.post('/v1/deposits', async (req, reply) => {
     const b = DepositBody.parse(req.body);

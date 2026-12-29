@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { ErrorCode, PlatformError } from '@gp/contracts';
-import { createApp } from './index';
+import { createApp, type CreateAppOptions } from './index';
 
 describe('createApp typed errors', () => {
   const build = (opts = {}) => {
@@ -43,6 +43,16 @@ describe('createApp typed errors', () => {
     expect(res.statusCode).toBe(500);
     expect(res.json().error.code).toBe('INTERNAL');
     expect(res.body).not.toContain('secret-db-password');
+  });
+
+  it('logs unexpected errors, and only those, to an injected logger', async () => {
+    const lines: string[] = [];
+    const app = build({ logger: { level: 'error', stream: { write: (l: string) => { lines.push(l); } } } } satisfies CreateAppOptions);
+    await app.inject({ method: 'GET', url: '/platform' });
+    expect(lines).toEqual([]);
+    await app.inject({ method: 'GET', url: '/boom' });
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!).err.message).toBe('secret-db-password');
   });
 
   it('maps PlatformError and ZodError', async () => {

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildWalletApp } from './app';
+import type { Wallet } from './wallet';
 import { startHarness, type Harness } from './testkit';
 
 let h: Harness;
@@ -31,6 +32,53 @@ describe('wallet HTTP', () => {
     expect(bad.json().error.code).toBe('VALIDATION');
     const missing = await post('/v1/reservations/nope/settle', { payout: '0' });
     expect(missing.statusCode).toBe(404);
+    expect(missing.json().error.code).toBe('NOT_FOUND');
+  });
+
+  it('forwards app options, so unexpected errors reach an injected logger', async () => {
+    const lines: string[] = [];
+    const broken = buildWalletApp({ balance: async () => { throw new Error('db is down'); } } as unknown as Wallet, { logger: { level: 'error', stream: { write: (l: string) => { lines.push(l); } } } });
+    try {
+      const res = await broken.inject({ method: 'GET', url: '/v1/players/p/balances/USD' });
+      expect(res.statusCode).toBe(500);
+      expect(res.body).not.toContain('db is down');
+      expect(lines.join('')).toContain('db is down');
+    } finally { await broken.close(); }
+  });
+
+  it('accepts only canonical int64 amounts, positive for stakes and non-negative for payouts', async () => {
+    const expect400 = async (url: string, payload: object) => {
+      const res = await post(url, payload);
+      expect(res.statusCode, `${url} ${JSON.stringify(payload)}`).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION');
+    };
+    const over = '9223372036854775808';
+    for (const amount of ['0', '-0', '007', '-1', '+1', '1.5', '1e3', '', 'abc', ' 1', over, '1'.repeat(500), 5]) {
+      await expect400('/v1/deposits', { playerId: 'amt', currency: 'USD', amount, idempotencyKey: 'amt' });
+      await expect400('/v1/reservations', { betId: 'amt', roundId: 'amt', playerId: 'amt', currency: 'USD', amount });
+    }
+    for (const payout of ['007', '-1', '-0', '1.5', '', 'abc', over, 0]) {
+      await expect400('/v1/reservations/amt/settle', { payout });
+      await expect400('/v1/rounds/amt/settle', { results: [{ betId: 'amt', payout }] });
+    }
+    expect((await post('/v1/reservations/amt/settle', { payout: '0' })).statusCode).toBe(404); // zero is a valid payout
+    expect((await post('/v1/deposits', { playerId: 'amt', currency: 'GC', amount: '9223372036854775807', idempotencyKey: 'amt-max' })).statusCode).toBe(201);
+  });
+
+  it('answers 409 when a replay or a close contradicts what already happened', async () => {
+    const conflict = async (url: string, payload: object, code: string) => {
+      const res = await post(url, payload);
+      expect(res.statusCode, url).toBe(409);
+      expect(res.json().error.code).toBe(code);
+    };
+    const deposit = { playerId: 'c1', currency: 'USD', amount: '1000', idempotencyKey: 'd-c1' };
+    expect((await post('/v1/deposits', deposit)).statusCode).toBe(201);
+    await conflict('/v1/deposits', { ...deposit, amount: '1001' }, 'IDEMPOTENCY_CONFLICT');
+    expect((await post('/v1/reservations', { betId: 'cb1', roundId: 'cr1', playerId: 'c1', currency: 'USD', amount: '100' })).statusCode).toBe(201);
+    expect((await post('/v1/reservations/cb1/settle', { payout: '50' })).statusCode).toBe(200);
+    await conflict('/v1/reservations/cb1/settle', { payout: '60' }, 'IDEMPOTENCY_CONFLICT');
+    await conflict('/v1/reservations/cb1/refund', {}, 'INVALID_STATE');
+    expect((await app.inject({ method: 'GET', url: '/v1/players/c1/balances/USD' })).json()).toEqual({ cash: '950', reserved: '0' });
   });
 
   it('rejects a malformed JSON body with 400 VALIDATION', async () => {

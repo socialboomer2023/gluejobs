@@ -4,5 +4,16 @@
   "private": true,
   "type": "module",
   "main": "src/index.ts",
-  "types": "src/index.ts"
+  "types": "src/index.ts",
+  "dependencies": {
+    "@gp/contracts": "*",
+    "@gp/db": "*",
+    "@gp/http-kit": "*",
+    "@gp/idempotency": "*",
+    "@gp/money": "*",
+    "@gp/outbox": "*"
+  },
+  "devDependencies": {
+    "@gp/ledger-client": "*"
+  }
 }

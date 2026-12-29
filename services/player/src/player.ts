@@ -73,10 +73,13 @@ export class PlayerService {
   }
 
   /**
-   * Change a player's status. Same-status calls are no-ops (no history row, no event, no marker change).
+   * Change a player's status. Same-status calls are no-ops (no history row, no event, no marker change), except that
+   * `self_excluded` with an `opts.until` later than the current marker extends the exclusion, with a history row and event.
    * Self-exclusion rules (RULE_VIOLATION, nothing written):
    * - into `self_excluded`: `opts.until` is required unless a marker exists; the effective until
    *   (the later of marker and `until`) must be >= now + minSelfExclusionMs. The marker only ever extends.
+   *   Extending an exclusion that is still running skips the minimum, since any extension only adds protection;
+   *   once it has ended, a later `until` starts a new exclusion and the minimum applies again.
    * - to `active`: rejected while `self_excluded_until` is in the future, whatever the current status;
    *   once passed, the marker is cleared. Moves to blocked/suspended are always allowed and keep the marker.
    */
@@ -90,15 +93,17 @@ export class PlayerService {
       const cur = await c.query('select * from players where id = $1::uuid for update', [id]);
       if (!cur.rowCount) throw notFound();
       const from = cur.rows[0].status as PlayerStatus;
-      if (from === to) return toPlayer(cur.rows[0]);
       const now = this.now();
       const marker: Date | null = cur.rows[0].self_excluded_until ? new Date(cur.rows[0].self_excluded_until) : null;
+      const extendsMarker = to === 'self_excluded' && !!opts.until && (!marker || opts.until > marker);
+      if (from === to && !extendsMarker) return toPlayer(cur.rows[0]);
+      const running = from === 'self_excluded' && !!marker && marker > now;
       let next: Date | null = marker;
       if (to === 'self_excluded') {
         const candidates = [marker, opts.until].filter((d): d is Date => !!d);
         const effective = candidates.length ? new Date(Math.max(...candidates.map((d) => d.getTime()))) : null;
         const earliest = new Date(now.getTime() + this.minSelfExclusionMs);
-        if (!effective || effective < earliest) {
+        if (!effective || (effective < earliest && !running)) {
           throw new PlatformError(ErrorCode.RULE_VIOLATION, 'self-exclusion must last at least the minimum period', { rule: 'self_exclusion_minimum_period', minMs: this.minSelfExclusionMs, until: effective?.toISOString() ?? null });
         }
         next = effective;

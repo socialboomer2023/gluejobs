@@ -9,7 +9,7 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "db:up": "docker compose up -d postgres"
+    "db:up": "docker compose up -d --wait postgres"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

@@ -12,6 +12,25 @@ Services:
 
 Design: docs/superpowers/specs/2026-12-29-gaming-platform-design.md; plan: docs/superpowers/plans/2026-12-29-foundations-ledger-wallet-player.md
 
+## Security status
+
+All service APIs (`ledger`, `wallet`, `player`) are unauthenticated. They are for internal networks only: do not expose them to players or the internet until the gateway and authentication plan is delivered.
+
+## Known follow-ups
+
+- Cancel path for `PENDING` bets (`refundRound` skips them).
+- Rules check when a bet is retried.
+- Player id case normalisation, and a wallet check that the player exists.
+- Service entry points and schedulers for the reaper, reconciliation, audit and outbox drain.
+- `settleRound`: detect duplicate and omitted bets.
+- Reaper: verify the contents of the reserve entry it finds, not only that it exists.
+- Restricted database role for each service.
+- Upgrade to zod 4.
+- Pagination for reconciliation and audit, and an external anchor for the ledger chain heads.
+- Lint rule that bans `Math.random`.
+- Authorisation of the `actor` on player status changes.
+- Maximum self-exclusion length.
+
 ## Running the tests
 
 ```bash

@@ -88,6 +88,17 @@ describe('ledger HTTP + client', () => {
     expect((await app.inject({ method: 'GET', url: '/v1/audit/USD' })).json()).toMatchObject({ chainOk: true, balanceMismatches: [] });
   });
 
+  it('forwards app options, so unexpected errors reach an injected logger', async () => {
+    const lines: string[] = [];
+    const broken = buildLedgerApp({ query: async () => { throw new Error('db is down'); } } as unknown as TestDatabase['pool'], { logger: { level: 'error', stream: { write: (l: string) => { lines.push(l); } } } });
+    try {
+      const res = await broken.inject({ method: 'GET', url: '/v1/balances/USD/house:wagers' });
+      expect(res.statusCode).toBe(500);
+      expect(res.body).not.toContain('db is down');
+      expect(lines.join('')).toContain('db is down');
+    } finally { await broken.close(); }
+  });
+
   it('lookup miss carries detail.resource=entry; unknown route does not', async () => {
     const a = await app.inject({ method: 'GET', url: '/v1/entries/lookup?client=http&key=zzz' });
     expect(a.statusCode).toBe(404);

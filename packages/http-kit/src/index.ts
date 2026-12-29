@@ -1,12 +1,15 @@
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import { ZodError } from 'zod';
 import { ErrorCode, PlatformError, httpStatusFor } from '@gp/contracts';
 
 export interface CreateAppOptions {
   /** Max request body in bytes (Fastify default 1 MiB). */
   bodyLimit?: number;
-  /** Enable Fastify logging so unexpected 500s are recorded. Default false. */
-  logger?: boolean;
+  /**
+   * Fastify logging: `true`, or logger options such as `{ level, stream }` to send logs to your own sink. Unexpected 500s
+   * are recorded only when this is set. Default false.
+   */
+  logger?: FastifyServerOptions['logger'];
 }
 
 const clientStatus = (err: unknown): number | null => {
