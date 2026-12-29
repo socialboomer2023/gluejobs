@@ -3,7 +3,7 @@ import { withTx } from '@gp/db';
 import { enqueue } from '@gp/outbox';
 import {
   ErrorCode, EXTERNAL_DEPOSITS, HOUSE_PAYOUTS, HOUSE_WAGERS, PLAYER_ID_RE, PlatformError, playerAccount,
-  type CurrencyKind, type LedgerClient, type PostingInput,
+  type CurrencyKind, type LedgerClient, type PostEntryRequest, type PostingInput,
 } from '@gp/contracts';
 import type { RulesClient } from './rules';
 
@@ -81,6 +81,10 @@ const fail = (code: ErrorCode, message: string, detail: Record<string, unknown> 
   throw new PlatformError(code, message, detail);
 };
 
+/** Same accounts with the same amounts, in any order. An entry never lists an account twice. */
+const samePostings = (a: PostingInput[], b: PostingInput[]): boolean =>
+  a.length === b.length && a.every((p) => b.some((q) => q.accountId === p.accountId && q.amount === p.amount));
+
 export class Wallet {
   private readonly pool: Pool;
   private readonly ledger: LedgerClient;
@@ -116,7 +120,7 @@ export class Wallet {
     if (value > INT64_MAX) fail(ErrorCode.VALIDATION, `${what} exceeds the supported range`);
   }
 
-  private async currency(code: string): Promise<{ kind: CurrencyKind }> {
+  private async activeCurrency(code: string): Promise<{ kind: CurrencyKind }> {
     const r = await this.pool.query('select kind, active from currencies where code = $1', [code]);
     if (!r.rowCount) return fail(ErrorCode.NOT_FOUND, `unknown currency ${code}`);
     if (!r.rows[0].active) return fail(ErrorCode.CURRENCY_INACTIVE, `currency ${code} is not active`);
@@ -127,15 +131,27 @@ export class Wallet {
     if (!PLAYER_ID_RE.test(playerId)) fail(ErrorCode.VALIDATION, 'invalid player id');
   }
 
+  /**
+   * Credits a player. A replay returns the original result even if the currency was deactivated since; only a new deposit
+   * needs an active currency. After LEDGER_UNAVAILABLE, retry with the same idempotencyKey.
+   */
   async deposit(req: { playerId: string; currency: string; amount: bigint; idempotencyKey: string }): Promise<{ replayed: boolean }> {
     this.checkPlayer(req.playerId);
     this.checkId(req.idempotencyKey, 'idempotencyKey');
     this.checkAmount(req.amount, 'amount');
-    await this.currency(req.currency);
-    const { replayed } = await this.ledger.post({
+    const entry: PostEntryRequest = {
       client: LEDGER_CLIENT, idempotencyKey: `deposit:${req.idempotencyKey}`, kind: 'deposit', currency: req.currency,
       postings: [{ accountId: EXTERNAL_DEPOSITS, amount: -req.amount }, { accountId: playerAccount(req.playerId, 'cash'), amount: req.amount }],
-    });
+    };
+    const original = await this.ledger.find(LEDGER_CLIENT, entry.idempotencyKey);
+    if (original) {
+      if (original.kind !== entry.kind || original.currency !== entry.currency || !samePostings(original.postings, entry.postings)) {
+        return fail(ErrorCode.IDEMPOTENCY_CONFLICT, 'idempotencyKey reused with different parameters', { idempotencyKey: req.idempotencyKey });
+      }
+      return { replayed: true };
+    }
+    await this.activeCurrency(req.currency);
+    const { replayed } = await this.ledger.post(entry);
     return { replayed };
   }
 
@@ -163,10 +179,11 @@ export class Wallet {
     if (req.ttlMs !== undefined && (!Number.isSafeInteger(req.ttlMs) || req.ttlMs <= 0 || req.ttlMs > MAX_TTL_MS)) {
       fail(ErrorCode.VALIDATION, 'ttlMs must be a positive integer of at most 30 days');
     }
-    const currency = await this.currency(req.currency);
 
     let existing = await this.getReservation(req.betId);
     if (!existing) {
+      // Only a new bet needs an active currency: a replay must return the original outcome whatever changed since.
+      const currency = await this.activeCurrency(req.currency);
       const verdict = await this.rules.checkBet({ playerId: req.playerId, currency: req.currency, currencyKind: currency.kind, roundId: req.roundId, amount: req.amount });
       if (!verdict.allowed) return fail(ErrorCode.RULE_VIOLATION, verdict.reason, { rule: verdict.rule });
       const expiresAt = new Date(this.now().getTime() + (req.ttlMs ?? this.defaultTtlMs));

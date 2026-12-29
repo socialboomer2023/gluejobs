@@ -479,6 +479,46 @@ describe('a reserve that lands after the wallet gave up on it', () => {
   });
 });
 
+describe('a deactivated currency', () => {
+  const setActive = (active: boolean) => h.walletDb.pool.query("update currencies set active = $1 where code = 'SC'", [active]);
+  afterEach(async () => { await setActive(true); });
+
+  it('replays the original deposit and reservation, but accepts nothing new', async () => {
+    const i = ids();
+    const dep = { playerId: i.player, currency: 'SC', amount: 1000n, idempotencyKey: `sc-${i.player}` };
+    const bet = { betId: i.bet, roundId: i.round, playerId: i.player, currency: 'SC', amount: 100n };
+    expect(await h.wallet.deposit(dep)).toEqual({ replayed: false });
+    const original = await h.wallet.reserve(bet);
+    await setActive(false);
+
+    expect(await h.wallet.deposit(dep)).toEqual({ replayed: true });
+    expect(await h.wallet.reserve(bet)).toEqual(original);
+    expect(await h.wallet.balance(i.player, 'SC')).toEqual({ cash: 900n, reserved: 100n });
+
+    const conflict = { code: ErrorCode.IDEMPOTENCY_CONFLICT };
+    await expect(h.wallet.deposit({ ...dep, amount: 1001n })).rejects.toMatchObject(conflict);
+    await expect(h.wallet.deposit({ ...dep, playerId: 'someone-else' })).rejects.toMatchObject(conflict);
+    await expect(h.wallet.deposit({ ...dep, currency: 'USD' })).rejects.toMatchObject(conflict);
+    await expect(h.wallet.reserve({ ...bet, amount: 101n })).rejects.toMatchObject(conflict);
+    await expect(h.wallet.reserve({ ...bet, currency: 'USD' })).rejects.toMatchObject(conflict);
+
+    const inactive = { code: ErrorCode.CURRENCY_INACTIVE };
+    await expect(h.wallet.deposit({ ...dep, idempotencyKey: `${dep.idempotencyKey}-new` })).rejects.toMatchObject(inactive);
+    await expect(h.wallet.reserve({ ...bet, betId: `${i.bet}-new` })).rejects.toMatchObject(inactive);
+    expect(await h.wallet.getReservation(`${i.bet}-new`)).toBeNull();
+    expect((await h.wallet.settleBet(i.bet, 0n)).state).toBe('SETTLED');
+  });
+
+  it('finishes a reservation whose ledger response was lost before the deactivation', async () => {
+    const i = await funded(1000n, 'SC');
+    const bet = { betId: i.bet, roundId: i.round, playerId: i.player, currency: 'SC', amount: 100n };
+    h.ledger.loseNextPostResponse = true;
+    await expect(h.wallet.reserve(bet)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    await setActive(false);
+    expect((await h.wallet.reserve(bet)).state).toBe('RESERVED');
+  });
+});
+
 describe('multi-currency and rules', () => {
   it('keeps currencies independent', async () => {
     const i = ids();
