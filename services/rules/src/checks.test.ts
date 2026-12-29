@@ -256,8 +256,10 @@ describe('an open authorization', () => {
     later(100_000);
     expect((await checks.sweepExpired()).expired).toBe(1);
     expect(await checks.checkBet(bet('a'))).toMatchObject({ verdict: 'allow', replayed: false });
+    later(299_999);
+    expect((await checks.sweepExpired()).expired).toBe(0);
     expect(await next('b')).toBe('deny');
-    later(300_000);
+    later(1);
     expect((await checks.sweepExpired()).expired).toBe(1); // its time began anew, and ends again
   });
 

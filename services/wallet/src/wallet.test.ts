@@ -831,6 +831,15 @@ describe('the gate of the rules service', () => {
       expect((await wallet.reserve(betOf(key))).state).toBe('RESERVED');
     });
 
+    it('past its time is refused without asking, and is left to the reaper', async () => {
+      const { wallet, asked, key, state } = await pending(answer(deny));
+      const before = h.clock.now;
+      h.clock.now = new Date(before.getTime() + 7 * 3_600_000);
+      try { await expect(wallet.reserve(betOf(key))).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE, detail: { state: 'PENDING' } }); } finally { h.clock.now = before; }
+      expect(asked).toHaveLength(2);
+      expect(await state()).toBe('PENDING');
+    });
+
     it('with other parameters is a conflict, and nobody is asked', async () => {
       const { wallet, asked, key } = await pending(answer(allow));
       await expect(wallet.reserve(betOf(key, 11n))).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });

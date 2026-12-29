@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { until } from '@gp/broker/testing';
 import { consumerMigrations } from '@gp/consumer';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { outboxMigrations } from '@gp/outbox';
@@ -27,6 +28,24 @@ const real = async () => (await db.pool.query('select clock_timestamp() as t')).
 const near = (at: number | string | Date, expected: number) => expect(Math.abs(new Date(at).getTime() - expected)).toBeLessThan(60_000);
 const bet = (id: string) => service.checkBet({ betId: `${player}-${id}`, roundId: 'r', playerId: player, currency: 'USD', currencyKind: 'real', amount: 1n });
 const limit = (amount: bigint) => service.limits.set({ playerId: player, currency: 'USD', kind: 'loss', period: 'day', amount, actor: 'p', reason: 'r' });
+
+it('a check that waited for its turn goes by the time after the wait, not by that of the start of its transaction', async () => {
+  const excludedUntil = new Date((await real()) + 1500);
+  await seedPlayer(db.pool, player, { until: excludedUntil });
+  await db.pool.query(`insert into player_state (player_id, currency) values ($1, 'USD')`, [player]);
+  const holder = await db.pool.connect();
+  try {
+    await holder.query('begin');
+    await holder.query('select 1 from player_state where player_id = $1 for update', [player]);
+    const waiting = bet('w');
+    await until(async () => (await db.pool.query(`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)).rowCount! > 0, 'the check to wait');
+    const { rows } = await db.pool.query(`select xact_start < $1 as before from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`, [excludedUntil]);
+    expect(rows).toEqual([{ before: true }]);
+    await until(async () => (await real()) > excludedUntil.getTime(), 'the exclusion to end');
+    await holder.query('commit');
+    expect((await waiting).verdict).toBe('allow');
+  } finally { holder.release(); }
+});
 
 describe.each([['ten days ahead', 10 * DAY], ['ten days behind', -10 * DAY]])('an instance whose clock is %s goes by the time of the database', (_name, skew) => {
   beforeEach(async () => { const t = await real(); vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(t + skew); expect(Math.abs(Date.now() - t)).toBeGreaterThan(9 * DAY); });

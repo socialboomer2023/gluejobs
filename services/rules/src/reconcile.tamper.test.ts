@@ -44,6 +44,8 @@ beforeAll(async () => {
   await apply(db, 'refund', 'close:a', NOW, [[reserved, -100], [cash, 100]]); // on another day than its stake
   await apply(db, 'settle', 'close:b', NOW, [[reserved, -70], ['house:wagers', 70], ['house:payouts', -30], [cash, 30]]);
   await reserve('c', 5, NOW);
+  await reserve('d', 10, NOW);
+  await apply(db, 'refund', 'close:d', NOW, [[reserved, -13], [cash, 13]]); // more than the stake: only 10 are returned
   // The two generated columns become ordinary ones: whoever can alter the table can do the same.
   await db.pool.query('alter table player_counters alter column wagered drop expression, alter column net_loss drop expression');
   reconciler = new Reconciler({ pool: db.pool, ledger, guard: new Guard(), lag: async () => 0n, attempts: 1 });

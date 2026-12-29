@@ -247,6 +247,14 @@ describe('ConfigStore', () => {
     await expect(part({ betMax: '70' }, { version: 3, effectiveFrom: after(1000) })).rejects.toMatchObject({ detail: { looser: ['betMax'] } });
   });
 
+  it('the global floor counts for that comparison too', async () => {
+    const future = after(30 * 86_400_000); // so that no other test sees it
+    await store.create(config({ scope: 'global', scopeKey: '*', version: 2, rules: { ...GLOBAL_RULES, floor: { betMax: '100' } }, effectiveFrom: future }));
+    const norway = (betMax: string) => store.create(config({ scope: 'jurisdiction', scopeKey: 'NO', rules: { floor: { betMax } }, effectiveFrom: future }));
+    await expect(norway('101')).rejects.toMatchObject({ detail: { looser: ['betMax'] } });
+    await norway('100');
+  });
+
   it('a floor does not disappear because a new version forgets it: it can be loosened or removed only by saying so', async () => {
     const at = (version: number, rules: unknown) => store.create(config({ scope: 'jurisdiction', scopeKey: 'SE', version, rules }));
     await at(1, { floor: { betMax: '100' } });
