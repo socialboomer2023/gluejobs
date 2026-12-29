@@ -121,11 +121,47 @@ export const entryToJson = (e: LedgerEntry): LedgerEntryJson => ({
   createdAt: e.createdAt.toISOString(),
 });
 
-export const entryFromJson = (j: LedgerEntryJson): LedgerEntry => ({
-  ...j,
-  postings: j.postings.map((p) => ({ accountId: p.accountId, amount: BigInt(p.amount) })),
-  createdAt: new Date(j.createdAt),
+const HASH_HEX = /^[0-9a-f]{64}$/;
+
+/** Strict validation of an entry received over the wire (never trust a remote payload). */
+export const LedgerEntryJsonSchema = z.object({
+  id: z.string().min(1),
+  seq: z.number().int().min(0),
+  client: z.string().min(1),
+  idempotencyKey: z.string().min(1),
+  kind: z.string().min(1),
+  ref: z.string().nullable(),
+  currency: z.string().min(1).refine(isCurrencyCode, 'invalid currency code'),
+  postings: z
+    .array(
+      z.object({
+        accountId: z.string().refine(isValidAccountId, 'invalid account id'),
+        amount: AmountString,
+      }),
+    )
+    .min(2),
+  prevHash: z.string().regex(HASH_HEX),
+  hash: z.string().regex(HASH_HEX),
+  createdAt: z.string().refine((v) => !Number.isNaN(new Date(v).getTime()), 'invalid createdAt'),
 });
+
+/** Parses and validates; throws ZodError on any malformed input. Unknown fields are dropped. */
+export const entryFromJson = (input: LedgerEntryJson): LedgerEntry => {
+  const j = LedgerEntryJsonSchema.parse(input);
+  return {
+    id: j.id,
+    seq: j.seq,
+    client: j.client,
+    idempotencyKey: j.idempotencyKey,
+    kind: j.kind,
+    ref: j.ref,
+    currency: j.currency,
+    postings: j.postings.map((p) => ({ accountId: p.accountId, amount: BigInt(p.amount) })),
+    prevHash: j.prevHash,
+    hash: j.hash,
+    createdAt: new Date(j.createdAt),
+  };
+};
 
 export const requestToJson = (r: PostEntryRequest) => ({
   ...r,

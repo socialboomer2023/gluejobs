@@ -85,6 +85,6 @@ export class HttpLedgerClient implements LedgerClient {
   }
 
   private parseEntry(raw: Record<string, unknown>): LedgerEntry {
-    try { return entryFromJson(raw as unknown as LedgerEntryJson); } catch (e) { throw unavailable('malformed ledger entry', { cause: String(e) }); }
+    try { return entryFromJson(raw as unknown as LedgerEntryJson); } catch (e) { throw unavailable('malformed entry from ledger', { cause: String(e) }); }
   }
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  ErrorCode, PostEntryBody, accountAllowsNegative, entryFromJson, entryToJson, httpStatusFor, isValidAccountId, playerAccount,
+  ErrorCode, LedgerEntryJsonSchema, PostEntryBody, accountAllowsNegative, entryFromJson, entryToJson, httpStatusFor, isValidAccountId, playerAccount,
   requestToJson,
 } from './index';
 
@@ -29,9 +29,55 @@ describe('wire format', () => {
     const entry = {
       id: 'e1', seq: 3, client: 'wallet', idempotencyKey: 'k', kind: 'k', ref: null, currency: 'USD',
       postings: [{ accountId: 'house:wagers', amount: 9_007_199_254_740_993n }, { accountId: 'player:p:cash', amount: -9_007_199_254_740_993n }],
-      prevHash: 'a', hash: 'b', createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      prevHash: 'a'.repeat(64), hash: 'b'.repeat(64), createdAt: new Date('2026-01-01T00:00:00.000Z'),
     };
     expect(entryFromJson(JSON.parse(JSON.stringify(entryToJson(entry))))).toEqual(entry);
+  });
+
+  describe('entryFromJson strictness', () => {
+    const good = () => ({
+      id: 'e1', seq: 3, client: 'wallet', idempotencyKey: 'k', kind: 'k', ref: null, currency: 'USD',
+      postings: [{ accountId: 'house:wagers', amount: '5' }, { accountId: 'player:p:cash', amount: '-5' }],
+      prevHash: 'a'.repeat(64), hash: 'b'.repeat(64), createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    it('accepts a valid entry', () => {
+      expect(LedgerEntryJsonSchema.safeParse(good()).success).toBe(true);
+      expect(entryFromJson(good()).postings[0]!.amount).toBe(5n);
+    });
+    it('rejects missing fields', () => {
+      for (const k of ['id', 'seq', 'client', 'idempotencyKey', 'kind', 'currency', 'prevHash', 'hash', 'createdAt', 'postings']) {
+        const g = good() as Record<string, unknown>;
+        delete g[k];
+        expect(() => entryFromJson(g as never), k).toThrow();
+      }
+    });
+    it('rejects malformed values', () => {
+      const bad: Array<[string, (g: any) => void]> = [
+        ['createdAt garbage', (g) => { g.createdAt = 'garbage'; }],
+        ['accountId non-string', (g) => { g.postings[0].accountId = 5; }],
+        ['accountId invalid', (g) => { g.postings[0].accountId = 'nonsense'; }],
+        ['amount empty', (g) => { g.postings[0].amount = ''; }],
+        ['amount decimal', (g) => { g.postings[0].amount = '1.5'; }],
+        ['amount padded', (g) => { g.postings[0].amount = ' 5 '; }],
+        ['amount number', (g) => { g.postings[0].amount = 5; }],
+        ['amount boolean', (g) => { g.postings[0].amount = true; }],
+        ['short hash', (g) => { g.hash = 'b'.repeat(63); }],
+        ['uppercase hash', (g) => { g.prevHash = 'A'.repeat(64); }],
+        ['bad currency', (g) => { g.currency = 'usd'; }],
+        ['one posting', (g) => { g.postings.pop(); }],
+        ['negative seq', (g) => { g.seq = -1; }],
+        ['empty id', (g) => { g.id = ''; }],
+      ];
+      for (const [name, mut] of bad) {
+        const g = good();
+        mut(g);
+        expect(() => entryFromJson(g as never), name).toThrow();
+      }
+    });
+    it('drops unknown fields', () => {
+      const out = entryFromJson({ ...good(), evil: 1 } as never) as unknown as Record<string, unknown>;
+      expect('evil' in out).toBe(false);
+    });
   });
 
   it('maps error codes to HTTP status', () => {

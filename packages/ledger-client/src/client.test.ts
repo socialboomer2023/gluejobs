@@ -45,6 +45,34 @@ describe('HttpLedgerClient fails closed', () => {
     });
   }
 
+  describe('malformed entry inside a valid envelope', () => {
+    const goodEntry = () => ({
+      id: 'e1', seq: 1, client: 'c', idempotencyKey: 'k', kind: 'deposit', ref: null, currency: 'USD',
+      postings: [{ accountId: 'external:deposits', amount: '-1' }, { accountId: 'player:p:cash', amount: '1' }],
+      prevHash: 'a'.repeat(64), hash: 'b'.repeat(64), createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    const cases: Array<[string, (e: any) => void]> = [
+      ['missing hash', (e) => { delete e.hash; }],
+      ['createdAt garbage', (e) => { e.createdAt = 'garbage'; }],
+      ['amount empty string', (e) => { e.postings[0].amount = ''; }],
+      ['amount number', (e) => { e.postings[0].amount = 1; }],
+    ];
+    for (const [name, mut] of cases) {
+      it(`post/find reject: ${name}`, async () => {
+        const e = goodEntry();
+        mut(e);
+        handler = reply(200, JSON.stringify({ entry: e, replayed: false }));
+        await expect(new HttpLedgerClient(base).post(req)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+        await expect(new HttpLedgerClient(base).find('c', 'k')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+      });
+    }
+    it('valid entry is accepted', async () => {
+      handler = reply(200, JSON.stringify({ entry: goodEntry(), replayed: false }));
+      const r = await new HttpLedgerClient(base).post(req);
+      expect(r.entry.postings[1]!.amount).toBe(1n);
+    });
+  });
+
   it('malformed balance shapes', async () => {
     const c = new HttpLedgerClient(base);
     handler = reply(200, '{"balance":"abc"}');
