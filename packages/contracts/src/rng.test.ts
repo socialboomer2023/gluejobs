@@ -44,4 +44,45 @@ describe('rng contracts', () => {
     expect(RNG_ID_RE.test('a\ud800b')).toBe(false);
     expect(RNG_ID_RE.test('a b')).toBe(false);
   });
+
+  const M = Number.MAX_SAFE_INTEGER;
+  const withSpec = (spec: unknown) => ({ ...ok, spec });
+  const accepts = (v: unknown) => DrawRequestSchema.safeParse(v).success;
+
+  it('bounds the weight sum to MAX_SAFE_INTEGER', () => {
+    const w = (weights: number[]) => withSpec({ kind: 'weighted', purpose: 'p', weights });
+    expect(accepts(w([M, M]))).toBe(false);
+    expect(accepts(w([M - 1, 1]))).toBe(true);
+    expect(accepts(w([M - 1, 2]))).toBe(false);
+    expect(accepts(w([1, 2, 3]))).toBe(true);
+  });
+
+  it('bounds the int range width', () => {
+    const i = (min: number, max: number) => withSpec({ kind: 'int', purpose: 'p', min, max });
+    expect(accepts(i(5, 4))).toBe(false);
+    expect(accepts(i(-M, M))).toBe(false);
+    expect(accepts(i(0, M - 1))).toBe(true);
+    expect(accepts(i(0, M))).toBe(false);
+    expect(accepts(i(5, 5))).toBe(true);
+    expect(accepts(i(-0, 0))).toBe(true);
+    expect(accepts(i(-(M + 1), 0))).toBe(false);
+    expect(accepts(i(0, M + 1))).toBe(false);
+  });
+
+  it('rejects unknown keys at request and spec level', () => {
+    expect(accepts({ ...ok, playerId: 'p' })).toBe(false);
+    expect(accepts({ ...ok, bet: 5 })).toBe(false);
+    expect(accepts(withSpec({ ...ok.spec, bet: 5 }))).toBe(false);
+    expect(accepts(withSpec({ kind: 'shuffle', purpose: 'p', n: 3, amount: 1 }))).toBe(false);
+    expect(accepts(withSpec({ kind: 'weighted', purpose: 'p', weights: [1], playerId: 'x' }))).toBe(false);
+    expect(accepts(withSpec({ kind: 'bytes', purpose: 'p', n: 3, extra: 1 }))).toBe(false);
+  });
+
+  it('rejects further malformed input', () => {
+    expect(accepts({ ...ok, roundId: 'r1\n' })).toBe(false);
+    const { kind: _k, ...noKind } = ok.spec;
+    expect(accepts(withSpec(noKind))).toBe(false);
+    expect(accepts(withSpec({ kind: 'bogus', purpose: 'p' }))).toBe(false);
+    expect(accepts({ ...ok, mode: null })).toBe(false);
+  });
 });

@@ -21,7 +21,14 @@ export interface DrawRequest {
   mode?: 'standard' | 'fair';
 }
 
-export type DrawValue = number | number[] | string; // int | shuffle/weighted index list | bytes as hex
+/**
+ * The value of a draw, by spec kind:
+ * - int      -> number (an integer in [min, max])
+ * - shuffle  -> number[] (a permutation of 0..n-1)
+ * - weighted -> number (the chosen index into `weights`)
+ * - bytes    -> string (lowercase hex)
+ */
+export type DrawValue = number | number[] | string;
 
 export interface DrawResult {
   drawId: string;
@@ -36,22 +43,63 @@ export interface DrawResult {
 
 /** The only way a game obtains its outcome. A live-studio provider can implement the same interface later. */
 export interface ResultProvider {
+  /**
+   * The draw sequence number (`drawSeq`) of each spec is its occurrence number among the specs with the
+   * same purpose in `specs` (the second `die` is drawSeq 1). Calling again with the same round and specs
+   * is therefore idempotent and returns the already-logged results.
+   */
   getResults(roundId: string, specs: DrawSpec[]): Promise<DrawResult[]>;
 }
 
-const safeInt = z.number().int().min(-Number.MAX_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER);
+const safeInt = z
+  .number()
+  .int()
+  .min(-Number.MAX_SAFE_INTEGER)
+  .max(Number.MAX_SAFE_INTEGER)
+  .transform((v) => v + 0); // normalises -0 to 0
 const id = z.string().regex(RNG_ID_RE);
 
-export const DrawSpecSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('int'), purpose: id, min: safeInt, max: safeInt }),
-  z.object({ kind: z.literal('shuffle'), purpose: id, n: z.number().int().min(1).max(10_000) }),
-  z.object({ kind: z.literal('weighted'), purpose: id, weights: z.array(z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)).min(1).max(1_000) }),
-  z.object({ kind: z.literal('bytes'), purpose: id, n: z.number().int().min(1).max(1_024) }),
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+
+/** Every object is strict: unknown keys (e.g. player or bet data) are rejected, never silently stripped. */
+const DrawSpecBase = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('int'), purpose: id, min: safeInt, max: safeInt }).strict(),
+  z.object({ kind: z.literal('shuffle'), purpose: id, n: z.number().int().min(1).max(10_000) }).strict(),
+  z
+    .object({
+      kind: z.literal('weighted'),
+      purpose: id,
+      weights: z.array(z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)).min(1).max(1_000),
+    })
+    .strict(),
+  z.object({ kind: z.literal('bytes'), purpose: id, n: z.number().int().min(1).max(1_024) }).strict(),
 ]);
 
-export const DrawRequestSchema = z.object({
-  roundId: id,
-  drawSeq: z.number().int().min(0).max(1_000_000),
-  spec: DrawSpecSchema,
-  mode: z.enum(['standard', 'fair']).optional(),
+export const DrawSpecSchema = DrawSpecBase.superRefine((spec, ctx) => {
+  if (spec.kind === 'int') {
+    const width = BigInt(spec.max) - BigInt(spec.min);
+    if (width < 0n) ctx.addIssue({ code: 'custom', path: ['max'], message: 'max must be >= min' });
+    else if (width > MAX_SAFE - 1n)
+      ctx.addIssue({ code: 'custom', path: ['max'], message: 'max - min must not exceed MAX_SAFE_INTEGER - 1' });
+  } else if (spec.kind === 'weighted') {
+    const sum = spec.weights.reduce((a, w) => a + BigInt(w), 0n);
+    if (sum > MAX_SAFE)
+      ctx.addIssue({ code: 'custom', path: ['weights'], message: 'weights must sum to at most MAX_SAFE_INTEGER' });
+  }
 });
+
+export const DrawRequestSchema = z
+  .object({
+    roundId: id,
+    drawSeq: z.number().int().min(0).max(1_000_000),
+    spec: DrawSpecSchema,
+    mode: z.enum(['standard', 'fair']).optional(),
+  })
+  .strict();
+
+// Compile-time sync check: the hand-written types and the zod schemas must be mutually assignable.
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+const _specInSync: Equal<z.infer<typeof DrawSpecSchema>, DrawSpec> = true;
+const _requestInSync: Equal<z.infer<typeof DrawRequestSchema>, DrawRequest> = true;
+void _specInSync;
+void _requestInSync;
