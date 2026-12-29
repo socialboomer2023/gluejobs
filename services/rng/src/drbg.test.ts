@@ -5,7 +5,7 @@ const bytes = (from: number, n: number) => Uint8Array.from({ length: n }, (_, i)
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
 
 // Expected values come from an independent implementation of NIST SP 800-90A section 10.1.2 (HMAC_DRBG, SHA-256)
-// written in Python with the standard library's hmac module, using the same inputs.
+// written in Python with the standard library's hmac module, using the same inputs: ../test-vectors/hmac_drbg_reference.py.
 describe('HmacDrbg', () => {
   it('matches the reference implementation, including additional input and reseed', () => {
     const d = new HmacDrbg(Buffer.concat([bytes(0, 32), bytes(32, 16)]), Buffer.from('gp-rng'));
@@ -13,6 +13,8 @@ describe('HmacDrbg', () => {
     expect(hex(d.generate(33, Buffer.from('extra-input')))).toBe('46b54dd9498f5c33ceb989ab0f1414d2e0a7d8414f83b5e67b1ac8020b76d5624c');
     d.reseed(bytes(100, 32));
     expect(hex(d.generate(16))).toBe('dcd8bdc4aee48de20a760a2218793dab');
+    d.reseed(bytes(140, 32), Buffer.from('reseed-extra'));
+    expect(hex(d.generate(32))).toBe('0d9f73c92cca54650e3a6aac7a9260e87127e20ae8db09ff34bc372bb11c8b68');
   });
 
   it('is deterministic for equal seeds and different for different seeds', () => {
