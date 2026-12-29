@@ -1,0 +1,12 @@
+{
+  "name": "@gp/broker",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "dependencies": {
+    "@gp/contracts": "*",
+    "kafkajs": "2.2.4"
+  }
+}
