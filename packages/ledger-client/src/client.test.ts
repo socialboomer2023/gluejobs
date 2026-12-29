@@ -1,0 +1,119 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { createTestDatabase, type TestDatabase } from '@gp/db';
+import { outboxMigrations } from '@gp/outbox';
+import { ErrorCode } from '@gp/contracts';
+import { buildLedgerApp } from '../../../services/ledger/src/app';
+import { ledgerMigrations } from '../../../services/ledger/src/migrations';
+import { HttpLedgerClient } from './index';
+
+type Handler = (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void;
+let handler: Handler = (_q, r) => r.end();
+let server: Server;
+let base: string;
+beforeAll(async () => {
+  server = createServer((q, r) => handler(q, r));
+  await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+afterAll(() => new Promise<void>((ok) => server.close(() => ok())));
+
+const reply = (status: number, body: string, type = 'application/json'): Handler => (_q, r) => { r.writeHead(status, { 'content-type': type }); r.end(body); };
+const req = { client: 'c', idempotencyKey: 'k', kind: 'deposit', currency: 'USD', postings: [{ accountId: 'external:deposits', amount: -1n }, { accountId: 'player:p:cash', amount: 1n }] };
+
+describe('HttpLedgerClient fails closed', () => {
+  const bad: Array<[string, Handler]> = [
+    ['200 not json', reply(200, 'not json')],
+    ['200 {}', reply(200, '{}')],
+    ['200 truncated json', reply(200, '{"entry":{"id":"a"')],
+    ['500 non-json', reply(500, 'oops', 'text/plain')],
+  ];
+  for (const [name, h] of bad) {
+    it(`post: ${name}`, async () => {
+      handler = h;
+      await expect(new HttpLedgerClient(base).post(req)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    });
+    it(`find: ${name}`, async () => {
+      handler = h;
+      await expect(new HttpLedgerClient(base).find('c', 'k')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    });
+    it(`balance/balances: ${name}`, async () => {
+      handler = h;
+      await expect(new HttpLedgerClient(base).balance('USD', 'house:wagers')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+      await expect(new HttpLedgerClient(base).balances('USD', '')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    });
+  }
+
+  it('malformed balance shapes', async () => {
+    const c = new HttpLedgerClient(base);
+    handler = reply(200, '{"balance":"abc"}');
+    await expect(c.balance('USD', 'house:wagers')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    handler = reply(200, '{"balances":[{"accountId":"a","balance":"1.5"}]}');
+    await expect(c.balances('USD', '')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    handler = reply(200, '{"balances":"x"}');
+    await expect(c.balances('USD', '')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+  });
+
+  it('body-read abort/timeout -> LEDGER_UNAVAILABLE', async () => {
+    handler = (_q, r) => { r.writeHead(200, { 'content-type': 'application/json' }); r.write('{"balance":'); /* never ends */ };
+    await expect(new HttpLedgerClient(base, 200).balance('USD', 'house:wagers')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+  });
+
+  for (const code of ['toString', 'constructor', '__proto__', 'hasOwnProperty', 'WHATEVER']) {
+    it(`unknown error code ${code} -> LEDGER_UNAVAILABLE`, async () => {
+      handler = reply(409, JSON.stringify({ error: { code, message: 'm', detail: {} } }));
+      await expect(new HttpLedgerClient(base).post(req)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+    });
+  }
+
+  it('known error code is preserved', async () => {
+    handler = reply(409, JSON.stringify({ error: { code: 'INSUFFICIENT_FUNDS', message: 'm', detail: {} } }));
+    await expect(new HttpLedgerClient(base).post(req)).rejects.toMatchObject({ code: ErrorCode.INSUFFICIENT_FUNDS });
+  });
+
+  it('find: only entry-not-found yields null; route 404 is an error', async () => {
+    const c = new HttpLedgerClient(base);
+    handler = reply(404, JSON.stringify({ error: { code: 'NOT_FOUND', message: 'entry not found', detail: { resource: 'entry' } } }));
+    expect(await c.find('c', 'k')).toBeNull();
+    handler = reply(404, JSON.stringify({ error: { code: 'NOT_FOUND', message: 'route not found', detail: {} } }));
+    await expect(c.find('c', 'k')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+  });
+});
+
+describe('retry of an ambiguous post', () => {
+  let db: TestDatabase;
+  let app: ReturnType<typeof buildLedgerApp>;
+  let url: string;
+  beforeAll(async () => {
+    db = await createTestDatabase('ledger_retry', [outboxMigrations, ledgerMigrations]);
+    app = buildLedgerApp(db.pool);
+    url = await app.listen({ port: 0, host: '127.0.0.1' });
+  });
+  afterAll(async () => { await app.close(); await db.drop(); });
+
+  it('same key after a cut-off (applied) attempt replays', async () => {
+    // Proxy that forwards the request to the real ledger, then drops the response.
+    let first = true;
+    const proxy = createServer((q, r) => {
+      const chunks: Buffer[] = [];
+      q.on('data', (d) => chunks.push(d));
+      q.on('end', async () => {
+        const upstream = await fetch(`${url}${q.url}`, { method: q.method, headers: { 'content-type': 'application/json' }, body: Buffer.concat(chunks) });
+        const text = await upstream.text();
+        if (first) { first = false; r.socket?.destroy(); return; }
+        r.writeHead(upstream.status, { 'content-type': 'application/json' });
+        r.end(text);
+      });
+    });
+    await new Promise<void>((ok) => proxy.listen(0, '127.0.0.1', ok));
+    const pc = new HttpLedgerClient(`http://127.0.0.1:${(proxy.address() as AddressInfo).port}`);
+    try {
+      const r = { ...req, idempotencyKey: 'retry-1' };
+      await expect(pc.post(r)).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
+      expect((await new HttpLedgerClient(url).find('c', 'retry-1'))).not.toBeNull(); // it was applied
+      const again = await pc.post(r);
+      expect(again.replayed).toBe(true);
+    } finally { await new Promise<void>((ok) => proxy.close(() => ok())); }
+  });
+});

@@ -2,7 +2,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { outboxMigrations } from '@gp/outbox';
 import { HttpLedgerClient } from '@gp/ledger-client';
-import { ErrorCode } from '@gp/contracts';
+import { ErrorCode, requestToJson } from '@gp/contracts';
+import { postEntry } from './ledger';
 import { buildLedgerApp } from './app';
 import { ledgerMigrations } from './migrations';
 
@@ -38,7 +39,8 @@ describe('ledger HTTP + client', () => {
   it('maps ledger errors back to platform error codes', async () => {
     await expect(client.post({ ...dep('ov', 1n), postings: [{ accountId: 'player:h1:cash', amount: -(10n ** 18n) }, { accountId: 'house:wagers', amount: 10n ** 18n }] }))
       .rejects.toMatchObject({ code: ErrorCode.INSUFFICIENT_FUNDS });
-    await expect(client.post({ ...dep('big', 1n) })).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
+    await client.post(dep('conf', 5n));
+    await expect(client.post({ ...dep('conf', 1n) })).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
     await expect(client.post({ ...dep('bad', 1n), currency: 'usd' })).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
   });
 
@@ -50,5 +52,44 @@ describe('ledger HTTP + client', () => {
   it('serves the audit report', async () => {
     const res = await app.inject({ method: 'GET', url: '/v1/audit/USD' });
     expect(res.json()).toMatchObject({ chainOk: true, currencyNetZero: true, balanceMismatches: [] });
+  });
+
+  it('returns 201 on first post and 200 on replay', async () => {
+    const payload = requestToJson(dep('status', 3n) as any);
+    const a = await app.inject({ method: 'POST', url: '/v1/entries', payload });
+    const b = await app.inject({ method: 'POST', url: '/v1/entries', payload });
+    expect(a.statusCode).toBe(201);
+    expect(b.statusCode).toBe(200);
+    expect(b.json().replayed).toBe(true);
+  });
+
+  it('rejects invalid currency/account/prefix with 400', async () => {
+    for (const url of ['/v1/balances/usd/player:x:cash', '/v1/balances/USD/not-an-account', '/v1/balances/usd', '/v1/balances/USD?prefix=a&prefix=b', `/v1/balances/USD?prefix=${'a'.repeat(101)}`, '/v1/audit/usd', '/v1/entries/lookup?client=a&client=b&key=k', '/v1/entries/lookup?client=a&key=k&key=j']) {
+      const res = await app.inject({ method: 'GET', url });
+      expect(res.statusCode, url).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION');
+    }
+  });
+
+  it('lookup miss carries detail.resource=entry; unknown route does not', async () => {
+    const a = await app.inject({ method: 'GET', url: '/v1/entries/lookup?client=http&key=zzz' });
+    expect(a.statusCode).toBe(404);
+    expect(a.json().error.detail).toEqual({ resource: 'entry' });
+    const b = await app.inject({ method: 'GET', url: '/v2/whatever' });
+    expect(b.json().error.detail).toEqual({});
+  });
+});
+
+describe('audit serialisation', () => {
+  it('serialises bigint mismatch amounts as strings', async () => {
+    const t = await createTestDatabase('ledger_http_audit', [outboxMigrations, ledgerMigrations]);
+    const a = buildLedgerApp(t.pool);
+    try {
+      await postEntry(t.pool, dep('a1', 100n));
+      await t.pool.query("update balances set balance = balance + 1 where account_id = 'player:h1:cash'");
+      const res = await a.inject({ method: 'GET', url: '/v1/audit/USD' });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().balanceMismatches).toEqual([{ accountId: 'player:h1:cash', expected: '100', actual: '101' }]);
+    } finally { await a.close(); await t.drop(); }
   });
 });

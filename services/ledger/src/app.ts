@@ -1,7 +1,11 @@
 import type { Pool } from '@gp/db';
 import { createApp, type FastifyInstance } from '@gp/http-kit';
-import { ErrorCode, PlatformError, PostEntryBody, entryToJson } from '@gp/contracts';
+import { ErrorCode, PlatformError, PostEntryBody, entryToJson, isValidAccountId } from '@gp/contracts';
+import { isCurrencyCode } from '@gp/money';
 import { audit, findEntry, getBalance, listBalances, postEntry } from './ledger';
+
+const bad = (msg: string) => new PlatformError(ErrorCode.VALIDATION, msg);
+const requireCurrency = (c: string) => { if (!isCurrencyCode(c)) throw bad('invalid currency'); };
 
 /** Internal API: reachable only from other platform services, never from players. */
 export function buildLedgerApp(pool: Pool): FastifyInstance {
@@ -14,27 +18,32 @@ export function buildLedgerApp(pool: Pool): FastifyInstance {
   });
 
   app.get('/v1/entries/lookup', async (req) => {
-    const { client, key } = req.query as { client?: string; key?: string };
-    if (!client || !key) throw new PlatformError(ErrorCode.VALIDATION, 'client and key are required');
+    const { client, key } = req.query as { client?: unknown; key?: unknown };
+    if (typeof client !== 'string' || typeof key !== 'string' || !client || !key) throw new PlatformError(ErrorCode.VALIDATION, 'client and key are required');
     const entry = await findEntry(pool, client, key);
-    if (!entry) throw new PlatformError(ErrorCode.NOT_FOUND, 'entry not found');
+    if (!entry) throw new PlatformError(ErrorCode.NOT_FOUND, 'entry not found', { resource: 'entry' });
     return { entry: entryToJson(entry) };
   });
 
   app.get('/v1/balances/:currency/:accountId', async (req) => {
     const { currency, accountId } = req.params as { currency: string; accountId: string };
+    requireCurrency(currency);
+    if (!isValidAccountId(accountId)) throw bad('invalid account id');
     return { balance: (await getBalance(pool, currency, accountId)).toString() };
   });
 
   app.get('/v1/balances/:currency', async (req) => {
     const { currency } = req.params as { currency: string };
-    const { prefix = '' } = req.query as { prefix?: string };
+    requireCurrency(currency);
+    const { prefix = '' } = req.query as { prefix?: unknown };
+    if (typeof prefix !== 'string' || prefix.length > 100) throw bad('invalid prefix');
     const rows = await listBalances(pool, currency, prefix);
     return { balances: rows.map((r) => ({ accountId: r.accountId, balance: r.balance.toString() })) };
   });
 
   app.get('/v1/audit/:currency', async (req) => {
     const { currency } = req.params as { currency: string };
+    requireCurrency(currency);
     const r = await audit(pool, currency);
     return { ...r, balanceMismatches: r.balanceMismatches.map((m) => ({ accountId: m.accountId, expected: m.expected.toString(), actual: m.actual.toString() })) };
   });
