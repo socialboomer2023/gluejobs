@@ -1,0 +1,223 @@
+import { notify } from '@gp/broker';
+import { assertQueryTimeout, type Pool, type PoolClient } from '@gp/db';
+import { fingerprint } from '@gp/idempotency';
+import {
+  ErrorCode, LIMIT_KINDS, PERIOD_KINDS, PlatformError,
+  type BetCheck, type CheckAnswer, type DepositCheck, type LedgerClient, type LimitKind, type PeriodKind,
+} from '@gp/contracts';
+import { scopeKeysFor, type ConfigStore, type EffectiveRules } from './config';
+import { unavailable, type Guard } from './errors';
+import { evaluateBet, evaluateDeposit, limitInForce, type LimitTable } from './evaluate';
+import { periodStart } from './periods';
+import { playSession } from './sessions';
+import { lockPlayer, readEligibility, transaction } from './store';
+
+export type CheckKind = 'bet' | 'deposit';
+export type BetQuestion = BetCheck;
+export type DepositQuestion = DepositCheck;
+
+/** The client under which the wallet posts to the ledger. */
+const WALLET = 'wallet';
+
+/** Bets and deposits differ in where their authorizations are and which ledger entry fulfils them. */
+export const AUTHORIZATIONS = {
+  bet: { table: 'authorizations', id: 'bet_id', prefix: 'reserve:' },
+  deposit: { table: 'deposit_authorizations', id: 'deposit_id', prefix: 'deposit:' },
+} as const;
+
+interface Question { id: string; playerId: string; currency: string; currencyKind: BetCheck['currencyKind']; amount: bigint; game?: string | undefined }
+
+export interface DecisionInfo { kind: CheckKind; verdict: 'allow' | 'deny'; rule: string | null; replayed: boolean }
+
+export interface ChecksOptions {
+  /** From `createTransportPool`: a frozen connection must end in a refusal, not in silence. */
+  pool: Pool;
+  configs: ConfigStore;
+  /** Asked before an authorization expires. */
+  ledger: Pick<LedgerClient, 'find'>;
+  guard: Guard;
+  now: () => Date;
+  /** Why this instance must not answer at the moment, or null. */
+  blocked?: () => string | null;
+  /** For metrics. Called after the commit. */
+  onDecision?: (info: DecisionInfo) => unknown;
+}
+
+export interface SweepResult {
+  /** Released: the ledger has no entry. */
+  expired: number;
+  /** Released: the entry had been counted already. */
+  posted: number;
+  /** The ledger has the entry, but its event has not been counted: relay or consumer are behind. */
+  waiting: number;
+  failed: number;
+}
+
+const FAILED_RETRY_MS = 10_000;
+const MAX_FAILURES_IN_A_ROW = 3;
+
+/**
+ * The gate for bets and deposits. One transaction evaluates and stores a verdict, serialised per player and currency, so that
+ * concurrent checks see each other's authorizations and cannot together exceed a limit.
+ *
+ * An allowed amount is an open authorization, and counts against the limits, until its ledger entry has been counted or the
+ * ledger has confirmed after the time-out that there is none.
+ */
+export class Checks {
+  constructor(private readonly o: ChecksOptions) {
+    assertQueryTimeout(o.pool, 'rules checks');
+  }
+
+  checkBet({ betId, roundId, ...q }: BetQuestion): Promise<CheckAnswer> {
+    return this.check('bet', { id: betId, ...q }, { betId, roundId, ...q });
+  }
+
+  checkDeposit({ depositId, ...q }: DepositQuestion): Promise<CheckAnswer> {
+    return this.check('deposit', { id: depositId, ...q }, { depositId, ...q });
+  }
+
+  private check(kind: CheckKind, q: Question, whole: Record<string, unknown>): Promise<CheckAnswer> {
+    return this.o.guard.run(kind === 'bet' ? 'checkBet' : 'checkDeposit', async () => {
+      const blocked = this.o.blocked?.() ?? null;
+      if (blocked !== null) throw unavailable('rules service is not ready', blocked);
+      const answer = await transaction(this.o.pool, (c) => this.decide(c, kind, q, fingerprint(whole)));
+      notify(this.o.onDecision, { kind, verdict: answer.verdict, rule: answer.rule, replayed: answer.replayed });
+      return answer;
+    });
+  }
+
+  private async decide(c: PoolClient, kind: CheckKind, q: Question, hash: string): Promise<CheckAnswer> {
+    await lockPlayer(c, q.playerId, q.currency);
+    const now = this.o.now(); // after the wait for the lock
+    if (!(await c.query('select serving from service_state')).rows[0]?.serving) throw notServing();
+    const stored = await this.stored(c, kind, q.id, hash, now);
+    if (stored) return stored;
+
+    // For a bet, the lock also covers the session, which is one for all currencies.
+    const player = await readEligibility(c, q.playerId, kind === 'bet' ? 'for update' : '');
+    const { rules, version } = await this.o.configs.resolve(c, scopeKeysFor({ jurisdiction: player.jurisdiction, currency: q.currency, game: q.game, playerId: q.playerId }), now);
+    const playerLimits = await readLimits(c, q.playerId, q.currency);
+    const { used, open } = await readUsage(c, kind, q, rules, now);
+    const facts = { now, amount: q.amount, currencyKind: q.currencyKind, rules, player, playerLimits, used, open };
+    const session = kind === 'bet' ? await playSession(c, q.playerId, now, rules.session) : null;
+    const outcome = session ? evaluateBet({ ...facts, playedMs: session.playedMs }) : evaluateDeposit(facts);
+
+    const verdict = outcome.allowed ? 'allow' : 'deny';
+    const rule = outcome.allowed ? null : outcome.rule;
+    const reason = outcome.allowed ? null : outcome.reason;
+    const realityCheckDue = outcome.allowed && session !== null && session.realityCheckDue;
+    const { table, id, prefix } = AUTHORIZATIONS[kind];
+    // The entry may have been counted already, if someone posts without asking first. Its authorization has nothing left to bridge.
+    const inserted = await c.query(
+      `insert into ${table} (${id}, request_hash, player_id, currency, amount, verdict, rule, reason, config_version, reality_check_due, ttl_ms, created_at, expires_at, released_at, release_reason)
+       select $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz,$13::timestamptz, case when counted then $12::timestamptz end, case when counted then 'posted' end
+       from (select exists (select 1 from applied_entries where client = '${WALLET}' and idempotency_key = $14) as counted) x
+       on conflict do nothing`,
+      [q.id, hash, q.playerId, q.currency, q.amount.toString(), verdict, rule, reason, version, realityCheckDue, rules.authorizationTtlMs, now, new Date(now.getTime() + rules.authorizationTtlMs), prefix + q.id],
+    );
+    if (!inserted.rowCount) {
+      // The same id for another player, who has another lock.
+      const winner = await this.stored(c, kind, q.id, hash, now);
+      if (winner) return winner;
+      throw new Error('an authorization appeared and disappeared');
+    }
+    if (outcome.allowed) await session?.touch();
+    const inputs = {
+      status: player.status, selfExcludedUntil: player.selfExcludedUntil?.toISOString() ?? null, jurisdiction: player.jurisdiction, kycLevel: player.kycLevel, currencyKind: q.currencyKind,
+      ...(q.game === undefined ? {} : { game: q.game }), ...(session ? { playedMs: session.playedMs } : {}),
+      open: open.toString(), used: textTable((k, p) => used[k][p]), limits: textTable((k, p) => limitInForce(facts, k, p)),
+    };
+    await c.query(
+      'insert into decisions (kind, subject_id, player_id, currency, amount, verdict, rule, config_version, inputs, created_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
+      [kind, q.id, q.playerId, q.currency, q.amount.toString(), verdict, rule, version, JSON.stringify(inputs), now],
+    );
+    return { id: q.id, kind, verdict, rule, reason, configVersion: version, realityCheckDue, replayed: false };
+  }
+
+  /**
+   * The verdict of an earlier check of the same id. It is never evaluated again, so a retry cannot turn it around. An allowed
+   * amount that has not been counted is about to be posted now: its time begins anew, also if it had expired.
+   */
+  private async stored(c: PoolClient, kind: CheckKind, id: string, hash: string, now: Date): Promise<CheckAnswer | null> {
+    const t = AUTHORIZATIONS[kind];
+    const { rows: [r] } = await c.query(`select * from ${t.table} where ${t.id} = $1 for update`, [id]);
+    if (!r) return null;
+    if (r.request_hash !== hash) throw new PlatformError(ErrorCode.IDEMPOTENCY_CONFLICT, `${kind} id reused with different parameters`, { id });
+    if (r.verdict === 'allow' && r.release_reason !== 'posted') {
+      await c.query(`update ${t.table} set released_at = null, release_reason = null, expires_at = greatest(expires_at, $2) where ${t.id} = $1`, [id, new Date(now.getTime() + Number(r.ttl_ms))]);
+    }
+    return { id, kind, verdict: r.verdict, rule: r.rule, reason: r.reason, configVersion: r.config_version, realityCheckDue: r.reality_check_due, replayed: true };
+  }
+
+  /**
+   * Looks after open authorizations whose time is up. The ledger decides: no entry, released; an entry, it goes on counting
+   * until the event arrives. An authorization that cannot be decided goes on counting too. Safe to run in several instances.
+   */
+  async sweepExpired(limit = 200, signal?: AbortSignal): Promise<SweepResult> {
+    const result: SweepResult = { expired: 0, posted: 0, waiting: 0, failed: 0 };
+    for (const kind of ['bet', 'deposit'] as const) {
+      const { table, id, prefix } = AUTHORIZATIONS[kind];
+      const now = this.o.now();
+      const { rows } = await this.o.pool.query(`select ${id} as id, ttl_ms from ${table} where verdict = 'allow' and released_at is null and expires_at <= $1 order by expires_at limit $2`, [now, limit]);
+      let failures = 0;
+      for (const r of rows) {
+        if (signal?.aborted || failures >= MAX_FAILURES_IN_A_ROW) break;
+        /** Changes the row unless it was released or extended since it was read. Rows that stay open go to the end of the queue. */
+        const update = (set: string, values: unknown[], where = 'true') =>
+          this.o.pool.query(`update ${table} a set ${set} where ${id} = $1 and released_at is null and expires_at <= $2 and ${where}`, [r.id, now, ...values]).then((u) => u.rowCount ?? 0);
+        const postpone = (ms: number) => update('expires_at = $3', [new Date(now.getTime() + ms)]);
+        try {
+          const entry = await this.o.ledger.find(WALLET, prefix + r.id);
+          failures = 0;
+          if (entry === null) {
+            result.expired += await update(`released_at = $2, release_reason = 'expired'`, []);
+          } else if (await update(`released_at = $2, release_reason = 'posted'`, [prefix + r.id], `exists (select 1 from applied_entries where client = '${WALLET}' and idempotency_key = $3)`)) {
+            result.posted++;
+          } else {
+            await postpone(Number(r.ttl_ms));
+            result.waiting++;
+          }
+        } catch (e) {
+          failures++;
+          result.failed++;
+          this.o.guard.report('sweepExpired', e);
+          await postpone(FAILED_RETRY_MS);
+        }
+      }
+    }
+    return result;
+  }
+}
+
+const notServing = () => unavailable('counters are being rebuilt or have not been checked against the ledger yet', 'not_serving');
+
+const textTable = (value: (kind: LimitKind, period: PeriodKind) => bigint | null) =>
+  Object.fromEntries(LIMIT_KINDS.map((k) => [k, Object.fromEntries(PERIOD_KINDS.map((p) => [p, value(k, p)?.toString() ?? null]))]));
+
+export async function readLimits(c: Pick<PoolClient, 'query'>, playerId: string, currency: string): Promise<LimitTable> {
+  const { rows } = await c.query('select limit_kind, period_kind, amount from player_limits where player_id = $1 and currency = $2', [playerId, currency]);
+  const table: LimitTable = {};
+  for (const r of rows) (table[r.limit_kind as LimitKind] ??= {})[r.period_kind as PeriodKind] = BigInt(r.amount);
+  return table;
+}
+
+/** Column of player_counters that each limit counts. */
+const COLUMN: Record<LimitKind, string> = { deposit: 'deposited', wager: 'wagered', loss: 'net_loss' };
+const SUMS = LIMIT_KINDS.flatMap((k) => PERIOD_KINDS.map((p, i) => `coalesce(sum(c.${COLUMN[k]}) filter (where c.bucket_start >= $${i + 3}), 0)::text as ${k}_${p}`)).join(', ');
+
+/**
+ * What counts against the limits: counted entries of the running periods, and open authorizations. One statement, and so one
+ * snapshot, also for the serving flag: a rebuild that clears the counters has cleared the flag before.
+ */
+async function readUsage(c: PoolClient, kind: CheckKind, q: Question, rules: EffectiveRules, now: Date) {
+  const starts = PERIOD_KINDS.map((p) => periodStart(p, now, rules.utcOffsetMinutes));
+  const { rows: [r] } = await c.query(
+    `select s.serving, (select coalesce(sum(a.amount), 0)::text from ${AUTHORIZATIONS[kind].table} a where a.player_id = $1 and a.currency = $2 and a.verdict = 'allow' and a.released_at is null) as open, ${SUMS}
+     from service_state s left join player_counters c on c.player_id = $1 and c.currency = $2 and c.bucket_start >= least($3::timestamptz, $4::timestamptz, $5::timestamptz)
+     group by s.serving`,
+    [q.playerId, q.currency, ...starts],
+  );
+  if (!r?.serving) throw notServing();
+  const used = Object.fromEntries(LIMIT_KINDS.map((k) => [k, Object.fromEntries(PERIOD_KINDS.map((p) => [p, BigInt(r[`${k}_${p}`])]))])) as Record<LimitKind, Record<PeriodKind, bigint>>;
+  return { used, open: BigInt(r.open) };
+}

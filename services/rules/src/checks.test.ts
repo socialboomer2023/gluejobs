@@ -1,0 +1,336 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createPool, createTestDatabase, createTransportPool, type Pool, type TestDatabase } from '@gp/db';
+import { freezableProxy } from '@gp/db/src/testing';
+import { consumerMigrations } from '@gp/consumer';
+import { outboxMigrations } from '@gp/outbox';
+import { ErrorCode, PlatformError, type LedgerEntry } from '@gp/contracts';
+import { Checks, type BetQuestion, type ChecksOptions, type DepositQuestion } from './checks';
+import { ConfigStore, type Rules } from './config';
+import { Guard, type FailureInfo } from './errors';
+import { rulesMigrations } from './migrations';
+import { GLOBAL_RULES, forceServing, seedPlayer } from './testing';
+
+let db: TestDatabase;
+let now = new Date('2026-06-10T12:00:00Z');
+const later = (ms: number) => { now = new Date(now.getTime() + ms); };
+const failures: FailureInfo[] = [];
+/** Keys that the ledger has. `down`: it does not answer. */
+const ledgerKeys = new Set<string>();
+let ledgerDown = false;
+const ledger = {
+  find: async (client: string, key: string) => {
+    if (ledgerDown) throw new PlatformError(ErrorCode.LEDGER_UNAVAILABLE, 'down');
+    return client === 'wallet' && ledgerKeys.has(key) ? ({ idempotencyKey: key } as LedgerEntry) : null;
+  },
+};
+const build = (pool: Pool, o: Partial<ChecksOptions> = {}) =>
+  new Checks({ pool, configs: new ConfigStore(pool, () => now), ledger, guard: new Guard((f) => failures.push(f)), now: () => now, ...o });
+
+let checks: Checks;
+let configs: ConfigStore;
+let n = 0;
+let player = '';
+beforeAll(async () => {
+  db = await createTestDatabase('rules_checks', [outboxMigrations, consumerMigrations, rulesMigrations]);
+  configs = new ConfigStore(db.pool, () => new Date('2026-06-01T00:00:00Z')); // in force before anything below
+  await configs.create({ scope: 'global', scopeKey: '*', version: 1, rules: GLOBAL_RULES, createdBy: 'ops' });
+  checks = build(db.pool);
+  await forceServing(db.pool);
+});
+afterAll(async () => { await db?.drop(); });
+beforeEach(async () => { player = `p${++n}`; await seedPlayer(db.pool, player); failures.length = 0; });
+afterEach(() => { ledgerDown = false; });
+
+const configure = async (rules: Rules, version = 1) => { await configs.create({ scope: 'player', scopeKey: player, version, rules, createdBy: 'ops' }); };
+const bet = (betId: string, o: Partial<BetQuestion> = {}): BetQuestion => ({ betId: `${player}-${betId}`, roundId: 'r', playerId: player, currency: 'USD', currencyKind: 'real', amount: 100n, ...o });
+const deposit = (id: string, o: Partial<DepositQuestion> = {}): DepositQuestion => ({ depositId: `${player}-${id}`, playerId: player, currency: 'USD', currencyKind: 'real', amount: 100n, ...o });
+const count = async (sql: string, params: unknown[] = []) => Number((await db.pool.query(sql, params)).rows[0].n);
+const decisions = () => count('select count(*) as n from decisions where player_id = $1', [player]);
+const verdicts = (a: { verdict: string }[]) => a.map((x) => x.verdict);
+const unavailable = (cause: string, retryable = true) => ({ code: ErrorCode.RULES_UNAVAILABLE, detail: { cause, retryable } });
+/** What the consumer does when the ledger entry arrives, reduced to its effect on the checks. */
+const counted = (id: string, wagered: bigint) => db.pool.query(
+  `with c as (insert into player_counters (player_id, currency, bucket_start, staked) values ($2, 'USD', date_bin('15 minutes', $4::timestamptz, 'epoch'), $3)
+     on conflict (player_id, currency, bucket_start) do update set staked = player_counters.staked + excluded.staked)
+   update authorizations set released_at = $4, release_reason = 'posted' where bet_id = $1`, [`${player}-${id}`, player, wagered.toString(), now]);
+
+describe('a verdict', () => {
+  it('is stored with an audit row that names configuration, rule and inputs, and the same for a denial', async () => {
+    await configure({ betMax: '100' });
+    const version = `global:*@1|player:${player}@1`;
+    expect(await checks.checkBet(bet('a'))).toEqual({ id: `${player}-a`, kind: 'bet', verdict: 'allow', rule: null, reason: null, configVersion: version, realityCheckDue: false, replayed: false });
+    expect(await checks.checkBet(bet('b', { amount: 101n }))).toMatchObject({ verdict: 'deny', rule: 'bet_max', configVersion: version, replayed: false });
+    const { rows } = await db.pool.query('select kind, subject_id, amount, verdict, rule, config_version, inputs from decisions where player_id = $1 order by id', [player]);
+    expect(rows).toMatchObject([
+      { kind: 'bet', subject_id: `${player}-a`, amount: '100', verdict: 'allow', rule: null, config_version: version, inputs: { status: 'active', open: '0' } },
+      { kind: 'bet', subject_id: `${player}-b`, amount: '101', verdict: 'deny', rule: 'bet_max', config_version: version, inputs: { open: '100' } },
+    ]);
+  });
+
+  it('is returned to a retry unchanged, whatever has changed since, and is audited once', async () => {
+    await configure({ betMax: '100' });
+    const allowed = await checks.checkBet(bet('a'));
+    const denied = await checks.checkBet(bet('b', { amount: 101n }));
+    await configure({ betMax: '200', betMin: '101' }, 2);
+    expect(await checks.checkBet(bet('a'))).toEqual({ ...allowed, replayed: true });
+    expect(await checks.checkBet(bet('b', { amount: 101n }))).toEqual({ ...denied, replayed: true });
+    await seedPlayer(db.pool, player, { status: 'blocked' });
+    expect((await checks.checkBet(bet('a'))).verdict).toBe('allow');
+    expect((await checks.checkBet(bet('c'))).rule).toBe('player_status');
+    expect(await decisions()).toBe(3);
+  });
+
+  it('is refused to a question that differs in anything, also from another player', async () => {
+    await checks.checkBet(bet('a'));
+    await seedPlayer(db.pool, `${player}x`);
+    for (const o of [{ amount: 101n }, { roundId: 'other' }, { currency: 'EUR' }, { currencyKind: 'sweeps' as const }, { game: 'slots' }, { playerId: `${player}x` }]) {
+      await expect(checks.checkBet(bet('a', o)), JSON.stringify(Object.keys(o))).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
+    }
+    await checks.checkDeposit(deposit('a')); // deposits have ids of their own
+    await expect(checks.checkDeposit(deposit('a', { amount: 5n }))).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
+  });
+
+  it('is one, however many callers ask at once', async () => {
+    const other = build(db.pool);
+    const answers = await Promise.all(Array.from({ length: 12 }, (_, i) => (i % 2 ? checks : other).checkBet(bet('a'))));
+    expect(answers.filter((a) => !a.replayed)).toHaveLength(1);
+    expect(await decisions()).toBe(1);
+    // The same id for two players at once: they wait for different locks, and still only one can have it.
+    await seedPlayer(db.pool, `${player}y`);
+    const race = await Promise.allSettled([checks.checkBet(bet('z')), other.checkBet(bet('z', { playerId: `${player}y` }))]);
+    expect(race.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(race.find((r) => r.status === 'rejected')).toMatchObject({ reason: { code: ErrorCode.IDEMPOTENCY_CONFLICT } });
+    expect(await count('select count(*) as n from decisions where subject_id = $1', [`${player}-z`])).toBe(1);
+  });
+});
+
+describe('limits under concurrency', () => {
+  it('50 bets at once through two instances: exactly as many as the loss limit admits', async () => {
+    await configure({ limits: { loss: { day: '1750' } } });
+    const second = createTransportPool(db.url);
+    try {
+      const other = build(second);
+      const answers = await Promise.all(Array.from({ length: 50 }, (_, i) => (i % 2 ? checks : other).checkBet(bet(`burst-${i}`))));
+      expect(answers.filter((a) => a.verdict === 'allow')).toHaveLength(17);
+      expect(new Set(answers.filter((a) => a.verdict === 'deny').map((a) => a.rule))).toEqual(new Set(['loss_limit']));
+      expect(await count(`select sum(amount) as n from authorizations where player_id = $1 and verdict = 'allow'`, [player])).toBe(1700);
+      expect(await decisions()).toBe(50);
+    } finally { await second.end(); }
+  });
+
+  it('the same for deposits and for wagers, each against its own limit', async () => {
+    await configure({ limits: { deposit: { week: '300' }, wager: { month: '500' } } });
+    const [deposits, bets] = await Promise.all([
+      Promise.all(Array.from({ length: 10 }, (_, i) => checks.checkDeposit(deposit(`d${i}`)))),
+      Promise.all(Array.from({ length: 10 }, (_, i) => checks.checkBet(bet(`w${i}`)))),
+    ]);
+    expect(deposits.filter((a) => a.verdict === 'allow')).toHaveLength(3);
+    expect(bets.filter((a) => a.verdict === 'allow')).toHaveLength(5);
+    expect(deposits.find((a) => a.verdict === 'deny')?.rule).toBe('deposit_limit');
+    expect(bets.find((a) => a.verdict === 'deny')?.rule).toBe('wager_limit');
+  });
+
+  it('while bets are being counted, none slips through between authorization and counter', async () => {
+    await configure({ limits: { loss: { day: '1000' } } });
+    const answers = await Promise.all(Array.from({ length: 40 }, async (_, i) => {
+      const a = await checks.checkBet(bet(`c${i}`));
+      if (a.verdict === 'allow') await counted(`c${i}`, 100n);
+      return a;
+    }));
+    expect(answers.filter((a) => a.verdict === 'allow')).toHaveLength(10);
+    expect((await checks.checkBet(bet('more'))).rule).toBe('loss_limit');
+  });
+
+  it('currencies are counted separately', async () => {
+    await configure({ limits: { loss: { day: '100' } } });
+    expect(verdicts([await checks.checkBet(bet('u')), await checks.checkBet(bet('v')), await checks.checkBet(bet('e', { currency: 'EUR' }))])).toEqual(['allow', 'deny', 'allow']);
+  });
+});
+
+describe('periods', () => {
+  it('counters of the running day, week and month count; older ones do not; the offset of the jurisdiction moves the boundary', async () => {
+    const start = now;
+    try {
+      const put = (at: string, staked: number) => db.pool.query('insert into player_counters (player_id, currency, bucket_start, staked) values ($1, $2, $3, $4)', [player, 'USD', at, staked]);
+      await put('2026-05-31T23:45:00Z', 1); // last month, and last week but one
+      await put('2026-06-01T00:00:00Z', 10); // Monday of last week
+      await put('2026-06-08T00:00:00Z', 100); // Monday of this week
+      await put('2026-06-10T00:00:00Z', 1000);
+      now = new Date('2026-06-10T12:00:00Z');
+      const used = async () => { await checks.checkBet(bet(`x${++n}`, { amount: 1n })); return (await db.pool.query('select inputs from decisions where player_id = $1 order by id desc limit 1', [player])).rows[0].inputs.used.wager; };
+      expect(await used()).toEqual({ day: '1000', week: '1100', month: '1110' });
+      await configs.create({ scope: 'jurisdiction', scopeKey: 'NZ', version: 1, rules: { utcOffsetMinutes: 720 }, createdBy: 'ops' });
+      await seedPlayer(db.pool, player, { jurisdiction: 'NZ' }); // it is 11 June there, 00:00; the month began on 31 May, 12:00 UTC
+      expect(await used()).toEqual({ day: '0', week: '1100', month: '1111' });
+      now = new Date('2026-06-10T11:59:59.999Z');
+      expect(await used()).toEqual({ day: '1000', week: '1100', month: '1111' });
+    } finally { now = start; }
+  });
+});
+
+describe('an open authorization', () => {
+  beforeEach(async () => {
+    await db.pool.query(`update authorizations set released_at = $1, release_reason = 'posted' where released_at is null`, [now]); // left over from other tests
+    await configure({ limits: { loss: { day: '100' } } });
+  });
+  const next = async (id: string) => (await checks.checkBet(bet(id))).verdict;
+
+  it('counts until its time is up and the ledger says that nothing was posted', async () => {
+    expect(await next('a')).toBe('allow');
+    later(299_999);
+    expect(await checks.sweepExpired()).toMatchObject({ expired: 0 });
+    expect(await next('b')).toBe('deny');
+    later(1);
+    expect(await next('c')).toBe('deny'); // the time alone releases nothing
+    expect((await checks.sweepExpired()).expired).toBeGreaterThanOrEqual(1);
+    expect(await next('d')).toBe('allow');
+  });
+
+  it('goes on counting while the ledger has the entry but the event has not arrived, for however long', async () => {
+    expect(await next('a')).toBe('allow');
+    ledgerKeys.add(`reserve:${player}-a`);
+    for (let i = 0; i < 3; i++) { later(301_000); expect((await checks.sweepExpired()).waiting).toBeGreaterThanOrEqual(1); }
+    expect(await next('b')).toBe('deny');
+    await db.pool.query(`insert into applied_entries (client, idempotency_key, player_id, entry_id, kind, currency, staked, created_at) values ('wallet', $1, $2, gen_random_uuid(), 'reserve', 'USD', 100, now())`, [`reserve:${player}-a`, player]);
+    later(301_000);
+    expect((await checks.sweepExpired()).posted).toBe(1);
+    expect((await db.pool.query('select release_reason from authorizations where bet_id = $1', [`${player}-a`])).rows).toEqual([{ release_reason: 'posted' }]);
+  });
+
+  it('goes on counting while the ledger does not answer', async () => {
+    expect(await next('a')).toBe('allow');
+    later(301_000);
+    ledgerDown = true;
+    expect(await checks.sweepExpired()).toMatchObject({ expired: 0, failed: expect.any(Number) });
+    expect(await next('b')).toBe('deny');
+    ledgerDown = false;
+    later(301_000);
+    await checks.sweepExpired();
+    expect(await next('c')).toBe('allow');
+  });
+
+  it('is opened again by a retry after it had expired, and extended by one before', async () => {
+    expect(await next('a')).toBe('allow');
+    later(200_000);
+    expect(await next('a')).toBe('allow');
+    later(200_000);
+    expect((await checks.sweepExpired()).expired).toBe(0);
+    later(100_000);
+    expect((await checks.sweepExpired()).expired).toBe(1);
+    expect(await next('a')).toBe('allow');
+    expect(await next('b')).toBe('deny');
+  });
+
+  it('is not opened again once it has been counted', async () => {
+    expect(await next('a')).toBe('allow');
+    await counted('a', 0n);
+    expect(await next('a')).toBe('allow');
+    expect(await next('b')).toBe('allow');
+  });
+
+  it('of a bet that the ledger had counted before anybody asked does not count twice', async () => {
+    await db.pool.query(`insert into applied_entries (client, idempotency_key, player_id, entry_id, kind, currency, staked, created_at) values ('wallet', $1, $2, gen_random_uuid(), 'reserve', 'USD', 0, now())`, [`reserve:${player}-a`, player]);
+    expect(await next('a')).toBe('allow');
+    expect(await next('b')).toBe('allow');
+  });
+
+  it('that is extended while the sweeper asks the ledger stays open', async () => {
+    expect(await next('a')).toBe('allow');
+    later(301_000);
+    const racing = build(db.pool, { ledger: { find: async () => { await checks.checkBet(bet('a')); return null; } } });
+    expect((await racing.sweepExpired()).expired).toBe(0);
+    expect(await next('b')).toBe('deny');
+  });
+});
+
+describe('no verdict, and nothing stored', () => {
+  const refuses = async (cause: string, c = checks, retryable = true) => {
+    await expect(c.checkBet(bet('a'))).rejects.toMatchObject(unavailable(cause, retryable));
+    await expect(c.checkDeposit(deposit('a'))).rejects.toMatchObject(unavailable(cause, retryable));
+    expect(await decisions()).toBe(0);
+    expect(await count('select count(*) as n from authorizations where player_id = $1', [player])).toBe(0);
+  };
+  it('for an unknown player, and for one whose registration has not arrived', async () => {
+    player = `unknown-${n}`;
+    await refuses('player_unknown');
+    await seedPlayer(db.pool, player, { jurisdiction: null, status: 'self_excluded' });
+    await refuses('player_unknown');
+  });
+  it('while the service is rebuilding, also not for a stored verdict', async () => {
+    await forceServing(db.pool, false);
+    try { await refuses('not_serving'); } finally { await forceServing(db.pool); }
+    await checks.checkBet(bet('stored'));
+    await forceServing(db.pool, false);
+    try { await expect(checks.checkBet(bet('stored'))).rejects.toMatchObject(unavailable('not_serving')); } finally { await forceServing(db.pool); }
+  });
+  it('while the player data may be stale', async () => { await refuses('stale_player_data', build(db.pool, { blocked: () => 'stale_player_data' })); });
+  it('when a stored configuration is invalid', async () => {
+    await db.pool.query(`insert into rule_configs (scope, scope_key, version, rules, request_hash, effective_from, created_by) values ('player', $1, 1, '{"betMax": 5}', 'h', $2, 'x')`, [player, now]);
+    await refuses('invalid_configuration', checks, false);
+  });
+  it('when the database cannot be reached, with the reason only in the failure hook', async () => {
+    const away = createTransportPool('postgres://postgres@127.0.0.1:1/none');
+    try {
+      await expect(build(away).checkBet(bet('a'))).rejects.toMatchObject(unavailable('ECONNREFUSED'));
+      expect(failures).toEqual([{ operation: 'checkBet', code: ErrorCode.RULES_UNAVAILABLE, retryable: true, causeMessage: expect.stringContaining('ECONNREFUSED') }]);
+    } finally { await away.end(); }
+  });
+  it('when the connection freezes in the middle: bounded by the query timeout', async () => {
+    const proxy = await freezableProxy(db.url);
+    const pool = createPool(proxy.url, { queryTimeoutMs: 150, onError: () => undefined });
+    try {
+      const frozen = build(pool);
+      await pool.query('select 1'); // the connection that the check will use
+      proxy.freeze();
+      await expect(frozen.checkBet(bet('a'))).rejects.toMatchObject(unavailable('QUERY_TIMEOUT'));
+      expect((await frozen.checkBet(bet('a'))).verdict).toBe('allow'); // on a new connection
+    } finally { await proxy.close(); await pool.end(); }
+  });
+  /** A pool whose connections do something extra right before the audit row is written. */
+  const sabotaged = (sabotage: (query: (sql: string) => Promise<unknown>) => Promise<void>): Pool => {
+    const pool = createTransportPool(db.url, { onError: () => undefined });
+    pool.on('connect', (client) => {
+      const query = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>;
+      (client as { query: unknown }).query = async (...a: unknown[]) => {
+        if (typeof a[0] === 'string' && a[0].includes('insert into decisions')) await sabotage((sql) => query(sql));
+        return query(...a);
+      };
+    });
+    return pool;
+  };
+  it('when the connection is killed before the commit; the retry decides anew', async () => {
+    const pool = sabotaged(async (q) => { await q('select pg_terminate_backend(pg_backend_pid())').catch(() => undefined); });
+    try { await expect(build(pool).checkBet(bet('a'))).rejects.toMatchObject({ code: ErrorCode.RULES_UNAVAILABLE, detail: { retryable: true } }); } finally { await pool.end(); }
+    expect(await decisions()).toBe(0);
+    expect((await checks.checkBet(bet('a'))).replayed).toBe(false);
+  });
+  it('when the transaction was aborted without a sign', async () => {
+    const pool = createTransportPool(db.url);
+    pool.on('connect', (client) => {
+      const query = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>;
+      (client as { query: unknown }).query = async (...a: unknown[]) => { if (a[0] === 'COMMIT') await query('select 1/0').catch(() => undefined); return query(...a); };
+    });
+    try { await expect(build(pool).checkBet(bet('a'))).rejects.toMatchObject(unavailable('TRANSACTION_ABORTED')); } finally { await pool.end(); }
+    expect(await decisions()).toBe(0);
+  });
+  it('and a defect is a typed refusal that is not worth a retry', async () => {
+    const broken = build(db.pool, { now: () => { throw new TypeError('bug'); } });
+    await expect(broken.checkBet(bet('a'))).rejects.toMatchObject(unavailable('internal', false));
+    expect(failures.at(-1)).toMatchObject({ causeMessage: 'bug', retryable: false });
+  });
+  it('and a pool without a query timeout is refused at once', () => {
+    const pool = createPool(db.url);
+    expect(() => build(pool)).toThrow(/query timeout/);
+    void pool.end();
+  });
+});
+
+it('more checks at once than the pool has connections do not deadlock', async () => {
+  const small = createPool(db.url, { queryTimeoutMs: 10_000, connectionTimeoutMs: 10_000 });
+  (small.options as { max: number }).max = 2;
+  try {
+    const c = build(small);
+    const answers = await Promise.all(Array.from({ length: 30 }, (_, i) => c.checkBet(bet(`m${i}`, { currency: i % 2 ? 'USD' : 'EUR' }))));
+    expect(answers.every((a) => a.verdict === 'allow')).toBe(true);
+  } finally { await small.end(); }
+});
