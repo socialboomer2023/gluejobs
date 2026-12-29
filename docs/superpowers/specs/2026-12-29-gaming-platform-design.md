@@ -1,0 +1,190 @@
+# Multiplayer Gaming Platform: Design Spec
+
+Date: 2026-12-29
+Status: Draft for review
+
+## 1. Purpose and scope
+
+A multiplayer gaming platform hosting ten games, built on industry-standard iGaming architecture (PAM, wallet, ledger, RGS). Licence, jurisdiction and cloud details are deliberately deferred; the design keeps them behind configuration and interfaces.
+
+### Games (in build order)
+1. Roulette (reference game)
+2. Baccarat
+3. Blackjack
+4. Craps
+5. Crazy Time
+6. Monopoly Live
+7. Bingo
+8. Multiplayer Slot Tournaments
+9. Texas Hold'em Poker
+10. Teen Patti
+
+### Decisions made
+| Topic | Decision |
+|---|---|
+| Money model | Multi-currency. Each currency has a `kind`: `real`, `sweeps`, `virtual`. Behaviour is config-driven |
+| Language | TypeScript / Node, monorepo |
+| Datastore | PostgreSQL, append-only hash-chained ledger |
+| Dealing | Virtual dealer with server-side RNG, behind a `ResultProvider` interface (live studio feed pluggable later) |
+| Client | Responsive web app, WebSockets for realtime |
+| Architecture | Microservices from day one, under the consistency rules in section 3 |
+| Cloud / licence | Not yet chosen. Stay cloud-neutral (docker-compose locally) |
+
+### Out of scope for the first cycles
+Cashier/PSP, KYC/AML providers, bonus and jackpot engines, back-office UI and regulatory reporting are defined as interfaces and event schemas only. Native mobile apps are out of scope. Third-party RNG and game certification is a later licence step.
+
+## 2. Repository layout
+
+```
+/services   ledger, wallet, player, rules, rng, game-engine, tables-gateway, api-gateway
+/packages   contracts, money, idempotency, outbox, testing
+/games      one module per game, loaded by game-engine
+/infra      docker-compose (Postgres, Kafka-compatible broker), later cloud config
+/docs       specs, plans, rule and RTP documents
+```
+
+## 3. Cross-cutting rules
+
+1. The `ledger` service is the only writer of ledger tables.
+2. Every money call carries an idempotency key; replays return the original result.
+3. Reserve, settle and refund form a state machine, with a reaper that recovers stuck reservations.
+4. Each service uses the transactional outbox pattern for events.
+5. Each service owns its own schema or database; no cross-service joins.
+6. Service boundaries are typed contracts in `packages/contracts`.
+7. Money is `bigint` minor units plus a currency code. No floating point anywhere.
+8. Randomness comes only from the RNG service; a lint rule bans `Math.random`.
+9. The money path fails closed: if wallet, rules or ledger is unreachable, bets are refused.
+
+## 4. Service map (industry mapping)
+
+| Industry component | Service | Notes |
+|---|---|---|
+| PAM: accounts, sessions, KYC state | `player` | System of record for the player |
+| Seamless wallet | `wallet` | Games never hold funds; they call reserve, settle, refund per round |
+| Ledger | `ledger` | Immutable double-entry book of record |
+| Responsible gaming and limits | `rules` | Enforced before any bet is accepted |
+| RNG | `rng` | Only source of randomness |
+| RGS | `game-engine` | Round lifecycle, game plug-ins, history and replay |
+| Realtime gateway | `tables-gateway` | WebSockets, lobbies, seats, chat |
+| API gateway | `api-gateway` | Auth, REST, rate limiting |
+
+## 5. Ledger service
+
+- Double-entry and append-only. A `journal_entry` has two or more `postings` (account, currency, signed amount). Postings sum to zero per currency, enforced in the service and by a database constraint trigger.
+- The database role has no `UPDATE` or `DELETE` on ledger tables.
+- Hash chain: each entry stores `prev_hash` and `hash` (SHA-256 over contents plus previous hash), per partition. A verifier job detects tampering.
+- Chart of accounts, per currency:
+  - `player:{id}:cash`, `player:{id}:bonus`, `player:{id}:reserved`
+  - `house:wagers`, `house:payouts`, `house:rake`
+  - `house:jackpot:{id}`, `house:bonus_liability`
+  - `pot:{round_id}`
+  - `external:deposits`, `external:withdrawals`
+- Idempotency key is unique per `(client, key)`.
+- Balances are derived. `balance_snapshot` is a rebuildable cache.
+- A scheduled reconciliation job compares wallet balances with ledger postings per currency and alerts on any mismatch. It never auto-corrects.
+
+## 6. Wallet service
+
+Operations, all idempotent and tied to `round_id`:
+
+| Operation | Effect |
+|---|---|
+| `reserve(player, currency, amount, round_id)` | Moves funds `cash` to `reserved`. Refused if rules reject the bet or funds are short |
+| `settle(round_id, outcome)` | Releases `reserved` to `house:wagers` and credits any win from `house:payouts` in one balanced entry |
+| `refund(round_id)` | Returns `reserved` to `cash` for voided or failed rounds |
+| `transfer(...)` | Tournaments and pots, e.g. poker rake |
+
+Reservation state machine: `RESERVED -> SETTLED | REFUNDED | EXPIRED`. The reaper refunds reservations whose rounds never settle after a timeout and logs each one.
+
+Currency `kind` controls whether cash-out is allowed, which limits apply and whether the `bonus` sub-account is used. The ledger treats all currencies identically and never mixes currencies in one balance check.
+
+Pots (poker, Teen Patti): stakes are reserved into `pot:{round_id}`. Settle pays winners and moves rake to `house:rake` in one balanced entry.
+
+## 7. Rules service
+
+- Pre-bet check: `rules.check(player, currency, game, amount)` is called inside `reserve`. A refusal names the failing rule.
+- Config layers, most specific wins: global, jurisdiction, currency, game, player. Config is versioned and effective-dated; each decision records the config version.
+- Rule types: bet limits (min, max, round exposure); responsible gaming (deposit, loss and wager limits per day, week and month; session limits; reality checks; cool-off; self-exclusion); eligibility (KYC level, age, jurisdiction allow-list, cash-out only where `cashout: true`); player status (blocked, suspended, under review).
+- Lowering a limit takes effect immediately; raising one takes effect after a cooling-off delay.
+- Counters are built from ledger events so they cannot drift from the books.
+
+## 8. RNG service
+
+- CSPRNG (HMAC-DRBG or ChaCha20) seeded from OS entropy. All draws come from it.
+- Unbiased: rejection sampling for ranges, Fisher-Yates for shuffles. Games request draws by purpose.
+- Every draw is logged with `round_id`, purpose, result and sequence number, in an append-only hash-chained log. The seed is never logged, only a commitment to it.
+- Outcome generation never sees bet data.
+- Optional provably-fair mode per game: server-seed hash committed before the round, seed revealed after.
+- `ResultProvider.getOutcome(round)` has `VirtualProvider` (RNG) now and a `LiveStudioProvider` stub for later. Everything downstream is identical.
+- Statistical suites (chi-square and similar) and long-run RTP simulation run in CI. These support, but do not replace, third-party certification.
+
+## 9. Game engine (RGS)
+
+Round lifecycle for every game: `CREATED -> BETTING_OPEN -> BETTING_CLOSED -> RESOLVING -> SETTLING -> COMPLETED`, or `VOIDED` from any state before `SETTLING`. Each round has `round_id`, game version, config snapshot and an event log. Each stake is a `bet` with a `bet_id` tied to a wallet reservation. State is persisted after every transition so crashes resume or void cleanly.
+
+Game plug-in interface (pure, deterministic):
+
+```
+GameModule {
+  id, version, schemaHash
+  validateBet(bet, roundState, config) -> ok | reason
+  resolve(roundState, rngDraws) -> outcome
+  payout(bet, outcome, config) -> amount
+  playerView(roundState, playerId) -> visible state
+}
+```
+
+Games never touch the wallet, the database or the RNG directly.
+
+| Model | Games | Behaviour |
+|---|---|---|
+| Shared-round, house-banked | Roulette, Baccarat, Craps, Crazy Time, Monopoly Live | Timed betting window, one shared outcome settles all players |
+| Seat-based vs dealer | Blackjack | Per-seat decisions against a house-played dealer, turn timers |
+| Player-vs-player pot | Texas Hold'em, Teen Patti | Betting rounds, side pots, rake, fold and timeout rules |
+| Pooled prize / tournament | Bingo, Slot Tournaments | Ticket purchase, shared draw or per-player spins, leaderboard, prize pool distribution |
+
+Controls:
+- Game version and `schemaHash` are stored with every round, so past rounds can be replayed on the exact logic they ran on, and certified builds can be pinned per jurisdiction.
+- Paytables, RTP and bet ranges are data, validated at startup. An RTP simulator checks each configuration against its stated theoretical RTP before deployment.
+- Round history plus the RNG draw log reconstruct any round for disputes and audits.
+- Sessions tie player, game and device, and handle reconnect, resumption and idle timeout.
+- Disconnect policy per game (e.g. auto-stand in Blackjack, auto-fold in poker). A voided round refunds in full.
+- One engine actor owns each round or table; state is persisted so instances can fail over.
+
+## 10. Gateways and client
+
+API gateway: JWT access tokens with rotating refresh tokens and session binding, rate limiting, request validation against contracts, idempotency enforcement on money endpoints. Player-facing money endpoints are read-only; bets and settlements flow through the tables gateway into the engine.
+
+Tables gateway: authenticated WebSocket per session, channel subscriptions per table or round. Server-authoritative: clients send intents, the server decides. Envelope `{ type, seq, roundId, ts, payload }` with per-channel `seq`; reconnect sends last `seq` and receives a replay or snapshot. Each player receives only their `playerView`. The server clock is authoritative; late bets are rejected. Gateways are stateless with broker fan-out and sticky routing to table owners. Chat is rate-limited, filtered, moderated and stored for audit.
+
+Web client: responsive TypeScript app rendering server state only. First deliverable is lobby, wallet view and a Roulette table. Responsible-gaming tools (limits, reality check, self-exclusion) are visible from the start, with accessibility basics.
+
+## 11. Errors, testing, observability
+
+Errors are typed codes from the contracts package with a user-safe message and internal detail. The money path fails closed. Retries are safe via idempotency keys. Timeouts trigger per-game refund-or-resume policies. Circuit breakers and health checks protect each service; the reaper and reconciliation jobs alert on anything unresolved.
+
+Testing:
+- Unit tests for `money`, ledger invariants and each game module.
+- Property tests: postings sum to zero per currency, balances never go negative, idempotent replays are identical.
+- Contract tests between services and integration tests against Postgres and the broker in docker-compose.
+- Failure injection: kill services mid-round and verify refund, resume and reconciliation.
+- Statistical and RTP simulation in CI.
+- Load tests on the tables gateway.
+
+Observability: structured logs carrying `round_id` and `player_id`, metrics and traces across services, and an immutable audit trail of admin actions.
+
+## 12. Build order
+
+1. Foundations: monorepo, `money`, `contracts`, `idempotency`, `outbox`, docker-compose
+2. `ledger`, `wallet`, `player`
+3. `rules`, `rng`
+4. `game-engine` framework with `ResultProvider`, and Roulette as reference game
+5. `api-gateway`, `tables-gateway`, thin web client
+6. Remaining games: Baccarat, Blackjack, Craps, Crazy Time, Monopoly Live, Bingo, Slot Tournaments, Texas Hold'em, Teen Patti
+7. Tournaments and leaderboards, bonus and jackpot engines, cashier and KYC integrations, back-office and regulatory reporting
+
+Each step gets its own plan and implementation cycle. The first plan covers steps 1 and 2.
+
+## 13. Deferred until provided
+
+Licence and jurisdiction (rule values, certification bodies, reporting formats), cloud provider (managed Postgres, broker, deployment, secrets, KMS for RNG seeds), KYC/AML and payment providers.
