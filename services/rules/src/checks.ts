@@ -16,6 +16,10 @@ export type CheckKind = 'bet' | 'deposit';
 export type BetQuestion = BetCheck;
 export type DepositQuestion = DepositCheck;
 
+/** Consumer groups. Two, so that the counters can be rebuilt while player data stays in force. The names must never change. */
+export const COUNTERS_GROUP = 'rules-counters';
+export const ELIGIBILITY_GROUP = 'rules-eligibility';
+
 /** The client under which the wallet posts to the ledger. */
 const WALLET = 'wallet';
 
@@ -92,6 +96,9 @@ export class Checks {
     if (!(await c.query('select serving from service_state')).rows[0]?.serving) throw notServing();
     const stored = await this.stored(c, kind, q.id, hash, now);
     if (stored) return stored;
+    // An event of this player that could not be applied may be a self-exclusion.
+    const lost = await c.query('select 1 from dead_letters where consumer = $1 and key = $2 and resolved_at is null limit 1', [ELIGIBILITY_GROUP, q.playerId]);
+    if (lost.rowCount) throw unavailable('an event of the player could not be processed', 'player_data_incomplete');
 
     // For a bet, the lock also covers the session, which is one for all currencies.
     const player = await readEligibility(c, q.playerId, kind === 'bet' ? 'for update' : '');

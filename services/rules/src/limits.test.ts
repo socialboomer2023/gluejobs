@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { consumerMigrations } from '@gp/consumer';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { drain, outboxMigrations } from '@gp/outbox';
 import { ErrorCode, envelopeOf, parseEvent } from '@gp/contracts';
@@ -19,7 +20,7 @@ const later = (ms: number) => { now = new Date(now.getTime() + ms); };
 let n = 0;
 let player = '';
 beforeAll(async () => {
-  db = await createTestDatabase('rules_limits', [outboxMigrations, rulesMigrations]);
+  db = await createTestDatabase('rules_limits', [outboxMigrations, consumerMigrations, rulesMigrations]);
   configs = new ConfigStore(db.pool, () => new Date('2026-06-01T00:00:00Z'));
   const guard = new Guard();
   await configs.create({ scope: 'global', scopeKey: '*', version: 1, createdBy: 'ops', rules: { ...GLOBAL_RULES, limits: { loss: { day: '1000' } } } });

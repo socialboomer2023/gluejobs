@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { consumerMigrations } from '@gp/consumer';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { ErrorCode } from '@gp/contracts';
 import { Checks } from './checks';
@@ -17,7 +18,7 @@ const later = (minutes: number) => { now = new Date(now.getTime() + minutes * MI
 let n = 0;
 let player = '';
 beforeAll(async () => {
-  db = await createTestDatabase('rules_sessions', [rulesMigrations]);
+  db = await createTestDatabase('rules_sessions', [consumerMigrations, rulesMigrations]);
   const configs = new ConfigStore(db.pool, () => now);
   const guard = new Guard();
   await configs.create({ scope: 'global', scopeKey: '*', version: 1, createdBy: 'ops', rules: { ...GLOBAL_RULES, betMax: '100', session: { maxDurationMs: 60 * MIN, realityCheckIntervalMs: 20 * MIN, idleTimeoutMs: 15 * MIN, minBreakMs: 10 * MIN } } });

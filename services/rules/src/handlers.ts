@@ -1,12 +1,10 @@
 import { NonRetryableError, type Handlers, type Tx } from '@gp/consumer';
 import { activityDeltas, type EventEnvelope, type EventPayload } from '@gp/contracts';
-import { AUTHORIZATIONS } from './checks';
+import { AUTHORIZATIONS, COUNTERS_GROUP, ELIGIBILITY_GROUP } from './checks';
 import { bucketStart } from './periods';
 import { lockPlayer } from './store';
 
-/** Consumer groups. Two, so that the counters can be rebuilt while player data stays in force. The names must never change. */
-export const COUNTERS_GROUP = 'rules-counters';
-export const ELIGIBILITY_GROUP = 'rules-eligibility';
+export { COUNTERS_GROUP, ELIGIBILITY_GROUP };
 export const COUNTERS_TOPICS = ['ledger.entry'];
 export const ELIGIBILITY_TOPICS = ['player'];
 
