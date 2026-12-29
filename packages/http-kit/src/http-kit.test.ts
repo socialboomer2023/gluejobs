@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import { connect } from 'node:net';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { ErrorCode, PlatformError } from '@gp/contracts';
 import { createApp, type CreateAppOptions } from './index';
@@ -274,5 +274,23 @@ describe('closing', () => {
     await closed;
     socket.destroy();
   });
-  it('refuses a grace that is not a positive integer', () => { for (const closeGraceMs of [0, -1, 1.5, NaN]) expect(() => createApp({ closeGraceMs })).toThrow(/closeGraceMs/); });
+  it('with closeGraceMs: 0 there is no limit: close waits for the client', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const app = createApp({ closeGraceMs: 0 });
+      const url = await app.listen({ port: 0, host: '127.0.0.1' });
+      const accepted = once(app.server, 'connection');
+      const socket = await silentConnection(url);
+      await accepted;
+      let done = false;
+      const closed = app.close().then(() => { done = true; });
+      for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+      await vi.advanceTimersByTimeAsync(60_000);
+      for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+      expect(done).toBe(false);
+      socket.destroy();
+      await closed;
+    } finally { vi.useRealTimers(); }
+  });
+  it('refuses a grace that is not a non-negative integer', () => { for (const closeGraceMs of [-1, 1.5, NaN, Infinity]) expect(() => createApp({ closeGraceMs })).toThrow(/closeGraceMs/); });
 });

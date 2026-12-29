@@ -3,6 +3,15 @@ import type { Queryable } from '@gp/outbox';
 import { unavailable } from './errors';
 import type { Db } from './config';
 
+/**
+ * What time it is follows from the time of the database, which is the same for all instances: the clock of an instance that is
+ * wrong must neither end a self-exclusion nor shorten a cooling-off period. Tests replace the function to set the time.
+ */
+export type Clock = (databaseTime: Date) => Date;
+export const databaseTime: Clock = (t) => t;
+/** The time now, not that of the start of the transaction. */
+export const readTime = async (db: Db, clock: Clock): Promise<Date> => clock((await db.query('select clock_timestamp() as now')).rows[0].now);
+
 /** Longest pause inside a transaction before the database ends it, so that a frozen instance cannot keep a player locked. */
 const IDLE_IN_TRANSACTION_MS = 10_000;
 
@@ -26,7 +35,8 @@ export interface Eligibility {
   status: 'active' | 'suspended' | 'blocked' | 'self_excluded';
   selfExcludedUntil: Date | null;
   jurisdiction: string;
-  kycLevel: number;
+  /** Null until the event with the level has arrived. */
+  kycLevel: number | null;
 }
 
 /** What is known of a player. Refuses a player whose registration has not arrived: that is no verdict, it may come any moment. */

@@ -5,6 +5,7 @@ import type { LedgerClient } from '@gp/contracts';
 import { COUNTERS_GROUP, COUNTERS_TOPICS, ELIGIBILITY_GROUP, ELIGIBILITY_TOPICS } from './handlers';
 import { BUCKET_MS, bucketStart } from './periods';
 import type { Reconciler, ReconcileSummary } from './reconcile';
+import { databaseTime, readTime, type Clock } from './store';
 
 /** The tables that the counters' consumer fills. The marks in `processed_events` go together with them. */
 const DERIVED = ['player_counters', 'applied_entries'];
@@ -47,7 +48,8 @@ export interface OpenOptions {
   reconciler: Pick<Reconciler, 'reconcileAll'>;
   /** Every currency in use: players that the ledger knows but this service has never seen are looked for in them. */
   currencies: string[];
-  now: () => Date;
+  /** Only for tests. Default: the time of the database. */
+  now?: Clock;
 }
 
 /** The longest period of a limit, a month, at the most distant offset, with room to spare. */
@@ -58,7 +60,7 @@ const LOOK_BACK_MS = 33 * 86_400_000;
  * both consumers have read everything, nothing lies in the dead letters, and every player's counters equal the ledger over the
  * time that limits look back to. Otherwise throws and leaves the service as it is.
  */
-export async function openForService({ pool, broker, ledger, reconciler, currencies, now }: OpenOptions): Promise<ReconcileSummary> {
+export async function openForService({ pool, broker, ledger, reconciler, currencies, now = databaseTime }: OpenOptions): Promise<ReconcileSummary> {
   const refuse = (why: string): never => { throw new OpenRefusedError(why); };
   const generation = (await pool.query('select generation from service_state')).rows[0].generation;
   for (const [group, topics] of [[COUNTERS_GROUP, COUNTERS_TOPICS], [ELIGIBILITY_GROUP, ELIGIBILITY_TOPICS]] as const) {
@@ -75,7 +77,7 @@ export async function openForService({ pool, broker, ledger, reconciler, currenc
     if (missing.size > 0) refuse(`${missing.size} player(s) with a balance in ${currency} have no ledger event here: is the relay of the ledger running?`);
   }
 
-  const end = bucketStart(now()).getTime() + BUCKET_MS;
+  const end = bucketStart(await readTime(pool, now)).getTime() + BUCKET_MS;
   const summary = await reconciler.reconcileAll({ from: new Date(end - LOOK_BACK_MS), to: new Date(end) });
   if (summary.behind.length > 0) refuse('events were still arriving during the comparison with the ledger; try again');
   if (summary.drifted.length > 0) refuse(`the counters of ${summary.drifted.length} player(s) or more differ from the ledger, see reconciliation_findings`);

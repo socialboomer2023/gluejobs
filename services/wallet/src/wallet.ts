@@ -2,7 +2,7 @@ import type { Pool, PoolClient } from '@gp/db';
 import { withTx } from '@gp/db';
 import { enqueueEvent } from '@gp/outbox';
 import {
-  ErrorCode, EXTERNAL_DEPOSITS, GAME_ID_RE, HOUSE_PAYOUTS, HOUSE_WAGERS, PLAYER_ID_RE, PlatformError, playerAccount,
+  ErrorCode, EXTERNAL_DEPOSITS, GAME_ID_RE, HOUSE_PAYOUTS, HOUSE_WAGERS, PLAYER_ID_RE, PlatformError, RULES_CLIENT, playerAccount,
   type CurrencyKind, type LedgerClient, type PostEntryRequest, type PostingInput,
 } from '@gp/contracts';
 import type { RulesClient, RulesVerdict } from './rules';
@@ -45,8 +45,13 @@ export interface ReserveRequest {
 export interface WalletDeps {
   pool: Pool;
   ledger: LedgerClient;
-  /** Asked before every new bet and deposit. Whatever it does except return a verdict refuses the operation. */
+  /** Asked before every stake and deposit is posted. Whatever it does except return a verdict refuses the operation. */
   rules: RulesClient;
+  /**
+   * TEST ONLY. Accepts a stand-in for the rules service, and only while NODE_ENV is exactly 'test' or 'development'. Without it, and
+   * in every other environment, `rules` must be the client of the real service (HttpRulesClient).
+   */
+  allowTestRules?: boolean;
   now?: () => Date;
   defaultTtlMs?: number;
   /**
@@ -136,6 +141,14 @@ const mapBusy = (e: unknown): unknown => {
 const samePostings = (a: PostingInput[], b: PostingInput[]): boolean =>
   a.length === b.length && a.every((p) => b.some((q) => q.accountId === p.accountId && q.amount === p.amount));
 
+/** An unknown or misspelt environment counts as production: money must not move without the rules service because of a typo. */
+function assertRulesClient(rules: RulesClient | null | undefined, allowTestRules: boolean): void {
+  if (typeof rules?.checkBet !== 'function' || typeof rules.checkDeposit !== 'function') throw new Error('the wallet needs a rules client');
+  if (rules[RULES_CLIENT] === true && !(rules as { testOnly?: unknown }).testOnly) return;
+  if (process.env.NODE_ENV !== 'test' && process.env.NODE_ENV !== 'development') throw new Error('outside tests the wallet accepts only the rules client of the real service (HttpRulesClient)');
+  if (!allowTestRules) throw new Error('a stand-in for the rules service needs allowTestRules: true');
+}
+
 export class Wallet {
   private readonly pool: Pool;
   private readonly ledger: LedgerClient;
@@ -147,7 +160,7 @@ export class Wallet {
   private readonly onError: (betId: string, err: unknown) => void;
 
   constructor(deps: WalletDeps) {
-    if (process.env.NODE_ENV === 'production' && (deps.rules as { testOnly?: unknown }).testOnly) throw new Error('the allow-all rules stub must not be used in production');
+    assertRulesClient(deps.rules, deps.allowTestRules === true);
     this.pool = deps.pool;
     this.ledger = deps.ledger;
     this.rules = deps.rules;

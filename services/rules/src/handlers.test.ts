@@ -138,15 +138,15 @@ describe('authorizations', () => {
 
 describe('eligibility', () => {
   const id = () => p;
-  const event = <N extends 'player.created@1' | 'player.status_changed@1' | 'player.kyc_level_set@1'>(name: N, n: number, payload: object) => ({ id: `player:${n}`, type: name.slice(0, -2), version: 1, key: id(), occurredAt: DAY1, producer: 'player', payload: { playerId: id(), ...payload } }) as unknown as EventOf<N>;
+  const event = <N extends 'player.created@1' | 'player.status_changed@1' | 'player.kyc_level_set@1'>(name: N, n: number, payload: object, occurredAt = DAY1) => ({ id: `player:${n}`, type: name.slice(0, -2), version: 1, key: id(), occurredAt, producer: 'player', payload: { playerId: id(), ...payload } }) as unknown as EventOf<N>;
   const created = (n = 1) => withTx(db.pool, (c) => eligibilityHandlers['player.created@1']!(event('player.created@1', n, { jurisdiction: 'MT' }), c));
-  const status = (n: number, to: string, until: string | null = null) => withTx(db.pool, (c) => eligibilityHandlers['player.status_changed@1']!(event('player.status_changed@1', n, { from: 'active', to, reason: 'r', actor: 'a', selfExcludedUntil: until }), c));
-  const kyc = (n: number, level: number) => withTx(db.pool, (c) => eligibilityHandlers['player.kyc_level_set@1']!(event('player.kyc_level_set@1', n, { level }), c));
+  const status = (n: number, to: string, until: string | null = null, time?: string) => withTx(db.pool, (c) => eligibilityHandlers['player.status_changed@1']!(event('player.status_changed@1', n, { from: 'active', to, reason: 'r', actor: 'a', selfExcludedUntil: until }, time), c));
+  const kyc = (n: number, level: number, time?: string) => withTx(db.pool, (c) => eligibilityHandlers['player.kyc_level_set@1']!(event('player.kyc_level_set@1', n, { level }, time), c));
   const read = () => readEligibility(db.pool, id());
 
   it('registration, level, self-exclusion and return', async () => {
     await created();
-    expect(await read()).toEqual({ jurisdiction: 'MT', kycLevel: 0, status: 'active', selfExcludedUntil: null });
+    expect(await read()).toEqual({ jurisdiction: 'MT', kycLevel: null, status: 'active', selfExcludedUntil: null });
     await kyc(2, 3);
     await status(3, 'self_excluded', '2030-01-01T00:00:00.000Z');
     expect(await read()).toEqual({ jurisdiction: 'MT', kycLevel: 3, status: 'self_excluded', selfExcludedUntil: new Date('2030-01-01T00:00:00Z') });
@@ -164,6 +164,40 @@ describe('eligibility', () => {
     await kyc(6, 1);
     await created(1);
     expect(await read()).toEqual({ jurisdiction: 'MT', kycLevel: 4, status: 'blocked', selfExcludedUntil: new Date('2030-01-01T00:00:00Z') });
+  });
+
+  describe('the numbers and the times of events must tell the same story', () => {
+    const HOUR = 3_600_000;
+    const at = (ms: number) => new Date(Date.parse(DAY1) + ms).toISOString();
+    const raw = () => db.pool.query('select status, self_excluded_until, status_seq, kyc_level, kyc_seq from player_eligibility where player_id = $1', [p]).then((r) => r.rows);
+    beforeEach(async () => { await created(); await status(9, 'blocked'); await kyc(9, 2); });
+
+    it.each([['a lower number at a later time: the outbox was numbered anew after a restore', 3, HOUR], ['a higher number at an earlier time: a clock went back', 12, -HOUR]])('%s, is a fault and not silently skipped', async (_name, n, ms) => {
+      const before = await raw();
+      await expect(status(n, 'self_excluded', '2030-01-01T00:00:00.000Z', at(ms))).rejects.toThrow(NonRetryableError);
+      await expect(kyc(n, 0, at(ms))).rejects.toThrow(NonRetryableError);
+      expect(await raw()).toEqual(before);
+    });
+    it('within a minute the number decides: the time is that of the start of a transaction, which may have waited', async () => {
+      await status(10, 'self_excluded', '2030-01-01T00:00:00.000Z', at(-59_000));
+      expect((await read()).status).toBe('self_excluded');
+      await status(8, 'active', null, at(0));
+      expect((await read()).status).toBe('self_excluded');
+      await kyc(10, 5, at(-59_000));
+      await kyc(8, 1, at(0));
+      expect((await read()).kycLevel).toBe(5);
+    });
+    it('an older event by both is skipped, a newer one by both is applied', async () => {
+      await status(8, 'active', null, at(-HOUR));
+      expect((await read()).status).toBe('blocked');
+      await status(10, 'active', null, at(HOUR));
+      expect((await read()).status).toBe('active');
+    });
+    it('after the operator has cleared the number, a new count is accepted', async () => {
+      await db.pool.query('update player_eligibility set status_seq = 0, status_at = null, kyc_seq = 0, kyc_at = null where player_id = $1', [p]);
+      await status(3, 'self_excluded', '2030-01-01T00:00:00.000Z', at(HOUR));
+      expect((await read()).status).toBe('self_excluded');
+    });
   });
 
   it('a self-exclusion that arrives before the registration is kept, and the player is refused until then', async () => {

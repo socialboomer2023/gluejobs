@@ -10,7 +10,7 @@ export interface Facts {
   amount: bigint;
   currencyKind: CurrencyKind;
   rules: EffectiveRules;
-  player: { status: PlayerStatus; selfExcludedUntil: Date | null; jurisdiction: string; kycLevel: number };
+  player: { status: PlayerStatus; selfExcludedUntil: Date | null; jurisdiction: string; /** Null: not known yet. Counts as 0 here; the caller must not make a denial of it. */ kycLevel: number | null };
   playerLimits: LimitTable;
   /** What counts against each limit so far, from counted ledger entries. `loss` is negative when the player has won. */
   used: Record<LimitKind, Record<PeriodKind, bigint>>;
@@ -61,7 +61,7 @@ const eligibility = (what: 'bet' | 'deposit'): Record<EligibilityRule, Rule<Elig
     (player.status === 'self_excluded' || (player.selfExcludedUntil !== null && player.selfExcludedUntil > now) ? 'the player is self-excluded' : null),
   jurisdiction_allowed: ({ rules }) => (rules.jurisdictionAllowed ? null : 'not available in the jurisdiction of the player'),
   kyc_level: ({ rules, player, currencyKind }) =>
-    (rules.currencyKinds[currencyKind].exemptFromKyc || player.kycLevel >= rules.kycMinLevel[what] ? null : 'the player is not verified far enough'),
+    (rules.currencyKinds[currencyKind].exemptFromKyc || (player.kycLevel ?? 0) >= rules.kycMinLevel[what] ? null : 'the player is not verified far enough'),
   currency_kind_policy: ({ rules, currencyKind }) => (rules.currencyKinds[currencyKind][`${what}Allowed`] ? null : `${what}s are not allowed in this kind of currency`),
 });
 

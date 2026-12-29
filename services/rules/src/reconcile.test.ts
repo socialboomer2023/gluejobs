@@ -71,7 +71,10 @@ describe('reconcilePlayer', () => {
     await deposit(70n);
     await counted(70n);
     await db.pool.query('update player_counters set deposited = 60, staked = 5 where player_id = $1', [player]);
-    const differences = { deposited: { counter: '60', ledger: '70' }, staked: { counter: '5', ledger: '0' } };
+    const differences = {
+      deposited: { counter: '60', ledger: '70' }, staked: { counter: '5', ledger: '0' },
+      wagered: { counter: '5', ledger: '0' }, netLoss: { counter: '5', ledger: '0' }, buckets: { counter: '1', ledger: '0' },
+    };
     expect(await reconciler.reconcilePlayer(player, 'USD', today())).toEqual({ status: 'drift', differences });
     expect(await findings()).toEqual([differences]);
     expect(drifts).toEqual([player]);

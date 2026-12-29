@@ -35,7 +35,7 @@ const limit = (o: object = {}) => ({ currency: 'USD', kind: 'loss', period: 'day
 describe('checks', () => {
   it('answer 200 for an allowance, a denial and a replay', async () => {
     const first = await call('POST', '/v1/checks/bet', bet());
-    expect([first.statusCode, first.json()]).toEqual([200, { id: `${player}-b`, kind: 'bet', verdict: 'allow', rule: null, reason: null, configVersion: 'global:*@1', realityCheckDue: false, replayed: false }]);
+    expect([first.statusCode, first.json()]).toEqual([200, { id: `${player}-b`, kind: 'bet', playerId: player, currency: 'USD', amount: '100', verdict: 'allow', rule: null, reason: null, configVersion: 'global:*@1', realityCheckDue: false, replayed: false }]);
     expect((await call('POST', '/v1/checks/bet', bet())).json().replayed).toBe(true);
     await call('PUT', `/v1/players/${player}/limits`, limit());
     expect((await call('POST', '/v1/checks/bet', bet({ betId: `${player}-c` }))).json()).toMatchObject({ verdict: 'deny', rule: 'loss_limit' });

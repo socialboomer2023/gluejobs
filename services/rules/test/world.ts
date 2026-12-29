@@ -24,7 +24,7 @@ export interface Instance { runtime: RulesRuntime; url: string; stop(): Promise<
 export class World {
   /** Of the rules service. The ledger always uses the real time. */
   skewMs = 0;
-  readonly now = () => new Date(Date.now() + this.skewMs);
+  readonly now = (databaseTime: Date) => new Date(databaseTime.getTime() + this.skewMs);
   private seq = 0;
   private constructor(
     readonly dbs: { ledger: TestDatabase; wallet: TestDatabase; player: TestDatabase; rules: TestDatabase },
@@ -69,7 +69,7 @@ export class World {
   /** The global configuration, and the first opening of the service. */
   async open(i: Instance, rules: Rules = {}): Promise<void> {
     await i.runtime.service.createConfig({ scope: 'global', scopeKey: '*', version: 1, rules: { ...GLOBAL_RULES, ...rules }, createdBy: 'ops' });
-    await openForService({ pool: this.dbs.rules.pool, broker: this.broker, ledger: this.ledger, reconciler: i.runtime.service.reconciler, currencies: ['USD'], now: () => new Date() });
+    await openForService({ pool: this.dbs.rules.pool, broker: this.broker, ledger: this.ledger, reconciler: i.runtime.service.reconciler, currencies: ['USD'] });
   }
 
   configurePlayer(i: Instance, playerId: string, rules: Rules, version = 1) {

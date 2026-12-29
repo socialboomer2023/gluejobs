@@ -66,7 +66,7 @@ describe('limits, over HTTP and events', () => {
 
   it('the session limit ends play and a break allows it again; a reality check comes with an allowed bet', async () => {
     const p = await funded();
-    await w.configurePlayer(rules, p, { session: { maxDurationMs: HOUR, realityCheckIntervalMs: HOUR / 2, idleTimeoutMs: 0.75 * HOUR, minBreakMs: HOUR / 4 } });
+    await w.configurePlayer(rules, p, { session: { maxDurationMs: HOUR, realityCheckIntervalMs: HOUR / 2, idleTimeoutMs: 0.75 * HOUR, minBreakMs: 0.75 * HOUR } });
     try {
       expect((await bet(p, 1n)).realityCheckDue).toBeUndefined();
       w.skewMs += HOUR / 2;
@@ -122,7 +122,7 @@ describe('verdicts are final', () => {
     const key = w.id('lost');
     const flaky = { checkBet: async () => { throw new Error('unused'); }, checkDeposit: async (q: Parameters<HttpRulesClient['checkDeposit']>[0]) => { await new HttpRulesClient(rules.url).checkDeposit(q); throw new PlatformError(ErrorCode.RULES_UNAVAILABLE, 'answer lost'); } };
     const { Wallet: W } = await import('@gp/wallet');
-    const unlucky = new W({ pool: w.dbs.wallet.pool, ledger: w.ledger, rules: flaky });
+    const unlucky = new W({ pool: w.dbs.wallet.pool, ledger: w.ledger, rules: flaky, allowTestRules: true });
     await limit(p, 'deposit', 100n);
     await expect(unlucky.deposit({ playerId: p, currency: 'USD', amount: 100n, idempotencyKey: key })).rejects.toMatchObject({ code: ErrorCode.RULES_UNAVAILABLE });
     await deposit(p, 100n, key);

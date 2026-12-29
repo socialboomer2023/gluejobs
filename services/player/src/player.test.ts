@@ -34,7 +34,7 @@ describe('PlayerService', () => {
       { from: 'self_excluded', to: 'active', reason: 'cool-off ended, verified by support', actor: 'agent-7' },
     ]);
     const events = await db.pool.query("select topic from outbox where msg_key = $1 order by id", [p.id]);
-    expect(events.rows.map((r) => r.topic)).toEqual(['player.created', 'player.status_changed', 'player.status_changed']);
+    expect(events.rows.map((r) => r.topic)).toEqual(['player.created', 'player.kyc_level_set', 'player.status_changed', 'player.status_changed']);
     const payloads = await db.pool.query("select payload from outbox where msg_key = $1 and topic = 'player.status_changed' order by id", [p.id]);
     expect(payloads.rows[0].payload).toMatchObject({ from: 'active', to: 'self_excluded', reason: 'player request', actor: 'player', selfExcludedUntil: '2030-01-03T00:00:00.000Z' });
   });
@@ -320,7 +320,7 @@ describe('player events', () => {
     for (const from of PLAYER_STATUSES) {
       for (const to of PLAYER_STATUSES) {
         const p = await players.create({ jurisdiction: 'US-NJ' });
-        expected++;
+        expected += 2; // the registration and the KYC level
         if (from !== 'active') { await players.setStatus(p.id, from, 'x'.repeat(300), 'y'.repeat(100), { until: at(48) }); expected++; }
         clock = at(72);
         await players.setStatus(p.id, to, '😀'.repeat(150), 'a', { until: at(200) });
@@ -332,20 +332,22 @@ describe('player events', () => {
     expect(valid).toBe(expected);
   });
 
-  it('registering a player above KYC level 0 also announces the level, after the registration', async () => {
-    const p = await players.create({ jurisdiction: 'MT', kycLevel: 3 });
-    const { rows } = await db.pool.query('select topic, partition_key, payload from outbox where msg_key = $1 order by id', [p.id]);
-    expect(rows).toEqual([
-      { topic: 'player.created', partition_key: p.id, payload: { playerId: p.id, jurisdiction: 'MT' } },
-      { topic: 'player.kyc_level_set', partition_key: p.id, payload: { playerId: p.id, level: 3 } },
-    ]);
+  it('registering a player also announces the KYC level, after the registration, level 0 included', async () => {
+    for (const kycLevel of [3, 0, undefined]) {
+      const p = await players.create({ jurisdiction: 'MT', ...(kycLevel === undefined ? {} : { kycLevel }) });
+      const { rows } = await db.pool.query('select topic, partition_key, payload from outbox where msg_key = $1 order by id', [p.id]);
+      expect(rows).toEqual([
+        { topic: 'player.created', partition_key: p.id, payload: { playerId: p.id, jurisdiction: 'MT' } },
+        { topic: 'player.kyc_level_set', partition_key: p.id, payload: { playerId: p.id, level: kycLevel ?? 0 } },
+      ]);
+    }
   });
 
   it('keeps one key per player, however the caller writes the id', async () => {
     const p = await players.create({ jurisdiction: 'MT' });
     await players.setStatus(p.id.toUpperCase(), 'blocked', 'fraud review', 'agent-1');
     const { rows } = await db.pool.query("select msg_key, partition_key, payload->>'playerId' as player from outbox where payload->>'playerId' ilike $1 order by id", [p.id]);
-    expect(rows).toEqual([{ msg_key: p.id, partition_key: p.id, player: p.id }, { msg_key: p.id, partition_key: p.id, player: p.id }]);
+    expect(rows).toEqual([{ msg_key: p.id, partition_key: p.id, player: p.id }, { msg_key: p.id, partition_key: p.id, player: p.id }, { msg_key: p.id, partition_key: p.id, player: p.id }]);
   });
 
   it('every event this file has caused satisfies its contract', async () => {

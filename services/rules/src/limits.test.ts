@@ -37,7 +37,7 @@ const input = (amount: bigint | null, o: Partial<LimitInput> = {}): LimitInput =
 const set = (amount: bigint | null, o?: Partial<LimitInput>) => limits.set(input(amount, o));
 const state = async () => { const [l] = (await limits.get(player)).limits; return l ? [l.amount, l.pending?.amount ?? (l.pending ? 'remove' : null)] : null; };
 const history = async () => (await db.pool.query('select change, from_amount as from, to_amount as to from limit_changes where player_id = $1 order by id', [player])).rows.map((r) => `${r.change} ${r.from ?? '-'}>${r.to ?? '-'}`);
-const applyDue = () => limits.applyDueLimitChanges(now);
+const applyDue = () => limits.applyDueLimitChanges();
 let b = 0;
 const bet = async (amount: bigint) => (await checks.checkBet({ betId: `lb${++b}`, roundId: 'r', playerId: player, currency: 'USD', currencyKind: 'real', amount })).verdict;
 

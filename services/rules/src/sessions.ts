@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from '@gp/db';
 import { ErrorCode, PlatformError } from '@gp/contracts';
 import { scopeKeysFor, type ConfigStore, type Db, type EffectiveRules } from './config';
 import type { Guard } from './errors';
-import { readEligibility, transaction } from './store';
+import { databaseTime, readEligibility, readTime, transaction, type Clock } from './store';
 
 interface Session {
   id: string;
@@ -76,11 +76,12 @@ async function save(c: PoolClient, playerId: string, last: Session | null, sessi
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const notFound = () => new PlatformError(ErrorCode.NOT_FOUND, 'unknown session', { resource: 'session' });
 
-export interface SessionsOptions { pool: Pool; configs: ConfigStore; guard: Guard; now: () => Date }
+export interface SessionsOptions { pool: Pool; configs: ConfigStore; guard: Guard; /** Only for tests. Default: the time of the database. */ now?: Clock }
 
 /** Sessions as the client sees them. A player has at most one, over all devices and currencies. */
 export class Sessions {
-  constructor(private readonly o: SessionsOptions) {}
+  private readonly now: Clock;
+  constructor(private readonly o: SessionsOptions) { this.now = o.now ?? databaseTime; }
 
   private async rulesFor(c: Db, playerId: string, now: Date, lock: '' | 'for update'): Promise<SessionRules> {
     const { jurisdiction } = await readEligibility(c, playerId, lock);
@@ -98,8 +99,8 @@ export class Sessions {
   /** Starts a session or returns the running one. Neither starting again nor ending first resets the play time without a real break. */
   start(playerId: string): Promise<SessionView & { resumed: boolean }> {
     return this.o.guard.run('startSession', () => transaction(this.o.pool, async (c) => {
-      const lockedRules = await this.rulesFor(c, playerId, this.o.now(), 'for update');
-      const now = this.o.now(); // after the wait for the lock
+      const lockedRules = await this.rulesFor(c, playerId, await readTime(c, this.now), 'for update');
+      const now = await readTime(c, this.now); // after the wait for the lock
       const last = await readLast(c, playerId);
       const session = sessionAt(last, now, lockedRules);
       if (session !== last) await save(c, playerId, last, session, now);
@@ -110,7 +111,7 @@ export class Sessions {
   /** The running session, or null. */
   current(playerId: string): Promise<SessionView | null> {
     return this.o.guard.run('currentSession', async () => {
-      const now = this.o.now();
+      const now = await readTime(this.o.pool, this.now);
       const rules = await this.rulesFor(this.o.pool, playerId, now, '');
       const last = await readLast(this.o.pool, playerId);
       return last && !last.endedAt && !isIdle(last, now, rules) ? this.view(playerId, last, now, rules) : null;
@@ -138,8 +139,8 @@ export class Sessions {
       return transaction(this.o.pool, async (c) => {
         const { rows: [owner] } = await c.query('select player_id from sessions where id = $1', [id]);
         if (!owner) throw notFound();
-        const rules = await this.rulesFor(c, owner.player_id, this.o.now(), 'for update');
-        const now = this.o.now();
+        const rules = await this.rulesFor(c, owner.player_id, await readTime(c, this.now), 'for update');
+        const now = await readTime(c, this.now);
         const read = async () => toSession((await c.query('select * from sessions where id = $1', [id])).rows[0]);
         await fn(c, await read(), now);
         return this.view(owner.player_id, await read(), now, rules);

@@ -7,7 +7,11 @@ import { BUCKET_MS } from './periods';
 /** `from` inclusive, `to` exclusive, both on a multiple of 15 minutes. `to` may lie in the future. */
 export interface Window { from: Date; to: Date }
 
-/** Only the fields that differ. */
+/**
+ * Only the fields that differ. `counter` is what this service has, `ledger` what the ledger says or, for `returned`, `wagered` and
+ * `netLoss`, what follows from it. `booked...`: the entries counted one by one, from which returned stakes are recomputed, are not
+ * those of the ledger. `buckets`: how many quarters of an hour do not follow from these entries, also when the sums are right.
+ */
 export type Differences = Record<string, { counter: string; ledger: string }>;
 export type ReconcileResult =
   | { status: 'equal' }
@@ -88,20 +92,48 @@ export class Reconciler {
   }
 
   private async compare(playerId: string, currency: string, { from, to }: Window): Promise<Differences> {
-    const { rows: [c] } = await this.o.pool.query(
-      `select coalesce(sum(staked), 0)::text as staked, coalesce(sum(refunded), 0)::text as refunded, coalesce(sum(paid_out), 0)::text as "paidOut",
-              coalesce(sum(deposited), 0)::text as deposited, coalesce(sum(entries), 0)::text as entries
-       from player_counters where player_id = $1 and currency = $2 and bucket_start >= $3 and bucket_start < $4`,
-      [playerId, currency, from, to],
-    );
+    const { rows: [c] } = await this.o.pool.query(COMPARE, [playerId, currency, from, to]);
     const a = await this.o.ledger.activity({ playerId, currency, from, to });
+    // The ledger does not say when the stake of a refund was placed. The entries do, and they are compared with it as well.
+    const wagered = a.staked - BigInt(c.returned_due);
+    const expected: Record<string, bigint | number | string> = {
+      staked: a.staked, refunded: a.refunded, paidOut: a.paidOut, deposited: a.deposited, entries: a.entries,
+      returned: c.returned_due, wagered, netLoss: wagered - a.paidOut,
+      bookedStaked: a.staked, bookedRefunded: a.refunded, bookedEntries: a.entries, buckets: 0,
+    };
     const differences: Differences = {};
-    for (const f of ['staked', 'refunded', 'paidOut', 'deposited', 'entries'] as const) {
-      if (c[f] !== String(a[f])) differences[f] = { counter: c[f], ledger: String(a[f]) };
+    for (const [f, value] of Object.entries(expected)) {
+      if (c[f] !== String(value)) differences[f] = { counter: c[f], ledger: String(value) };
     }
     return differences;
   }
 }
+
+const BUCKET = (at: string) => `date_bin('15 minutes', ${at}, 'epoch'::timestamptz)`;
+/** One statement, and so one snapshot, of the counters and of the entries behind them. */
+const COMPARE = `
+  with counted as (
+    select * from player_counters where player_id = $1 and currency = $2 and bucket_start >= $3 and bucket_start < $4
+  ), booked as (
+    select ${BUCKET('created_at')} as bucket_start, sum(staked) as staked, sum(refunded) as refunded, count(*) as entries
+    from applied_entries where player_id = $1 and currency = $2 and created_at >= $3 and created_at < $4 group by 1
+  ), due as (
+    select ${BUCKET('s.created_at')} as bucket_start, sum(least(s.staked, c.refunded)) as returned
+    from applied_entries s
+    join applied_entries c on c.client = s.client and c.player_id = s.player_id and c.currency = s.currency and c.idempotency_key = 'close:' || substr(s.idempotency_key, length('reserve:') + 1)
+    where s.player_id = $1 and s.currency = $2 and s.created_at >= $3 and s.created_at < $4 and starts_with(s.idempotency_key, 'reserve:') group by 1
+  ), b as (
+    select coalesce(k.staked, 0) as staked, coalesce(k.refunded, 0) as refunded, coalesce(k.paid_out, 0) as paid_out, coalesce(k.deposited, 0) as deposited, coalesce(k.returned, 0) as returned,
+           coalesce(k.entries, 0) as entries, coalesce(k.wagered, 0) as wagered, coalesce(k.net_loss, 0) as net_loss,
+           coalesce(e.staked, 0) as booked_staked, coalesce(e.refunded, 0) as booked_refunded, coalesce(e.entries, 0) as booked_entries, coalesce(d.returned, 0) as returned_due
+    from counted k full join booked e using (bucket_start) full join due d using (bucket_start)
+  )
+  select coalesce(sum(staked), 0)::text as staked, coalesce(sum(refunded), 0)::text as refunded, coalesce(sum(paid_out), 0)::text as "paidOut", coalesce(sum(deposited), 0)::text as deposited,
+         coalesce(sum(entries), 0)::text as entries, coalesce(sum(returned), 0)::text as returned, coalesce(sum(wagered), 0)::text as wagered, coalesce(sum(net_loss), 0)::text as "netLoss",
+         coalesce(sum(booked_staked), 0)::text as "bookedStaked", coalesce(sum(booked_refunded), 0)::text as "bookedRefunded", coalesce(sum(booked_entries), 0)::text as "bookedEntries",
+         coalesce(sum(returned_due), 0)::text as returned_due,
+         count(*) filter (where (staked, refunded, entries, returned, wagered, net_loss) is distinct from (booked_staked, booked_refunded, booked_entries, returned_due, staked - returned, staked - returned - paid_out))::text as buckets
+  from b`;
 
 function checkWindow({ from, to }: Window): void {
   const [a, b] = [from.getTime(), to.getTime()];

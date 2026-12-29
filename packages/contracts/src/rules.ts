@@ -26,7 +26,7 @@ export const CURRENCY_KINDS = ['real', 'sweeps', 'virtual'] as const satisfies r
 // ---- what a caller uses ----
 
 export interface BetCheck {
-  /** The rules service answers a repeated check of the same bet with the same verdict. */
+  /** A denial is final for the id. An allowance that is asked for again is checked again until the stake has been posted. */
   betId: string;
   playerId: string;
   currency: string;
@@ -38,7 +38,7 @@ export interface BetCheck {
 }
 
 export interface DepositCheck {
-  /** The caller's idempotency key of the deposit. A repeated check gets the same verdict. */
+  /** The caller's idempotency key of the deposit. Repeated checks: as for bets. */
   depositId: string;
   playerId: string;
   currency: string;
@@ -50,11 +50,16 @@ export type RulesVerdict =
   | { allowed: true; configVersion?: string; /** Allowed, but the player must be shown a reality check. */ realityCheckDue?: boolean }
   | { allowed: false; rule: string; reason: string; configVersion?: string };
 
+/** Marks a RulesClient that asks the rules service. Never put it on anything that decides by itself. */
+export const RULES_CLIENT: unique symbol = Symbol.for('@gp/rules-client') as never;
+
 /**
  * What the wallet asks before it moves money. An implementation either returns a verdict of the rules service or throws: there is
  * no default answer. RULES_UNAVAILABLE means that nothing was decided as far as the caller can tell, so ask again with the same id.
  */
 export interface RulesClient {
+  /** Set by the client of the real service. The wallet accepts nothing else outside tests. */
+  readonly [RULES_CLIENT]?: true;
   checkBet(check: BetCheck): Promise<RulesVerdict>;
   checkDeposit(check: DepositCheck): Promise<RulesVerdict>;
 }
@@ -84,12 +89,16 @@ export const CheckAnswerSchema = z
     /** The bet or deposit id of the question. */
     id: walletId,
     kind: z.enum(['bet', 'deposit']),
+    /** Of the question, so that the caller can see that it was understood. */
+    playerId: subject.playerId,
+    currency: subject.currency,
+    amount: AmountString.refine((s) => /^[1-9]/.test(s), 'amount must be positive'),
     verdict: z.enum(['allow', 'deny']),
     rule: z.string().nullable(),
     reason: z.string().min(1).max(300).nullable(),
     configVersion: z.string().min(1).max(MAX_CONFIG_VERSION_LENGTH),
     realityCheckDue: z.boolean(),
-    /** True when the verdict was stored by an earlier check. */
+    /** True when the verdict is that of an earlier check, false when this one decided, also for an id that was allowed before. */
     replayed: z.boolean(),
   })
   .strict()

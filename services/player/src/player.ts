@@ -71,8 +71,9 @@ export class PlayerService {
       return await withTx(this.pool, async (c) => {
         const r = await c.query('insert into players (id, external_ref, jurisdiction, kyc_level) values ($1,$2,$3,$4) returning *', [id, externalRef, input.jurisdiction, input.kycLevel ?? 0]);
         await enqueueEvent(c, { type: 'player.created', version: 1, key: id, payload: { playerId: id, jurisdiction: input.jurisdiction }, producer: 'player' });
-        // An event of its own, because the payload of `player.created` version 1 is fixed. Without it the level counts as 0.
-        if (input.kycLevel) await enqueueEvent(c, { type: 'player.kyc_level_set', version: 1, key: id, payload: { playerId: id, level: input.kycLevel }, producer: 'player' });
+        // An event of its own, because the payload of `player.created` version 1 is fixed. Also for level 0: without it the level is
+        // unknown to the rules service, which then cannot decide wherever one is required.
+        await enqueueEvent(c, { type: 'player.kyc_level_set', version: 1, key: id, payload: { playerId: id, level: input.kycLevel ?? 0 }, producer: 'player' });
         return toPlayer(r.rows[0]);
       });
     } catch (e: any) {

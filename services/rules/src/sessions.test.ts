@@ -13,15 +13,16 @@ const MIN = 60_000;
 let db: TestDatabase;
 let sessions: Sessions;
 let checks: Checks;
+let configs: ConfigStore;
 let now = new Date('2026-06-10T12:00:00Z');
 const later = (minutes: number) => { now = new Date(now.getTime() + minutes * MIN); };
 let n = 0;
 let player = '';
 beforeAll(async () => {
   db = await createTestDatabase('rules_sessions', [consumerMigrations, rulesMigrations]);
-  const configs = new ConfigStore(db.pool, () => now);
+  configs = new ConfigStore(db.pool, () => now);
   const guard = new Guard();
-  await configs.create({ scope: 'global', scopeKey: '*', version: 1, createdBy: 'ops', rules: { ...GLOBAL_RULES, betMax: '100', session: { maxDurationMs: 60 * MIN, realityCheckIntervalMs: 20 * MIN, idleTimeoutMs: 15 * MIN, minBreakMs: 10 * MIN } } });
+  await configs.create({ scope: 'global', scopeKey: '*', version: 1, createdBy: 'ops', rules: { ...GLOBAL_RULES, betMax: '100', session: { maxDurationMs: 60 * MIN, realityCheckIntervalMs: 20 * MIN, idleTimeoutMs: 15 * MIN, minBreakMs: 15 * MIN } } });
   sessions = new Sessions({ pool: db.pool, configs, guard, now: () => now });
   checks = new Checks({ pool: db.pool, configs, guard, now: () => now, ledger: { find: async () => null } });
   await forceServing(db.pool);
@@ -49,11 +50,12 @@ describe('session limit', () => {
     for (let i = 0; i < 6; i++) { await bet(); later(10); }
     expect(await bet()).toBe('session_limit');
     await sessions.end(first.id);
-    const second = await sessions.start(player); // 10 minutes after the last accepted bet: a real break
+    later(5);
+    const second = await sessions.start(player); // 15 minutes after the last accepted bet: a real break
     expect(second.countedFrom).toBe(second.startedAt);
     for (let i = 0; i < 5; i++) { later(10); await bet(); }
     await sessions.end(second.id);
-    later(9.99);
+    later(14.99);
     const third = await sessions.start(player);
     expect(third).toMatchObject({ countedFrom: second.countedFrom });
     expect(third.id).not.toBe(second.id);
@@ -80,6 +82,19 @@ describe('session limit', () => {
     await bet();
     expect((await sessions.current(player))?.countedFrom).toBe(now.toISOString());
   });
+});
+
+it('an idle time shorter than the shortest break ends the session but not the play time', async () => {
+  await configs.create({ scope: 'player', scopeKey: player, version: 1, createdBy: 'ops', rules: { session: { idleTimeoutMs: 5 * MIN, minBreakMs: 20 * MIN } } });
+  const first = await sessions.start(player);
+  later(19.99);
+  expect(await sessions.current(player)).toBeNull();
+  const second = await sessions.start(player);
+  expect(second.id).not.toBe(first.id);
+  expect(second.countedFrom).toBe(first.countedFrom);
+  later(20);
+  const third = await sessions.start(player);
+  expect(third.countedFrom).toBe(third.startedAt);
 });
 
 describe('starting', () => {

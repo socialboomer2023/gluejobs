@@ -9,6 +9,7 @@ export * from './limits';
 export * from './handlers';
 export * from './reconcile';
 export * from './rebuild';
+export { databaseTime, type Clock } from './store';
 export * from './service';
 export * from './runtime';
 export * from './app';

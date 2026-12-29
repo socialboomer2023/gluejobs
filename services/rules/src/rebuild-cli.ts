@@ -43,7 +43,7 @@ export async function runRulesCli(argv: string[], { pool, broker, ledger, print 
       try { currencies = parseArgs({ args: rest, options: { currency: { type: 'string', multiple: true } } }).values.currency ?? []; } catch { return usage(); }
       if (currencies.length === 0 || !currencies.every(isCurrencyCode)) return usage();
       const reconciler = new Reconciler({ pool, ledger, guard: new Guard(), lag: () => broker.lag(COUNTERS_GROUP, COUNTERS_TOPICS) });
-      const { checked } = await openForService({ pool, broker, ledger, reconciler, currencies, now: () => new Date() });
+      const { checked } = await openForService({ pool, broker, ledger, reconciler, currencies });
       print(`The service is OPEN. ${checked} players and currencies agree with the ledger.`);
       return 0;
     }

@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { audit } from '@gp/ledger';
 import { createPool } from '@gp/db';
-import { ErrorCode, PlatformError, envelopeOf, parseEvent, type LedgerClient } from '@gp/contracts';
+import { RULES_CLIENT, ErrorCode, PlatformError, envelopeOf, parseEvent, type LedgerClient } from '@gp/contracts';
 import { drain } from '@gp/outbox';
 import { HttpLedgerClient } from '@gp/ledger-client';
 import { Wallet } from './wallet';
@@ -145,7 +145,7 @@ describe('failure handling', () => {
     const broken = createServer((_q, r) => { r.writeHead(500, { 'content-type': 'application/json' }); r.end('{"error":{"code":"INTERNAL","message":"internal error","detail":{}}}'); });
     await new Promise<void>((ok) => broken.listen(0, '127.0.0.1', ok));
     try {
-      const w = new Wallet({ pool: h.walletDb.pool, ledger: new HttpLedgerClient(`http://127.0.0.1:${(broken.address() as AddressInfo).port}`), rules: allowAllRulesForTests });
+      const w = new Wallet({ pool: h.walletDb.pool, ledger: new HttpLedgerClient(`http://127.0.0.1:${(broken.address() as AddressInfo).port}`), rules: allowAllRulesForTests, allowTestRules: true });
       await expect(w.deposit({ playerId: i.player, currency: 'USD', amount: 1n, idempotencyKey: `5xx-${i.player}` })).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
       await expect(w.balance(i.player, 'USD')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
       await expect(w.reserve({ betId: i.bet, roundId: i.round, playerId: i.player, currency: 'USD', amount: 1n })).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE });
@@ -259,7 +259,7 @@ describe('single closing key per bet', () => {
 describe('reaper isolation and TTL', () => {
   it('a poison row does not stop the pass, is reported once, and expires after recovery', async () => {
     const errors: string[] = [];
-    const local = new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRulesForTests, now: () => h.clock.now, onError: (b) => errors.push(b) });
+    const local = new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRulesForTests, allowTestRules: true, now: () => h.clock.now, onError: (b) => errors.push(b) });
     const a = await funded(); const p = await funded(); const b = await funded();
     for (const x of [a, b]) await local.reserve({ betId: x.bet, roundId: x.round, playerId: x.player, currency: 'USD', amount: 10n, ttlMs: 1000 });
     await h.walletDb.pool.query(
@@ -353,7 +353,7 @@ describe('wallet busy', () => {
     const i = await funded();
     await h.wallet.reserve({ betId: i.bet, roundId: i.round, playerId: i.player, currency: 'USD', amount: 100n });
     const pool = createPool(h.walletDb.url, { lockTimeoutMs: 300, onError: () => undefined });
-    const impatient = new Wallet({ pool, ledger: h.ledger, rules: allowAllRulesForTests, now: () => h.clock.now });
+    const impatient = new Wallet({ pool, ledger: h.ledger, rules: allowAllRulesForTests, allowTestRules: true, now: () => h.clock.now });
     const holder = await h.walletDb.pool.connect();
     try {
       await holder.query('begin');
@@ -371,7 +371,7 @@ describe('wallet busy', () => {
 
   it('maps a connection-acquire timeout the same way', async () => {
     const pool = createPool(h.walletDb.url, { connectionTimeoutMs: 200, onError: () => undefined });
-    const busy = new Wallet({ pool, ledger: h.ledger, rules: allowAllRulesForTests, now: () => h.clock.now });
+    const busy = new Wallet({ pool, ledger: h.ledger, rules: allowAllRulesForTests, allowTestRules: true, now: () => h.clock.now });
     const held = await Promise.all(Array.from({ length: 10 }, () => pool.connect()));
     try {
       await expect(busy.getReservation('nobody')).rejects.toMatchObject({ code: ErrorCode.LEDGER_UNAVAILABLE, detail: { retryable: true } });
@@ -402,7 +402,7 @@ describe('a reserve that lands after the wallet gave up on it', () => {
 
   it('returns the stake when the post was blocked inside the ledger while the reaper expired the row', async () => {
     const i = await funded();
-    const impatient = new Wallet({ pool: h.walletDb.pool, ledger: new HttpLedgerClient(h.ledgerUrl, 300), rules: allowAllRulesForTests, now: () => h.clock.now });
+    const impatient = new Wallet({ pool: h.walletDb.pool, ledger: new HttpLedgerClient(h.ledgerUrl, 300), rules: allowAllRulesForTests, allowTestRules: true, now: () => h.clock.now });
     const holder = await h.ledgerDb.pool.connect();
     let held = false;
     try {
@@ -472,7 +472,7 @@ describe('a reserve that lands after the wallet gave up on it', () => {
 
   it('isolates a failing re-check and does not let unresolved rows starve the others', async () => {
     const errors: string[] = [];
-    const local = new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRulesForTests, now: () => h.clock.now, onError: (b) => errors.push(b) });
+    const local = new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRulesForTests, allowTestRules: true, now: () => h.clock.now, onError: (b) => errors.push(b) });
     const bad = await funded(10n); const missing = await funded(10n); const landed = await funded(10n);
     for (const i of [bad, missing, landed]) {
       h.ledger.delayNextPost = i === landed;
@@ -535,7 +535,7 @@ describe('a reserve that lands after the wallet gave up on it', () => {
   });
 
   it('validates its timing options', () => {
-    const make = (o: object) => () => new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRulesForTests, ...o });
+    const make = (o: object) => () => new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: allowAllRulesForTests, allowTestRules: true, ...o });
     for (const v of [-1, NaN, Infinity, 1.5]) {
       expect(make({ pendingGraceMs: v })).toThrow(/pendingGraceMs/);
       expect(make({ recheckWindowMs: v })).toThrow(/recheckWindowMs/);
@@ -682,7 +682,7 @@ describe('rules check and events', () => {
   it('a change whose event would break its contract fails, and the reservation stays as it was', async () => {
     await h.walletDb.pool.query("insert into currencies (code, kind, exponent, cashout_allowed) values ('not a code', 'virtual', 2, false)");
     const ledger: LedgerClient = { post: async () => ({}) as never, find: async () => null, balance: async () => 0n, balances: async () => [] };
-    const wallet = new Wallet({ pool: h.walletDb.pool, ledger, rules: allowAllRulesForTests });
+    const wallet = new Wallet({ pool: h.walletDb.pool, ledger, rules: allowAllRulesForTests, allowTestRules: true });
     await expect(wallet.reserve({ betId: 'contract', roundId: 'r', playerId: 'p', currency: 'not a code', amount: 1n }))
       .rejects.toMatchObject({ code: ErrorCode.INTERNAL, message: expect.stringContaining('wallet.reservation.reserved@1') });
     expect((await h.wallet.getReservation('contract'))!.state).toBe('PENDING');
@@ -711,7 +711,7 @@ describe('the gate of the rules service', () => {
     const asked: unknown[] = [];
     const next = async (q: unknown) => { asked.push(q); return (answers.length > 1 ? answers.shift()! : answers[0]!)(); };
     const rules = { checkBet: next, checkDeposit: next } as RulesClient;
-    return { asked, wallet: new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules, now: () => h.clock.now }) };
+    return { asked, wallet: new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules, allowTestRules: true, now: () => h.clock.now }) };
   };
   const answer = (v: unknown) => async () => v;
   const fails = (e: unknown) => async () => { throw e; };
@@ -752,8 +752,6 @@ describe('the gate of the rules service', () => {
       expect(await h.ledger.find('wallet', `deposit:gate-${key}`)).toBeNull();
       expect(await wallet.getReservation(`gate-${key}`)).toBeNull();
     }
-    const noDeposits = new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: { checkBet: async () => allow } as unknown as RulesClient });
-    await expect(noDeposits.deposit(depositOf(`x${++k}`))).rejects.toMatchObject({ code: ErrorCode.RULES_UNAVAILABLE });
   });
 
   it('after an outage the same request succeeds; a reused id is the fault of the caller', async () => {
@@ -849,15 +847,37 @@ describe('the gate of the rules service', () => {
     await expect(wallet.reserve({ ...betOf(`${key}-2`), game: 'No Such Game' })).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
   });
 
-  it('cannot be left open in production', () => {
+  describe('what may stand in for the rules service', () => {
     const before = process.env.NODE_ENV;
-    const make = (rules: RulesClient) => new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules });
-    process.env.NODE_ENV = 'production';
-    try {
-      expect(() => make(allowAllRulesForTests)).toThrow(/production/);
-      expect(() => make({ ...allowAllRulesForTests })).toThrow(/production/);
-      expect(() => make({ checkBet: async () => allow, checkDeposit: async () => allow })).not.toThrow();
-    } finally { process.env.NODE_ENV = before; }
+    afterEach(() => { process.env.NODE_ENV = before; });
+    const inEnv = (env: string | undefined) => { if (env === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = env; };
+    const make = (rules: unknown, allowTestRules?: boolean) => () => new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules: rules as RulesClient, ...(allowTestRules === undefined ? {} : { allowTestRules }) });
+    const inline = { checkBet: async () => allow, checkDeposit: async () => allow };
+    const genuine = { ...inline, [RULES_CLIENT]: true as const };
+
+    it.each(['production', 'prod', 'Production', 'PRODUCTION', 'staging', 'Test', 'dev', '', undefined])('NODE_ENV %s: only the client of the rules service, whatever the flag says', (env) => {
+      inEnv(env);
+      for (const rules of [allowAllRulesForTests, { ...allowAllRulesForTests }, { ...allowAllRulesForTests, [RULES_CLIENT]: true }, inline]) {
+        expect(make(rules)).toThrow(/rules client/);
+        expect(make(rules, true)).toThrow(/rules client/);
+      }
+      expect(make(genuine)).not.toThrow();
+    });
+    it.each(['test', 'development'])('NODE_ENV %s: a stand-in only with allowTestRules: true', (env) => {
+      inEnv(env);
+      for (const rules of [allowAllRulesForTests, inline]) {
+        expect(make(rules)).toThrow(/allowTestRules/);
+        expect(make(rules, false)).toThrow(/allowTestRules/);
+        expect(make(rules, true)).not.toThrow();
+      }
+      expect(make(genuine)).not.toThrow();
+    });
+    it('nothing, and half a client, are refused everywhere', () => {
+      for (const env of ['test', 'development', 'production']) {
+        inEnv(env);
+        for (const rules of [undefined, null, {}, true, { checkBet: inline.checkBet }, { checkDeposit: inline.checkDeposit, [RULES_CLIENT]: true }]) expect(make(rules, true)).toThrow(/rules client/);
+      }
+    });
   });
 
   it('the stub is not part of the package', async () => {

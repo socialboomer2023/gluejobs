@@ -7,6 +7,7 @@ import { Guard, toRulesError, type FailureInfo } from './errors';
 import { Limits } from './limits';
 import { Reconciler, type ReconcilerOptions } from './reconcile';
 import { Sessions } from './sessions';
+import { databaseTime, readTime, type Clock } from './store';
 
 export type RulesLedger = Pick<LedgerClient, 'find'> & LedgerActivityReader;
 
@@ -18,7 +19,8 @@ export interface RulesServiceOptions {
   lag: () => Promise<bigint>;
   /** Why this instance must not answer checks at the moment, or null. RulesRuntime supplies it from the lag of the player events. */
   blocked?: () => string | null;
-  now?: () => Date;
+  /** Only for tests. Default: the time of the database, never that of the instance. */
+  now?: Clock;
   /** Every decision, for metrics. */
   onDecision?: (info: DecisionInfo) => unknown;
   /** Every failure that is not the caller's fault, for logs and alarms. */
@@ -35,14 +37,14 @@ export class RulesService {
   readonly reconciler: Reconciler;
   readonly guard: Guard;
   private readonly pool: Pool;
-  private readonly now: () => Date;
+  private readonly now: Clock;
   private readonly counts: Record<string, number> = {};
   /** Why this instance must not answer checks at the moment, or null. */
   readonly blocked: () => string | null;
 
   constructor(o: RulesServiceOptions) {
     this.pool = o.pool;
-    this.now = o.now ?? (() => new Date());
+    this.now = o.now ?? databaseTime;
     this.blocked = o.blocked ?? (() => null);
     this.guard = new Guard(o.onFailure);
     this.configs = new ConfigStore(o.pool, this.now);
@@ -64,7 +66,7 @@ export class RulesService {
   createConfig(c: NewConfig): Promise<StoredConfig & { replayed: boolean }> { return this.guard.run('createConfig', () => this.configs.create(c)); }
 
   /** The rules in force now for these scopes. */
-  effectiveRules(keys: ScopeKey[]): Promise<ResolvedConfig> { return this.guard.run('effectiveRules', () => this.configs.resolve(this.pool, keys, this.now())); }
+  effectiveRules(keys: ScopeKey[]): Promise<ResolvedConfig> { return this.guard.run('effectiveRules', () => readTime(this.pool, this.now).then((now) => this.configs.resolve(this.pool, keys, now))); }
 
   /** Decisions of this instance since it started, by kind, verdict and rule. */
   decisionCounts(): Record<string, number> { return { ...this.counts }; }
@@ -76,7 +78,7 @@ export class RulesService {
     if (blocked !== null) reasons.push(blocked);
     try {
       if (!(await this.pool.query('select serving from service_state')).rows[0]?.serving) reasons.push('not_serving');
-      await this.configs.resolve(this.pool, scopeKeysFor({ jurisdiction: '', currency: '', playerId: '' }).slice(0, 1), this.now());
+      await this.configs.resolve(this.pool, scopeKeysFor({ jurisdiction: '', currency: '', playerId: '' }).slice(0, 1), await readTime(this.pool, this.now));
     } catch (e) {
       const { detail } = toRulesError(e);
       reasons.push(['no_configuration', 'invalid_configuration'].includes(detail.cause as string) ? (detail.cause as string) : 'database_unavailable');

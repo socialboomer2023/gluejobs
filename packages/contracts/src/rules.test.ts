@@ -33,7 +33,7 @@ describe('check bodies', () => {
 });
 
 describe('check answers', () => {
-  const allow = { id: 'b1', kind: 'bet', verdict: 'allow', rule: null, reason: null, configVersion: 'global@1', realityCheckDue: false, replayed: false };
+  const allow = { id: 'b1', kind: 'bet', playerId: 'p1', currency: 'USD', amount: '500', verdict: 'allow', rule: null, reason: null, configVersion: 'global@1', realityCheckDue: false, replayed: false };
   const deny = { ...allow, verdict: 'deny', rule: 'loss_limit', reason: 'loss limit for the day reached' };
   const ok = (v: unknown) => CheckAnswerSchema.safeParse(v).success;
   it('accept an allowance and a denial', () => {
@@ -45,7 +45,7 @@ describe('check answers', () => {
   it('refuse contradictions, unknown rules, missing and unknown fields', () => {
     const bad = [{ ...allow, rule: 'loss_limit' }, { ...allow, reason: 'x' }, { ...deny, rule: null }, { ...deny, reason: null }, { ...deny, rule: 'nonsense' }, { ...deny, rule: 'deposit_limit' },
       { ...deny, kind: 'deposit' }, { ...deny, realityCheckDue: true }, { ...allow, kind: 'deposit', realityCheckDue: true }, { ...allow, verdict: 'allowed' }, { ...allow, verdict: true },
-      { ...allow, configVersion: '' }, { ...allow, extra: 1 }, {}, null, 'allow', []];
+      { ...allow, configVersion: '' }, { ...allow, playerId: 'a:b' }, { ...allow, currency: 'usd' }, { ...allow, amount: 500 }, { ...allow, amount: '0' }, { ...allow, amount: '0500' }, { ...allow, extra: 1 }, {}, null, 'allow', []];
     for (const b of bad) expect(ok(b), JSON.stringify(b)).toBe(false);
     for (const k of Object.keys(allow)) { const b: Record<string, unknown> = { ...allow }; delete b[k]; expect(ok(b), k).toBe(false); }
   });

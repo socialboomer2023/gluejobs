@@ -4,7 +4,7 @@ import { enqueueEvent } from '@gp/outbox';
 import { ErrorCode, LIMIT_KINDS, PERIOD_KINDS, PLAYER_ID_RE, PlatformError, type LimitChange, type LimitKind, type PeriodKind } from '@gp/contracts';
 import { AUDIT_TEXT_RE, scopeKeysFor, type ConfigStore } from './config';
 import type { Guard } from './errors';
-import { lockPlayer, readEligibility, transaction } from './store';
+import { databaseTime, lockPlayer, readEligibility, readTime, transaction, type Clock } from './store';
 
 export interface LimitRef { playerId: string; currency: string; kind: LimitKind; period: PeriodKind }
 export interface LimitRequest extends LimitRef {
@@ -40,7 +40,7 @@ const big = (v: string | null): bigint | null => (v === null ? null : BigInt(v))
 /** Whether `to` protects at least as much as `from`. */
 const isLowering = (from: bigint | null, to: bigint | null): boolean => (to === null ? from === null : from === null || to <= from);
 
-export interface LimitsOptions { pool: Pool; configs: ConfigStore; guard: Guard; now: () => Date }
+export interface LimitsOptions { pool: Pool; configs: ConfigStore; guard: Guard; /** Only for tests. Default: the time of the database. */ now?: Clock }
 
 /**
  * Limits that players set for themselves. Lowering applies at once. Raising and removing wait for the cooling-off period that is
@@ -48,7 +48,8 @@ export interface LimitsOptions { pool: Pool; configs: ConfigStore; guard: Guard;
  * `limit_changes` and an event, in the transaction of the change. Requests can be repeated without effect.
  */
 export class Limits {
-  constructor(private readonly o: LimitsOptions) {}
+  private readonly now: Clock;
+  constructor(private readonly o: LimitsOptions) { this.now = o.now ?? databaseTime; }
 
   private check(r: LimitRequest): void {
     const bad = (m: string): never => { throw new PlatformError(ErrorCode.VALIDATION, m); };
@@ -68,7 +69,7 @@ export class Limits {
       if (amount !== null && (typeof amount !== 'bigint' || amount < 0n || amount > INT64_MAX)) throw new PlatformError(ErrorCode.VALIDATION, 'amount must be a non-negative 64-bit integer or null');
       return transaction(this.o.pool, async (c) => {
         await lockPlayer(c, input.playerId, input.currency);
-        const now = this.o.now();
+        const now = await readTime(c, this.now);
         const { jurisdiction } = await readEligibility(c, input.playerId);
         const { rules, version } = await this.o.configs.resolve(c, scopeKeysFor({ jurisdiction, currency: input.currency, playerId: input.playerId }), now);
         const cur = await this.read(c, input);
@@ -107,7 +108,7 @@ export class Limits {
         await lockPlayer(c, input.playerId, input.currency);
         const cur = await this.read(c, input);
         if (!cur.pending) return this.result(input, 'unchanged', cur);
-        await this.withdraw(c, input, cur, cur.pending.configVersion, this.o.now());
+        await this.withdraw(c, input, cur, cur.pending.configVersion, await readTime(c, this.now));
         return this.result(input, 'cancelled', { ...cur, pending: null });
       });
     });
@@ -134,10 +135,11 @@ export class Limits {
   }
 
   /**
-   * Applies raises whose cooling-off period is over at `now`, each in a transaction of its own, and returns how many. Until this has
+   * Applies raises whose cooling-off period is over, each in a transaction of its own, and returns how many. Until this has
    * run, the old limit stays in force: a stopped applier is an inconvenience, not a risk. Safe to run in several instances.
    */
-  async applyDueLimitChanges(now: Date, limit = 200, signal?: AbortSignal): Promise<number> {
+  async applyDueLimitChanges(limit = 200, signal?: AbortSignal): Promise<number> {
+    const now = await readTime(this.o.pool, this.now);
     const { rows } = await this.o.pool.query('select player_id, currency, limit_kind, period_kind from pending_limit_changes where apply_after <= $1 order by apply_after limit $2', [now, limit]);
     let applied = 0;
     for (const r of rows) {

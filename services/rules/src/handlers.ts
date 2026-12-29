@@ -76,9 +76,26 @@ export const counterHandlers: Handlers = {
 };
 
 /** The number of the event in the outbox of the player service. Changes of one player are committed in this order. */
-const outboxNumber = (event: EventEnvelope): string => event.id.slice(event.id.indexOf(':') + 1);
+const outboxNumber = (event: EventEnvelope): bigint => BigInt(event.id.slice(event.id.indexOf(':') + 1));
 
-/** A replayed dead letter comes late: each value is replaced only by that of a newer event. */
+/** Longer than any transaction of the player service, whose start is the time of its events: it can have waited for a lock. */
+const MAX_TIME_SKEW_MS = 60_000;
+
+/**
+ * Whether the event is newer than the one that `what` came from; an older one, such as a replayed dead letter, changes nothing.
+ * The number decides. The time must agree with it: if the outbox was numbered anew after a restore, or a clock went back, a new
+ * self-exclusion could look old. That is a fault, so that the event is dead-lettered and the player refused until an operator has
+ * looked, and never a silent skip.
+ */
+async function isNewer(tx: Tx, event: EventEnvelope, playerId: string, what: 'kyc' | 'status'): Promise<boolean> {
+  await tx.query('insert into player_eligibility (player_id) values ($1) on conflict do nothing', [playerId]);
+  const { rows: [r] } = await tx.query(`select ${what}_seq as seq, ${what}_at as at from player_eligibility where player_id = $1 for update`, [playerId]);
+  const newer = outboxNumber(event) > BigInt(r.seq);
+  const later = r.at === null ? 0 : Date.parse(event.occurredAt) - r.at.getTime();
+  if (newer ? later < -MAX_TIME_SKEW_MS : later > MAX_TIME_SKEW_MS) throw new NonRetryableError('the number and the time of the event contradict each other: was the outbox of the producer numbered anew?');
+  return newer;
+}
+
 export const eligibilityHandlers: Handlers = {
   'player.created@1': async ({ payload: { playerId, jurisdiction } }, tx) => {
     await tx.query(
@@ -88,19 +105,16 @@ export const eligibilityHandlers: Handlers = {
     );
   },
   'player.kyc_level_set@1': async (event, tx) => {
-    await tx.query(
-      `insert into player_eligibility as p (player_id, kyc_level, kyc_seq) values ($1, $2, $3)
-       on conflict (player_id) do update set kyc_level = excluded.kyc_level, kyc_seq = excluded.kyc_seq, updated_at = now() where p.kyc_seq < excluded.kyc_seq`,
-      [event.payload.playerId, event.payload.level, outboxNumber(event)],
-    );
+    const { playerId, level } = event.payload;
+    if (!(await isNewer(tx, event, playerId, 'kyc'))) return;
+    await tx.query('update player_eligibility set kyc_level = $2, kyc_seq = $3, kyc_at = $4, updated_at = now() where player_id = $1', [playerId, level, outboxNumber(event).toString(), event.occurredAt]);
   },
   'player.status_changed@1': async (event, tx) => {
     const { playerId, to, selfExcludedUntil } = event.payload;
+    if (!(await isNewer(tx, event, playerId, 'status'))) return;
     await tx.query(
-      `insert into player_eligibility as p (player_id, status, self_excluded_until, status_seq) values ($1, $2, $3, $4)
-       on conflict (player_id) do update set status = excluded.status, self_excluded_until = excluded.self_excluded_until, status_seq = excluded.status_seq, updated_at = now()
-       where p.status_seq < excluded.status_seq`,
-      [playerId, to, selfExcludedUntil, outboxNumber(event)],
+      'update player_eligibility set status = $2, self_excluded_until = $3, status_seq = $4, status_at = $5, updated_at = now() where player_id = $1',
+      [playerId, to, selfExcludedUntil, outboxNumber(event).toString(), event.occurredAt],
     );
   },
 };

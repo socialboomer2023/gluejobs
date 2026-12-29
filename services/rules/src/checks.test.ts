@@ -61,7 +61,7 @@ describe('a verdict', () => {
   it('is stored with an audit row that names configuration, rule and inputs, and the same for a denial', async () => {
     await configure({ betMax: '100' });
     const version = `global:*@1|player:${player}@1`;
-    expect(await checks.checkBet(bet('a'))).toEqual({ id: `${player}-a`, kind: 'bet', verdict: 'allow', rule: null, reason: null, configVersion: version, realityCheckDue: false, replayed: false });
+    expect(await checks.checkBet(bet('a'))).toEqual({ id: `${player}-a`, kind: 'bet', playerId: player, currency: 'USD', amount: '100', verdict: 'allow', rule: null, reason: null, configVersion: version, realityCheckDue: false, replayed: false });
     expect(await checks.checkBet(bet('b', { amount: 101n }))).toMatchObject({ verdict: 'deny', rule: 'bet_max', configVersion: version, replayed: false });
     const { rows } = await db.pool.query('select kind, subject_id, amount, verdict, rule, config_version, inputs from decisions where player_id = $1 order by id', [player]);
     expect(rows).toMatchObject([
@@ -403,6 +403,20 @@ describe('no verdict, and nothing stored', () => {
     await refuses('player_unknown');
     await seedPlayer(db.pool, player, { jurisdiction: null, status: 'self_excluded' });
     await refuses('player_unknown');
+  });
+  it('for a player whose KYC level has not arrived, where a level is needed; it is no denial, which would be final', async () => {
+    await configure({ kycMinLevel: { bet: 2, deposit: 1 } });
+    await seedPlayer(db.pool, player, { kycLevel: null });
+    await refuses('kyc_unknown');
+    await seedPlayer(db.pool, player, { kycLevel: 1 });
+    expect((await checks.checkBet(bet('a'))).rule).toBe('kyc_level');
+    expect((await checks.checkDeposit(deposit('a'))).verdict).toBe('allow');
+    await seedPlayer(db.pool, player, { kycLevel: null });
+    await expect(checks.checkDeposit(deposit('a'))).rejects.toMatchObject(unavailable('kyc_unknown')); // a replay too
+    await configure({ kycMinLevel: { bet: 0, deposit: 0 } }, 2);
+    expect((await checks.checkBet(bet('b'))).verdict).toBe('allow');
+    await seedPlayer(db.pool, player, { kycLevel: null, status: 'blocked' });
+    expect((await checks.checkBet(bet('c'))).rule).toBe('player_status'); // known, whatever the level will be
   });
   it('while the service is rebuilding, also not for a stored verdict', async () => {
     await forceServing(db.pool, false);

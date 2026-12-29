@@ -42,7 +42,7 @@ describe('wallet HTTP', () => {
     await post('/v1/deposits', { playerId: 'wb', currency: 'USD', amount: '100', idempotencyKey: 'wbd' });
     await post('/v1/reservations', { betId: 'wb1', roundId: 'wbr', playerId: 'wb', currency: 'USD', amount: '10' });
     const pool = createPool(h.walletDb.url, { lockTimeoutMs: 300, onError: () => undefined });
-    const busyApp = buildWalletApp(new Wallet({ pool, ledger: h.ledger, rules: allowAllRulesForTests }));
+    const busyApp = buildWalletApp(new Wallet({ pool, ledger: h.ledger, rules: allowAllRulesForTests, allowTestRules: true }));
     const holder = await h.walletDb.pool.connect();
     try {
       await holder.query('begin');
@@ -106,7 +106,7 @@ describe('wallet HTTP', () => {
 
   it('answers 403 to a denial and 503 to an outage of the rules, for deposits and bets', async () => {
     const replies = async (rules: RulesClient) => {
-      const gated = buildWalletApp(new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules }));
+      const gated = buildWalletApp(new Wallet({ pool: h.walletDb.pool, ledger: h.ledger, rules, allowTestRules: true }));
       const res = [
         await gated.inject({ method: 'POST', url: '/v1/deposits', payload: { playerId: 'gx', currency: 'USD', amount: '5', idempotencyKey: 'gx' } }),
         await gated.inject({ method: 'POST', url: '/v1/reservations', payload: { betId: 'gx', roundId: 'r', playerId: 'gx', currency: 'USD', amount: '5' } }),

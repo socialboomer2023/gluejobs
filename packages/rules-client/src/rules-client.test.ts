@@ -1,7 +1,7 @@
 import { createServer, type Server, type ServerResponse, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ErrorCode } from '@gp/contracts';
+import { ErrorCode, RULES_CLIENT } from '@gp/contracts';
 import { HttpRulesClient, MAX_RESPONSE_BYTES } from './index';
 
 let server: Server | undefined;
@@ -16,7 +16,7 @@ const json = (status: number, body: unknown): Reply => (res) => { res.writeHead(
 
 const bet = { betId: 'b1', roundId: 'r1', playerId: 'p1', currency: 'USD', currencyKind: 'real' as const, amount: 100n };
 const deposit = { depositId: 'd1', playerId: 'p1', currency: 'USD', currencyKind: 'real' as const, amount: 100n };
-const allow = { id: 'b1', kind: 'bet', verdict: 'allow', rule: null, reason: null, configVersion: 'global:*@1', realityCheckDue: false, replayed: false };
+const allow = { id: 'b1', kind: 'bet', playerId: 'p1', currency: 'USD', amount: '100', verdict: 'allow', rule: null, reason: null, configVersion: 'global:*@1', realityCheckDue: false, replayed: false };
 const deny = { ...allow, verdict: 'deny', rule: 'loss_limit', reason: 'loss limit for the day reached' };
 
 describe('verdicts', () => {
@@ -39,12 +39,12 @@ describe('anything else is no verdict', () => {
   it.each<[string, Reply]>([
     ['not JSON', json(200, 'allow')], ['empty', json(200, '')], ['null', json(200, 'null')], ['a bare word', json(200, '"allow"')], ['no fields', json(200, {})],
     ['truncated', json(200, JSON.stringify(allow).slice(0, -1))],
-    ['another bet', json(200, { ...allow, id: 'b2' })], ['a deposit', json(200, { ...allow, kind: 'deposit' })],
+    ['another bet', json(200, { ...allow, id: 'b2' })], ['another player', json(200, { ...allow, playerId: 'p2' })], ['another currency', json(200, { ...allow, currency: 'EUR' })], ['another amount', json(200, { ...allow, amount: '10' })], ['a deposit', json(200, { ...allow, kind: 'deposit' })],
     ['an unknown verdict', json(200, { ...allow, verdict: 'ALLOW' })], ['an allowance that names a rule', json(200, { ...allow, rule: 'loss_limit' })],
     ['a denial without a rule', json(200, { ...deny, rule: null })], ['a denial by an unknown rule', json(200, { ...deny, rule: 'x' })],
     ['an extra field', json(200, { ...allow, allowed: true })], ['oversized', json(200, `{"pad":"${'x'.repeat(MAX_RESPONSE_BYTES)}"}`)],
     ['a redirect', (res) => { res.writeHead(302, { location: '/v1/other' }).end(); }],
-    ['201 instead of 200 with a wrong body', json(201, { ok: true })], ['204', (res) => { res.writeHead(204).end(); }],
+    ['201 instead of 200 with a wrong body', json(201, { ok: true })], ['201 with a complete allowance', json(201, allow)], ['202 with one', json(202, allow)], ['206 with one', json(206, allow)], ['204', (res) => { res.writeHead(204).end(); }],
   ])('%s', async (_name, reply) => { await unavailable(await serve(reply)); });
 
   it('server errors, with the retry advice of the server', async () => {
@@ -78,5 +78,7 @@ it('a conflict and an invalid question pass through: they are the fault of the c
   const d = await serve(json(400, { error: { code: 'VALIDATION', message: 'x'.repeat(1000), detail: [] } }));
   await expect(d.checkDeposit(deposit)).rejects.toMatchObject({ code: ErrorCode.VALIDATION, message: 'x'.repeat(200), detail: {} });
 });
+
+it('says what it is, so that the wallet can tell it from a stand-in', () => { expect(new HttpRulesClient('http://x')[RULES_CLIENT]).toBe(true); });
 
 it('refuses an unusable timeout', () => { for (const t of [0, -1, NaN, 1.5, Infinity]) expect(() => new HttpRulesClient('http://x', t)).toThrow(/timeoutMs/); });

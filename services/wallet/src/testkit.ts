@@ -63,7 +63,7 @@ export async function startHarness(rules: RulesClient = allowAllRulesForTests): 
   const url = await app.listen({ port: 0, host: '127.0.0.1' });
   const ledger = new FlakyLedger(new HttpLedgerClient(url));
   const clock = { now: new Date() };
-  const wallet = new Wallet({ pool: walletDb.pool, ledger, rules, now: () => clock.now });
+  const wallet = new Wallet({ pool: walletDb.pool, ledger, rules, allowTestRules: true, now: () => clock.now });
   return {
     ledgerDb, walletDb, ledger, ledgerUrl: url, clock, wallet,
     async stop() { await app.close(); await ledgerDb.drop(); await walletDb.drop(); },

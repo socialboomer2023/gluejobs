@@ -4,6 +4,7 @@ import { fingerprint } from '@gp/idempotency';
 import { isCurrencyCode } from '@gp/money';
 import { AmountString, CURRENCY_KINDS, ErrorCode, GAME_ID_RE, LIMIT_KINDS, PERIOD_KINDS, PLAYER_ID_RE, PlatformError, validationDetail } from '@gp/contracts';
 import { isOffset } from './periods';
+import { databaseTime, readTime, type Clock } from './store';
 
 export type Db = Pick<Pool | PoolClient, 'query'>;
 
@@ -34,7 +35,7 @@ const session = z
     maxDurationMs: duration.nullable(),
     /** Play time after which the player must be shown a reality check; null: never. */
     realityCheckIntervalMs: duration.nullable(),
-    /** A session without a bet for this long is over. */
+    /** A session without a bet for this long is over. At most `minBreakMs`, or a sufficient break would go unnoticed. */
     idleTimeoutMs: duration,
     /** A break shorter than this does not reset the play time. */
     minBreakMs: duration,
@@ -137,6 +138,8 @@ export function parseRules(scope: Scope, input: unknown): Rules {
   if (!parsed.success) throw invalid(`invalid rules for scope ${scope}`, validationDetail(parsed.error));
   const { betMin, betMax } = parsed.data as Rules;
   if (betMin && betMax && BigInt(betMin) > BigInt(betMax)) throw invalid('betMin must not exceed betMax');
+  const { idleTimeoutMs, minBreakMs } = (parsed.data as Rules).session ?? {};
+  if (idleTimeoutMs !== undefined && minBreakMs !== undefined && idleTimeoutMs > minBreakMs) throw invalid('session.idleTimeoutMs must not exceed session.minBreakMs');
   return parsed.data as Rules;
 }
 
@@ -213,6 +216,7 @@ function applyFloor(r: EffectiveRules, f: Floor, wide: EffectiveRules): Effectiv
       exemptFromOperatorLimits: policy.exemptFromOperatorLimits === true && (f.limits === undefined || wide.currencyKinds[k].exemptFromOperatorLimits === true),
     }];
   })) as EffectiveRules['currencyKinds'];
+  const minBreakMs = highest(r.session.minBreakMs, f.session?.minBreakMs)!;
   return {
     ...r, limits, currencyKinds, floor: f,
     betMax: lowest(r.betMax, f.betMax) ?? null,
@@ -220,7 +224,7 @@ function applyFloor(r: EffectiveRules, f: Floor, wide: EffectiveRules): Effectiv
     session: {
       ...r.session,
       maxDurationMs: lowest(r.session.maxDurationMs, f.session?.maxDurationMs) ?? null, realityCheckIntervalMs: lowest(r.session.realityCheckIntervalMs, f.session?.realityCheckIntervalMs) ?? null,
-      minBreakMs: highest(r.session.minBreakMs, f.session?.minBreakMs)!,
+      minBreakMs, idleTimeoutMs: Math.min(r.session.idleTimeoutMs, minBreakMs), // the two can come from different scopes
     },
     limitRaiseCoolingOffMs: highest(r.limitRaiseCoolingOffMs, f.limitRaiseCoolingOffMs)!,
   };
@@ -295,7 +299,7 @@ const MAX_CACHED = 5_000;
  */
 export class ConfigStore {
   private readonly parsed = new Map<string, Rules>();
-  constructor(private readonly pool: Pool, private readonly now: () => Date) {}
+  constructor(private readonly pool: Pool, private readonly now: Clock = databaseTime) {}
 
   async create(input: NewConfig): Promise<StoredConfig & { replayed: boolean }> {
     const { scope, scopeKey, version, createdBy, effectiveFrom } = input;
@@ -314,7 +318,7 @@ export class ConfigStore {
     };
     const existing = await find();
     if (existing) return replay(existing);
-    const now = this.now();
+    const now = await readTime(this.pool, this.now);
     const from = effectiveFrom ?? now;
     if (from < now) throw invalid('effectiveFrom must not be in the past');
     const latest = Number((await this.pool.query('select coalesce(max(version), 0) as v from rule_configs where scope = $1 and scope_key = $2', [scope, scopeKey])).rows[0].v);

@@ -108,7 +108,7 @@ export class RulesRuntime {
         if (o.onLag) notify(o.onLag, { group: COUNTERS_GROUP, lag: await withTimeout(broker.lag(COUNTERS_GROUP, COUNTERS_TOPICS), 5_000, () => new Error('the broker did not answer')) });
       }, report('sampleLag')),
       new Loop(o.sweepIntervalMs ?? 5_000, (signal) => service.checks.sweepExpired(undefined, signal), report('sweepExpired')),
-      new Loop(o.applyIntervalMs ?? 30_000, (signal) => service.limits.applyDueLimitChanges((o.now ?? (() => new Date()))(), undefined, signal), report('applyDueLimitChanges')),
+      new Loop(o.applyIntervalMs ?? 30_000, (signal) => service.limits.applyDueLimitChanges(undefined, signal), report('applyDueLimitChanges')),
     ];
   }
 

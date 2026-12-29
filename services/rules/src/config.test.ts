@@ -78,6 +78,15 @@ describe('merge', () => {
     expect(merged).toMatchObject({ authorizationTtlMs: 300_000, limitRaiseCoolingOffMs: 86_400_000, utcOffsetMinutes: 0, lossFloorAtZero: true });
     expect(GLOBAL_RULES).toEqual(before);
   });
+  it('an idle time above the shortest break is refused in one configuration, and cut to it when it comes from two', () => {
+    for (const scope of ['jurisdiction', 'player'] as const) {
+      expect(() => parseRules(scope, { session: { idleTimeoutMs: 1001, minBreakMs: 1000 } })).toThrow(expect.objectContaining({ code: ErrorCode.VALIDATION, message: expect.stringMatching(/idleTimeoutMs/) }));
+      expect(parseRules(scope, { session: { idleTimeoutMs: 1000, minBreakMs: 1000 } })).toBeTruthy();
+    }
+    expect(() => parseRules('global', { ...GLOBAL_RULES, session: { ...GLOBAL_RULES.session, minBreakMs: 1 } })).toThrow(/idleTimeoutMs/);
+    expect(mergeRules([GLOBAL_RULES, { session: { minBreakMs: 1000 } }]).session).toMatchObject({ idleTimeoutMs: 1000, minBreakMs: 1000 });
+    expect(mergeRules([GLOBAL_RULES, { floor: { session: { minBreakMs: 7_200_000 } } }], 2).session).toMatchObject({ idleTimeoutMs: 1_800_000, minBreakMs: 7_200_000 });
+  });
   it('refuses to work without a complete global layer', () => {
     expect(() => mergeRules([{ betMax: '5' }])).toThrow(expect.objectContaining({ code: ErrorCode.RULES_UNAVAILABLE }));
     expect(() => mergeRules([])).toThrow(expect.objectContaining({ code: ErrorCode.RULES_UNAVAILABLE }));

@@ -22,8 +22,6 @@ const ConfigBody = z
 const EffectiveQuery = z.object({ playerId, jurisdiction: z.string().regex(/^[A-Z]{2}(-[A-Z0-9]{1,3})?$/), currency, game: z.string().regex(GAME_ID_RE).optional() }).strict();
 const ReconcileBody = z.object({ playerId, currency, from: instant, to: instant }).strict();
 
-/** `app.close()` cuts connections that are still open after this long. Above the longest check, which the query timeout bounds. */
-export const RULES_CLOSE_GRACE_MS = 20_000;
 /** Default limit of a request body, in bytes. */
 export const RULES_BODY_LIMIT = 64 * 1024;
 
@@ -39,7 +37,7 @@ export const RULES_BODY_LIMIT = 64 * 1024;
  * - The caller owns the service: close the app, then stop the runtime.
  */
 export function buildRulesApp(service: RulesService, opts: CreateAppOptions = {}): FastifyInstance {
-  const app = createApp({ allowEmptyJsonBody: true, closeGraceMs: RULES_CLOSE_GRACE_MS, ...opts, bodyLimit: opts.bodyLimit ?? RULES_BODY_LIMIT });
+  const app = createApp({ allowEmptyJsonBody: true, ...opts, bodyLimit: opts.bodyLimit ?? RULES_BODY_LIMIT });
   const player = (req: { params: unknown }) => PlayerParams.parse(req.params).playerId;
   const sessionId = (req: { params: unknown; body: unknown }) => { NoBody.parse(req.body); return (req.params as { id: string }).id; };
 

@@ -10,7 +10,7 @@ import { unavailable, type Guard } from './errors';
 import { evaluateBet, evaluateDeposit, evaluateEligibility, limitInForce, type LimitTable, type Outcome } from './evaluate';
 import { periodStart } from './periods';
 import { playSession } from './sessions';
-import { lockPlayer, readEligibility, transaction } from './store';
+import { databaseTime, lockPlayer, readEligibility, readTime, transaction, type Clock } from './store';
 
 export type CheckKind = 'bet' | 'deposit';
 export type BetQuestion = BetCheck;
@@ -40,7 +40,8 @@ export interface ChecksOptions {
   /** Asked before an authorization expires. */
   ledger: Pick<LedgerClient, 'find'>;
   guard: Guard;
-  now: () => Date;
+  /** Only for tests. Default: the time of the database. */
+  now?: Clock;
   /** Why this instance must not answer at the moment, or null. */
   blocked?: () => string | null;
   /** For metrics. Called after the commit. */
@@ -72,7 +73,9 @@ const MAX_FAILURES_IN_A_ROW = 3;
  * so the question is evaluated like a new one.
  */
 export class Checks {
+  private readonly now: Clock;
   constructor(private readonly o: ChecksOptions) {
+    this.now = o.now ?? databaseTime;
     assertQueryTimeout(o.pool, 'rules checks');
   }
 
@@ -96,8 +99,9 @@ export class Checks {
 
   private async decide(c: PoolClient, kind: CheckKind, q: Question, hash: string): Promise<CheckAnswer> {
     await lockPlayer(c, q.playerId, q.currency);
-    const now = this.o.now(); // after the wait for the lock
-    if (!(await c.query('select serving from service_state')).rows[0]?.serving) throw notServing();
+    const { rows: [state] } = await c.query('select serving, clock_timestamp() as now from service_state'); // after the wait for the lock
+    if (!state?.serving) throw notServing();
+    const now = this.now(state.now);
     const t = AUTHORIZATIONS[kind];
     const earlier = await this.earlier(c, kind, q.id, hash);
     if (earlier?.final) return earlier.final;
@@ -119,10 +123,10 @@ export class Checks {
 
     if (earlier?.held) {
       // The amount counts already, so the limits have nothing to add. The player may have become ineligible since.
-      const outcome = evaluateEligibility(kind, { now, rules, player, currencyKind: q.currencyKind });
+      const outcome = decided(evaluateEligibility(kind, { now, rules, player, currencyKind: q.currencyKind }), player);
       await audit(earlier.attempts + 1, outcome, who);
       // After a denial the amount goes on counting until its time is up: an earlier post may still be on its way.
-      if (!outcome.allowed) return this.answer(kind, q.id, outcome, version, false);
+      if (!outcome.allowed) return this.answer(kind, q, outcome, version, false);
       await c.query(`update ${t.table} set expires_at = greatest(expires_at, $2) where ${t.id} = $1`, [q.id, new Date(now.getTime() + earlier.ttlMs)]);
       return earlier.held;
     }
@@ -131,7 +135,7 @@ export class Checks {
     const { used, open } = await readUsage(c, kind, q, rules, now);
     const facts = { now, amount: q.amount, currencyKind: q.currencyKind, rules, player, playerLimits, used, open };
     const session = kind === 'bet' ? await playSession(c, q.playerId, now, rules.session) : null;
-    const outcome = session ? evaluateBet({ ...facts, playedMs: session.playedMs }) : evaluateDeposit(facts);
+    const outcome = decided(session ? evaluateBet({ ...facts, playedMs: session.playedMs }) : evaluateDeposit(facts), player);
     const realityCheckDue = outcome.allowed && session !== null && session.realityCheckDue;
     const expiresAt = new Date(now.getTime() + rules.authorizationTtlMs);
     if (earlier) {
@@ -156,12 +160,12 @@ export class Checks {
       ...who, ...(session ? { playedMs: session.playedMs } : {}),
       open: open.toString(), used: textTable((k, p) => used[k][p]), limits: textTable((k, p) => limitInForce(facts, k, p)),
     });
-    return this.answer(kind, q.id, outcome, version, realityCheckDue);
+    return this.answer(kind, q, outcome, version, realityCheckDue);
   }
 
-  private answer(kind: CheckKind, id: string, outcome: Outcome, configVersion: string, realityCheckDue: boolean): CheckAnswer {
+  private answer(kind: CheckKind, q: Question, outcome: Outcome, configVersion: string, realityCheckDue: boolean): CheckAnswer {
     const [verdict, rule, reason] = verdictOf(outcome);
-    return { id, kind, verdict, rule, reason, configVersion, realityCheckDue, replayed: false };
+    return { id: q.id, kind, playerId: q.playerId, currency: q.currency, amount: q.amount.toString(), verdict, rule, reason, configVersion, realityCheckDue, replayed: false };
   }
 
   /**
@@ -176,7 +180,7 @@ export class Checks {
     if (r.request_hash !== hash) throw new PlatformError(ErrorCode.IDEMPOTENCY_CONFLICT, `${kind} id reused with different parameters`, { id });
     const { rows: [last] } = await c.query('select attempt, verdict, rule, reason, config_version from decisions where kind = $1 and subject_id = $2 order by attempt desc limit 1', [kind, id]);
     const attempts: number = last?.attempt ?? 1;
-    const stored: CheckAnswer = { id, kind, verdict: r.verdict, rule: r.rule, reason: r.reason, configVersion: r.config_version, realityCheckDue: r.reality_check_due, replayed: true };
+    const stored: CheckAnswer = { id, kind, playerId: r.player_id, currency: r.currency, amount: r.amount, verdict: r.verdict, rule: r.rule, reason: r.reason, configVersion: r.config_version, realityCheckDue: r.reality_check_due, replayed: true };
     const denied = r.verdict === 'allow' && last?.verdict === 'deny' ? { ...stored, verdict: 'deny' as const, rule: last.rule, reason: last.reason, configVersion: last.config_version, realityCheckDue: false } : null;
     const final = denied ?? (r.verdict === 'deny' || r.release_reason === 'posted' ? stored : null);
     return { attempts, ttlMs: Number(r.ttl_ms), final, held: final === null && r.released_at === null ? stored : null };
@@ -190,7 +194,7 @@ export class Checks {
     const result: SweepResult = { expired: 0, posted: 0, waiting: 0, failed: 0 };
     for (const kind of ['bet', 'deposit'] as const) {
       const { table, id, prefix } = AUTHORIZATIONS[kind];
-      const now = this.o.now();
+      const now = await readTime(this.o.pool, this.now);
       const { rows } = await this.o.pool.query(`select ${id} as id, ttl_ms from ${table} where verdict = 'allow' and released_at is null and expires_at <= $1 order by expires_at limit $2`, [now, limit]);
       let failures = 0;
       for (const r of rows) {
@@ -223,6 +227,12 @@ export class Checks {
 }
 
 const verdictOf = (o: Outcome): ['allow' | 'deny', string | null, string | null] => (o.allowed ? ['allow', null, null] : ['deny', o.rule, o.reason]);
+
+/** A denial would be final, and the level may arrive any moment. Everything that is evaluated before it does not depend on it. */
+function decided(outcome: Outcome, player: { kycLevel: number | null }): Outcome {
+  if (!outcome.allowed && outcome.rule === 'kyc_level' && player.kycLevel === null) throw unavailable('the verification level of the player is not known yet', 'kyc_unknown');
+  return outcome;
+}
 
 const notServing = () => unavailable('counters are being rebuilt or have not been checked against the ledger yet', 'not_serving');
 
