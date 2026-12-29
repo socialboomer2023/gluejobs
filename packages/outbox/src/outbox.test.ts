@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, withTx, type TestDatabase } from '@gp/db';
-import { drain, enqueue, outboxMigrations, type OutboxMessage } from './index';
+import { MAX_PAYLOAD_BYTES, drain, drainExclusive, enqueue, outboxLag, outboxMigrations, type OutboxMessage } from './index';
 
 let db: TestDatabase | undefined;
 beforeAll(async () => { db = await createTestDatabase('outbox', [outboxMigrations]); });
@@ -69,5 +69,147 @@ describe('outbox', () => {
     expect(all).toHaveLength(4);
     expect(new Set(all).size).toBe(4);
     expect(a.ids.filter((i) => b.ids.includes(i))).toEqual([]);
+  });
+});
+
+/** Polls until `cond` holds; fails after a generous deadline. */
+async function until(cond: () => boolean | Promise<boolean>, what: string): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  while (!(await cond())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+describe('events with version and partition key', () => {
+  let own: TestDatabase | undefined;
+  beforeAll(async () => { own = await createTestDatabase('outbox_ex', [outboxMigrations]); });
+  afterAll(async () => { await own?.drop(); });
+  const pool = () => own!.pool;
+  const collect = () => { const seen: OutboxMessage[] = []; return { seen, publish: async (m: OutboxMessage) => { seen.push(m); } }; };
+  const n = (m: OutboxMessage) => (m.payload as { n: number }).n;
+  const add = async (count: number, key: (i: number) => string = () => 'k') => {
+    await withTx(pool(), async (c) => { for (let i = 0; i < count; i++) await enqueue(c, 't', key(i), { n: i }); });
+  };
+
+  it('carries version, partition key and creation time, with defaults', async () => {
+    await enqueue(pool(), 't', 'bet', { a: 1 });
+    await enqueue(pool(), 't', 'bet', { a: 1 }, { version: 3, partitionKey: 'player' });
+    const pub = collect();
+    await drain(pool(), pub);
+    expect(pub.seen).toMatchObject([{ key: 'bet', version: 1, partitionKey: 'bet' }, { key: 'bet', version: 3, partitionKey: 'player' }]);
+    expect(pub.seen[0]!.createdAt).toBeInstanceOf(Date);
+  });
+
+  it('refuses events that a broker could never accept', async () => {
+    const bad: [string, string, unknown, object, RegExp][] = [
+      ['', 'k', {}, {}, /topic/], ['t'.repeat(101), 'k', {}, {}, /topic/], ['t', '', {}, {}, /key/], ['t', 'k'.repeat(201), {}, {}, /key/],
+      ['t', 'k', {}, { partitionKey: '' }, /partitionKey/], ['t', 'k', {}, { version: 0 }, /version/], ['t', 'k', {}, { version: 1.5 }, /version/],
+      ['t', 'k', { x: 'é'.repeat(MAX_PAYLOAD_BYTES / 2) }, {}, /exceeds/],
+    ];
+    for (const [topic, key, payload, opts, message] of bad) await expect(enqueue(pool(), topic, key, payload, opts)).rejects.toThrow(message);
+    expect((await outboxLag(pool())).unpublished).toBe(0);
+  });
+
+  it.each([['drain', drain], ['drainExclusive', drainExclusive]] as const)('%s keeps what was published before a failure and resumes at the failed event', async (name, fn) => {
+    await add(5);
+    const sent: number[] = [];
+    let broken = true;
+    const publish = async (m: OutboxMessage) => { if (broken && n(m) === 2) throw new Error('broker down'); sent.push(n(m)); };
+    if (name === 'drain') await expect(fn(pool(), { publish })).rejects.toThrow('broker down');
+    else expect(await fn(pool(), { publish })).toMatchObject({ leader: true, published: [{ topic: 't' }, { topic: 't' }], more: true, failure: { error: new Error('broker down') } });
+    expect((await outboxLag(pool())).unpublished).toBe(3);
+    broken = false;
+    await fn(pool(), { publish });
+    expect(sent).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it('drainExclusive lets one caller publish and turns the others away', async () => {
+    await add(3);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const a: number[] = [];
+    const first = drainExclusive(pool(), { publish: async (m) => { a.push(n(m)); await gate; } });
+    await until(() => a.length === 1, 'the first publish');
+    const other = collect();
+    expect(await drainExclusive(pool(), other)).toEqual({ leader: false, published: [], more: false });
+    expect(other.seen).toEqual([]);
+    release();
+    expect((await first).published).toHaveLength(3);
+    expect(await drainExclusive(pool(), other)).toEqual({ leader: true, published: [], more: false });
+  });
+
+  it('keeps the order of every key with four competing drainers', async () => {
+    await add(200, (i) => `k${i % 7}`);
+    const sent: { key: string; n: number }[] = [];
+    const publish = async (m: OutboxMessage) => { sent.push({ key: m.key, n: n(m) }); };
+    const worker = async () => {
+      while ((await outboxLag(pool())).unpublished > 0) await drainExclusive(pool(), { publish }, { batch: 9 });
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    expect(sent.map((s) => s.n)).toEqual(Array.from({ length: 200 }, (_, i) => i));
+  });
+
+  it('waits for the rows of a plain drain instead of overtaking them', async () => {
+    await add(4);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const sent: number[] = [];
+    const plain = drain(pool(), { publish: async (m) => { await gate; sent.push(n(m)); } }, 2);
+    await until(async () => (await pool().query("select 1 from pg_locks where relation = 'outbox'::regclass and mode = 'RowShareLock' and granted")).rowCount! > 0, 'the plain drain to hold its rows');
+    const exclusive = drainExclusive(pool(), { publish: async (m) => { sent.push(n(m)); } });
+    await until(async () => (await pool().query('select 1 from pg_locks where not granted')).rowCount! > 0, 'the exclusive drain to wait');
+    release();
+    await Promise.all([plain, exclusive]);
+    expect(sent).toEqual([0, 1, 2, 3]);
+  });
+
+  it('a successor takes over from the first unpublished event when the holder loses its connection', async () => {
+    await add(6);
+    const sent: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    // The holder publishes 0-2, loses its connection, and goes on publishing as a zombie until it notices.
+    const holder = drainExclusive(pool(), { publish: async (m) => { sent.push(n(m)); if (n(m) === 2) await gate; } });
+    const outcome = holder.then(() => 'committed', () => 'failed');
+    await until(() => sent.length === 3, 'three publishes');
+    await pool().query("select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and granted and database = (select oid from pg_database where datname = current_database())");
+    const next = { publish: async (m: OutboxMessage) => { sent.push(n(m)); if (n(m) === 1) release(); } };
+    await until(async () => (await drainExclusive(pool(), next)).published.length === 6, 'the successor');
+    expect(await outcome).toBe('failed');
+    expect([...new Set(sent)], 'first occurrences are in order').toEqual([0, 1, 2, 3, 4, 5]);
+    expect(sent.length, 'duplicates are expected').toBeGreaterThan(6);
+    expect((await outboxLag(pool())).unpublished).toBe(0);
+  });
+
+  it('the database ends a holder that hangs, and frees the lock', async () => {
+    await add(1);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let started = false;
+    const hung = drainExclusive(pool(), { publish: async () => { started = true; await gate; } }, { idleTimeoutMs: 100 }).then(() => 'committed', () => 'failed');
+    await until(() => started, 'the hanging publish');
+    const pub = collect();
+    await until(async () => (await drainExclusive(pool(), pub)).published.length === 1, 'the lock to be freed');
+    release();
+    expect(await hung).toBe('failed');
+  });
+
+  it('starts no further event once the batch has used its time, but always makes progress', async () => {
+    await add(3);
+    const pub = collect();
+    expect(await drainExclusive(pool(), pub, { maxBatchMs: 0 })).toMatchObject({ published: [{}], more: true });
+    expect(await drainExclusive(pool(), pub)).toMatchObject({ published: [{}, {}], more: false });
+    expect(pub.seen.map(n)).toEqual([0, 1, 2]);
+  });
+
+  it('reports the backlog and its age', async () => {
+    expect(await outboxLag(pool())).toEqual({ unpublished: 0, oldestAgeMs: null });
+    await add(2);
+    await pool().query("update outbox set created_at = now() - interval '1 hour' where id = (select min(id) from outbox where published_at is null)");
+    const lag = await outboxLag(pool());
+    expect(lag.unpublished).toBe(2);
+    expect(lag.oldestAgeMs).toBeGreaterThanOrEqual(3_600_000);
+    await drain(pool(), collect());
   });
 });
