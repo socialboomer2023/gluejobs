@@ -1,18 +1,20 @@
+import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createTestDatabase, type TestDatabase } from '@gp/db';
+import { createPool, createTestDatabase, type TestDatabase } from '@gp/db';
 import { createDrawService, type DrawService } from './draws';
 import { buildRngApp } from './app';
-import { verifyFairDraw } from './fair';
+import { open, sha256Hex, verifyFairDraw } from './fair';
 import { rngMigrations } from './migrations';
 import type { SeedSource } from './seed';
 import { DeterministicSeedSource } from './testing';
 
+const SEAL_KEY = Buffer.alloc(32, 3);
 let db: TestDatabase;
 let svc: DrawService;
 let app: ReturnType<typeof buildRngApp>;
 beforeAll(async () => {
   db = await createTestDatabase('rng_http', [rngMigrations]);
-  svc = await createDrawService({ pool: db.pool, seedSource: new DeterministicSeedSource('http'), sealKey: Buffer.alloc(32, 3) });
+  svc = await createDrawService({ pool: db.pool, seedSource: new DeterministicSeedSource('http'), sealKey: SEAL_KEY });
   app = buildRngApp(svc);
 });
 afterAll(async () => { await app?.close(); await svc?.shutdown(); await db?.drop(); });
@@ -77,15 +79,181 @@ describe('rng HTTP', () => {
   });
 
   it('reveals serverSeed only for a closed round', async () => {
-    await post('/v1/rounds/hr/commit', { clientSeed: 'abc' });
+    const commitment = (await post('/v1/rounds/hr/commit', { clientSeed: 'abc' })).json().commitment;
     const early = await post('/v1/rounds/hr/reveal', {});
     expect(early.statusCode).toBe(409);
     expect(early.body).not.toMatch(/serverSeed|sealed|seed_material/i);
     await post('/v1/rounds/hr/close', {});
     const ok = await post('/v1/rounds/hr/reveal', {});
     expect(ok.statusCode).toBe(200);
-    expect(ok.json().serverSeed).toMatch(/^[0-9a-f]+$/);
+    expect(ok.json().serverSeed).toMatch(/^[0-9a-f]{64}$/);
+    expect(sha256Hex(Buffer.from(ok.json().serverSeed, 'hex'))).toBe(commitment);
     expect(ok.body).not.toMatch(/sealed|seed_material/i);
+  });
+});
+
+describe('rng HTTP strict bodies and routing', () => {
+  const H = { 'content-type': 'application/json' };
+  const isTyped = (res: { statusCode: number; json(): { error?: { code?: string; message?: unknown; detail?: unknown } } }) => {
+    expect(res.statusCode).toBeLessThan(500);
+    if (res.statusCode < 400) return; // a legal id may simply succeed
+    const e = res.json().error!;
+    expect(typeof e.code).toBe('string');
+    expect(typeof e.message).toBe('string');
+    expect(e).toHaveProperty('detail');
+  };
+
+  it('commit rejects unknown keys', async () => {
+    const res = await post('/v1/rounds/sk1/commit', { clientSeed: 'abc', playerId: 'p-1' });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('VALIDATION');
+    expect((await db.pool.query("select 1 from rounds where round_id = 'sk1'")).rowCount).toBe(0);
+  });
+
+  for (const op of ['close', 'reveal'] as const) {
+    it(`${op} rejects any body but none or {}`, async () => {
+      await post(`/v1/rounds/nb-${op}/commit`, { clientSeed: 'abc' });
+      for (const payload of ['{"playerId":"x"}', '[]', 'null', '"x"', '{"a":1}', '0']) {
+        const res = await app.inject({ method: 'POST', url: `/v1/rounds/nb-${op}/${op}`, headers: H, payload });
+        expect(res.statusCode, payload).toBe(400);
+        expect(res.json().error.code).toBe('VALIDATION');
+      }
+      expect((await db.pool.query('select state from rounds where round_id = $1', [`nb-${op}`])).rows[0].state).toBe('COMMITTED');
+    });
+  }
+
+  it('close and reveal accept no body, an empty JSON body and {}', async () => {
+    await post('/v1/rounds/eb/commit', { clientSeed: 'abc' });
+    const close = await app.inject({ method: 'POST', url: '/v1/rounds/eb/close', headers: H, payload: '' });
+    expect(close.statusCode).toBe(200);
+    expect(close.json()).toEqual({ state: 'CLOSED' });
+    expect((await app.inject({ method: 'POST', url: '/v1/rounds/eb/close' })).statusCode).toBe(200);
+    expect((await app.inject({ method: 'POST', url: '/v1/rounds/eb/close', headers: H, payload: '{}' })).statusCode).toBe(200);
+    const a = await app.inject({ method: 'POST', url: '/v1/rounds/eb/reveal' });
+    expect(a.statusCode).toBe(200);
+    const b = await app.inject({ method: 'POST', url: '/v1/rounds/eb/reveal', headers: H, payload: '' });
+    const c = await app.inject({ method: 'POST', url: '/v1/rounds/eb/reveal', headers: H, payload: '{}' });
+    expect(b.json()).toEqual(a.json());
+    expect(c.json()).toEqual(a.json());
+  });
+
+  it('encoded path ids always answer with the typed envelope, never 500', async () => {
+    for (const id of ['%3A', 'a%3Ab', '%0A', '%2F', '%00', '%C3%A9', '%20', 'a%20b', '%E0%A4%A']) {
+      for (const op of ['close', 'reveal']) {
+        const res = await app.inject({ method: 'POST', url: `/v1/rounds/${id}/${op}` });
+        isTyped(res);
+        expect([400, 404]).toContain(res.statusCode);
+      }
+      isTyped(await post(`/v1/rounds/${id}/commit`, { clientSeed: 'abc' }));
+    }
+    // ':' is a legal id character: a known round with one works, an unknown one is a typed 404.
+    expect((await post('/v1/rounds/c%3Ax/commit', { clientSeed: 'abc' })).statusCode).toBe(200);
+    expect((await post('/v1/rounds/c%3Ax/close', {})).statusCode).toBe(200);
+    expect((await post('/v1/rounds/zz%3Ayy/close', {})).json().error.code).toBe('NOT_FOUND');
+    expect((await post('/v1/rounds/%0A/close', {})).json().error.code).toBe('VALIDATION');
+    expect((await db.pool.query("select count(*)::int c from rounds where round_id ~ '[^A-Za-z0-9_.:-]'")).rows[0].c).toBe(0);
+  });
+
+  it('router-level errors are typed', async () => {
+    for (const url of ['/v1/rounds/%/close', '/v1/rounds/%zz/close']) {
+      const res = await app.inject({ method: 'POST', url });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toMatchObject({ code: 'VALIDATION', detail: { reason: 'FST_ERR_BAD_URL' } });
+    }
+    const long = await app.inject({ method: 'POST', url: `/v1/rounds/${'a'.repeat(201)}/close` });
+    expect(long.statusCode).toBe(414);
+    expect(long.json().error).toMatchObject({ code: 'VALIDATION', detail: { reason: 'FST_ERR_MAX_PARAM_LENGTH' } });
+    const longOk = await post(`/v1/rounds/${'a'.repeat(200)}/close`, {});
+    expect(longOk.statusCode).toBe(400); // over RNG_ID_RE's length bound but routed, so it is the schema that answers
+    expect(longOk.json().error.code).toBe('VALIDATION');
+  });
+
+  it('HEAD /v1/audit is a typed 404 and runs no audit', async () => {
+    const res = await app.inject({ method: 'HEAD', url: '/v1/audit' });
+    expect(res.statusCode).toBe(404);
+    const get = await app.inject({ method: 'GET', url: '/v1/audit' });
+    expect(get.statusCode).toBe(200);
+  });
+
+  it('30 concurrent identical draws over a real socket give one answer and one draw_log row', async () => {
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    try {
+      const { port } = app.server.address() as AddressInfo;
+      const body = JSON.stringify({ roundId: 'conc', drawSeq: 0, spec });
+      const res = await Promise.all(Array.from({ length: 30 }, () => fetch(`http://127.0.0.1:${port}/v1/draws`, { method: 'POST', headers: H, body })));
+      const texts = await Promise.all(res.map((r) => r.text()));
+      expect(res.map((r) => r.status)).toEqual(Array(30).fill(200));
+      expect(new Set(texts).size).toBe(1);
+      expect((await db.pool.query("select count(*)::int c from draw_log where round_id = 'conc'")).rows[0].c).toBe(1);
+    } finally {
+      await app.close();
+      app = buildRngApp(svc); // the shared app is closed after listening; later tests use a fresh one
+    }
+  });
+});
+
+describe('rng HTTP secret scan', () => {
+  it('the stored server seed appears only in the reveal response and its replay', async () => {
+    const id = 'scan1';
+    const commit = await post(`/v1/rounds/${id}/commit`, { clientSeed: 'scan-seed' });
+    const row = (await db.pool.query('select sealed_seed from rounds where round_id = $1', [id])).rows[0];
+    const seedHex = open(SEAL_KEY, row.sealed_seed, id).toString('hex');
+    expect(seedHex).toMatch(/^[0-9a-f]{64}$/);
+    expect(sha256Hex(Buffer.from(seedHex, 'hex'))).toBe(commit.json().commitment);
+    const sealedHex = Buffer.from(row.sealed_seed).toString('hex');
+    const sealedB64 = Buffer.from(row.sealed_seed).toString('base64');
+
+    const everything = async () => [
+      commit,
+      await post('/v1/draws', { roundId: id, drawSeq: 0, spec, mode: 'fair' }),
+      await post('/v1/draws', { roundId: id, drawSeq: 0, spec, mode: 'fair' }),
+      await post('/v1/draws', { roundId: `${id}-std`, drawSeq: 0, spec }),
+      await post(`/v1/rounds/${id}/commit`, { clientSeed: 'scan-seed' }),
+      await post(`/v1/rounds/${id}/close`, {}),
+      await post(`/v1/rounds/${id}/reveal`, {}),
+      await post(`/v1/rounds/${id}-none/reveal`, {}),
+      await post('/v1/draws', { roundId: id, drawSeq: 9, spec: { kind: 'int', purpose: 'p', min: 9, max: 1 } }),
+      await post(`/v1/rounds/${id}/commit`, { clientSeed: 'x', playerId: 'p' }),
+      await app.inject({ method: 'GET', url: '/v1/audit' }),
+      await app.inject({ method: 'GET', url: '/nope' }),
+      await app.inject({ method: 'POST', url: '/v1/rounds/%/close' }),
+    ];
+    const bodies = (rs: Awaited<ReturnType<typeof everything>>) => rs.map((r) => r.body);
+
+    // BEFORE reveal: build the list without reveal/close calls.
+    const preRound = 'scan-pre';
+    await post(`/v1/rounds/${preRound}/commit`, { clientSeed: 'abc' });
+    const preSeed = open(SEAL_KEY, (await db.pool.query('select sealed_seed from rounds where round_id = $1', [preRound])).rows[0].sealed_seed, preRound).toString('hex');
+    const pre = [
+      await post('/v1/draws', { roundId: preRound, drawSeq: 0, spec, mode: 'fair' }),
+      await post(`/v1/rounds/${preRound}/commit`, { clientSeed: 'abc' }),
+      await post(`/v1/rounds/${preRound}/reveal`, {}),
+      await post(`/v1/rounds/${preRound}/close`, {}),
+      await app.inject({ method: 'GET', url: '/v1/audit' }),
+    ];
+    // (the pre round is now closed, but its seed has not been revealed)
+    for (const b of pre.map((r) => r.body)) expect(b).not.toContain(preSeed);
+    expect((await app.inject({ method: 'GET', url: '/v1/audit' })).body).not.toContain(preSeed);
+    for (const b of pre.map((r) => r.body)) expect(b).not.toMatch(/sealed|seed_material/i);
+
+    const all = await everything();
+    const revealIdx = 6;
+    all.forEach((r, i) => {
+      if (i === revealIdx) return;
+      expect(r.body, `response ${i}`).not.toContain(seedHex);
+    });
+    for (const b of bodies(all)) {
+      expect(b).not.toContain(sealedHex);
+      expect(b).not.toContain(sealedB64);
+      expect(b).not.toMatch(/seed_material|drbg/i);
+    }
+    expect(all[revealIdx]!.json().serverSeed).toBe(seedHex);
+    const replay = await post(`/v1/rounds/${id}/reveal`, {});
+    expect(replay.json().serverSeed).toBe(seedHex);
+    // after reveal, audit/draws/commit/close stay clean
+    for (const r of [await app.inject({ method: 'GET', url: '/v1/audit' }), await post('/v1/draws', { roundId: id, drawSeq: 0, spec, mode: 'fair' }), await post(`/v1/rounds/${id}/close`, {}), await post(`/v1/rounds/${id}/commit`, { clientSeed: 'scan-seed' })]) {
+      expect(r.body).not.toContain(seedHex);
+    }
   });
 });
 
@@ -112,5 +280,36 @@ describe('rng HTTP when the engine is unavailable', () => {
     expect(res!.statusCode).toBe(503);
     expect(res!.json().error.code).toBe('RNG_UNAVAILABLE');
     expect(res!.body).not.toMatch(/entropy source down|serverSeed|sealed|seed_material/i);
+  });
+});
+
+describe('rng HTTP retryable 503 through the real service', () => {
+  let db3: TestDatabase;
+  let svc3: DrawService;
+  let app3: ReturnType<typeof buildRngApp>;
+  beforeAll(async () => {
+    db3 = await createTestDatabase('rng_http_lock', [rngMigrations]);
+    svc3 = await createDrawService({ pool: createPool(db3.url, { lockTimeoutMs: 300, onError: () => undefined }), seedSource: new DeterministicSeedSource('http-lock'), sealKey: Buffer.alloc(32, 5) });
+    app3 = buildRngApp(svc3);
+  });
+  afterAll(async () => { await app3?.close(); await svc3?.shutdown(); await db3?.drop(); });
+
+  it('a held chain_head lock beyond the lock timeout answers 503 RNG_UNAVAILABLE, retryable, with Retry-After', async () => {
+    expect((await app3.inject({ method: 'POST', url: '/v1/draws', payload: { roundId: 'l0', drawSeq: 0, spec } })).statusCode).toBe(200);
+    const holder = await db3.pool.connect();
+    try {
+      await holder.query('begin');
+      await holder.query('select 1 from chain_head where id = 1 for update');
+      const res = await app3.inject({ method: 'POST', url: '/v1/draws', payload: { roundId: 'l1', drawSeq: 0, spec } });
+      expect(res.statusCode).toBe(503);
+      expect(res.json().error.code).toBe('RNG_UNAVAILABLE');
+      expect(res.json().error.detail.retryable).toBe(true);
+      expect(res.headers['retry-after']).toBe('1');
+    } finally {
+      await holder.query('rollback');
+      holder.release();
+    }
+    // lock released: the same request now succeeds
+    expect((await app3.inject({ method: 'POST', url: '/v1/draws', payload: { roundId: 'l1', drawSeq: 0, spec } })).statusCode).toBe(200);
   });
 });
