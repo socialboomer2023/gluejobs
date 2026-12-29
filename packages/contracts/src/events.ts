@@ -1,0 +1,220 @@
+import { z } from 'zod';
+import { isCurrencyCode } from '@gp/money';
+import { PLAYER_ID_RE, isValidAccountId } from './accounts';
+import { AmountString, isLedgerText } from './ledger';
+import { PLAYER_STATUSES } from './player';
+import { isIsoInstant } from './time';
+
+/**
+ * Events between services. Schemas are strict: every change of a payload, an added field included, is a new version, and
+ * consumers are deployed with the new version before producers emit it (docs/runbooks/transport-operations.md).
+ */
+export interface EventEnvelope<P = unknown> {
+  /** `<producer>:<outbox id>`: stable across re-deliveries and unique across services. Consumers de-duplicate on it. */
+  id: string;
+  type: string;
+  version: number;
+  /** Partition key: events with the same key are delivered in the order they were committed. */
+  key: string;
+  /** When the producer's transaction started, as an ISO instant. For money, use the payload's own `createdAt`. */
+  occurredAt: string;
+  producer: string;
+  payload: P;
+}
+
+// ---- partition key of ledger events ----
+
+const PLAYER_ACCOUNT_RE = /^player:([A-Za-z0-9_-]{1,64}):(?:cash|bonus|reserved)$/;
+
+/** The players whose accounts an entry touches, each once, in posting order. */
+export const playerIdsOf = (postings: readonly { accountId: string }[]): string[] => {
+  const ids = new Set<string>();
+  for (const p of postings) {
+    const m = PLAYER_ACCOUNT_RE.exec(p.accountId);
+    if (m) ids.add(m[1]!);
+  }
+  return [...ids];
+};
+
+/**
+ * The player an entry belongs to: the only one whose accounts it touches, else null. Entries of one player are keyed by
+ * that player; an entry with no player or several is keyed by its own id and has no order relative to theirs.
+ */
+export const solePlayerIdOf = (postings: readonly { accountId: string }[]): string | null => {
+  const ids = playerIdsOf(postings);
+  return ids.length === 1 ? ids[0]! : null;
+};
+
+// ---- payloads ----
+
+const isoInstant = z.string().refine(isIsoInstant, 'invalid instant');
+const currency = z.string().refine(isCurrencyCode, 'invalid currency');
+const playerId = z.string().regex(PLAYER_ID_RE);
+const ledgerText = (field: 'client' | 'idempotencyKey' | 'kind' | 'ref') => z.string().refine((v) => isLedgerText(field, v), `invalid ${field}`);
+const positiveAmount = AmountString.refine((v) => /^[1-9]/.test(v), 'must be positive');
+const nonNegativeAmount = AmountString.refine((v) => !v.startsWith('-'), 'must not be negative');
+const nonZeroAmount = AmountString.refine((v) => v !== '0', 'must not be zero');
+
+const LedgerEntryPostedV1 = z
+  .object({
+    id: z.string().uuid(),
+    seq: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    client: ledgerText('client'),
+    idempotencyKey: ledgerText('idempotencyKey'),
+    kind: ledgerText('kind'),
+    ref: ledgerText('ref').nullable(),
+    currency,
+    /** The only player whose accounts the postings touch, or null when there is none or more than one. */
+    playerId: playerId.nullable(),
+    /** The ledger's own time of the entry. Periods and windows are computed from this, not from `occurredAt`. */
+    createdAt: isoInstant,
+    postings: z.array(z.object({ accountId: z.string().refine(isValidAccountId, 'invalid account id'), amount: nonZeroAmount }).strict()).min(2),
+  })
+  .strict()
+  .superRefine((e, ctx) => {
+    if (new Set(e.postings.map((p) => p.accountId)).size !== e.postings.length) {
+      ctx.addIssue({ code: 'custom', path: ['postings'], message: 'duplicate account' });
+    }
+    if (e.postings.every((p) => /^-?\d{1,19}$/.test(p.amount)) && e.postings.reduce((sum, p) => sum + BigInt(p.amount), 0n) !== 0n) {
+      ctx.addIssue({ code: 'custom', path: ['postings'], message: 'postings do not balance' });
+    }
+    if (e.playerId !== solePlayerIdOf(e.postings)) {
+      ctx.addIssue({ code: 'custom', path: ['playerId'], message: 'does not match the postings' });
+    }
+  });
+
+const walletId = z.string().regex(/^[A-Za-z0-9_.:-]{1,100}$/);
+const reservation = { betId: walletId, roundId: walletId, playerId, currency, amount: positiveAmount };
+const reservationV1 = <S extends string>(state: S) => z.object({ ...reservation, payout: z.null(), state: z.literal(state) }).strict();
+
+const ReservationSettledV1 = z.object({ ...reservation, payout: nonNegativeAmount, state: z.literal('SETTLED') }).strict();
+const ReservationExpiredV1 = z
+  .object({
+    ...reservation,
+    payout: z.null(),
+    state: z.literal('EXPIRED'),
+    /** False: the wallet gave up on a reserve the ledger never confirmed. True: a ledger entry returned the stake. One bet can emit both. */
+    stakeReturned: z.boolean(),
+  })
+  .strict();
+
+const playerUuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+const PlayerCreatedV1 = z.object({ playerId: playerUuid, jurisdiction: z.string().regex(/^[A-Z]{2}(-[A-Z0-9]{1,3})?$/) }).strict();
+const PlayerStatusChangedV1 = z
+  .object({
+    playerId: playerUuid,
+    /** Equal to `to` when a running self-exclusion was extended. */
+    from: z.enum(PLAYER_STATUSES),
+    to: z.enum(PLAYER_STATUSES),
+    reason: z.string().min(1).max(300),
+    actor: z.string().min(1).max(100),
+    selfExcludedUntil: isoInstant.nullable(),
+  })
+  .strict();
+
+// ---- registry ----
+
+interface EventDefinition<S extends z.ZodTypeAny = z.ZodTypeAny> {
+  /** One topic per aggregate, because order is only kept within a topic. The envelope's `type` tells its events apart. */
+  topic: string;
+  /** The one service that emits the event. */
+  producer: string;
+  payload: S;
+  /** The partition key that belongs to a payload. */
+  key(payload: z.infer<S>): string;
+}
+const define = <S extends z.ZodTypeAny>(d: EventDefinition<S>): EventDefinition<S> => d;
+
+const walletEvent = <S extends z.ZodType<{ playerId: string }, z.ZodTypeDef, unknown>>(payload: S) =>
+  define({ topic: 'wallet.reservation', producer: 'wallet', payload, key: (p: z.infer<S>) => p.playerId });
+
+/** Every event that may cross a service boundary, as `<type>@<version>`. */
+export const EVENTS = {
+  'ledger.entry.posted@1': define({ topic: 'ledger.entry', producer: 'ledger', payload: LedgerEntryPostedV1, key: (p) => p.playerId ?? p.id }),
+  /** Registered, but not emitted: the wallet writes no event when it creates a PENDING reservation. */
+  'wallet.reservation.pending@1': walletEvent(reservationV1('PENDING')),
+  'wallet.reservation.reserved@1': walletEvent(reservationV1('RESERVED')),
+  'wallet.reservation.settled@1': walletEvent(ReservationSettledV1),
+  'wallet.reservation.refunded@1': walletEvent(reservationV1('REFUNDED')),
+  'wallet.reservation.expired@1': walletEvent(ReservationExpiredV1),
+  'wallet.reservation.rejected@1': walletEvent(reservationV1('REJECTED')),
+  'player.created@1': define({ topic: 'player', producer: 'player', payload: PlayerCreatedV1, key: (p) => p.playerId }),
+  'player.status_changed@1': define({ topic: 'player', producer: 'player', payload: PlayerStatusChangedV1, key: (p) => p.playerId }),
+} as const;
+
+export type EventName = keyof typeof EVENTS;
+export type EventPayload<N extends EventName> = z.infer<(typeof EVENTS)[N]['payload']>;
+export type EventOf<N extends EventName> = EventEnvelope<EventPayload<N>>;
+
+export const EVENT_NAMES = Object.keys(EVENTS) as EventName[];
+export const EVENT_TOPICS: string[] = [...new Set(EVENT_NAMES.map((n) => EVENTS[n].topic))];
+
+export const isEventName = (name: string): name is EventName => Object.hasOwn(EVENTS, name);
+export const eventDefinition = (type: string, version: number): EventDefinition | undefined => {
+  const name = `${type}@${version}`;
+  return isEventName(name) ? (EVENTS[name] as unknown as EventDefinition) : undefined;
+};
+export const eventsOnTopic = (topic: string): EventName[] => EVENT_NAMES.filter((n) => EVENTS[n].topic === topic);
+
+// ---- parsing ----
+
+const EVENT_ID_RE = /^[a-z][a-z0-9-]{0,39}:[1-9]\d{0,18}$/;
+
+const EnvelopeSchema = z
+  .object({
+    id: z.string().regex(EVENT_ID_RE),
+    type: z.string().min(1).max(100),
+    version: z.number().int().positive().max(1_000_000),
+    key: z.string().min(1).max(200),
+    occurredAt: isoInstant,
+    producer: z.string().min(1).max(40),
+    payload: z.unknown(),
+  })
+  .strict();
+
+export type ParsedEvent =
+  | { ok: true; name: EventName; event: EventEnvelope }
+  | {
+      ok: false;
+      /** `malformed`: not an envelope. `unknown_event`: type or version not registered here. `invalid_payload`: registered, but the content breaks its contract. */
+      reason: 'malformed' | 'unknown_event' | 'invalid_payload';
+      /** Says where the problem is. Never contains values from the message. */
+      error: string;
+      eventId: string | null;
+    };
+
+/** Field paths and issue codes only: the messages of zod can quote the received value. */
+const describe = (e: z.ZodError): string =>
+  e.issues.slice(0, 5).map((i) => `${i.path.join('.') || '(root)'}: ${i.code === 'custom' ? i.message : i.code}`).join('; ').slice(0, 500);
+
+/**
+ * Checks a message received from the broker. Never throws. `source` is where the message was found: an event on a topic or
+ * under a key that is not its own is refused, because its order relative to other events cannot be trusted.
+ */
+export function parseEvent(raw: Uint8Array | string | null, source?: { topic: string; key: string | null }): ParsedEvent {
+  const fail = (reason: 'malformed' | 'unknown_event' | 'invalid_payload', error: string, eventId: string | null = null): ParsedEvent => ({ ok: false, reason, error, eventId });
+  try {
+    if (raw === null) return fail('malformed', 'message has no value');
+    let json: unknown;
+    try {
+      json = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw));
+    } catch {
+      return fail('malformed', 'not valid UTF-8 JSON');
+    }
+    const envelope = EnvelopeSchema.safeParse(json);
+    if (!envelope.success) return fail('malformed', `envelope: ${describe(envelope.error)}`);
+    const event = envelope.data as EventEnvelope;
+    const name = `${event.type}@${event.version}`;
+    if (!isEventName(name)) return fail('unknown_event', 'type and version are not registered', event.id);
+    const def = EVENTS[name] as unknown as EventDefinition;
+    if (event.producer !== def.producer || !event.id.startsWith(`${def.producer}:`)) return fail('malformed', 'producer does not own this event type', event.id);
+    if (source && source.topic !== def.topic) return fail('malformed', 'found on a topic that is not its own', event.id);
+    if (source && source.key !== event.key) return fail('malformed', 'message key differs from the envelope key', event.id);
+    const payload = def.payload.safeParse(event.payload);
+    if (!payload.success) return fail('invalid_payload', `payload: ${describe(payload.error)}`, event.id);
+    if (def.key(payload.data) !== event.key) return fail('invalid_payload', 'key is not the partition key of this payload', event.id);
+    return { ok: true, name, event: { ...event, payload: payload.data } };
+  } catch {
+    return fail('malformed', 'message cannot be read'); // e.g. nesting too deep for the parser
+  }
+}
