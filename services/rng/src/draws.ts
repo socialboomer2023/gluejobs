@@ -3,7 +3,7 @@ import { ZodError } from 'zod';
 import { withClient, withTx, type Pool } from '@gp/db';
 import { fingerprint } from '@gp/idempotency';
 import { DrawRequestSchema, ErrorCode, PlatformError, RNG_ID_RE, type DrawRequest, type DrawResult, type DrawSpec, type DrawValue } from '@gp/contracts';
-import { RngEngine } from './engine';
+import { RngEngine, type ReseedEvent } from './engine';
 import { CLIENT_SEED_RE, evaluateSpec, fairByteSource, open, seal, sha256Hex } from './fair';
 import type { SeedSource } from './seed';
 
@@ -32,6 +32,8 @@ export interface DrawServiceOptions {
   /** 32-byte key that seals server seeds at rest; provided by the environment or a KMS. */
   sealKey: Uint8Array;
   now?: () => Date;
+  /** Pools that belong to this service; `shutdown()` ends them. */
+  ownedPools?: Pool[];
 }
 
 export interface AuditReport {
@@ -61,6 +63,7 @@ export class DrawService {
   private readonly engine: RngEngine;
   private readonly sealKey: Uint8Array;
   private readonly now: () => Date;
+  private ownedPools: Pool[];
 
   constructor(opts: DrawServiceOptions) {
     if (opts.sealKey.length !== 32) throw new Error('sealKey must be 32 bytes');
@@ -68,6 +71,14 @@ export class DrawService {
     this.engine = opts.engine;
     this.sealKey = opts.sealKey;
     this.now = opts.now ?? (() => new Date());
+    this.ownedPools = opts.ownedPools ?? [];
+  }
+
+  /** Ends the pools this service created (never the ones it was given). Call it once no operation is running. Idempotent. */
+  async shutdown(): Promise<void> {
+    const pools = this.ownedPools;
+    this.ownedPools = [];
+    await Promise.all(pools.map((p) => p.end()));
   }
 
   // ---- draws ----
@@ -230,12 +241,78 @@ export class DrawService {
   }
 }
 
-/** Builds the engine (recording every reseed commitment in reseed_log) and the service around it. */
-export async function createDrawService(opts: { pool: Pool; seedSource: SeedSource; sealKey: Uint8Array; reseedEveryOps?: number; now?: () => Date }): Promise<DrawService> {
-  const engine = await RngEngine.create({
-    seedSource: opts.seedSource,
-    ...(opts.reseedEveryOps !== undefined ? { reseedEveryOps: opts.reseedEveryOps } : {}),
-    onReseed: async (e) => { await opts.pool.query('insert into reseed_log (reason, commitment) values ($1, $2)', [e.reason, e.commitment]); },
+// ---- reseed log ----
+
+const RESEED_RETRY_DELAYS_MS = [50, 100, 200];
+
+/**
+ * A small pool with the same settings as `pool`, used only to store reseed commitments. A reseed happens inside a draw, which
+ * holds a connection of `pool` and the chain head lock; under load every other connection of `pool` belongs to a draw waiting
+ * for that lock, so storing the commitment through `pool` would deadlock until the connection timeout and fail the generator.
+ */
+function createReseedPool(pool: Pool): Pool {
+  const PoolClass = pool.constructor as new (options: Pool['options']) => Pool;
+  // pg makes `password` non-enumerable, so the spread does not carry it.
+  const sibling = new PoolClass({ ...pool.options, password: pool.options.password, max: 2, min: 0 });
+  // An idle connection killed by the server must not crash the process: hand it to whoever handles it for the main pool.
+  sibling.on('error', (err, client) => {
+    if (pool.listenerCount('error') > 0) pool.emit('error', err, client);
+    else console.error('rng reseed pool idle client error:', err.message);
   });
-  return new DrawService({ pool: opts.pool, engine, sealKey: opts.sealKey, ...(opts.now ? { now: opts.now } : {}) });
+  return sibling;
+}
+
+/**
+ * Appends one reseed event. Safe to repeat with the same arguments: when an earlier attempt was stored although its answer was
+ * lost, the row is recognised and kept. The same commitment from any other event means a seed is being reused (for example a
+ * cloned machine or a broken entropy source), which must stop the generator.
+ */
+async function insertReseed(pool: Pool, event: ReseedEvent, createdAt: Date): Promise<void> {
+  await withTx(pool, async (c) => {
+    const ins = await c.query('insert into reseed_log (reason, commitment, created_at) values ($1, $2, $3) on conflict (commitment) do nothing', [event.reason, event.commitment, createdAt]);
+    if (ins.rowCount) return;
+    const stored = (await c.query('select reason, created_at from reseed_log where commitment = $1', [event.commitment])).rows[0];
+    if (stored?.reason !== event.reason || stored.created_at.getTime() !== createdAt.getTime()) throw new Error('seed rejected: already used by an earlier (re)seed');
+  });
+}
+
+async function recordReseed(pool: Pool, event: ReseedEvent, createdAt: Date): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await insertReseed(pool, event, createdAt);
+    } catch (e) {
+      const delay = RESEED_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined) throw e;
+      await new Promise((ok) => { setTimeout(ok, delay); });
+    }
+  }
+}
+
+export interface CreateDrawServiceOptions {
+  pool: Pool;
+  /** Stores reseed commitments. Must not be `pool` (see createReseedPool). Default: a pool of 2 with the settings of `pool`. */
+  reseedPool?: Pool;
+  seedSource: SeedSource;
+  sealKey: Uint8Array;
+  reseedEveryOps?: number;
+  now?: () => Date;
+}
+
+/** Builds the engine (recording every reseed commitment in reseed_log) and the service around it. Call `shutdown()` when done. */
+export async function createDrawService(opts: CreateDrawServiceOptions): Promise<DrawService> {
+  if (opts.reseedPool === opts.pool) throw new Error('reseedPool must not be the draw pool: reseeds would deadlock behind waiting draws');
+  const now = opts.now ?? (() => new Date());
+  const reseedPool = opts.reseedPool ?? createReseedPool(opts.pool);
+  const ownedPools = opts.reseedPool ? [] : [reseedPool];
+  try {
+    const engine = await RngEngine.create({
+      seedSource: opts.seedSource,
+      ...(opts.reseedEveryOps !== undefined ? { reseedEveryOps: opts.reseedEveryOps } : {}),
+      onReseed: (e) => recordReseed(reseedPool, e, now()),
+    });
+    return new DrawService({ pool: opts.pool, engine, sealKey: opts.sealKey, now, ownedPools });
+  } catch (e) {
+    await Promise.all(ownedPools.map((p) => p.end()));
+    throw e;
+  }
 }

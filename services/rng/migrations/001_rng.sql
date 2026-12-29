@@ -10,8 +10,8 @@ end $$;
 create table reseed_log (
   id         bigserial primary key,
   reason     text        not null check (reason in ('init', 'schedule', 'manual')),
-  commitment text        not null check (commitment ~ '^[0-9a-f]{64}$'),
-  created_at timestamptz not null default now()
+  commitment text        not null unique check (commitment ~ '^[0-9a-f]{64}$'), -- unique: no seed is ever used twice
+  created_at timestamptz not null
 );
 
 -- Every draw ever made, hash-chained. Standard draws are idempotent per (round, purpose, draw_seq).
