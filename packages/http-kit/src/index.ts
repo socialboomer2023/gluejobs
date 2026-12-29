@@ -1,13 +1,14 @@
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import { ZodError } from 'zod';
-import { ErrorCode, PlatformError, httpStatusFor } from '@gp/contracts';
+import { ErrorCode, PlatformError, httpStatusFor, validationDetail } from '@gp/contracts';
 
 export interface CreateAppOptions {
   /** Max request body in bytes (Fastify default 1 MiB). */
   bodyLimit?: number;
   /**
-   * Fastify logging: `true`, or logger options such as `{ level, stream }` to send logs to your own sink. Unexpected 500s
-   * are recorded only when this is set. Default false.
+   * Fastify logging: `true`, or logger options such as `{ level, stream }` to send logs to your own sink. Unexpected 500s,
+   * and PlatformErrors with a 5xx status together with the message of their cause, are recorded only when this is set.
+   * Default false.
    */
   logger?: FastifyServerOptions['logger'];
   /**
@@ -53,12 +54,16 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof PlatformError) {
       const status = httpStatusFor(err.code);
+      if (status >= 500) {
+        // The response hides the cause; the log must not. Only its message: the object itself could carry secrets or buffers.
+        app.log.error({ code: err.code, detail: err.detail, causeMessage: err.cause instanceof Error ? err.cause.message : undefined }, err.message);
+      }
       // A retryable outage tells well-behaved clients when to come back.
       if (status === 503 && (err.detail as { retryable?: unknown } | undefined)?.retryable === true) reply.header('Retry-After', '1');
       return reply.status(status).send({ error: { code: err.code, message: err.message, detail: err.detail } });
     }
     if (err instanceof ZodError) {
-      return reply.status(400).send({ error: { code: ErrorCode.VALIDATION, message: 'invalid request', detail: { issues: err.issues } } });
+      return reply.status(400).send({ error: { code: ErrorCode.VALIDATION, message: 'invalid request', detail: validationDetail(err) } });
     }
     const status = clientStatus(err);
     if (status !== null) {

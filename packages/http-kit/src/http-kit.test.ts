@@ -45,7 +45,7 @@ describe('createApp typed errors', () => {
     expect(res.body).not.toContain('secret-db-password');
   });
 
-  it('logs unexpected errors, and only those, to an injected logger', async () => {
+  it('logs unexpected errors, but no client errors, to an injected logger', async () => {
     const lines: string[] = [];
     const app = build({ logger: { level: 'error', stream: { write: (l: string) => { lines.push(l); } } } } satisfies CreateAppOptions);
     await app.inject({ method: 'GET', url: '/platform' });
@@ -53,6 +53,53 @@ describe('createApp typed errors', () => {
     await app.inject({ method: 'GET', url: '/boom' });
     expect(lines).toHaveLength(1);
     expect(JSON.parse(lines[0]!).err.message).toBe('secret-db-password');
+  });
+
+  it('logs a PlatformError with a 5xx status: code, detail and only the message of its cause', async () => {
+    const lines: string[] = [];
+    const app = createApp({ logger: { level: 'trace', stream: { write: (l: string) => { lines.push(l); } } } });
+    const fail = (code: ErrorCode, cause?: unknown) => async () => { throw Object.assign(new PlatformError(code, `failed ${code}`, { retryable: false }), { cause }); };
+    app.get('/unavailable', fail(ErrorCode.RNG_UNAVAILABLE, Object.assign(new Error('slot 7 offline'), { seed: Buffer.from('top-secret') })));
+    app.get('/internal', fail(ErrorCode.INTERNAL));
+    app.get('/odd-cause', fail(ErrorCode.INTERNAL, { seed: Buffer.from('top-secret') }));
+    app.get('/client', fail(ErrorCode.INVALID_STATE, new Error('not worth a line')));
+    for (const url of ['/unavailable', '/internal', '/odd-cause', '/client']) {
+      const res = await app.inject({ method: 'GET', url });
+      expect(res.body).not.toMatch(/slot 7|cause/);
+    }
+    const errors = lines.map((l) => JSON.parse(l)).filter((l) => l.level >= 50);
+    expect(errors).toHaveLength(3);
+    expect(errors[0]).toMatchObject({ level: 50, code: 'RNG_UNAVAILABLE', detail: { retryable: false }, causeMessage: 'slot 7 offline', msg: 'failed RNG_UNAVAILABLE' });
+    for (const e of errors.slice(1)) {
+      expect(e).toMatchObject({ level: 50, code: 'INTERNAL', msg: 'failed INTERNAL' });
+      expect(e).not.toHaveProperty('causeMessage');
+    }
+    const all = lines.join('');
+    expect(all).not.toMatch(/top-secret|"seed"|"data"/);
+    expect(all).not.toContain([...Buffer.from('top-secret')].join(','));
+    expect(all).not.toContain('not worth a line');
+  });
+
+  it('returns at most 20 validation issues and says how many there were', async () => {
+    const app = createApp();
+    app.post('/numbers', async (req) => { z.array(z.number()).parse(req.body); });
+    const detailOf = async (n: number) => {
+      const res = await app.inject({ method: 'POST', url: '/numbers', payload: Array(n).fill('x') });
+      expect(res.statusCode).toBe(400);
+      return res.json().error.detail;
+    };
+    const few = await detailOf(20);
+    expect(Object.keys(few)).toEqual(['issues']);
+    expect(few.issues).toHaveLength(20);
+    const many = await detailOf(5000);
+    expect(many).toMatchObject({ truncated: true, issueCount: 5000 });
+    expect(many.issues.map((i: { path: number[] }) => i.path[0])).toEqual(Array.from({ length: 20 }, (_, i) => i));
+  });
+
+  it('accepts bodies up to 1 MiB unless told otherwise', async () => {
+    const send = async (length: number) => (await build().inject({ method: 'POST', url: '/echo', headers: { 'content-type': 'application/json' }, payload: `"${'x'.repeat(length - 2)}"` })).statusCode;
+    expect(await send(1024 * 1024)).toBe(200);
+    expect(await send(1024 * 1024 + 1)).toBe(413);
   });
 
   it('maps PlatformError and ZodError', async () => {

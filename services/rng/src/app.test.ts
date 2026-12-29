@@ -2,8 +2,8 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createPool, createTestDatabase, type TestDatabase } from '@gp/db';
 import { createDrawService, type DrawService } from './draws';
-import { buildRngApp } from './app';
-import { open, sha256Hex, verifyFairDraw } from './fair';
+import { buildRngApp, RNG_BODY_LIMIT } from './app';
+import { open, seal, sha256Hex, verifyFairDraw } from './fair';
 import { rngMigrations } from './migrations';
 import type { SeedSource } from './seed';
 import { DeterministicSeedSource } from './testing';
@@ -316,6 +316,108 @@ describe('rng HTTP when the engine is unavailable', () => {
     expect(res!.statusCode).toBe(503);
     expect(res!.json().error.code).toBe('RNG_UNAVAILABLE');
     expect(res!.body).not.toMatch(/entropy source down|serverSeed|sealed|seed_material/i);
+  });
+});
+
+describe('rng HTTP failure logging', () => {
+  it('logs why the generator or a round failed, at error level, and never a seed', async () => {
+    const db4 = await createTestDatabase('rng_http_log', [rngMigrations]);
+    const good = new DeterministicSeedSource('http-log');
+    let calls = 0;
+    const seedSource: SeedSource = { testOnly: true, getSeed: async (n) => { if (++calls > 1) throw new Error('HSM-slot-7 offline'); return good.getSeed(n); } };
+    const svc4 = await createDrawService({ pool: db4.pool, seedSource, sealKey: SEAL_KEY, reseedEveryOps: 2 });
+    const lines: string[] = [];
+    const app4 = buildRngApp(svc4, { logger: { level: 'trace', stream: { write: (l: string) => { lines.push(l); } } } });
+    const send = (url: string, payload: object = {}) => app4.inject({ method: 'POST', url, payload });
+    const errors = () => lines.map((l) => JSON.parse(l)).filter((l) => l.level >= 50);
+    try {
+      for (const id of ['good', 'damaged']) {
+        await send(`/v1/rounds/${id}/commit`);
+        await send(`/v1/rounds/${id}/client-seed`, { clientSeed: 'cs' });
+      }
+      const sealed = new Map<string, Buffer>((await db4.pool.query('select round_id, sealed_seed from rounds')).rows.map((r) => [r.round_id, r.sealed_seed]));
+      const secrets = [...sealed].flatMap(([id, box]) => [open(SEAL_KEY, box, id), box]);
+      expect(secrets).toHaveLength(4);
+      expect((await send('/v1/draws', { roundId: 'good', drawSeq: 0, spec, mode: 'fair' })).statusCode).toBe(200);
+      expect(errors()).toEqual([]);
+
+      for (let i = 0; i < 2; i++) { // the failure itself, and an operation that meets the stopped generator
+        const down = await send('/v1/draws', { roundId: 'std', drawSeq: i, spec });
+        expect(down.statusCode).toBe(503);
+        expect(down.body).not.toContain('HSM-slot-7');
+      }
+      expect(errors()).toHaveLength(2);
+      for (const e of errors()) expect(e).toMatchObject({ level: 50, code: 'RNG_UNAVAILABLE', detail: { retryable: false, cause: 'seed_source' }, causeMessage: 'seed source failed: HSM-slot-7 offline', msg: 'random number generator unavailable' });
+
+      // The seed of another round in its place: it opens, but it is not the committed one.
+      await db4.pool.query('alter table rounds disable trigger user');
+      const other = seal(SEAL_KEY, secrets[0]!, 'damaged');
+      await db4.pool.query("update rounds set sealed_seed = $1 where round_id = 'damaged'", [other]);
+      await db4.pool.query('alter table rounds enable trigger user');
+      const broken = await send('/v1/draws', { roundId: 'damaged', drawSeq: 0, spec, mode: 'fair' });
+      expect(broken.statusCode).toBe(500);
+      expect(broken.json().error).toEqual({ code: 'INTERNAL', message: 'round seed failed its integrity check', detail: { roundId: 'damaged' } });
+      expect(errors()).toHaveLength(3);
+      expect(errors()[2]).toMatchObject({ level: 50, code: 'INTERNAL', detail: { roundId: 'damaged' }, causeMessage: 'sealed seed does not match its commitment' });
+
+      const all = lines.join('').toLowerCase();
+      for (const s of [...secrets, other]) {
+        for (const text of [s.toString('hex'), s.toString('base64').toLowerCase(), [...s].join(',')]) expect(all).not.toContain(text);
+      }
+    } finally { await app4.close(); await svc4.shutdown(); await db4.drop(); }
+  });
+});
+
+describe('rng HTTP request limits', () => {
+  const weighted = (weights: number[]) => JSON.stringify({ roundId: 'big', drawSeq: 0, spec: { kind: 'weighted', purpose: 'p', weights } });
+  const send = async (payload: string, on = app) => {
+    const started = performance.now();
+    const res = await on.inject({ method: 'POST', url: '/v1/draws', headers: { 'content-type': 'application/json' }, payload });
+    return { res, ms: performance.now() - started };
+  };
+
+  it('refuses a body over 64 KiB with a small 413, quickly', async () => {
+    expect(RNG_BODY_LIMIT).toBe(64 * 1024);
+    const payload = weighted(Array(500_000).fill(0));
+    expect(payload.length).toBeGreaterThan(1_000_000);
+    const { res, ms } = await send(payload);
+    expect(res.statusCode).toBe(413);
+    expect(res.json().error.code).toBe('VALIDATION');
+    expect(res.body.length).toBeLessThan(10_000);
+    expect(ms).toBeLessThan(1000);
+    const one = JSON.stringify({ roundId: 'limit', drawSeq: 0, spec });
+    expect((await send(one.padEnd(RNG_BODY_LIMIT))).res.statusCode).toBe(200);
+    expect((await send(one.padEnd(RNG_BODY_LIMIT + 1))).res.statusCode).toBe(413);
+  });
+
+  it('the largest legitimate request fits', async () => {
+    const weights = Array(1000).fill(Math.floor(Number.MAX_SAFE_INTEGER / 1000));
+    const id = 'x'.repeat(100);
+    const { res } = await send(JSON.stringify({ roundId: id, drawSeq: 1_000_000, spec: { kind: 'weighted', purpose: id, weights }, mode: 'standard' }));
+    expect(res.statusCode).toBe(200);
+  });
+
+  it('answers a body under the limit with at most 20 issues', async () => {
+    const tooMany = weighted(Array(1001).fill(0)).padEnd(RNG_BODY_LIMIT);
+    const over = (await send(tooMany)).res;
+    expect(over.statusCode).toBe(400);
+    expect(over.json().error.detail.issues).toHaveLength(1); // the number of weights; the weights themselves are not looked at
+    const all = (await send(weighted(Array(1000).fill(0)))).res;
+    expect(all.statusCode).toBe(400);
+    expect(all.json().error.detail).toMatchObject({ truncated: true, issueCount: 1000 });
+    expect(all.json().error.detail.issues).toHaveLength(20);
+    expect(all.body.length).toBeLessThan(10_000);
+  });
+
+  it('a caller may set another limit, and even then a megabyte of weights gets a short answer', async () => {
+    const wide = buildRngApp(svc, { bodyLimit: 2 * 1024 * 1024 });
+    const { res, ms } = await send(weighted(Array(500_000).fill(0)), wide);
+    expect(res.statusCode).toBe(400);
+    expect(res.body.length).toBeLessThan(10_000);
+    expect(ms).toBeLessThan(1000);
+    const unset = buildRngApp(svc, { bodyLimit: undefined }); // the same as leaving it out
+    expect((await send(' '.repeat(RNG_BODY_LIMIT + 1), unset)).res.statusCode).toBe(413);
+    await wide.close(); await unset.close();
   });
 });
 

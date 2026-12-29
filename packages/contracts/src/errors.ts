@@ -38,3 +38,16 @@ const STATUS: Record<ErrorCode, number> = {
 };
 
 export const httpStatusFor = (code: ErrorCode): number => STATUS[code];
+
+/** Most validation issues that an error reports. */
+export const MAX_REPORTED_ISSUES = 20;
+
+/**
+ * The `detail` of a VALIDATION error made from a ZodError. One request can cause as many issues as it has elements, so only the
+ * first MAX_REPORTED_ISSUES are kept; `truncated` and `issueCount` (the full number) are present only when some were dropped.
+ */
+export function validationDetail(error: { issues: readonly unknown[] }): Record<string, unknown> {
+  const { issues } = error;
+  if (issues.length <= MAX_REPORTED_ISSUES) return { issues };
+  return { issues: issues.slice(0, MAX_REPORTED_ISSUES), truncated: true, issueCount: issues.length };
+}

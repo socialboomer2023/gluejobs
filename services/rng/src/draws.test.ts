@@ -1268,7 +1268,9 @@ describe('a sealed seed that cannot be opened', () => {
           expect(e).toBeInstanceOf(PlatformError);
           expect(e).toMatchObject({ code: ErrorCode.INTERNAL, message: 'round seed failed its integrity check' });
           expect(e.detail).toEqual({ roundId: 'r' });
-          expect((e as Error).cause).toBeUndefined();
+          expect(JSON.stringify(e)).not.toContain('cause'); // for the service's own logs only
+          expect((e as Error).cause).toBeInstanceOf(Error);
+          expect(((e as Error).cause as Error).message).toMatch(/^sealed seed cannot be opened/);
           expect(await state()).toEqual(before);
         };
         await expectIntegrityError(() => s.draw({ roundId: 'r', drawSeq: 0, spec: wheel, mode: 'fair' }));
@@ -1457,6 +1459,79 @@ describe('typed, fail-closed errors', () => {
         await s.commit('r');
         expect(await s.audit()).toMatchObject({ ok: true, entries: 1 });
       } finally { admin.release(true); await s.shutdown(); await pool.end(); }
+    });
+  });
+
+  it('limits the validation issues it reports', async () => {
+    const e = await svc.draw({ roundId: 'r', drawSeq: 0, spec: { kind: 'weighted', purpose: 'p', weights: Array(1000).fill(0) } }).catch((x: unknown) => x) as PlatformError;
+    expect(e).toMatchObject({ code: ErrorCode.VALIDATION, detail: { truncated: true, issueCount: 1000 } });
+    expect(e.detail.issues).toHaveLength(20);
+  });
+
+  describe('onFailure', () => {
+    /** A generator whose entropy source fails from its second seed on, and a round 'old' whose sealed seed is damaged. */
+    const withFailures = (label: string, onFailure: CreateDrawServiceOptions['onFailure'], body: (s: DrawService, pool: Pool) => Promise<void>) => withDb(label, async (t) => {
+      const good = new DeterministicSeedSource(label);
+      let calls = 0;
+      const seedSource: SeedSource = { getSeed: async (n) => { if (++calls > 1) throw new Error('HSM-slot-7 offline'); return good.getSeed(n); } };
+      const s = await createDrawService({ pool: t.pool, seedSource, sealKey, reseedEveryOps: 1, ...(onFailure ? { onFailure } : {}) });
+      try {
+        await openRound(s, 'old', 'cs');
+        await t.pool.query("alter table rounds disable trigger user; update rounds set sealed_seed = ''; alter table rounds enable trigger user");
+        await body(s, t.pool);
+      } finally { await s.shutdown(); }
+    });
+
+    it('is told about every RNG_UNAVAILABLE and INTERNAL, with the message of the cause, and about nothing else', async () => {
+      const seen: unknown[] = [];
+      await withFailures('rng_onfailure', (info) => { seen.push(info); }, async (s, pool) => {
+        await expect(s.close('none')).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
+        await expect(s.commit('bad id')).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+        expect(seen).toEqual([]);
+        await expect(s.draw({ roundId: 'r', drawSeq: 0, spec: wheel })).rejects.toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE });
+        await expect(s.commit('new')).rejects.toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE });
+        await expect(s.draw({ roundId: 'old', drawSeq: 0, spec: wheel, mode: 'fair' })).rejects.toMatchObject({ code: ErrorCode.INTERNAL });
+        await s.close('old');
+        await expect(s.reveal('old')).rejects.toMatchObject({ code: ErrorCode.INTERNAL });
+        const generator = { code: 'RNG_UNAVAILABLE', retryable: false, causeMessage: 'seed source failed: HSM-slot-7 offline' };
+        const seed = { code: 'INTERNAL', causeMessage: expect.stringMatching(/^sealed seed cannot be opened/) };
+        expect(seen).toEqual([{ operation: 'draw', ...generator }, { operation: 'commit', ...generator }, { operation: 'draw', ...seed }, { operation: 'reveal', ...seed }]);
+
+        seen.length = 0;
+        await pool.query('alter table rounds rename to gone');
+        await expect(s.close('old')).rejects.toMatchObject({ code: '42P01' }); // unknown errors reach the caller as they are
+        expect(seen).toEqual([]);
+      });
+    });
+
+    it('reports a database failure as retryable, and why a pending reseed could not be recorded', async () => {
+      await withDb('rng_onfailuredb', async (t) => {
+        const seen: any[] = [];
+        let down = false;
+        const reseedPool = interceptedPool(t.url, async (sql, run) => {
+          if (down && /^begin$/i.test(sql)) throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+          return run();
+        });
+        const s = await createDrawService({ pool: t.pool, reseedPool, seedSource: new DeterministicSeedSource('onfailuredb'), sealKey, reseedEveryOps: 1, onFailure: (info) => { seen.push(info); } });
+        try {
+          await s.commit('a');
+          down = true;
+          await expect(s.commit('b')).rejects.toMatchObject(busy);
+          expect(seen).toEqual([{ operation: 'commit', code: 'RNG_UNAVAILABLE', retryable: true, causeMessage: 'the latest reseed has not been recorded yet: connect ECONNREFUSED' }]);
+        } finally { await s.shutdown(); await reseedPool.end(); }
+      });
+    });
+
+    it.each([
+      ['throws', () => { throw new Error('logger down'); }],
+      ['rejects', async () => { throw new Error('logger down'); }],
+    ])('one that %s changes nothing for the caller', async (_name, onFailure) => {
+      const outcome = async (label: string, hook: CreateDrawServiceOptions['onFailure']) => {
+        let e!: PlatformError;
+        await withFailures(label, hook, async (s) => { e = await s.draw({ roundId: 'r', drawSeq: 0, spec: wheel }).catch((x: unknown) => x) as PlatformError; });
+        return { type: e.constructor, code: e.code, message: e.message, detail: e.detail, cause: ((e as Error).cause as Error).message };
+      };
+      expect(await outcome('rng_badhook', onFailure)).toEqual(await outcome('rng_nohook', undefined));
     });
   });
 

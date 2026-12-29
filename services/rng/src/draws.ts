@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
 import { withClient, withTx, type Pool, type PoolClient } from '@gp/db';
 import { fingerprint } from '@gp/idempotency';
-import { DrawRequestSchema, DrawSpecSchema, ErrorCode, PlatformError, RNG_ID_RE, type DrawRequest, type DrawResult, type DrawValue } from '@gp/contracts';
+import { DrawRequestSchema, DrawSpecSchema, ErrorCode, PlatformError, RNG_ID_RE, validationDetail, type DrawRequest, type DrawResult, type DrawValue } from '@gp/contracts';
 import { EngineFailureError, EngineUnavailableError, RngEngine, SeedReusedError, type ReseedEvent } from './engine';
 import { CLIENT_SEED_RE, evaluateSpec, fairByteSource, open, seal, sha256Hex } from './fair';
 import { isRetryableInfrastructureError, retryableCause } from './infrastructure';
@@ -70,6 +70,17 @@ export function computeReseedHash(i: ReseedHashInput): string {
 
 const drawRequestHash = (roundId: string, drawSeq: number, spec: unknown, mode: string): string => fingerprint({ roundId, drawSeq, spec, mode });
 
+/** What `onFailure` is told: only text and codes, never the error objects, which could carry more than they should. */
+export interface FailureInfo {
+  /** The method of DrawService that failed. */
+  operation: string;
+  code: string;
+  retryable?: boolean;
+  /** Message of the original error. It may name hosts or devices: for the operator's logs, not for callers. */
+  causeMessage?: string;
+}
+export type OnFailure = (info: FailureInfo) => void;
+
 export interface DrawServiceOptions {
   pool: Pool;
   engine: RngEngine;
@@ -80,6 +91,12 @@ export interface DrawServiceOptions {
   ownedPools?: { end(): Promise<void> }[];
   /** Rows the audit reads at a time. Default AUDIT_PAGE_SIZE. */
   auditPageSize?: number;
+  /**
+   * Called for every RNG_UNAVAILABLE and INTERNAL error that an operation ends with, so that callers without the HTTP API (which logs
+   * them itself) can log the cause. Whatever it does, the operation ends with the same error. Errors of unknown origin are not
+   * reported: they reach the caller unchanged.
+   */
+  onFailure?: OnFailure;
   /** For tests and tuning. Default DEFAULT_DRAW_TIMEOUTS. Only `idleInTransactionMs` matters here. */
   timeouts?: Partial<DrawTimeouts>;
 }
@@ -158,20 +175,19 @@ const rowToResult = (r: any): DrawResult => ({
 
 const validation = (message: string, detail: Record<string, unknown> = {}): PlatformError => new PlatformError(ErrorCode.VALIDATION, message, detail);
 
+/** Attaches the original error where the service's logs find it and JSON does not. */
+const withCause = (err: PlatformError, cause: unknown): PlatformError => Object.defineProperty(err, 'cause', { value: cause, enumerable: false, configurable: true, writable: true });
+
 /**
  * The one place where failures of this service get their public type. A failed generator needs an operator (not retryable);
  * a reseed that waits to be recorded, or a busy or unreachable database, is retryable, and always with the same key: a draw whose commit was in doubt is replayed.
  * Anything unknown is returned as it is, so a bug stays a 500. Only codes go into `detail`, which callers can see; the
- * original error is kept as `cause` for the service's own logs.
+ * original error is kept as `cause`, whose message goes to the service's own logs (http-kit, `onFailure`).
  */
 export function toPlatformError(e: unknown): unknown {
   if (e instanceof PlatformError) return e;
-  if (e instanceof ZodError) return validation('invalid draw request', { issues: e.issues });
-  const unavailable = (message: string, detail: Record<string, unknown>): PlatformError => {
-    const err = new PlatformError(ErrorCode.RNG_UNAVAILABLE, message, detail);
-    Object.defineProperty(err, 'cause', { value: e, enumerable: false, configurable: true, writable: true });
-    return err;
-  };
+  if (e instanceof ZodError) return validation('invalid draw request', validationDetail(e));
+  const unavailable = (message: string, detail: Record<string, unknown>): PlatformError => withCause(new PlatformError(ErrorCode.RNG_UNAVAILABLE, message, detail), e);
   if (e instanceof EngineFailureError) return unavailable('random number generator unavailable', { retryable: false, cause: e.kind });
   if (e instanceof EngineUnavailableError) return unavailable('random number generator busy or unavailable', { retryable: true, cause: 'reseed_pending' });
   const cause = retryableCause(e);
@@ -179,15 +195,8 @@ export function toPlatformError(e: unknown): unknown {
   return e;
 }
 
-const typed = async <T>(op: () => Promise<T>): Promise<T> => {
-  try {
-    return await op();
-  } catch (e) {
-    throw toPlatformError(e);
-  }
-};
-
-const seedMismatch = (roundId: string): PlatformError => new PlatformError(ErrorCode.INTERNAL, 'round seed failed its integrity check', { roundId });
+/** The caller learns only which round is damaged. `why` is for the logs and must not contain any part of a seed. */
+const seedMismatch = (roundId: string, why: string): PlatformError => withCause(new PlatformError(ErrorCode.INTERNAL, 'round seed failed its integrity check', { roundId }), new Error(why));
 
 /** Decodes a stored revealed seed; null unless it is exactly 32 bytes in lowercase hex. (`Buffer.from` drops what it cannot read.) */
 const decodeRevealedSeed = (v: unknown): Buffer | null => (typeof v === 'string' && /^[0-9a-f]{64}$/.test(v) ? Buffer.from(v, 'hex') : null);
@@ -204,6 +213,7 @@ export class DrawService {
   private readonly now: () => Date;
   private readonly auditPageSize: number;
   private readonly idleInTransactionMs: number;
+  private readonly onFailure: OnFailure | undefined;
   private ownedPools: { end(): Promise<void> }[];
 
   constructor(opts: DrawServiceOptions) {
@@ -215,7 +225,33 @@ export class DrawService {
     this.auditPageSize = opts.auditPageSize ?? AUDIT_PAGE_SIZE;
     if (!Number.isInteger(this.auditPageSize) || this.auditPageSize < 1) throw new Error('auditPageSize must be a positive integer');
     this.idleInTransactionMs = drawTimeouts(opts.timeouts).idleInTransactionMs;
+    this.onFailure = opts.onFailure;
     this.ownedPools = opts.ownedPools ?? [];
+  }
+
+  /** Runs an operation, gives its error the public type and reports it to `onFailure`. */
+  private async typed<T>(operation: string, op: () => Promise<T>): Promise<T> {
+    try {
+      return await op();
+    } catch (raw) {
+      const e = toPlatformError(raw);
+      if (e instanceof PlatformError && (e.code === ErrorCode.RNG_UNAVAILABLE || e.code === ErrorCode.INTERNAL)) this.reportFailure(operation, e);
+      throw e;
+    }
+  }
+
+  private reportFailure(operation: string, e: PlatformError): void {
+    const { retryable } = e.detail;
+    try {
+      const done: unknown = this.onFailure?.({
+        operation, code: e.code,
+        ...(typeof retryable === 'boolean' ? { retryable } : {}),
+        ...(e.cause instanceof Error ? { causeMessage: e.cause.message } : {}),
+      });
+      Promise.resolve(done).catch(() => undefined); // an async function is accepted too; its rejection must not end the process
+    } catch {
+      // a broken logger must not replace the error of the operation
+    }
   }
 
   /**
@@ -250,7 +286,7 @@ export class DrawService {
 
   /** Idempotent per (roundId, purpose, drawSeq): a retry returns the stored value and never draws again. */
   draw(raw: DrawRequest): Promise<DrawResult> {
-    return typed(() => this.drawTx(raw));
+    return this.typed('draw', () => this.drawTx(raw));
   }
 
   private async drawTx(raw: DrawRequest): Promise<DrawResult> {
@@ -314,10 +350,11 @@ export class DrawService {
     let seed: Buffer;
     try {
       seed = open(this.sealKey, round.sealed_seed, round.round_id);
-    } catch {
-      throw seedMismatch(round.round_id); // wrong key or damaged data: to the caller the same as a wrong seed
+    } catch (e) {
+      // Wrong key or damaged data: to the caller the same as a wrong seed.
+      throw seedMismatch(round.round_id, `sealed seed cannot be opened: ${e instanceof Error ? e.message : 'unknown error'}`);
     }
-    if (sha256Hex(seed) !== round.commitment) throw seedMismatch(round.round_id);
+    if (sha256Hex(seed) !== round.commitment) throw seedMismatch(round.round_id, 'sealed seed does not match its commitment');
     return seed;
   }
 
@@ -326,7 +363,7 @@ export class DrawService {
    * seed on purpose: show the commitment to the player before asking for theirs. Idempotent.
    */
   commit(roundId: string): Promise<{ commitment: string }> {
-    return typed(() => this.commitTx(roundId));
+    return this.typed('commit', () => this.commitTx(roundId));
   }
 
   private async commitTx(roundId: string): Promise<{ commitment: string }> {
@@ -357,7 +394,7 @@ export class DrawService {
    * the same value succeeds while the round is open, also after the first draw; another value is a conflict.
    */
   setClientSeed(roundId: string, clientSeed: string): Promise<{ clientSeed: string }> {
-    return typed(() => this.setClientSeedTx(roundId, clientSeed));
+    return this.typed('setClientSeed', () => this.setClientSeedTx(roundId, clientSeed));
   }
 
   private async setClientSeedTx(roundId: string, clientSeed: string): Promise<{ clientSeed: string }> {
@@ -382,7 +419,7 @@ export class DrawService {
 
   /** Stops new fair draws for the round; required before the seed can be revealed. Idempotent. */
   close(roundId: string): Promise<{ state: 'CLOSED' | 'REVEALED' }> {
-    return typed(() => this.closeTx(roundId));
+    return this.typed('close', () => this.closeTx(roundId));
   }
 
   private async closeTx(roundId: string): Promise<{ state: 'CLOSED' | 'REVEALED' }> {
@@ -399,7 +436,7 @@ export class DrawService {
    * the round then has no fair draws. Idempotent.
    */
   reveal(roundId: string): Promise<{ serverSeed: string; commitment: string; clientSeed: string | null }> {
-    return typed(() => this.revealTx(roundId));
+    return this.typed('reveal', () => this.revealTx(roundId));
   }
 
   private async revealTx(roundId: string): Promise<{ serverSeed: string; commitment: string; clientSeed: string | null }> {
@@ -408,7 +445,8 @@ export class DrawService {
       if (!r) throw new PlatformError(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
       if (r.state === 'REVEALED') {
         const revealed = decodeRevealedSeed(r.revealed_seed);
-        if (!revealed || sha256Hex(revealed) !== r.commitment) throw seedMismatch(roundId);
+        if (!revealed) throw seedMismatch(roundId, 'revealed seed is missing or malformed');
+        if (sha256Hex(revealed) !== r.commitment) throw seedMismatch(roundId, 'revealed seed does not match its commitment');
         return { serverSeed: r.revealed_seed, commitment: r.commitment, clientSeed: r.client_seed };
       }
       if (r.state !== 'CLOSED') throw new PlatformError(ErrorCode.INVALID_STATE, 'round must be closed before its seed is revealed', { roundId, state: r.state });
@@ -428,7 +466,7 @@ export class DrawService {
    * read: the database assigns them after the hash was computed, so they are not part of it.
    */
   audit(): Promise<AuditReport> {
-    return typed(() => this.auditTx());
+    return this.typed('audit', () => this.auditTx());
   }
 
   private async auditTx(): Promise<AuditReport> {
@@ -743,6 +781,8 @@ export interface CreateDrawServiceOptions {
   reseedEveryOps?: number;
   now?: () => Date;
   auditPageSize?: number;
+  /** See DrawServiceOptions. A failure to create the service is thrown by createDrawService and not reported here. */
+  onFailure?: OnFailure;
   /** For tests and tuning; production uses DEFAULT_DRAW_TIMEOUTS. */
   timeouts?: Partial<DrawTimeouts>;
 }
@@ -762,7 +802,7 @@ export async function createDrawService(opts: CreateDrawServiceOptions): Promise
       now,
       onReseed: reseedRecorder(reseedPool, timeouts.reseedDeadlineMs),
     });
-    return new DrawService({ pool: opts.pool, engine, sealKey: opts.sealKey, now, ownedPools, timeouts, ...(opts.auditPageSize !== undefined ? { auditPageSize: opts.auditPageSize } : {}) });
+    return new DrawService({ pool: opts.pool, engine, sealKey: opts.sealKey, now, ownedPools, timeouts, ...(opts.auditPageSize !== undefined ? { auditPageSize: opts.auditPageSize } : {}), ...(opts.onFailure ? { onFailure: opts.onFailure } : {}) });
   } catch (e) {
     await Promise.all(ownedPools.map((p) => p.end()));
     throw e;

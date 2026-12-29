@@ -1,6 +1,6 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { DrawRequestSchema, DrawSpecSchema, ErrorCode, RNG_ID_RE, httpStatusFor } from './index';
+import { DrawRequestSchema, DrawSpecSchema, ErrorCode, RNG_ID_RE, httpStatusFor, validationDetail } from './index';
 
 const ok = { roundId: 'r1', drawSeq: 0, spec: { kind: 'int', purpose: 'wheel', min: 0, max: 36 } };
 
@@ -201,5 +201,34 @@ describe('rng contracts', () => {
       }),
       { numRuns: 500 },
     );
+  });
+});
+
+describe('oversized weights', () => {
+  const issuesOf = (weights: unknown) => {
+    const r = DrawRequestSchema.safeParse({ roundId: 'r', drawSeq: 0, spec: { kind: 'weighted', purpose: 'p', weights } });
+    return r.success ? [] : r.error.issues;
+  };
+
+  it('are rejected by their number alone, without a look at the elements', () => {
+    let read = 0;
+    const weights = new Proxy(Array(1001).fill(0), { get: (t, k, self) => { if (typeof k === 'string' && /^\d+$/.test(k)) read++; return Reflect.get(t, k, self); } });
+    expect(issuesOf(weights)).toEqual([{ code: 'too_big', type: 'array', maximum: 1000, inclusive: true, exact: false, path: ['spec', 'weights'], message: 'Array must contain at most 1000 element(s)' }]);
+    expect(read).toBe(0);
+    expect(issuesOf(Array(500_000).fill(0))).toHaveLength(1);
+  });
+
+  it('up to the limit every element is still checked', () => {
+    expect(issuesOf(Array(1000).fill(1))).toEqual([]);
+    expect(issuesOf(Array(1000).fill(0))).toHaveLength(1000);
+    for (const v of [undefined, null, 'x', {}, { length: 5000 }]) expect(issuesOf(v)).toMatchObject([{ code: 'invalid_type', path: ['spec', 'weights'] }]);
+  });
+});
+
+describe('validationDetail', () => {
+  it('keeps up to 20 issues and reports how many there were beyond that', () => {
+    const issues = Array.from({ length: 21 }, (_, i) => ({ i }));
+    expect(validationDetail({ issues: issues.slice(0, 20) })).toEqual({ issues: issues.slice(0, 20) });
+    expect(validationDetail({ issues })).toEqual({ issues: issues.slice(0, 20), truncated: true, issueCount: 21 });
   });
 });

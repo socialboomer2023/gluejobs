@@ -13,6 +13,12 @@ const ClientSeedBody = z.object({ clientSeed: z.string().regex(CLIENT_SEED_RE) }
 const NoBody = z.union([z.undefined(), z.object({}).strict()]);
 
 /**
+ * Default limit of a request body, in bytes. The largest legitimate request, a draw with 1000 weights, is below 20 kB. It bounds
+ * the work and the size of the answer that one bad request can cause.
+ */
+export const RNG_BODY_LIMIT = 64 * 1024;
+
+/**
  * Internal API for the game engine. It receives only round ids, purposes and ranges, never bets or players: every body schema
  * is strict, so unknown keys are a 400 VALIDATION and nothing else reaches the generator.
  *
@@ -20,11 +26,13 @@ const NoBody = z.union([z.undefined(), z.object({}).strict()]);
  * - A provably-fair round: commit, show the commitment to the player, client-seed, fair draws, close, reveal.
  * - The API is unauthenticated and meant for internal networks only until the gateway/auth plan lands.
  * - `GET /v1/audit` is a full scan of the draw log: the gateway must rate-limit and authenticate it.
+ * - Bodies over RNG_BODY_LIMIT (64 KiB) are a typed 413; `opts.bodyLimit` overrides the limit.
+ * - Pass `opts.logger`: the cause of a 5xx (why the generator or a round failed) is only in the log, never in the response.
  * - The app is built with `allowEmptyJsonBody: true` (override via `opts`), so clients that send a JSON content-type with no
  *   body (commit/close/reveal) work; rng-client may send either no body or `{}`.
  */
 export function buildRngApp(service: DrawService, opts: CreateAppOptions = {}): FastifyInstance {
-  const app = createApp({ allowEmptyJsonBody: true, ...opts });
+  const app = createApp({ allowEmptyJsonBody: true, ...opts, bodyLimit: opts.bodyLimit ?? RNG_BODY_LIMIT });
 
   app.post('/v1/draws', async (req, reply) => {
     const body = DrawRequestSchema.parse(req.body) as DrawRequest;

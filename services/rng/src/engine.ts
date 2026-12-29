@@ -54,7 +54,8 @@ export class EngineFailureError extends Error {
 /** The engine cannot be used right now: its latest reseed is not recorded yet. Any later operation tries again. */
 export class EngineUnavailableError extends Error {
   constructor(options?: { cause?: unknown }) {
-    super('the latest reseed has not been recorded yet', options);
+    const { cause } = options ?? {};
+    super(`the latest reseed has not been recorded yet${cause instanceof Error ? `: ${cause.message}` : ''}`, options);
     this.name = 'EngineUnavailableError';
   }
 }

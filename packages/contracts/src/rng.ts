@@ -61,17 +61,25 @@ const id = z.string().regex(RNG_ID_RE);
 
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 
+const MAX_WEIGHTS = 1_000;
+
+/**
+ * zod checks every element of an array even when `.max()` has already failed, and records an issue for each bad one. So the length
+ * is checked first, on its own: `pipe` does not run the element checks when that has failed.
+ */
+const weightsSchema = z
+  .unknown()
+  .superRefine((v, ctx) => {
+    if (Array.isArray(v) && v.length > MAX_WEIGHTS)
+      ctx.addIssue({ code: 'too_big', type: 'array', maximum: MAX_WEIGHTS, inclusive: true, exact: false, message: `Array must contain at most ${MAX_WEIGHTS} element(s)` });
+  })
+  .pipe(z.array(z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)).min(1).max(MAX_WEIGHTS));
+
 /** Every object is strict: unknown keys (e.g. player or bet data) are rejected, never silently stripped. */
 const DrawSpecBase = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('int'), purpose: id, min: safeInt, max: safeInt }).strict(),
   z.object({ kind: z.literal('shuffle'), purpose: id, n: z.number().int().min(1).max(10_000) }).strict(),
-  z
-    .object({
-      kind: z.literal('weighted'),
-      purpose: id,
-      weights: z.array(z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)).min(1).max(1_000),
-    })
-    .strict(),
+  z.object({ kind: z.literal('weighted'), purpose: id, weights: weightsSchema }).strict(),
   z.object({ kind: z.literal('bytes'), purpose: id, n: z.number().int().min(1).max(1_024) }).strict(),
 ]);
 
@@ -92,7 +100,7 @@ export const DrawSpecSchema = DrawSpecBase.superRefine((spec, ctx) => {
       ctx.addIssue({ code: 'custom', path: ['max'], message: 'max - min must not exceed MAX_SAFE_INTEGER - 1' });
   } else if (spec.kind === 'weighted') {
     const weights: unknown = spec.weights;
-    if (!Array.isArray(weights) || !weights.every(isSafeInt)) return;
+    if (!Array.isArray(weights) || weights.length > MAX_WEIGHTS || !weights.every(isSafeInt)) return;
     const sum = weights.reduce((a: bigint, w: number) => a + BigInt(w), 0n);
     if (sum > MAX_SAFE)
       ctx.addIssue({ code: 'custom', path: ['weights'], message: 'weights must sum to at most MAX_SAFE_INTEGER' });
