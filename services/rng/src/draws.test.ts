@@ -1659,6 +1659,71 @@ describe('audit', () => {
     });
   });
 
+  /**
+   * What a writer who knows the hash recipe can do: replaces the request and value of one row, then recomputes request_hash and the hash chain
+   * from that row to the end (and the chain head), so that ONLY the check that the value fits its request can notice.
+   */
+  async function forgeConsistently(pool: Pool, seq: number, spec: unknown, value: unknown): Promise<void> {
+    const row = (await pool.query('select * from draw_log where seq = $1', [seq])).rows[0];
+    await pool.query('update draw_log set request = $2::jsonb, value = $3::jsonb, request_hash = $4 where seq = $1', [
+      seq, JSON.stringify(spec), JSON.stringify(value), fingerprint({ roundId: row.round_id, drawSeq: row.draw_seq, spec, mode: row.mode }),
+    ]);
+    let prevHash = (await pool.query('select hash from draw_log where seq < $1 order by seq desc limit 1', [seq])).rows[0]?.hash ?? GENESIS_HASH;
+    for (const r of (await pool.query('select * from draw_log where seq >= $1 order by seq', [seq])).rows) {
+      const hash = computeHash({
+        prevHash, drawId: r.draw_id, roundId: r.round_id, purpose: r.purpose, drawSeq: r.draw_seq, mode: r.mode, requestHash: r.request_hash,
+        value: r.value, roundCommitment: r.round_commitment, clientSeed: r.client_seed, reseedEventId: r.reseed_event_id, createdAt: r.created_at,
+      });
+      await pool.query('update draw_log set prev_hash = $2, hash = $3 where seq = $1', [r.seq, prevHash, hash]);
+      prevHash = hash;
+    }
+    await pool.query('update chain_head set last_hash = $1 where id = 1', [prevHash]);
+  }
+
+  it('detects a consistently re-hashed value that does not fit its request, on standard and fair draws', async () => {
+    await withLog('rng_fits', async (s, pool) => {
+      const specs = {
+        int: { kind: 'int', purpose: 'wheel', min: 0, max: 36 },
+        shuffle: { kind: 'shuffle', purpose: 'wheel', n: 5 },
+        weighted: { kind: 'weighted', purpose: 'wheel', weights: [1, 2, 3] },
+        bytes: { kind: 'bytes', purpose: 'wheel', n: 4 },
+      };
+      const cases: [string, unknown, unknown, unknown][] = [
+        ['int out of range', specs.int, 99, 7],
+        ['int below range', specs.int, -1, 7],
+        ['int not an integer', specs.int, 1.5, 7],
+        ['int as text', specs.int, '5', 7],
+        ['shuffle with a repeat', specs.shuffle, [0, 1, 2, 3, 3], [4, 3, 2, 1, 0]],
+        ['shuffle too short', specs.shuffle, [0, 1, 2, 3], [4, 3, 2, 1, 0]],
+        ['shuffle with an out-of-range element', specs.shuffle, [0, 1, 2, 3, 5], [4, 3, 2, 1, 0]],
+        ['weighted index out of range', specs.weighted, 3, 1],
+        ['weighted index negative', specs.weighted, -1, 1],
+        ['bytes too short', specs.bytes, 'abcdef', 'abcdef01'],
+        ['bytes too long', specs.bytes, 'abcdef0123', 'abcdef01'],
+        ['bytes not hex', specs.bytes, 'abcdefgh', 'abcdef01'],
+        ['bytes upper case', specs.bytes, 'ABCDEF01', 'abcdef01'],
+        ['bytes as a number', specs.bytes, 12345678, 'abcdef01'],
+      ];
+      expect((await s.audit()).ok).toBe(true);
+      for (const seq of [1, 3, 5]) { // standard, fair of an open round, fair of a closed round
+        for (const [name, spec, bad, good] of cases) {
+          await forgeConsistently(pool, seq, spec, good);
+          expect(await s.audit(), `${name} (control, seq ${seq})`).toMatchObject({ chainOk: true, headMatches: true, brokenAtSeq: null });
+          await forgeConsistently(pool, seq, spec, bad);
+          expect(await s.audit(), `${name} (seq ${seq})`).toMatchObject({ ok: false, chainOk: false, brokenAtSeq: seq, brokenReason: 'value does not fit its request' });
+        }
+        await forgeConsistently(pool, seq, wheel, 5);
+      }
+    });
+  });
+
+  it('a value that fits its request passes the value check, even when it was forged (documented limit)', async () => {
+    await withLog('rng_fits_ok', async (s, pool) => {
+      await forgeConsistently(pool, 1, wheel, 36);
+      expect(await s.audit()).toMatchObject({ ok: true, chainOk: true, brokenAtSeq: null });
+    });
+  });
+
   it('reports malformed rows instead of throwing', async () => {
     await withLog('rng_malformed', async (s, pool) => {
       const huge = { kind: 'shuffle', purpose: 'wheel', n: 4_000_000_000 };

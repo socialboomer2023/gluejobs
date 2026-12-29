@@ -253,12 +253,6 @@ const INVALID: [DrawSpec, unknown][] = [
 const short = (v: unknown) => { const t = typeof v === 'bigint' ? `${v}n` : Object.is(v, -0) ? '-0' : JSON.stringify(v) ?? String(v); return t.length > 40 ? `${t.slice(0, 40)}...` : t; };
 const named = (rows: [DrawSpec, unknown][]) => rows.map(([spec, value]) => ({ name: `${short(spec)} / ${short(value)}`, spec, value }));
 
-describe('validateDrawValue', () => {
-  it.each(named(VALID))('accepts $name', ({ spec, value }) => { expect(validateDrawValue(spec, value)).toBe(true); });
-  it.each(named(INVALID))('rejects $name', ({ spec, value }) => { expect(validateDrawValue(spec, value)).toBe(false); });
-  it('rejects a kind it does not know', () => { expect(validateDrawValue({ kind: 'dice', purpose: 'p' } as unknown as DrawSpec, 1)).toBe(false); });
-});
-
 describe('an answer that does not fit the request', () => {
   /** Runs one draw against a server that answers with `value` in an otherwise matching result. */
   const answered = async (req: DrawRequest, over: Record<string, unknown>) => {

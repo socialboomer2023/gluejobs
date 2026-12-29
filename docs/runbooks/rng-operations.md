@@ -97,11 +97,11 @@ The logs are hash chains without a secret key. Anyone can compute a correct next
 
 | # | Ability | Rights needed |
 |---|---|---|
-| 1 | **Deciding a standard draw in advance.** Append a correctly hashed `draw_log` row for a `(roundId, purpose, drawSeq)` that has not been drawn yet, with a chosen value, and move `chain_head` to it. When the game asks for that draw, the service finds it and returns it as a replay. The audit does not even check that the value fits the request (the RNG client does, and refuses it). | the service role's own `INSERT` and `UPDATE` |
+| 1 | **Deciding a standard draw in advance.** Append a correctly hashed `draw_log` row for a `(roundId, purpose, drawSeq)` that has not been drawn yet, with a chosen value, and move `chain_head` to it. When the game asks for that draw, the service finds it and returns it as a replay. The value must fit the request (an int in its range, a permutation, a valid index, hex of the right length): the audit checks that for every draw and reports a value that does not fit (`value does not fit its request`). A forged value that does fit is not detected. | the service role's own `INSERT` and `UPDATE` |
 | 2 | Rewriting a whole chain, from any point to the end, together with its stored head. | owner |
 | 3 | Closing or revealing a round with a false `closed_at` or `revealed_at`. The service role can do that at the moment of the transition; changing the times afterwards takes an owner. | service role / owner |
 | 4 | Deleting or replacing a round that has no fair draws yet. | owner |
-| 4a | Inserting a complete, already revealed round with a seed of one's own, and fitting fair draws. It verifies, but its commitment was never shown to a player. | service role |
+| 4a | Inserting a complete, already revealed round with a seed of one's own, and fitting fair draws. The audit stays clean: the hashes, the commitment, the revealed seed and every draw re-derived from it are all consistent. Only the player's own record of the commitment (see below) exposes it. Mitigated only by the keyed MAC and external publication listed as next-plan items. | service role |
 | 5 | Appending `reseed_log` entries for seeds that were never used. | service role |
 
 **Detected:**
@@ -113,6 +113,7 @@ The logs are hash chains without a secret key. Anyone can compute a correct next
 | entries cut off at the end | `headMatches: false` (as long as the head was not changed to match) |
 | a round's commitment or client seed changed after a fair draw, or the round deleted | `fairMismatches` |
 | a forged value of a **fair** draw | `fairMismatches`, but only after the round is revealed. Before that the audit is clean. |
+| a draw whose value cannot be a result of its request (standard or fair), even when every hash was recomputed | `chainOk: false`, `brokenAtSeq`, `brokenReason: 'value does not fit its request'` |
 | a damaged or exchanged sealed seed | `roundProblems` |
 
 For fair draws there is a second line of defence that does not depend on the database: the player who noted the commitment before supplying a client seed. A round that was replaced, or a value that was forged, does not verify against that commitment. A writer who sets the client seed of an open round before the player does causes an `IDEMPOTENCY_CONFLICT` when the player's seed arrives; treat that as an incident. **Standard draws have no such defence.**

@@ -122,3 +122,35 @@ const _specInSync: Equal<z.infer<typeof DrawSpecSchema>, DrawSpec> = true;
 const _requestInSync: Equal<z.infer<typeof DrawRequestSchema>, DrawRequest> = true;
 void _specInSync;
 void _requestInSync;
+
+/** An integer from `min` to `max`, both included. -0 is not one: the service never sends it. */
+const isIntIn = (v: unknown, min: number, max: number): v is number => Number.isSafeInteger(v) && !Object.is(v, -0) && (v as number) >= min && (v as number) <= max;
+
+/**
+ * Whether `value` is a possible outcome of `spec`, which must be a valid spec (DrawSpecSchema):
+ * - int: an integer in [min, max]
+ * - shuffle: an array holding each of 0..n-1 exactly once
+ * - weighted: an index into `weights`
+ * - bytes: exactly 2n lowercase hex digits
+ */
+export function validateDrawValue(spec: DrawSpec, value: unknown): boolean {
+  switch (spec.kind) {
+    case 'int':
+      return isIntIn(value, spec.min, spec.max);
+    case 'shuffle': {
+      if (!Array.isArray(value) || value.length !== spec.n) return false;
+      const seen = new Set<unknown>();
+      for (const v of value) {
+        if (!isIntIn(v, 0, spec.n - 1) || seen.has(v)) return false;
+        seen.add(v);
+      }
+      return true; // n different values, all from 0..n-1: each exactly once
+    }
+    case 'weighted':
+      return isIntIn(value, 0, spec.weights.length - 1);
+    case 'bytes':
+      return typeof value === 'string' && value.length === 2 * spec.n && !/[^0-9a-f]/.test(value);
+    default:
+      return false;
+  }
+}

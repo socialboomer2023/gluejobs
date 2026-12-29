@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
 import { withClient, withTx, type Pool, type PoolClient } from '@gp/db';
 import { fingerprint } from '@gp/idempotency';
-import { DrawRequestSchema, DrawSpecSchema, ErrorCode, PlatformError, RNG_ID_RE, validationDetail, type DrawRequest, type DrawResult, type DrawValue } from '@gp/contracts';
+import { DrawRequestSchema, DrawSpecSchema, ErrorCode, PlatformError, RNG_ID_RE, validateDrawValue, validationDetail, type DrawRequest, type DrawResult, type DrawValue } from '@gp/contracts';
 import { EngineFailureError, EngineUnavailableError, RngEngine, SeedReusedError, type ReseedEvent } from './engine';
 import { CLIENT_SEED_RE, evaluateSpec, fairByteSource, open, seal, sha256Hex } from './fair';
 import { isRetryableInfrastructureError, retryableCause } from './infrastructure';
@@ -624,6 +624,8 @@ function drawEntryProblem(row: any, prev: string): string | null {
     if (!DrawSpecSchema.safeParse(row.request).success) return 'malformed request';
     if (row.request.purpose !== row.purpose) return 'request purpose does not match the entry';
     if (drawRequestHash(row.round_id, row.draw_seq, row.request, row.mode) !== row.request_hash) return 'request does not match its hash';
+    // A forger who recomputes every hash still has to produce a value the request can yield (standard and fair draws alike).
+    if (!validateDrawValue(row.request, row.value)) return 'value does not fit its request';
     return null;
   } catch {
     return 'malformed entry';
