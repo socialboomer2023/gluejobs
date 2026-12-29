@@ -163,7 +163,7 @@ update dead_letters set resolved_at = now() where id = 17;
 
 `raw` holds the exact bytes, which can contain personal data (`reason` of a status change): treat the table like the events themselves.
 
-**After `id_conflict`:** the affected events were not applied. Before the producer starts again after a restore, move its sequence beyond every id used before: `select setval('outbox_id_seq', <highest id any consumer has seen> + 1000000)`. Counters of the affected time must be rebuilt from the ledger.
+**After `id_conflict`:** the affected events were not applied. Before the producer starts again after a restore, move its sequence beyond every id used before: `select setval('outbox_id_seq', <highest id any consumer has seen> + 1000000)`. Counters of the affected time must be rebuilt from the ledger. For the player service see also [After a restore of the player database](rules-operations.md#after-a-restore-of-the-player-database): self-exclusions depend on it.
 
 ## Replaying a topic
 

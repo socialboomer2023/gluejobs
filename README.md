@@ -31,7 +31,7 @@ These also apply to `ledger`, `wallet` and `player`:
 - A `PlatformError` with a 5xx status is logged at level `error`, with the message of its cause, when the app has a logger.
 - A validation error lists at most 20 issues; `detail.truncated` and `detail.issueCount` say when there were more.
 - Pooled database connections use TCP keepalive.
-- `createApp` has an option `closeGraceMs`, used by `rules`: a client connection that never sends a request otherwise holds up `app.close()` for a minute or more. The other services do not set it yet; their entry points should.
+- `app.close()` cuts connections that are still open after 20 seconds (`closeGraceMs` of `createApp`; 0: no limit), in all services. A client connection that never sends a request otherwise holds up a shutdown for a minute or more.
 
 The body limit of 64 KiB and empty JSON bodies apply to `rng` and `rules` only; the others keep Fastify's 1 MiB and refuse an empty JSON body.
 
@@ -56,6 +56,7 @@ The body limit of 64 KiB and empty JSON bodies apply to `rng` and `rules` only; 
 - RNG: record when the client seed was set (`client_seed_at`, done) and put round state changes in a hash chain (listed above), so the order commit → client seed is not only a recorded time.
 - RNG: the 7 remaining SP 800-22 tests; compare the published example values in the validation report, which are from memory, with the NIST PDF.
 - Rules: notice events that are stuck in the outbox of the player service, so that a self-exclusion cannot wait there unnoticed; until then the alert on the relay lag matters ([runbook](docs/runbooks/rules-operations.md#self-exclusion)).
+- Rules: a bound on how long a wallet may hold a permission before it posts, so that a wallet that stands still between answer and post cannot use an old one.
 - Rules: archiving of `authorizations`, `decisions` and `applied_entries`; a hash chain over the audit trail.
 - Player: an operation to change the KYC level after registration, which must emit `player.kyc_level_set`.
 - Wallet `deposit`/`reserve`: a `CURRENCY_INACTIVE` answer to a retry after an earlier ambiguous `LEDGER_UNAVAILABLE` is not final (the first attempt may still land); retry with the same key/ids once the currency is active, or query the ledger entry.
@@ -84,7 +85,7 @@ Services write events to an outbox in the same transaction as the state change. 
 
 ## Rules service
 
-`rules` decides whether a bet or a deposit is allowed. The wallet asks it before every new bet and deposit, through `packages/rules-client`, and refuses when there is no valid answer (`RULES_UNAVAILABLE`, 503). A denial is final for its bet or deposit id. An allowance is valid only while its authorization is open; until the money has moved, a repeated request is checked again: the player's eligibility always, the limits once the authorization has expired. Limits per day, week and month are checked against counters built from ledger events plus the amounts still on their way, serialised per player and currency, so concurrent bets cannot exceed them together. What a licence demands goes into the `floor` of a global or jurisdiction configuration, which no narrower scope can loosen. Lowering a limit applies at once, raising one after a cooling-off period.
+`rules` decides whether a bet or a deposit is allowed. The wallet asks it before every new bet and deposit, through `packages/rules-client`, and refuses when there is no valid answer (`RULES_UNAVAILABLE`, 503). A denial is final for its bet or deposit id. An allowance is valid only while its authorization is open; until the money has moved, a repeated request is checked again: the player's eligibility always, the limits once the authorization has expired. Limits per day, week and month are checked against counters built from ledger events plus the amounts still on their way, serialised per player and currency, so concurrent bets cannot exceed them together. The exception is a post to the ledger that hangs for longer than the authorization time-out (5 minutes by default): its amount has stopped counting when it lands ([details](docs/runbooks/rules-operations.md#incidents)). What a licence demands goes into the `floor` of a global or jurisdiction configuration, which no narrower scope can loosen. Lowering a limit applies at once, raising one after a cooling-off period.
 
 - Design: section 5 of `docs/superpowers/specs/2026-12-29-rules-and-rng-design.md`; plan and failure analysis: `docs/superpowers/plans/2026-12-29-rules-service.md`
 - [Operations](docs/runbooks/rules-operations.md): first start, configuration, limits, self-exclusion, reconciliation, rebuild, incidents

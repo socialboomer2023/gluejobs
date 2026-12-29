@@ -192,4 +192,5 @@ Recorded with their reasons in `docs/superpowers/plans/2026-12-29-rules-service.
 - A pending raise is a row of `pending_limit_changes`; `limit_changes` is the append-only history.
 - Play time continues across sessions unless there was a real break.
 - `scope_key` of a currency can name a jurisdiction (`DE:EUR`). Fields that must not be loosened by narrower scopes can only be set in wide ones.
-- The KYC level reaches the service by a new event, `player.kyc_level_set`.
+- The KYC level reaches the service by a new event, `player.kyc_level_set`, for level 0 too. Until it has arrived the level is unknown, which is no denial.
+- All times are those of the database, not of an instance.

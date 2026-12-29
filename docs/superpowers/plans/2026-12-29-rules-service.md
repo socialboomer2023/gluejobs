@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task by task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> **STATUS: EXECUTED. The repository is authoritative.** Differences from the text below: `applied_entries` finds the stake of a refund in either order of arrival; checks are also refused for a player with an open dead letter of a player event; `openForService` also looks for players that only the ledger knows; `services/rules/src/rebuild-cli.ts` holds the command; `toRulesError` turns unknown defects into `RULES_UNAVAILABLE` with `retryable: false`; a waiting raise is in `pending_limit_changes`; the exact shape of `closeAfterStop` and its time limit were added to `RulesRuntime`.
+> **STATUS: EXECUTED, corrected after an independent review (replays, floor, net loss, time, reconciliation; the passages say so). The repository is authoritative.** Differences from the text below: `applied_entries` finds the stake of a refund in either order of arrival; checks are also refused for a player with an open dead letter of a player event; `openForService` also looks for players that only the ledger knows; `services/rules/src/rebuild-cli.ts` holds the command; `toRulesError` turns unknown defects into `RULES_UNAVAILABLE` with `retryable: false`; a waiting raise is in `pending_limit_changes`; the exact shape of `closeAfterStop` and its time limit were added to `RulesRuntime`.
 
 **Goal:** No bet and no deposit is accepted unless the rules service has allowed it: player status, self-exclusion, jurisdiction, KYC, bet size, session time, and deposit, wager and loss limits per day, week and month. Every decision and every change of a limit is recorded with the configuration version behind it, and the counters behind the limits agree with the ledger.
 
@@ -48,15 +48,17 @@
 
 **Stale player data.** Lag of the `player` topic is dangerous: a self-exclusion on its way is not enforced. `Freshness` samples the lag of that consumer group; if it has not been zero for `maxEventLagMs` (default 60 s), or the broker does not answer for that long, checks are refused. It cannot see events that wait in the player service's outbox: the relay alert covers that (runbook).
 
-**Late and repeated player events.** Each kind of data stores the outbox number of the event it came from; an older event that is replayed later changes nothing. A status event for a player without `player.created` is stored rather than dead-lettered: the player stays refused as long as the jurisdiction is unknown, and the exclusion is already there when it becomes known.
+**Late and repeated player events.** Each kind of data stores the outbox number of the event it came from; an older event that is replayed later changes nothing. The time of the event is stored too, and if number and time contradict each other by more than a minute, the event is dead-lettered instead of skipped: after a restore the numbers can begin again *(added after review)*. The time alone cannot give the order, because it is the start of a transaction that may have waited for a lock. A status event for a player without `player.created` is stored rather than dead-lettered: the player stays refused as long as the jurisdiction is unknown, and the exclusion is already there when it becomes known.
 
 **Sessions.** One active session per player, enforced by a unique index, so starting again returns the running one. A bet without a session starts one. A session that begins sooner than `minBreakMs` after the last activity continues the time already played; otherwise ending and starting again would reset the limit. A refused bet does not count as activity for `session_limit`, so the player can take the break.
 
-**Unknown player.** `RULES_UNAVAILABLE`, retryable, nothing stored. A verdict would stick to the bet id although the registration event may arrive a second later.
+**Time** *(corrected after review)*. Everything goes by `clock_timestamp()` of the rules database, read after the wait for the lock. The clock of an instance decides nothing but the age of the last lag sample, which is monotonic.
+
+**Unknown player, unknown KYC level.** `RULES_UNAVAILABLE`, retryable, nothing stored. A verdict would stick to the bet id although the registration event may arrive a second later.
 
 **Configuration.** Scopes from general to specific: global, country, jurisdiction, currency, currency within a jurisdiction (`DE:EUR`), game, player. The most specific one that sets a field wins, field by field; `null` means "no limit". Jurisdiction permission, offset, cooling-off and authorization time exist only in global and jurisdiction scopes, session times also per player, period limits not per game. Everything else of a jurisdiction can be loosened by a narrower scope, so what a licence demands goes into `floor` (global and jurisdiction only): it is applied after the merge as minimum or maximum, and the strictest of several counts *(added after review)*. The writer names the version it creates: a retry returns the stored version, two writers cannot both succeed. `effectiveFrom` must not be in the past. Rows are immutable, so parsed rules are cached by row id and a cache can never be stale; which rows apply is read from the database in every check.
 
-**Serving flag.** It is in the database, so all instances follow it, and it starts as false: an installation without history must not evaluate limits against empty counters. `openForService` sets it after lag 0, no open dead letters, and a comparison of every player with the ledger. A rebuild clears it first. A generation number stops an `openForService` that began before a rebuild from ending it. The counters are read in the same statement as the flag, so a check sees either the flag cleared or the counters present.
+**Serving flag.** It is in the database, so all instances follow it, and it starts as false: an installation without history must not evaluate limits against empty counters. `openForService` sets it after lag 0, no open dead letters, and a comparison of every player with the ledger, in every column that a limit uses (`returned` is recomputed from the counted entries). A rebuild clears it first. A generation number stops an `openForService` that began before a rebuild from ending it. The counters are read in the same statement as the flag, so a check sees either the flag cleared or the counters present.
 
 **Retry-safety of every write.** Checks: by id, with a fingerprint. Limits: setting the present value again, or asking for the raise that is already pending, changes nothing and does not restart the period. Sessions: the active one is returned. Acknowledgement: idempotent. Configuration: by version.
 
@@ -164,7 +166,7 @@ KAFKA_BROKERS=localhost:9092 KAFKA_CONTROL=$PWD/infra/kafka/local-broker.sh npm 
 
 **Files:** Create `src/limits.ts`, `src/limits.test.ts`.
 
-**Interfaces:** `Limits.set(input)`, `.get(playerId)`, `.cancelPending(input)`, `.applyDueLimitChanges(now)`.
+**Interfaces:** `Limits.set(input)`, `.get(playerId)`, `.cancelPending(input)`, `.applyDueLimitChanges()`.
 
 - [ ] **Step 1:** Failing tests: state machine of lower, raise, remove, cancel, repeat, raise replaced by another raise; not before the period ends, from its end on; two appliers; operator maximum; history row and event for each change; a lowered limit binds the next bet.
 - [ ] **Step 2:** Implement. Commit `feat(rules): player limits with cooling-off`.
