@@ -9,6 +9,8 @@ export * from './internal-auth';
 export interface CreateAppOptions {
   /** How callers are recognised: `internalAuth(...)` for a service that only other services call. Required outside tests. */
   auth?: AuthMode;
+  /** How many proxies stand in front, whose `X-Forwarded-For` is believed. Default 0: the address of a client is that of the connection. */
+  trustedProxies?: number;
   /** Applied to every error before it is answered, for example to give errors of a database driver a type. */
   mapError?: (e: unknown) => unknown;
   /**
@@ -115,6 +117,7 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
     routerOptions: { maxParamLength: MAX_PARAM_LENGTH },
     // HEAD of a GET route must not run the handler (e.g. a full audit scan): it is a typed 404.
     exposeHeadRoutes: false,
+    ...(opts.trustedProxies ? { trustProxy: (_address: string, hop: number) => hop < opts.trustedProxies! } : {}),
     ...(opts.requestIds ? { requestIdHeader: false as const, genReqId: (req: { headers: Record<string, string | string[] | undefined> }) => {
       const given = req.headers['x-request-id'];
       return opts.requestIds === 'accept' && typeof given === 'string' && REQUEST_ID_RE.test(given) ? given : randomUUID();
@@ -165,6 +168,8 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
         app.log.error({ code: err.code, detail: err.detail, causeMessage: causeMessageOf(err) }, err.message);
       }
       // A retryable outage tells well-behaved clients when to come back.
+      const wait = (err.detail as { retryAfterMs?: unknown } | undefined)?.retryAfterMs;
+      if (status === 429 && typeof wait === 'number') reply.header('Retry-After', String(Math.max(1, Math.ceil(wait / 1000))));
       if (status === 503 && (err.detail as { retryable?: unknown } | undefined)?.retryable === true) reply.header('Retry-After', '1');
       return reply.status(status).send({ error: { code: err.code, message: err.message, detail: err.detail } });
     }
