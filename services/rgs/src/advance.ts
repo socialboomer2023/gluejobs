@@ -1,0 +1,416 @@
+import type { Pool, PoolClient } from '@gp/db';
+import { ErrorCode, PlatformError, validateDrawValue, type DrawResult } from '@gp/contracts';
+import { resolveChecked, type GameConfig, type JsonObject, type PlacedBet, type PlanDraw } from '@gp/game-sdk';
+import { fingerprint } from '@gp/idempotency';
+import type { Queryable } from '@gp/outbox';
+import { VirtualProvider } from '@gp/rng-client';
+import { sha256Hex } from '@gp/rng/src/fair';
+import type { BetWallet, ReserveBet } from '@gp/wallet-client';
+import { emitBet, type BetRow } from './bets';
+import { appendRoundEvent } from './chain';
+import type { Configs } from './configs';
+import { toRgsError, unavailable, type Guard } from './errors';
+import { emitRound, isOpen, lockRound, lockRow, pinned, roundRef, voidRound, type RngPort, type RoundRow, type RoundState } from './rounds';
+import { readTime, transaction, type Clock } from './store';
+
+/** For metrics. Names and labels never hold player data. */
+export interface Metric {
+  name: 'round_state' | 'bets_per_round' | 'draw_latency_ms' | 'settlement_lag_ms';
+  value: number;
+  labels: { tableId: string; gameId: string; state?: RoundState };
+}
+
+export interface AdvancerDeps {
+  pool: Pool;
+  configs: Configs;
+  rng: RngPort;
+  wallet: BetWallet;
+  guard: Guard;
+  now: Clock;
+  metric: (m: Metric) => void;
+  reservationTtlMs: number;
+  /** Longest time for which a request to the wallet can still take effect after it was sent. */
+  cancelGraceMs: number;
+  /** How long a claimed round is left to its worker. */
+  leaseMs: number;
+  retry: { baseMs: number; maxMs: number };
+  /** Calls to the wallet at the same time, over all rounds of this instance. */
+  closeConcurrency: number;
+}
+
+/** What a stored draw looks like to a game. */
+interface StoredDraw extends PlanDraw { drawId: string }
+
+const CLOSE_BATCH = 200;
+const ROUNDS_AT_ONCE = 4;
+/** A contradiction between wallet and engine does not go away by itself; asking for it often helps nobody. */
+const CONTRADICTION_RETRY_MS = 5 * 60_000;
+
+/** The codes that say "not now". Everything else that the wallet says is about the bet. */
+const isOutage = (e: PlatformError): boolean => e.code === ErrorCode.WALLET_UNAVAILABLE || e.code === ErrorCode.LEDGER_UNAVAILABLE || e.code === ErrorCode.RULES_UNAVAILABLE || e.code === ErrorCode.RGS_UNAVAILABLE;
+
+export async function storedDraws(db: Queryable, roundId: string): Promise<StoredDraw[]> {
+  return (await db.query('select purpose, draw_seq, value, draw_id from round_draws where round_id = $1 order by idx', [roundId])).rows.map((r) => ({ purpose: r.purpose, drawSeq: r.draw_seq, value: r.value, drawId: r.draw_id }));
+}
+export const placedBetOf = (b: Pick<BetRow, 'bet_id' | 'bet_type' | 'amount' | 'selection'>): PlacedBet<JsonObject> => ({ betId: b.bet_id, betType: b.bet_type, amount: BigInt(b.amount), selection: b.selection });
+export const outcomeHashOf = (outcome: { results: JsonObject; display: JsonObject }): string => fingerprint({ results: outcome.results, display: outcome.display });
+/** Covers who is paid what, in the order in which the bets were stored. */
+export const payoutsHashOf = (payouts: readonly { betId: string; payout: bigint }[]): string => fingerprint(payouts.map((p) => [p.betId, p.payout]));
+
+class Limiter {
+  private free: number;
+  private readonly waiting: (() => void)[] = [];
+  constructor(n: number) { this.free = n; }
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.free > 0) this.free--; else await new Promise<void>((ok) => { this.waiting.push(ok); });
+    try { return await fn(); } finally { const next = this.waiting.shift(); if (next) next(); else this.free++; }
+  }
+}
+
+/**
+ * Moves rounds on. `advance` looks at what is stored, does the next step, and repeats that until nothing is left to do or something
+ * has to be waited for. Every step is one transaction, or a call to another service that may be repeated followed by one transaction.
+ * So it makes no difference whether a round is continued by the same worker, by another one at the same time, or after a crash.
+ */
+export class Advancer {
+  private readonly closing: Limiter;
+  private readonly providers: Record<'standard' | 'fair', VirtualProvider>;
+
+  constructor(private readonly o: AdvancerDeps) {
+    this.closing = new Limiter(o.closeConcurrency);
+    this.providers = { standard: new VirtualProvider(o.rng, 'standard'), fair: new VirtualProvider(o.rng, 'fair') };
+  }
+
+  // ---- work queue ----
+
+  /** Claims due rounds and advances them. Returns how many were claimed. */
+  async runDue(limit = 20, signal?: AbortSignal): Promise<number> {
+    const now = await readTime(this.o.pool, this.o.now);
+    const { rows } = await this.o.pool.query(
+      `update rounds set due_at = $2 where round_id in (select round_id from rounds where due_at <= $1 order by due_at limit $3 for update skip locked) returning round_id`,
+      [now, new Date(now.getTime() + this.o.leaseMs), limit],
+    );
+    const queue = rows.map((r) => r.round_id as string);
+    const work = async () => {
+      for (let id = queue.shift(); id !== undefined && !signal?.aborted; id = queue.shift()) {
+        // The lease brings the round back if this fails.
+        try { await this.advance(id, signal); } catch (e) { this.o.guard.report('advance', e, { roundId: id }); }
+      }
+    };
+    await Promise.all(Array.from({ length: ROUNDS_AT_ONCE }, work));
+    return rows.length;
+  }
+
+  /** Does everything that can be done for the round now, and returns the state it is left in. Throws only when our own database fails. */
+  async advance(roundId: string, signal?: AbortSignal): Promise<RoundState> {
+    for (;;) {
+      const { rows: [round] } = (await this.o.pool.query('select * from rounds where round_id = $1', [roundId])) as { rows: RoundRow[] };
+      if (!round) throw new PlatformError(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
+      if (signal?.aborted) return round.state; // the lease brings it back
+      if (!(await this.step(round))) return round.state;
+    }
+  }
+
+  /** One step. True: the state has changed, look again. */
+  private async step(round: RoundRow): Promise<boolean> {
+    switch (round.state) {
+      case 'OPEN': return this.endBetting(round);
+      case 'LOCKED': return this.transition(round, 'DRAWING', 'drawing');
+      case 'DRAWING': return this.drawAndResolve(round);
+      case 'RESOLVED': return this.transition(round, 'SETTLING', 'settling');
+      case 'SETTLING': case 'SETTLED': case 'VOIDED': return this.finish(round);
+    }
+  }
+
+  /** Runs `change` under the row lock if the round is still in the state that the caller has seen. */
+  private async inState(round: RoundRow, change: (c: PoolClient, locked: RoundRow, now: Date) => Promise<void>): Promise<void> {
+    await transaction(this.o.pool, async (c) => {
+      const locked = await lockRow(c, round.round_id);
+      if (locked?.state === round.state) await change(c, locked, await readTime(c, this.o.now));
+    });
+  }
+
+  private metric(name: Metric['name'], value: number, round: RoundRow, state?: RoundState): void {
+    this.o.metric({ name, value, labels: { tableId: round.table_id, gameId: round.game_id, ...(state ? { state } : {}) } });
+  }
+
+  private async transition(round: RoundRow, to: 'DRAWING' | 'SETTLING', event: string): Promise<true> {
+    await this.inState(round, async (c, _locked, now) => {
+      await c.query('update rounds set state = $2, attempts = 0 where round_id = $1', [round.round_id, to]);
+      await appendRoundEvent(c, round.round_id, event, {}, now);
+    });
+    this.metric('round_state', 1, round, to);
+    return true;
+  }
+
+  /**
+   * Stops working on a round for now and says when to look again. Whoever has changed the round since it was read wins: then it is due
+   * at once, so that no change is slept over.
+   */
+  private async rest(round: RoundRow, failed: boolean): Promise<false> {
+    await transaction(this.o.pool, async (c) => {
+      const locked = (await lockRow(c, round.round_id))!;
+      const now = await readTime(c, this.o.now);
+      let due: Date | null = now;
+      let attempts = 0;
+      if (failed) {
+        attempts = locked.attempts + 1;
+        due = this.after(now, locked.attempts);
+      } else if (locked.state === round.state) {
+        const { rows: [open] } = await c.query('select min(due_at) as next from bets where round_id = $1 and closed_at is null', [round.round_id]);
+        const next: Date | null = open.next;
+        if (locked.state === 'OPEN') due = next && next < locked.closes_at ? next : locked.closes_at;
+        else if (locked.finished_at === null) due = next ?? now;
+        else due = this.needsReveal(locked) ? now : null;
+      }
+      await c.query('update rounds set due_at = $2, attempts = $3 where round_id = $1', [round.round_id, due, attempts]);
+    });
+    return false;
+  }
+
+  private after(now: Date, failures: number): Date { return new Date(now.getTime() + Math.min(this.o.retry.maxMs, this.o.retry.baseMs * 2 ** Math.min(failures, 20))); }
+
+  // ---- betting, drawing, resolving ----
+
+  private async endBetting(round: RoundRow): Promise<boolean> {
+    const outage = await this.closeBets(round);
+    let ended = false;
+    await this.inState(round, async (c, locked, now) => {
+      if (isOpen(locked, now)) return;
+      // The player of an instant round ends the betting by playing. One who never came back gets the stake back.
+      if (locked.mode === 'instant') await voidRound(c, locked, now, 'not_played'); else await lockRound(c, locked, now);
+      ended = true;
+    });
+    if (!ended) return this.rest(round, outage);
+    this.metric('round_state', 1, round, round.mode === 'instant' ? 'VOIDED' : 'LOCKED');
+    return true;
+  }
+
+  private async drawAndResolve(round: RoundRow): Promise<boolean> {
+    let draws = await storedDraws(this.o.pool, round.round_id);
+    if (draws.length === 0) {
+      let results: DrawResult[];
+      try {
+        if (round.draw_mode === 'fair') await this.o.rng.setClientSeed(round.round_id, round.client_seed!);
+        results = await this.providers[round.draw_mode].getResults(round.round_id, round.draw_plan.map((p) => p.spec));
+        this.assertPlanned(round, results);
+      } catch (e) {
+        this.o.guard.report('draw', e, { roundId: round.round_id });
+        return this.giveUpIfLate(round);
+      }
+      draws = await this.storeDraws(round, results);
+      if (draws.length === 0) return true; // no longer DRAWING
+    }
+    try {
+      await this.resolve(round, draws);
+    } catch (e) {
+      const error = toRgsError(e);
+      this.o.guard.report('resolve', error, { roundId: round.round_id });
+      return this.rest(round, true); // never voided: there is a result, only this build cannot tell what it means
+    }
+    return true;
+  }
+
+  /** The RNG client has checked each draw; this makes sure that they are the ones that were registered when the round was opened. */
+  private assertPlanned(round: RoundRow, results: DrawResult[]): void {
+    const fits = results.length === round.draw_plan.length && round.draw_plan.every((p, i) => {
+      const r = results[i]!;
+      return r.roundId === round.round_id && r.purpose === p.spec.purpose && r.drawSeq === p.drawSeq && r.mode === round.draw_mode && validateDrawValue(p.spec, r.value);
+    });
+    if (!fits) throw unavailable('the draws do not follow the plan of the round', 'draws_not_planned', true);
+  }
+
+  /** After a failed attempt: voids the round if its deadline has passed, otherwise tries again later. */
+  private async giveUpIfLate(round: RoundRow): Promise<boolean> {
+    let voided = false;
+    await this.inState(round, async (c, locked, now) => {
+      if (now < locked.draw_deadline_at!) return;
+      if ((await c.query('select 1 from round_draws where round_id = $1 limit 1', [round.round_id])).rowCount) return; // another worker had more luck
+      await voidRound(c, locked, now, 'draw_timeout');
+      voided = true;
+    });
+    if (!voided) return this.rest(round, true);
+    this.metric('round_state', 1, round, 'VOIDED');
+    return true;
+  }
+
+  /** Stores the draws, in a transaction of their own, before anything is computed from them. Returns what is stored, whoever stored it. */
+  private async storeDraws(round: RoundRow, results: DrawResult[]): Promise<StoredDraw[]> {
+    let latency: number | undefined;
+    await this.inState(round, async (c, locked, now) => {
+      if ((await c.query('select 1 from round_draws where round_id = $1 limit 1', [round.round_id])).rowCount) return;
+      for (const [idx, d] of results.entries()) {
+        await c.query('insert into round_draws (round_id, idx, purpose, draw_seq, mode, draw_id, log_seq, value, created_at) values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)', [round.round_id, idx, d.purpose, d.drawSeq, d.mode, d.drawId, d.seq, JSON.stringify(d.value), now]);
+      }
+      await appendRoundEvent(c, round.round_id, 'drawn', { draws: results.map((d) => ({ purpose: d.purpose, drawSeq: d.drawSeq, drawId: d.drawId, logSeq: d.seq, value: d.value })) }, now);
+      latency = now.getTime() - locked.locked_at!.getTime();
+    });
+    if (latency !== undefined) this.metric('draw_latency_ms', latency, round);
+    const stored = await storedDraws(this.o.pool, round.round_id);
+    if (stored.length > 0 && stored.some((s, i) => s.drawId !== results[i]?.drawId || fingerprint(s.value) !== fingerprint(results[i]!.value))) {
+      this.o.guard.report('drawMismatch', unavailable('the RNG service has given different draws for one round; the first ones count', 'draw_mismatch', false), { roundId: round.round_id });
+    }
+    return stored;
+  }
+
+  private async resolve(round: RoundRow, draws: StoredDraw[]): Promise<void> {
+    const { game, config } = await this.o.configs.load(this.o.pool, round.config_key, round.config_version);
+    let count = 0;
+    await this.inState(round, async (c, _locked, now) => {
+      const { rows: bets } = (await c.query(`select * from bets where round_id = $1 and state = 'ACCEPTED' order by seq`, [round.round_id])) as { rows: BetRow[] };
+      const { results, display, payouts } = resolveChecked(game, { roundId: round.round_id, config: config as GameConfig, bets: bets.map(placedBetOf) }, round.draw_plan, draws.map(({ drawId: _d, ...d }) => d));
+      const updated = await c.query('update bets set payout = x.payout from unnest($2::text[], $3::bigint[]) as x(bet_id, payout) where bets.bet_id = x.bet_id and bets.round_id = $1', [round.round_id, payouts.map((p) => p.betId), payouts.map((p) => p.payout.toString())]);
+      if (updated.rowCount !== bets.length) throw new Error('not every bet has got its payout');
+      const outcomeHash = outcomeHashOf({ results, display });
+      await c.query(`update rounds set state = 'RESOLVED', outcome = $2::jsonb, outcome_hash = $3, resolved_at = $4, attempts = 0 where round_id = $1`, [round.round_id, JSON.stringify({ results, display }), outcomeHash, now]);
+      await appendRoundEvent(c, round.round_id, 'resolved', { results, outcomeHash, bets: bets.length, payoutsHash: payoutsHashOf(payouts) }, now);
+      await emitRound(c, 'resolved', round.round_id, { ...roundRef(round), ...pinned(round), results, outcomeHash, resolvedAt: now.toISOString() });
+      count = bets.length;
+    });
+    this.metric('round_state', 1, round, 'RESOLVED');
+    this.metric('bets_per_round', count, round);
+  }
+
+  // ---- closing ----
+
+  /** Closes the bets, then the round, and publishes the server seed of a fair round. */
+  private async finish(round: RoundRow): Promise<boolean> {
+    let outage = false;
+    if (round.finished_at === null) {
+      outage = await this.closeBets(round);
+      let lag: number | undefined;
+      await this.inState(round, async (c, locked, now) => {
+        if (locked.finished_at !== null || (await c.query('select 1 from bets where round_id = $1 and closed_at is null limit 1', [round.round_id])).rowCount) return;
+        const { rows: totals } = await c.query(
+          `select currency, count(*)::int as bets, sum(amount)::text as wagered, coalesce(sum(payout), 0)::text as paid from bets where round_id = $1 and state = 'SETTLED' group by currency order by currency`, [round.round_id],
+        );
+        const settled = locked.state === 'SETTLING';
+        await c.query('update rounds set state = $2, finished_at = $3, attempts = 0 where round_id = $1', [round.round_id, settled ? 'SETTLED' : 'VOIDED', now]);
+        await appendRoundEvent(c, round.round_id, settled ? 'settled' : 'refunded', { totals }, now);
+        if (settled) await emitRound(c, 'settled', round.round_id, { ...roundRef(round), settledAt: now.toISOString(), totals });
+        lag = settled ? now.getTime() - locked.resolved_at!.getTime() : undefined;
+      });
+      if (lag !== undefined) { this.metric('settlement_lag_ms', lag, round); this.metric('round_state', 1, round, 'SETTLED'); }
+    }
+    let unrevealed = false;
+    if (this.needsReveal(round)) {
+      try { await this.reveal(round); } catch (e) { unrevealed = true; this.o.guard.report('reveal', e, { roundId: round.round_id }); }
+    }
+    const { rows: [now] } = (await this.o.pool.query('select state, finished_at from rounds where round_id = $1', [round.round_id])) as { rows: RoundRow[] };
+    if (now!.state !== round.state) return true; // SETTLING has become SETTLED
+    return this.rest(round, outage || unrevealed);
+  }
+
+  private needsReveal(round: RoundRow): boolean { return round.draw_mode === 'fair' && round.server_seed === null && round.state !== 'OPEN'; }
+
+  private async reveal(round: RoundRow): Promise<void> {
+    await this.o.rng.close(round.round_id);
+    const { serverSeed, clientSeed } = await this.o.rng.reveal(round.round_id);
+    // A voided round may have been given up before the RNG service got the client seed.
+    if (sha256Hex(Buffer.from(serverSeed, 'hex')) !== round.commitment || (clientSeed !== round.client_seed && !(clientSeed === null && round.state === 'VOIDED'))) {
+      throw unavailable('the revealed seeds are not those of the round', 'seed_mismatch', false);
+    }
+    await transaction(this.o.pool, async (c) => {
+      const locked = await lockRow(c, round.round_id);
+      if (locked!.server_seed !== null) return;
+      const now = await readTime(c, this.o.now);
+      await c.query('update rounds set server_seed = $2 where round_id = $1', [round.round_id, serverSeed]);
+      await appendRoundEvent(c, round.round_id, 'revealed', { serverSeed }, now);
+    });
+  }
+
+  /**
+   * Closes every open bet that is due, a few at a time. True: the wallet is away, there is no point in going on. A bet that fails for
+   * reasons of its own is put off and does not hold up the others.
+   */
+  private async closeBets(round: RoundRow): Promise<boolean> {
+    // While there is no result, only bets that were not accepted can be closed.
+    const states = round.state === 'OPEN' ? ['CANCELLING'] : ['CANCELLING', 'ACCEPTED'];
+    for (;;) {
+      const now = await readTime(this.o.pool, this.o.now);
+      const { rows } = (await this.o.pool.query('select * from bets where round_id = $1 and closed_at is null and state = any($2) and (due_at is null or due_at <= $3) order by seq limit $4', [round.round_id, states, now, CLOSE_BATCH])) as { rows: BetRow[] };
+      if (rows.length === 0) return false;
+      let outage = false;
+      const attempts = await Promise.allSettled(rows.map((bet) => this.closing.run(async () => { if (!outage && (await this.closeBet(round, bet))) outage = true; })));
+      const failed = attempts.find((a) => a.status === 'rejected');
+      if (failed) throw (failed as PromiseRejectedResult).reason;
+      if (outage) return true;
+    }
+  }
+
+  /** True: the wallet is away. */
+  private async closeBet(round: RoundRow, bet: BetRow): Promise<boolean> {
+    let to: 'SETTLED' | 'VOIDED' | 'CANCELLED' | 'wait';
+    try {
+      if (bet.state === 'CANCELLING') to = await this.cancel(round, bet);
+      else if (round.state === 'VOIDED') to = await this.refund(bet);
+      else { await this.o.wallet.settle(bet.bet_id, BigInt(bet.payout!)); to = 'SETTLED'; }
+    } catch (raw) {
+      const e = toRgsError(raw);
+      this.o.guard.report('closeBet', e, { roundId: round.round_id, betId: bet.bet_id });
+      if (isOutage(e)) return true;
+      await this.postpone(bet, CONTRADICTION_RETRY_MS, e.code);
+      return false;
+    }
+    if (to === 'wait') return false;
+    await this.recordClosed(round.round_id, bet.bet_id, to);
+    return false;
+  }
+
+  /** Returns the stake of an accepted bet of a voided round. If the wallet has done so by itself, all the better. */
+  private async refund(bet: BetRow): Promise<'VOIDED'> {
+    try { await this.o.wallet.refund(bet.bet_id); } catch (e) { if (!stateOf(e, 'EXPIRED')) throw e; }
+    return 'VOIDED';
+  }
+
+  /** Makes sure that nothing is reserved for a bet that was never accepted, although it is unknown what its requests have done. */
+  private async cancel(round: RoundRow, bet: BetRow): Promise<'CANCELLED' | 'wait'> {
+    const refund = async (): Promise<'CANCELLED' | 'pending' | 'unknown'> => {
+      try {
+        await this.o.wallet.refund(bet.bet_id);
+        return 'CANCELLED';
+      } catch (e) {
+        // EXPIRED: the wallet has returned the stake, or has given the reservation up and goes on looking for it by itself.
+        if (stateOf(e, 'REJECTED') || stateOf(e, 'EXPIRED')) return 'CANCELLED';
+        if (stateOf(e, 'PENDING')) return 'pending';
+        if (e instanceof PlatformError && e.code === ErrorCode.NOT_FOUND) return 'unknown';
+        throw e;
+      }
+    };
+    let result = await refund();
+    if (result === 'pending') {
+      // The wallet does not know either whether the ledger has the reservation. Repeating it decides that, one way or the other.
+      const again: ReserveBet = { betId: bet.bet_id, roundId: bet.round_id, playerId: bet.player_id, currency: bet.currency, amount: BigInt(bet.amount), game: round.game_id, ttlMs: this.o.reservationTtlMs };
+      try { await this.o.wallet.reserve(again); } catch (e) { if (!(e instanceof PlatformError) || isOutage(e)) throw e; }
+      result = await refund();
+      if (result === 'pending') { await this.postpone(bet, this.o.retry.maxMs, 'WALLET_PENDING'); return 'wait'; }
+    }
+    if (result === 'CANCELLED') return result;
+    // The wallet does not know the bet. A request may still be on its way.
+    const settledAt = bet.last_attempt_at.getTime() + this.o.cancelGraceMs;
+    const now = await readTime(this.o.pool, this.o.now);
+    if (now.getTime() >= settledAt) return 'CANCELLED';
+    await this.o.pool.query('update bets set due_at = $2 where bet_id = $1 and closed_at is null', [bet.bet_id, new Date(settledAt)]);
+    return 'wait';
+  }
+
+  private async postpone(bet: BetRow, maxMs: number, code: string): Promise<void> {
+    const now = await readTime(this.o.pool, this.o.now);
+    const wait = Math.min(maxMs, this.o.retry.baseMs * 2 ** Math.min(bet.close_attempts, 20));
+    await this.o.pool.query('update bets set due_at = $2, close_attempts = close_attempts + 1, last_error = $3 where bet_id = $1 and closed_at is null', [bet.bet_id, new Date(now.getTime() + wait), code]);
+  }
+
+  private async recordClosed(roundId: string, betId: string, to: 'SETTLED' | 'VOIDED' | 'CANCELLED'): Promise<void> {
+    await transaction(this.o.pool, async (c) => {
+      const round = (await lockRow(c, roundId))!;
+      const now = await readTime(c, this.o.now);
+      const { rows: [bet] } = (await c.query('update bets set state = $2, closed_at = $3, due_at = null, last_error = null where bet_id = $1 and closed_at is null returning *', [betId, to, now])) as { rows: BetRow[] };
+      if (!bet) return; // another worker was faster
+      await appendRoundEvent(c, roundId, `bet_${to.toLowerCase()}`, { betId, ...(to === 'SETTLED' ? { payout: bet.payout } : {}) }, now);
+      if (to === 'SETTLED') await emitBet(c, 'settled', round, bet, { payout: bet.payout, settledAt: now.toISOString() });
+      if (to === 'VOIDED') await emitBet(c, 'voided', round, bet, { voidedAt: now.toISOString() });
+    });
+  }
+}
+
+const stateOf = (e: unknown, state: string): boolean => e instanceof PlatformError && e.code === ErrorCode.INVALID_STATE && e.detail.state === state;
