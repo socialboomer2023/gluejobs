@@ -148,6 +148,12 @@ export class Configs {
     return loaded;
   }
 
+  /** The newest version, also one that is not in force yet, or null: what somebody has in mind who sets up a table now. */
+  async newest(configKey: string): Promise<LoadedConfig | null> {
+    const last = (await this.list(configKey)).at(-1);
+    return last ? this.load(this.o.pool, configKey, last.version) : null;
+  }
+
   async list(configKey: string): Promise<StoredConfig[]> {
     return (await this.o.pool.query('select * from game_configs where config_key = $1 order by version', [parseInput(z.string(), configKey)])).rows.map(toStored);
   }

@@ -39,6 +39,12 @@ export interface BetRow {
   accepted_at: Date | null;
   closed_at: Date | null;
   close_attempts: number;
+  /** A stake that follows this bet. */
+  parent_bet_id: string | null;
+  /** Null in games without seats. */
+  seat: number | null;
+  /** What the bet adds to the exposure of the round. Null: `max_payout`. */
+  exposure: string | null;
 }
 
 export interface PlaceBet {
@@ -69,6 +75,10 @@ export interface Bet {
   createdAt: Date;
   acceptedAt: Date | null;
   closedAt: Date | null;
+  /** In games with seats. */
+  seat?: number;
+  /** The bet that this one follows, such as the first stake for that of a double. */
+  parentBetId?: string | null;
 }
 export type PlacedBetResult = Bet & { /** The bet had been accepted before. */ replayed: boolean; realityCheckDue: boolean };
 
@@ -82,11 +92,18 @@ export interface HistoryItem extends Omit<Bet, 'playerId'> {
 export const toBet = (r: BetRow): Bet => ({
   betId: r.bet_id, betKey: r.bet_key, roundId: r.round_id, playerId: r.player_id, currency: r.currency, amount: BigInt(r.amount), betType: r.bet_type, selection: r.selection, state: r.state,
   payout: r.payout === null ? null : BigInt(r.payout), refusal: r.refusal, createdAt: r.created_at, acceptedAt: r.accepted_at, closedAt: r.closed_at,
+  ...(r.seat === null ? {} : { seat: r.seat, parentBetId: r.parent_bet_id }),
 });
 
 export const emitBet = (c: PoolClient, type: 'placed' | 'settled' | 'voided', round: RoundRow, bet: BetRow, more: object) => enqueueEvent(c, {
   type: `rgs.bet.${type}`, version: 1, key: bet.bet_id, producer: 'rgs',
   payload: { betId: bet.bet_id, ...roundRef(round), ...pinned(round), playerId: bet.player_id, currency: bet.currency, betType: bet.bet_type, amount: bet.amount, ...more },
+});
+
+/** What the history of the round says about an accepted bet. */
+export const acceptedFacts = (b: BetRow) => ({
+  betId: b.bet_id, playerId: b.player_id, currency: b.currency, amount: b.amount, betType: b.bet_type, selection: b.selection, maxPayout: b.max_payout,
+  ...(b.seat === null ? {} : { seat: b.seat, parentBetId: b.parent_bet_id, exposure: b.exposure }),
 });
 
 const INT64_MAX = 9_223_372_036_854_775_807n;
@@ -101,8 +118,8 @@ const HistorySchema = z.object({ playerId, limit: z.number().int().min(1).max(10
 const REFUSALS: ReadonlySet<ErrorCode> = new Set([
   ErrorCode.RULE_VIOLATION, ErrorCode.INSUFFICIENT_FUNDS, ErrorCode.CURRENCY_INACTIVE, ErrorCode.VALIDATION, ErrorCode.NOT_FOUND, ErrorCode.IDEMPOTENCY_CONFLICT, ErrorCode.INVALID_STATE,
 ]);
-const violation = (rule: string, message: string, detail: Record<string, unknown> = {}): never => refuse(ErrorCode.RULE_VIOLATION, message, { rule, ...detail });
-const rethrow = (r: Refusal): never => refuse(r.code, r.message, r.detail);
+export const violation = (rule: string, message: string, detail: Record<string, unknown> = {}): never => refuse(ErrorCode.RULE_VIOLATION, message, { rule, ...detail });
+export const rethrow = (r: Refusal): never => refuse(r.code, r.message, r.detail);
 
 export interface BetsDeps {
   pool: Pool;
@@ -113,7 +130,7 @@ export interface BetsDeps {
   reservationTtlMs: number;
 }
 
-type Verdict = { reserved: WalletBet } | { refusal: Refusal };
+export type Verdict = { reserved: WalletBet } | { refusal: Refusal };
 
 /**
  * Placing a bet: store it as PENDING under the round lock, where its worst case is added to the exposure; ask the wallet, which asks
@@ -127,23 +144,32 @@ export class Bets {
     const q = parseInput(PlaceSchema, input) as PlaceBet;
     const { bet, round, replayed } = await this.store(q);
     if (replayed) return { ...toBet(bet), replayed, realityCheckDue: false };
-    let verdict: Verdict;
+    const verdict = await this.askWallet(bet, round);
+    const outcome = await this.conclude(bet.bet_id, bet.round_id, verdict);
+    await this.returnIfLate(outcome, verdict);
+    if (outcome.state === 'REJECTED' || outcome.state === 'CANCELLING' || outcome.state === 'CANCELLED') return rethrow(outcome.refusal!);
+    return { ...toBet(outcome), replayed: false, realityCheckDue: 'reserved' in verdict && verdict.reserved.realityCheckDue };
+  }
+
+  /** Has the stake reserved, which asks the rules. Throws when nobody can tell what has happened. */
+  async askWallet(bet: BetRow, round: RoundRow): Promise<Verdict> {
     try {
       const reserved = await this.o.wallet.reserve({ betId: bet.bet_id, roundId: bet.round_id, playerId: bet.player_id, currency: bet.currency, amount: BigInt(bet.amount), game: round.game_id, ttlMs: this.o.reservationTtlMs });
       // Closed already: this attempt was slow, and the bet has been cancelled meanwhile.
-      verdict = reserved.state === 'RESERVED' ? { reserved } : { refusal: { code: ErrorCode.INVALID_STATE, message: 'betting is closed', detail: bettingClosed(round) } };
+      return reserved.state === 'RESERVED' ? { reserved } : { refusal: { code: ErrorCode.INVALID_STATE, message: 'betting is closed', detail: bettingClosed(round) } };
     } catch (e) {
       if (!(e instanceof PlatformError) || !REFUSALS.has(e.code)) throw e;
-      verdict = { refusal: { code: e.code, message: e.message, detail: e.detail } };
+      return { refusal: { code: e.code, message: e.message, detail: e.detail } };
     }
-    const outcome = await this.conclude(bet.bet_id, bet.round_id, verdict);
-    if (outcome.state === 'CANCELLED' && 'reserved' in verdict) {
-      // This attempt took longer than anybody was ready to wait: the bet had been given up as unknown to the wallet. Nobody will look for
-      // the stake again. If returning it fails, the wallet does so when the reservation expires.
-      try { await this.o.wallet.refund(bet.bet_id); } catch (e) { this.o.guard.report('returnLateStake', e, { roundId: bet.round_id, betId: bet.bet_id }); }
-    }
-    if (outcome.state === 'REJECTED' || outcome.state === 'CANCELLING' || outcome.state === 'CANCELLED') return rethrow(outcome.refusal!);
-    return { ...toBet(outcome), replayed: false, realityCheckDue: 'reserved' in verdict && verdict.reserved.realityCheckDue };
+  }
+
+  /**
+   * An attempt that took longer than anybody was ready to wait: the bet had been given up as unknown to the wallet. Nobody will look for
+   * the stake again. If returning it fails, the wallet does so when the reservation expires.
+   */
+  async returnIfLate(bet: BetRow, verdict: Verdict): Promise<void> {
+    if (bet.state !== 'CANCELLED' || !('reserved' in verdict)) return;
+    try { await this.o.wallet.refund(bet.bet_id); } catch (e) { this.o.guard.report('returnLateStake', e, { roundId: bet.round_id, betId: bet.bet_id }); }
   }
 
   /** The bet to ask the wallet for, or one that was accepted before. Throws for a bet that is or was refused. */
@@ -156,7 +182,11 @@ export class Bets {
     if (!checked.ok) return refuse(ErrorCode.VALIDATION, 'not a legal bet', { reason: checked.reason });
     const { betType, position, selection } = checked;
     const requestHash = fingerprint({ currency: q.currency, amount: q.amount, selection });
-    const maxPayout = game.maxExposure([{ betId: '-', betType, amount: q.amount, selection }], config.game);
+    const placed = { betId: '-', betType, amount: q.amount, selection };
+    const maxPayout = game.maxExposure([placed], config.game);
+    // With what may follow it: a double is never refused because the round has become too expensive.
+    const exposure = game.kind === 'interactive' ? game.liability(placed, config.game) : null;
+    const seat = game.kind === 'interactive' ? game.seatOf(placed) : null;
 
     return transaction(this.o.pool, async (c) => {
       const round = (await lockRow(c, q.roundId)) ?? unknown();
@@ -181,20 +211,26 @@ export class Bets {
         [q.roundId, q.playerId, position, q.currency],
       );
       if (BigInt(mine.staked) + q.amount > limits.max) violation('bet_max', 'the stakes on this position exceed the maximum', { max: limits.max.toString() });
+      if (game.kind === 'interactive') {
+        const { rows: seats } = await c.query(`select seat, player_id from bets where round_id = $1 and parent_bet_id is null and state in ('PENDING', 'ACCEPTED')`, [q.roundId]);
+        if (seats.some((s) => s.seat === seat)) violation('seat_taken', 'there is a stake on this seat already');
+        const most = game.seatsPerPlayer(config.game);
+        if (seats.filter((s) => s.player_id === q.playerId).length >= most) violation('max_seats_per_player', 'no more seats for this player', { max: most });
+      }
       // Every attempt of the player counts, also those that were refused, or one player could fill the table `bets`. The limit of the
       // round counts only bets that take part or still may: otherwise players without money could keep all others out.
       if (Number(mine.n) >= config.maxBetsPerPlayer) violation('max_bets_per_player', 'too many bets of this player', { max: config.maxBetsPerPlayer });
       if (round.bets_count >= config.maxBetsPerRound) violation('max_bets_per_round', 'too many bets in this round', { max: config.maxBetsPerRound });
-      const { rows: [exposure] } = await c.query('select liability from round_exposure where round_id = $1 and currency = $2', [q.roundId, q.currency]);
-      const liability = BigInt(exposure?.liability ?? 0) + maxPayout;
+      const { rows: [recorded] } = await c.query('select liability from round_exposure where round_id = $1 and currency = $2', [q.roundId, q.currency]);
+      const liability = BigInt(recorded?.liability ?? 0) + (exposure ?? maxPayout);
       if (liability > cap) violation('exposure_limit', 'the round cannot take a bet of this size');
 
       await c.query('insert into round_exposure (round_id, currency, liability) values ($1,$2,$3) on conflict (round_id, currency) do update set liability = excluded.liability', [q.roundId, q.currency, liability.toString()]);
       await c.query('update rounds set bets_count = bets_count + 1 where round_id = $1', [q.roundId]);
       const { rows: [bet] } = await c.query(
-        `insert into bets (bet_id, round_id, player_id, bet_key, request_hash, currency, amount, bet_type, position, selection, max_payout, state, last_attempt_at, created_at)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,'PENDING',$12,$12) returning *`,
-        [randomUUID(), q.roundId, q.playerId, q.betKey, requestHash, q.currency, q.amount.toString(), betType, position, JSON.stringify(selection), maxPayout.toString(), now],
+        `insert into bets (bet_id, round_id, player_id, bet_key, request_hash, currency, amount, bet_type, position, selection, max_payout, state, last_attempt_at, created_at, seat, exposure)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,'PENDING',$12,$12,$13,$14) returning *`,
+        [randomUUID(), q.roundId, q.playerId, q.betKey, requestHash, q.currency, q.amount.toString(), betType, position, JSON.stringify(selection), maxPayout.toString(), now, seat, exposure?.toString() ?? null],
       );
       return { bet, round, replayed: false };
     });
@@ -209,7 +245,7 @@ export class Bets {
       if (bet!.state !== 'PENDING') return bet!;
       if ('reserved' in verdict && isOpen(round, now)) {
         const { rows: [accepted] } = await c.query(`update bets set state = 'ACCEPTED', accepted_at = $2 where bet_id = $1 returning *`, [betId, now]);
-        await appendRoundEvent(c, roundId, 'bet_accepted', { betId, playerId: bet!.player_id, currency: bet!.currency, amount: bet!.amount, betType: bet!.bet_type, selection: bet!.selection, maxPayout: bet!.max_payout }, now);
+        await appendRoundEvent(c, roundId, 'bet_accepted', acceptedFacts(bet!), now);
         await emitBet(c, 'placed', round, accepted, { acceptedAt: now.toISOString() });
         return accepted;
       }
@@ -221,7 +257,7 @@ export class Bets {
         `update bets set state = $2, refusal = $3::jsonb, closed_at = $4, due_at = $5 where bet_id = $1 returning *`,
         [betId, final ? 'REJECTED' : 'CANCELLING', JSON.stringify(refusal), final ? now : null, final ? null : now],
       );
-      await c.query('update round_exposure set liability = liability - $3 where round_id = $1 and currency = $2', [roundId, bet!.currency, bet!.max_payout]); // after the bet: the database compares them
+      await c.query('update round_exposure set liability = liability - $3 where round_id = $1 and currency = $2', [roundId, bet!.currency, bet!.exposure ?? bet!.max_payout]); // after the bet: the database compares them
       await c.query('update rounds set bets_count = bets_count - 1, due_at = case when $3 then due_at else least(due_at, $2) end where round_id = $1', [roundId, now, final]);
       return refused;
     });

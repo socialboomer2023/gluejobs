@@ -5,6 +5,7 @@ export * from './platform';
 export * from './configs';
 export * from './tables';
 export * from './rounds';
+export * from './play';
 export * from './bets';
 export * from './advance';
 export * from './breaker';

@@ -4,11 +4,12 @@ import { ErrorCode, HOUSE_PAYOUTS, HOUSE_WAGERS, playerAccount, type LedgerClien
 import { resolveChecked, type JsonObject } from '@gp/game-sdk';
 import { fingerprint } from '@gp/idempotency';
 import { verifyFairDraw } from '@gp/fair';
-import { outcomeHashOf, payoutsHashOf, placedBetOf, storedDraws } from './advance';
+import { outcomeHashOf, payoutsHashOf } from './advance';
 import { toBet, type Bet, type BetRow } from './bets';
 import { readRoundEvents, verifyChain, type RoundEvent } from './chain';
 import type { Configs, LoadedConfig, StoredConfig } from './configs';
 import { parseInput, refuse, toRgsError } from './errors';
+import { placedBetOf, storedDraws } from './play';
 import { pinnedRtp, platformReport, type PlatformRtp } from './platform';
 import { readTime, type Clock } from './store';
 import type { RngPort, Rounds, RoundRow, RoundState, RoundView } from './rounds';

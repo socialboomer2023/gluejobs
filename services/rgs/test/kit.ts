@@ -3,6 +3,8 @@ import { until } from '@gp/broker/testing';
 import { consumerMigrations } from '@gp/consumer';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { ErrorCode, PlatformError, type DrawRequest, type DrawResult, type DrawValue, type LedgerEntry, type LoggedDraw } from '@gp/contracts';
+import { blackjack, cardOf } from '@gp/game-blackjack';
+import { scriptedBlackjack, stack } from '@gp/game-blackjack/testing';
 import { europeanRoulette } from '@gp/game-roulette';
 import { GameRegistry } from '@gp/game-sdk';
 import { COIN_CONFIG, coinFlip } from '@gp/game-sdk/testing';
@@ -219,6 +221,12 @@ export const ROULETTE_CONFIG = {
   game: {},
 };
 
+/** Few splits, so that the RTP is worked out quickly. */
+export const BLACKJACK_RULES = { decks: 2, seats: 3, maxHands: 3, maxSeatsPerPlayer: 3 };
+export const blackjackConfig = (game: object = {}, over: object = {}) => ({
+  rtpBounds: { minBps: 9000, maxBps: 9995 }, currencies: { USD: { exposureCap: '1000000', limits: { default: { min: '10', max: '10000' } } } }, game: { ...BLACKJACK_RULES, ...game }, ...over,
+});
+
 /** An engine with a database of its own, a wallet and an RNG that can fail, and a clock that is moved by hand. */
 export class Kit {
   /** Added to the time of the database. */
@@ -227,7 +235,7 @@ export class Kit {
   readonly wallet = new FakeWallet();
   readonly rng = new FakeRng();
   readonly failures: FailureInfo[] = [];
-  readonly games = new GameRegistry([europeanRoulette, coinFlip], { allowTestGames: true });
+  readonly games = new GameRegistry([europeanRoulette, coinFlip, blackjack, scriptedBlackjack], { allowTestGames: true });
   readonly service: RgsService;
   private seq = 0;
 
@@ -256,6 +264,42 @@ export class Kit {
     await until(async () => { await service.rounds.openDue(); return (await service.rounds.current(tableId)) !== null; }, 'the round to be opened');
     return { tableId, roundId: (await service.rounds.current(tableId))!.roundId };
   }
+  /** A configuration of blackjack, within bounds of the platform that allow it. Returns its key. */
+  async blackjack(game: object = {}, over: object = {}, gameId = 'blackjack'): Promise<string> {
+    const { configs } = this.service;
+    if ((await configs.platform.list()).length === 1) await configs.setPlatformRtp({ version: 2, rtpFloorBps: 8500, rtpCeilingBps: 9995, loosen: true, createdBy: 'test', reason: 'blackjack returns more' });
+    const configKey = this.id('bj');
+    await configs.create({ configKey, version: 1, gameId, gameVersion: '1.0.0', config: blackjackConfig(game, over), createdBy: 'test' });
+    return configKey;
+  }
+  /** A live table with an open round. */
+  async handRound(configKey: string, o: { decisionMs?: number; resultPauseMs?: number } = {}): Promise<{ tableId: string; roundId: string }> {
+    const tableId = this.id('table');
+    await this.service.tables.create({ tableId, configKey, mode: 'live', bettingWindowMs: 20_000, cadenceMs: 20_000, drawDeadlineMs: 60_000, decisionMs: 15_000, ...o, actor: 'test' });
+    return { tableId, roundId: await this.nextRound(tableId) };
+  }
+  async nextRound(tableId: string): Promise<string> {
+    await this.service.rounds.openDue();
+    const r = (await this.service.rounds.current(tableId))!;
+    if (r.state !== 'OPEN') throw new Error(`the newest round of ${tableId} is ${r.state}`);
+    return r.roundId;
+  }
+  /**
+   * The next shoe: each column gets the given cards, the last one is the dealer's. A rank alone means any suit. Everything else lies below.
+   */
+  shoe(columns: string[], decks = BLACKJACK_RULES.decks): void {
+    const wanted = columns.map((c) => c.split(' ').filter(Boolean));
+    const used = new Set<number>();
+    const pick = (fits: (card: string) => boolean): number => { for (let n = 0; n < decks * 52; n++) if (!used.has(n) && fits(cardOf(n))) { used.add(n); return n; } throw new Error('no such card left'); };
+    const rows = Math.max(...wanted.map((w) => w.length));
+    const cells = Array.from({ length: rows * columns.length }, (_, i) => wanted[i % columns.length]![Math.floor(i / columns.length)]);
+    const top = new Array<number>(cells.length);
+    cells.forEach((w, i) => { if (w) top[i] = pick((c) => (w.length === 1 ? c[0] === w : c === w)); });
+    cells.forEach((w, i) => { if (!w) top[i] = pick((c) => c[0] === '2' || c[0] === '3'); });
+    const order = stack([...Array(decks * 52).keys()], top.map(cardOf));
+    this.rng.next = [order, '5a'.repeat(32)];
+  }
+
   player(cash = 100_000n): string { const p = this.id('player'); this.wallet.fund(p, cash); return p; }
   async query(sql: string, params: unknown[] = []): Promise<any[]> { return (await this.db.pool.query(sql, params)).rows; }
   async bet(betId: string): Promise<any> { return (await this.query('select * from bets where bet_id = $1', [betId]))[0]; }

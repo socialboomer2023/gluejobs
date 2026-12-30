@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from '@gp/db';
 import { ErrorCode, PlatformError, validateDrawValue, type DrawResult, type RoundRelease } from '@gp/contracts';
-import { resolveChecked, type GameConfig, type JsonObject, type PlacedBet, type PlanDraw } from '@gp/game-sdk';
+import { resolveChecked, type GameConfig, type JsonObject } from '@gp/game-sdk';
 import { fingerprint } from '@gp/idempotency';
 import type { Queryable } from '@gp/outbox';
 import { VirtualProvider } from '@gp/rng-client';
@@ -11,6 +11,7 @@ import type { DrawBreaker } from './breaker';
 import { appendRoundEvent } from './chain';
 import type { Configs } from './configs';
 import { toRgsError, unavailable, type Guard } from './errors';
+import { placedBetOf, storedDraws, type StoredDraw } from './play';
 import { ROUND_STATES, emitRound, isOpen, lockRound, lockRow, pinned, roundRef, voidRound, type RngPort, type RoundRow, type RoundState } from './rounds';
 import { readTime, transaction, type Clock } from './store';
 
@@ -42,8 +43,6 @@ export interface AdvancerDeps {
 }
 
 /** What a stored draw looks like to a game. */
-interface StoredDraw extends PlanDraw { drawId: string }
-
 /** Work that waits for the RNG service, and work that waits for the wallet. A worker for each, so that neither holds up the other. */
 export type Phase = 'draw' | 'close';
 const PHASES: Record<Phase, readonly RoundState[]> = { draw: ['LOCKED', 'DRAWING'], close: ['OPEN', 'RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED'] };
@@ -55,10 +54,6 @@ const CONTRADICTION_RETRY_MS = 5 * 60_000;
 /** The codes that say "not now". Everything else that the wallet says is about the bet. */
 const isOutage = (e: PlatformError): boolean => e.code === ErrorCode.WALLET_UNAVAILABLE || e.code === ErrorCode.LEDGER_UNAVAILABLE || e.code === ErrorCode.RULES_UNAVAILABLE || e.code === ErrorCode.RGS_UNAVAILABLE;
 
-export async function storedDraws(db: Queryable, roundId: string): Promise<StoredDraw[]> {
-  return (await db.query('select purpose, draw_seq, value, draw_id from round_draws where round_id = $1 order by idx', [roundId])).rows.map((r) => ({ purpose: r.purpose, drawSeq: r.draw_seq, value: r.value, drawId: r.draw_id }));
-}
-export const placedBetOf = (b: Pick<BetRow, 'bet_id' | 'bet_type' | 'amount' | 'selection'>): PlacedBet<JsonObject> => ({ betId: b.bet_id, betType: b.bet_type, amount: BigInt(b.amount), selection: b.selection });
 export const outcomeHashOf = (outcome: { results: JsonObject; display: JsonObject }): string => fingerprint({ results: outcome.results, display: outcome.display });
 /** Covers who is paid what, in the order in which the bets were stored. */
 export const payoutsHashOf = (payouts: readonly { betId: string; payout: bigint }[]): string => fingerprint(payouts.map((p) => [p.betId, p.payout]));
@@ -146,6 +141,7 @@ export class Advancer {
       case 'OPEN': return this.endBetting(round);
       case 'LOCKED': return this.transition(round, 'DRAWING', 'drawing');
       case 'DRAWING': return this.drawAndResolve(round);
+      case 'DEALING': case 'PLAYING': case 'DEALER': return this.rest(round, true); // task 6
       case 'RESOLVED': return this.transition(round, 'SETTLING', 'settling');
       case 'SETTLING': case 'SETTLED': case 'VOIDED': return this.finish(round);
     }

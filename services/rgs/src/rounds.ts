@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Pool, PoolClient } from '@gp/db';
-import { ErrorCode, PLAYER_ID_RE, TABLE_ID_RE, WALLET_ID_RE, type DrawValue, type RoundVoidReason } from '@gp/contracts';
+import { ErrorCode, PLAYER_ID_RE, TABLE_ID_RE, WALLET_ID_RE, type DrawValue, type HandView, type RoundVoidReason } from '@gp/contracts';
 import { planOf, type JsonObject, type PlannedDraw } from '@gp/game-sdk';
 import { enqueueEvent, type Queryable } from '@gp/outbox';
 import type { HttpRngClient } from '@gp/rng-client';
@@ -9,14 +9,16 @@ import { CLIENT_SEED_RE } from '@gp/fair';
 import { appendRoundEvent } from './chain';
 import type { Configs, LoadedConfig } from './configs';
 import { parseInput, refuse, unavailable, type Guard } from './errors';
+import { STAKE_WAIT_MS, handViewOf, loadPlay, storedDraws } from './play';
 import { lockName, readTime, recordAction, transaction, type Clock } from './store';
 import { toTable, type Table } from './tables';
 
 /** What the engine needs of the RNG service. */
 export type RngPort = Pick<HttpRngClient, 'hold' | 'release' | 'draw' | 'commit' | 'setClientSeed' | 'close' | 'reveal' | 'listDraws'>;
 
-export type RoundState = 'OPEN' | 'LOCKED' | 'DRAWING' | 'RESOLVED' | 'SETTLING' | 'SETTLED' | 'VOIDED';
-export const ROUND_STATES: readonly RoundState[] = ['OPEN', 'LOCKED', 'DRAWING', 'RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED'];
+export const ROUND_STATES = ['OPEN', 'LOCKED', 'DRAWING', 'DEALING', 'PLAYING', 'DEALER', 'RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED'] as const;
+/** `DRAWING` is for games without decisions; the three after it are for the others. */
+export type RoundState = (typeof ROUND_STATES)[number];
 
 /** A row of `rounds`, as far as the engine uses it. */
 export interface RoundRow {
@@ -53,7 +55,22 @@ export interface RoundRow {
   bets_count: number;
   events_count: number;
   events_hash: string;
+  /** Null in games without decisions, like the next three. */
+  decision_ms: number | null;
+  stake_wait_ms: number | null;
+  /** The round that drew the shoe: this one, or an earlier one of the table. */
+  shoe_round_id: string | null;
+  shoe_start: number | null;
+  shoe_commitment: string | null;
+  shoe_end: number | null;
+  shoe_finished_at: Date | null;
+  dealt_at: Date | null;
+  played_at: Date | null;
+  actions_count: number;
+  actions_hash: string;
 }
+/** The cards of the round exist before its bets: it goes on with a shoe. Nobody may choose any more whether it counts. */
+export const goesOnWithShoe = (r: Pick<RoundRow, 'round_id' | 'shoe_round_id'>): boolean => r.shoe_round_id !== null && r.shoe_round_id !== r.round_id;
 
 /** What anybody may know about a round. Holds no player and no bets. */
 export interface RoundView {
@@ -87,6 +104,17 @@ export interface RoundView {
   voidReason: RoundVoidReason | null;
   /** All bets are closed. */
   finishedAt: string | null;
+  /** In games with decisions. `drawPlan` is empty and `draws` are those of the shoe when the round goes on with one. */
+  play?: {
+    /** How long a player may think. */
+    decisionMs: number;
+    /** `commitment` binds to the order of the shoe: null while that does not exist. `finished`: the order is in `draws`, everybody can check it. */
+    shoe: { roundId: string; start: number; commitment: string | null; finished: boolean };
+    /** Which seats are taken, by anybody. */
+    taken: number[];
+    /** From the deal on. */
+    hand: HandView | null;
+  };
 }
 
 export const bettingClosed = (round: Pick<RoundRow, 'round_id' | 'state'>) => ({ reason: 'betting_closed', roundId: round.round_id, state: round.state });
@@ -118,6 +146,12 @@ export async function voidRound(c: PoolClient, round: RoundRow, now: Date, reaso
   await emitRound(c, 'voided', round.round_id, { ...roundRef(round), reason, voidedAt: now.toISOString() });
 }
 
+/** No further round uses the shoe: from now on its order may be told. In a transaction that keeps others from opening a round with it. */
+export async function finishShoe(c: PoolClient, shoeRoundId: string, now: Date): Promise<void> {
+  await c.query('update rounds set shoe_finished_at = $2 where round_id = $1', [shoeRoundId, now]);
+  await appendRoundEvent(c, shoeRoundId, 'shoe_finished', {}, now);
+}
+
 const id = z.string().regex(WALLET_ID_RE);
 const playerId = z.string().regex(PLAYER_ID_RE);
 const InstantSchema = z.object({ playerId, roundKey: id, tableId: z.string().regex(TABLE_ID_RE) }).strict();
@@ -126,8 +160,9 @@ const VoidSchema = z.object({ roundId: id, actor: z.string().min(1).max(100), re
 
 /** The finished states of a table's last round after which the next one may open: it has a result, or never will. */
 const NEXT_DUE = `
-  select t.* from tables t left join lateral (select state, opened_at from rounds r where r.table_id = t.table_id order by sequence desc limit 1) last on true
-  where t.status = 'open' and t.paused_at is null and t.mode = 'live' and (last.state is null or (last.state in ('RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED') and last.opened_at + t.cadence_ms * interval '1 ms' <= $1))`;
+  select t.* from tables t left join lateral (select state, opened_at, resolved_at from rounds r where r.table_id = t.table_id order by sequence desc limit 1) last on true
+  where t.status = 'open' and t.paused_at is null and t.mode = 'live' and (last.state is null or (last.state in ('RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED') and last.opened_at + t.cadence_ms * interval '1 ms' <= $1
+    and (last.resolved_at is null or last.resolved_at + t.result_pause_ms * interval '1 ms' <= $1)))`;
 
 export interface RoundsDeps {
   pool: Pool;
@@ -157,19 +192,40 @@ export class Rounds {
 
   // ---- opening ----
 
-  private async insert(c: PoolClient, table: Table, conf: LoadedConfig, now: Date, r: { roundId: string; plan: PlannedDraw[]; playerId?: string; roundKey?: string; commitment?: string }): Promise<void> {
+  /**
+   * The shoe that the next round of a table goes on with, or null: it needs a new one. A shoe is used until its cut card, and by one version
+   * of the configuration. Nobody else ends it: whoever could, could choose between shoes.
+   */
+  private async shoeFor(c: PoolClient, table: Table, conf: LoadedConfig, now: Date): Promise<{ roundId: string; start: number; commitment: string } | null> {
+    if (table.mode !== 'live') return null;
+    const { rows: [last] } = await c.query(`select shoe_round_id, shoe_end from rounds where table_id = $1 and shoe_round_id is not null and state <> 'VOIDED' order by sequence desc limit 1`, [table.tableId]);
+    if (!last) return null;
+    const { rows: [shoe] } = (await c.query('select * from rounds where round_id = $1 for update', [last.shoe_round_id])) as { rows: RoundRow[] };
+    if (shoe!.shoe_finished_at !== null) return null;
+    if (shoe!.config_key === conf.configKey && shoe!.config_version === conf.version) return { roundId: shoe!.round_id, start: last.shoe_end, commitment: shoe!.shoe_commitment! };
+    await finishShoe(c, shoe!.round_id, now);
+    return null;
+  }
+
+  private async insert(c: PoolClient, table: Table, conf: LoadedConfig, now: Date, r: { roundId: string; playerId?: string; roundKey?: string; commitment?: string }): Promise<void> {
     const { game } = conf;
+    const interactive = game.kind === 'interactive';
+    if (interactive && table.decisionMs === null) throw unavailable('the table has no time for decisions', 'table_settings', false);
+    const shoe = interactive ? await this.shoeFor(c, table, conf, now) : null;
+    const plan = shoe ? [] : planOf(game, r.roundId, conf.config);
+    const play = interactive ? { decisionMs: table.decisionMs!, stakeWaitMs: STAKE_WAIT_MS, shoe: shoe ?? { roundId: r.roundId, start: 0, commitment: null } } : null;
     const { rows: [{ last_sequence: sequence }] } = await c.query('update tables set last_sequence = last_sequence + 1 where table_id = $1 returning last_sequence', [table.tableId]);
     const rtpBounds = await this.o.configs.platformFor(c, conf);
     const closesAt = new Date(now.getTime() + table.bettingWindowMs);
     const { rows: [round] } = await c.query(
-      `insert into rounds (round_id, table_id, sequence, mode, draw_mode, game_id, game_version, rules_version, config_key, config_version, draw_plan, player_id, round_key, commitment, state, opened_at, closes_at, draw_deadline_ms, due_at, rtp_bounds_version)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,'OPEN',$15,$16,$17,$16,$18) returning *`,
-      [r.roundId, table.tableId, sequence, table.mode, table.drawMode, game.id, game.version, game.rulesVersion, conf.configKey, conf.version, JSON.stringify(r.plan), r.playerId ?? null, r.roundKey ?? null, r.commitment ?? null, now, closesAt, table.drawDeadlineMs, rtpBounds.version],
+      `insert into rounds (round_id, table_id, sequence, mode, draw_mode, game_id, game_version, rules_version, config_key, config_version, draw_plan, player_id, round_key, commitment, state, opened_at, closes_at, draw_deadline_ms, due_at, rtp_bounds_version, decision_ms, stake_wait_ms, shoe_round_id, shoe_start, shoe_commitment)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,'OPEN',$15,$16,$17,$16,$18,$19,$20,$21,$22,$23) returning *`,
+      [r.roundId, table.tableId, sequence, table.mode, table.drawMode, game.id, game.version, game.rulesVersion, conf.configKey, conf.version, JSON.stringify(plan), r.playerId ?? null, r.roundKey ?? null, r.commitment ?? null, now, closesAt, table.drawDeadlineMs, rtpBounds.version,
+        play?.decisionMs ?? null, play?.stakeWaitMs ?? null, play?.shoe.roundId ?? null, play?.shoe.start ?? null, play?.shoe.commitment ?? null],
     );
     const facts = { sequence: Number(sequence), mode: table.mode, drawMode: table.drawMode, closesAt: closesAt.toISOString() };
     await appendRoundEvent(c, r.roundId, 'opened', {
-      ...roundRef(round), ...pinned(round), ...facts, rulesVersion: game.rulesVersion, configHash: conf.configHash, drawPlan: r.plan as unknown as JsonObject[], commitment: r.commitment ?? null, rtpBounds: { ...rtpBounds },
+      ...roundRef(round), ...pinned(round), ...facts, rulesVersion: game.rulesVersion, configHash: conf.configHash, drawPlan: plan as unknown as JsonObject[], commitment: r.commitment ?? null, rtpBounds: { ...rtpBounds }, ...(play ? { play } : {}),
     }, now);
     await emitRound(c, 'opened', r.roundId, { ...roundRef(round), ...pinned(round), ...facts, openedAt: now.toISOString() });
   }
@@ -199,7 +255,7 @@ export class Rounds {
         if (!row) return 0;
         const table = toTable(row);
         const conf = await this.o.configs.resolve(c, table.configKey, now);
-        await this.insert(c, table, conf, now, { roundId: id, plan: planOf(conf.game, id, conf.config) });
+        await this.insert(c, table, conf, now, { roundId: id });
         return 1;
       });
       if (opened === 0) this.prepared.set(tableId, id);
@@ -243,7 +299,9 @@ export class Rounds {
       const now = await readTime(c, this.o.now);
       const t = await table(c);
       const conf = await this.o.configs.resolve(c, t.configKey, now);
-      await this.insert(c, t, conf, now, { roundId, plan: planOf(conf.game, roundId, conf.config), playerId: q.playerId, roundKey: q.roundKey, commitment });
+      const problem = conf.game.kind === 'interactive' ? conf.game.singlePlayer(conf.config.game) : null; // the table was checked with an earlier version
+      if (problem !== null) throw unavailable(problem, 'table_settings', false);
+      await this.insert(c, t, conf, now, { roundId, playerId: q.playerId, roundKey: q.roundKey, commitment });
       return this.view(c, (await existing(c))!);
     });
   }
@@ -269,8 +327,8 @@ export class Rounds {
   }
 
   /**
-   * By an operator, before drawing begins. Refused once a player has supplied a client seed: from then on the result is determined, and
-   * whoever could void could choose which results count.
+   * By an operator, before drawing begins. Refused once a player has supplied a client seed, and for a round that goes on with a shoe: its
+   * result, or its cards, are determined, and whoever could void could choose which of them count.
    */
   async void(input: { roundId: string; actor: string; reason: string }): Promise<RoundView> {
     const q = parseInput(VoidSchema, input);
@@ -278,7 +336,7 @@ export class Rounds {
       const round = await lockRow(c, q.roundId);
       if (!round) return refuse(ErrorCode.NOT_FOUND, 'unknown round', { roundId: q.roundId });
       if (round.state !== 'VOIDED') {
-        if ((round.state !== 'OPEN' && round.state !== 'LOCKED') || round.client_seed !== null) refuse(ErrorCode.INVALID_STATE, 'the round can no longer be voided', { roundId: q.roundId, state: round.state });
+        if ((round.state !== 'OPEN' && round.state !== 'LOCKED') || round.client_seed !== null || goesOnWithShoe(round)) refuse(ErrorCode.INVALID_STATE, 'the round can no longer be voided', { roundId: q.roundId, state: round.state });
         const now = await readTime(c, this.o.now);
         await voidRound(c, round, now, 'operator');
         await recordAction(c, now, q.actor, 'round_voided', q.roundId, { reason: q.reason });
@@ -291,15 +349,25 @@ export class Rounds {
 
   private async view(db: Queryable, r: RoundRow): Promise<RoundView> {
     const now = await readTime(db, this.o.now);
-    const { rows: draws } = await db.query('select purpose, draw_seq, value, draw_id from round_draws where round_id = $1 order by idx', [r.round_id]);
-    // Until the round is resolved, a stored draw is known to nobody.
-    const shown = r.outcome !== null;
+    const play = r.decision_ms === null ? undefined : await this.playView(db, r);
+    // Until the round is resolved, a stored draw is known to nobody. And the order of a shoe not before no other round uses it.
+    const draws = r.outcome !== null && play?.shoe.finished !== false ? await storedDraws(db, r.shoe_round_id ?? r.round_id) : [];
     return {
       roundId: r.round_id, tableId: r.table_id, sequence: Number(r.sequence), mode: r.mode, gameId: r.game_id, rulesVersion: r.rules_version, ...pinned(r),
       state: r.state, openedAt: r.opened_at.toISOString(), closesAt: r.closes_at.toISOString(), serverTime: now.toISOString(), bettingMsLeft: isOpen(r, now) ? r.closes_at.getTime() - now.getTime() : 0,
       drawMode: r.draw_mode, drawPlan: r.draw_plan, commitment: r.commitment, clientSeed: r.client_seed, serverSeed: r.server_seed,
-      draws: shown ? draws.map((d) => ({ purpose: d.purpose, drawSeq: d.draw_seq, value: d.value, drawId: d.draw_id })) : [],
+      draws,
       results: r.outcome?.results ?? null, display: r.outcome?.display ?? null, outcomeHash: r.outcome_hash, voidReason: r.void_reason, finishedAt: r.finished_at?.toISOString() ?? null,
+      ...(play ? { play } : {}),
+    };
+  }
+
+  private async playView(db: Queryable, r: RoundRow): Promise<NonNullable<RoundView['play']>> {
+    const { rows: [shoe] } = await db.query('select shoe_finished_at from rounds where round_id = $1', [r.shoe_round_id]);
+    const { rows: taken } = await db.query(`select seat from bets where round_id = $1 and parent_bet_id is null and state in ('PENDING', 'ACCEPTED', 'SETTLED', 'VOIDED') order by seat`, [r.round_id]);
+    return {
+      decisionMs: r.decision_ms!, shoe: { roundId: r.shoe_round_id!, start: r.shoe_start!, commitment: r.shoe_commitment, finished: shoe.shoe_finished_at !== null }, taken: taken.map((t) => t.seat),
+      hand: r.dealt_at === null ? null : handViewOf(r, await loadPlay(db, this.o.configs, r)),
     };
   }
 

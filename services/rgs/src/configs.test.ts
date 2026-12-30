@@ -98,7 +98,7 @@ describe('tables', () => {
   const live = { tableId: 'live-1', configKey: 'retry', mode: 'live' as const, bettingWindowMs: 20_000, cadenceMs: 30_000, drawDeadlineMs: 60_000, actor: 'ops' };
   it('are created once, take the game from the configuration, and leave a trace', async () => {
     const t = await tables.create(live);
-    expect(t).toEqual({ tableId: 'live-1', gameId: 'coin-flip', configKey: 'retry', mode: 'live', drawMode: 'standard', status: 'open', bettingWindowMs: 20_000, cadenceMs: 30_000, drawDeadlineMs: 60_000 });
+    expect(t).toEqual({ tableId: 'live-1', gameId: 'coin-flip', configKey: 'retry', mode: 'live', drawMode: 'standard', status: 'open', bettingWindowMs: 20_000, cadenceMs: 30_000, drawDeadlineMs: 60_000, decisionMs: null, resultPauseMs: 0 });
     expect(await tables.create(live)).toEqual(t);
     await expect(tables.create({ ...live, cadenceMs: 31_000 })).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
     expect(await tables.create({ tableId: 'solo-1', configKey: 'retry', mode: 'instant', bettingWindowMs: 5, drawDeadlineMs: 5, actor: 'ops' })).toMatchObject({ drawMode: 'fair', cadenceMs: null });

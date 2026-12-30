@@ -132,6 +132,8 @@ export interface Play {
   hash: string;
   /** Seats that have to decide, ascending. */
   waiting: number[];
+  /** Of the public view after the deal, and after each action. */
+  phases: string[];
 }
 
 const sameAmount = (stake: LegalAction['stake'], bet: PlacedBet<any> | undefined): boolean => stake !== null && bet !== undefined && bet.betType === stake.betType && bet.amount === stake.amount;
@@ -152,6 +154,7 @@ export function foldPlay(game: AnyInteractive, i: PlayInput): Play {
     let state = game.begin(context, i.bets);
     let hash = print(state);
     const hashes: string[] = [];
+    const phases: string[] = [game.publicView(context, state).phase];
     for (const { seat, action, betId } of i.actions) {
       if (!game.waiting(context, state).includes(seat)) breach(game, `seat ${seat} has nothing to decide`);
       const legal = game.legalActions(context, state, seat).find((a) => a.action === action) ?? breach(game, `${action} is not legal for seat ${seat}`);
@@ -159,13 +162,14 @@ export function foldPlay(game: AnyInteractive, i: PlayInput): Play {
       if (betId !== null) used.add(betId);
       state = game.apply(context, state, seat, action, betId);
       hashes.push((hash = print(state)));
+      phases.push(game.publicView(context, state).phase);
     }
     const waiting = [...game.waiting(context, state)].sort((a, b) => a - b);
     for (const seat of waiting) {
       const auto = game.autoAction(context, state, seat);
       if (!game.legalActions(context, state, seat).some((a) => a.action === auto && a.stake === null)) breach(game, 'the automatic action is not legal');
     }
-    return { context, state, hashes, hash, waiting, used };
+    return { context, state, hashes, hash, waiting, phases, used };
   };
   const { used: _u, ...play } = run();
   if (run().hash !== play.hash) breach(game, 'the state differs when worked out again');
