@@ -330,6 +330,37 @@ describe('bets that were not accepted', () => {
     expect(await advance(other.roundId)).toBe('SETTLED');
   });
 
+  it('a reservation that lands after everybody has given up on it is returned at once', async () => {
+    const { roundId } = await k.liveRound();
+    const p = k.player(1000n);
+    let once = false;
+    // The request hangs longer than any grace period: the round is over when it reaches the wallet.
+    k.wallet.faults.on = async (op, at) => {
+      if (op !== 'reserve' || at !== 'before' || once) return;
+      once = true;
+      k.skewMs = 90_000;
+      expect(await advance(roundId)).toBe('SETTLED');
+    };
+    await expect(place(roundId, p, { betKey: 'x' })).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE, detail: { reason: 'betting_closed' } });
+    expect([k.wallet.balance(`player:${p}:cash`), k.wallet.balance(`player:${p}:reserved`)]).toEqual([1000n, 0n]);
+    expect((await k.query('select state from bets where round_id = $1', [roundId]))).toEqual([{ state: 'CANCELLED' }]);
+  });
+
+  it('a reservation that lands too late while the wallet then goes away is reported, and the wallet returns it in time', async () => {
+    const { roundId } = await k.liveRound();
+    const p = k.player(1000n);
+    let once = false;
+    k.wallet.faults.on = async (op, at) => {
+      if (op !== 'reserve' || at !== 'before' || once) return;
+      once = true;
+      k.skewMs = 90_000;
+      await advance(roundId);
+      k.wallet.faults.down.add('refund');
+    };
+    await expect(place(roundId, p, { betKey: 'x' })).rejects.toMatchObject({ detail: { reason: 'betting_closed' } });
+    expect(k.failures).toContainEqual(expect.objectContaining({ operation: 'returnLateStake', roundId, code: ErrorCode.WALLET_UNAVAILABLE }));
+  });
+
   it('unknown to the wallet: the time runs from the last attempt, not from the first', async () => {
     const { roundId, p, betId } = await doubtful('before');
     k.skewMs = 15_000;

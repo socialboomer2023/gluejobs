@@ -107,13 +107,13 @@ describe('exposure', () => {
     const { roundId } = await k.liveRound();
     const p = k.player();
     k.wallet.fund(p, 100_000n, 'EUR');
+    await place(roundId, p, { currency: 'USD', amount: 1000n, selection: straight(2) }); // 36 000, but in another currency
     // The cap is 3600 EUR: 99 on a number is 3564, 18 on red is 36.
     await place(roundId, p, { currency: 'EUR', amount: 99n, selection: straight(1) });
     await expect(place(roundId, p, { currency: 'EUR', amount: 19n })).rejects.toMatchObject(violates('exposure_limit'));
     await place(roundId, p, { currency: 'EUR', amount: 18n });
     expect(await k.liability(roundId, 'EUR')).toBe(3600n);
     await expect(place(roundId, k.player(), { currency: 'EUR', amount: 10n })).rejects.toMatchObject(violates('exposure_limit'));
-    await place(roundId, p, { currency: 'USD', amount: 100n }); // another currency has its own cap
   });
   it('is given back by a bet that the wallet refuses', async () => {
     const { roundId } = await k.liveRound();

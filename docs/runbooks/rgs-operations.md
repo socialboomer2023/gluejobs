@@ -68,6 +68,7 @@ A bet is `PENDING` until the wallet has reserved the stake **and** the round was
 | `drawMismatch` | The RNG service gave different draws for one round. The first stored ones count | Stop opening rounds, have the RNG audited |
 | `resolve` | A round is drawn but this build cannot evaluate it. It is retried for ever and never voided | Deploy a build that can. Nobody is told the draw meanwhile |
 | `reveal` with `seed_mismatch` | A revealed seed is not the committed one | Incident of the RNG service. The seed is not published |
+| `returnLateStake` | A reservation landed after its bet had been given up, and could not be returned. The wallet returns it when it expires | Raise `cancelGraceMs` if this happens more than once. To help the player sooner, call `refund` of the wallet for the bet |
 | `draw` | A draw failed. Retried until the deadline, then the round is voided | See the RNG runbook |
 | `dueLagMs` grows | Workers stand still or do not keep up | `/ready`, database, then more instances |
 | Unpublished rows in `outbox` | The relay stands still. Rounds go on, totals and other consumers do not | Transport runbook |

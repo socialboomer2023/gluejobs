@@ -9,7 +9,7 @@ import { enqueueEvent } from '@gp/outbox';
 import type { BetWallet, WalletBet } from '@gp/wallet-client';
 import { appendRoundEvent } from './chain';
 import type { Configs } from './configs';
-import { parseInput, refuse } from './errors';
+import { parseInput, refuse, type Guard } from './errors';
 import { bettingClosed, isOpen, lockRow, pinned, roundRef, type RoundRow, type RoundState } from './rounds';
 import { readTime, transaction, type Clock } from './store';
 
@@ -108,6 +108,7 @@ export interface BetsDeps {
   pool: Pool;
   configs: Configs;
   wallet: BetWallet;
+  guard: Guard;
   now: Clock;
   reservationTtlMs: number;
 }
@@ -136,6 +137,11 @@ export class Bets {
       verdict = { refusal: { code: e.code, message: e.message, detail: e.detail } };
     }
     const outcome = await this.conclude(bet.bet_id, bet.round_id, verdict);
+    if (outcome.state === 'CANCELLED' && 'reserved' in verdict) {
+      // This attempt took longer than anybody was ready to wait: the bet had been given up as unknown to the wallet. Nobody will look for
+      // the stake again. If returning it fails, the wallet does so when the reservation expires.
+      try { await this.o.wallet.refund(bet.bet_id); } catch (e) { this.o.guard.report('returnLateStake', e, { roundId: bet.round_id, betId: bet.bet_id }); }
+    }
     if (outcome.state === 'REJECTED' || outcome.state === 'CANCELLING' || outcome.state === 'CANCELLED') return rethrow(outcome.refusal!);
     return { ...toBet(outcome), replayed: false, realityCheckDue: 'reserved' in verdict && verdict.reserved.realityCheckDue };
   }

@@ -78,7 +78,7 @@ export class RgsService {
     this.configs = new Configs({ pool, games, now });
     this.tables = new Tables({ pool, configs: this.configs, now });
     this.rounds = new Rounds({ pool, configs: this.configs, rng, guard: this.guard, now, maxOpenInstantRounds: positive('maxOpenInstantRounds', o.maxOpenInstantRounds, 5) });
-    this.bets = new Bets({ pool, configs: this.configs, wallet, now, reservationTtlMs });
+    this.bets = new Bets({ pool, configs: this.configs, wallet, guard: this.guard, now, reservationTtlMs });
     this.verifier = new Verifier({ pool, configs: this.configs, rounds: this.rounds, rng, ledger: o.ledger });
     this.advancer = new Advancer({
       pool, configs: this.configs, rng, wallet, guard: this.guard, now, reservationTtlMs, metric: (m) => notify(o.onMetric, m),

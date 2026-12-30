@@ -33,9 +33,10 @@ describe('RgsRuntime', () => {
     k.skewMs = 31_000;
     await until(async () => (await k.service.rounds.current('auto'))!.sequence === 2, 'the next round');
     const of = (name: Metric['name']) => metrics.filter((m) => m.name === name && m.labels.tableId === 'auto');
+    // The next round may open while the last bets are being closed.
+    await until(() => of('settlement_lag_ms').length === 1 && of('round_state').some((m) => m.labels.state === 'SETTLED'), 'the round to be settled and measured');
     expect(of('bets_per_round')).toContainEqual({ name: 'bets_per_round', value: 1, labels: { tableId: 'auto', gameId: 'european-roulette' } });
     expect(of('draw_latency_ms')).toHaveLength(1);
-    expect(of('settlement_lag_ms')).toHaveLength(1);
     expect(new Set(of('round_state').map((m) => m.labels.state))).toEqual(new Set(['LOCKED', 'DRAWING', 'RESOLVED', 'SETTLING', 'SETTLED']));
     const status = await a!.status();
     expect(status).toMatchObject({ ready: true, reasons: [], unfinishedRounds: { OPEN: 1 }, contradictions: 0 });
