@@ -249,8 +249,10 @@ export class Rounds {
       const id = this.prepared.get(tableId) ?? (await this.heldId());
       this.prepared.delete(tableId); // after a failure it is unknown whether the round exists
       const opened = await transaction(this.o.pool, async (c) => {
-        // Another scheduler at the same table opens the round; the statement after the lock sees it if it has already.
-        if (!(await c.query('select 1 from tables where table_id = $1 for update skip locked', [tableId])).rowCount) return 0;
+        // Another scheduler at the same table opens the round; the statement after the lock sees it if it has already. `no key`: a round of
+        // this table that is worked on keeps its reference to the table with a weaker lock, which must not wait for this one, for this
+        // transaction can wait for that round: it may have drawn the shoe.
+        if (!(await c.query('select 1 from tables where table_id = $1 for no key update skip locked', [tableId])).rowCount) return 0;
         const now = await readTime(c, this.o.now);
         const { rows: [row] } = await c.query(`${NEXT_DUE} and t.table_id = $2`, [now, tableId]);
         if (!row) return 0;

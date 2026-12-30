@@ -1,4 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { until } from '@gp/broker/testing';
+import { withTx } from '@gp/db';
 import { ErrorCode, HandViewSchema, PlatformError, type HandView } from '@gp/contracts';
 import { shoeCommitment } from '@gp/game-blackjack';
 import { sha256Hex } from '@gp/fair';
@@ -172,6 +174,24 @@ describe('the shoe of a table with a cut card', () => {
     const next = await k.nextRound(tableId);
     expect((await k.service.rounds.get(next)).play!.shoe).toMatchObject({ roundId: next, commitment: null });
     expect((await k.service.rounds.get(roundId)).draws).toHaveLength(2);
+  });
+  it('the next round can open while the round that drew the shoe is being worked on: neither waits for the other in a circle', async () => {
+    const p = k.player();
+    const { roundId, tableId } = await dealt(['T 9', 'T 7'], [p], await k.blackjack({ seats: 1, maxSeatsPerPlayer: 1, shuffle: 'cut-card', cutCard: 9 }));
+    await act(roundId, p, 'stand');
+    k.skewMs += 20_000;
+    const touch = 'update rounds set attempts = attempts where round_id = $1';
+    let opening!: Promise<string>;
+    // A worker changes a row of the shoe's round twice in one transaction. For the second change the database looks at the table again.
+    await withTx(k.db.pool, async (c) => {
+      await c.query('select 1 from rounds where round_id = $1 for update', [roundId]);
+      await c.query(touch, [roundId]);
+      opening = k.nextRound(tableId);
+      await until(async () => (await k.query(`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)).length > 0, 'the next round to wait for the shoe');
+      await c.query(touch, [roundId]);
+    });
+    expect((await k.service.rounds.get(await opening)).play!.shoe).toMatchObject({ roundId, start: 4 });
+    expect(k.failures).toEqual([]);
   });
   it('waits after a result before the next round opens', async () => {
     const p = k.player();
