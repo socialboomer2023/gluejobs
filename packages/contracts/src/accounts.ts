@@ -5,6 +5,8 @@ export const PLAYER_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 export const HOUSE_WAGERS = 'house:wagers';
 export const HOUSE_PAYOUTS = 'house:payouts';
 export const HOUSE_RAKE = 'house:rake';
+/** The other side of every manual credit and debit. */
+export const HOUSE_ADJUSTMENTS = 'house:adjustments';
 export const EXTERNAL_DEPOSITS = 'external:deposits';
 export const EXTERNAL_WITHDRAWALS = 'external:withdrawals';
 

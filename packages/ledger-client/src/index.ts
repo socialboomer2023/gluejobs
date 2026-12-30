@@ -34,7 +34,8 @@ const failure = ({ status, json }: RawResponse): PlatformError => {
  * Never mint a new key for the same intent.
  */
 export class HttpLedgerClient implements LedgerClient, LedgerActivityReader {
-  constructor(private readonly baseUrl: string, private readonly timeoutMs = 5000) {}
+  /** `headers`: added to every request, for the authentication of the caller. */
+  constructor(private readonly baseUrl: string, private readonly timeoutMs = 5000, private readonly headers: () => Record<string, string> = () => ({})) {}
 
   private async request(method: string, path: string, body?: unknown): Promise<RawResponse> {
     let res: Response;
@@ -43,7 +44,7 @@ export class HttpLedgerClient implements LedgerClient, LedgerActivityReader {
       const signal = AbortSignal.timeout(this.timeoutMs);
       res = await fetch(`${this.baseUrl}${path}`, {
         method,
-        headers: body ? { 'content-type': 'application/json' } : undefined,
+        headers: { ...this.headers(), ...(body ? { 'content-type': 'application/json' } : {}) },
         body: body ? JSON.stringify(body) : undefined,
         signal,
       });

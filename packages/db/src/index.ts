@@ -30,6 +30,8 @@ export interface PoolOptions {
    * server gives up first and the outcome is known. A relay and a consumer refuse a pool without it: see `createTransportPool`.
    */
   queryTimeoutMs?: number;
+  /** Most connections. Default 10. All services together must stay below the server's limit. */
+  max?: number;
 }
 
 export const DEFAULT_STATEMENT_TIMEOUT_MS = 10_000;
@@ -73,9 +75,10 @@ function lossReporter(tell: (err: Error) => void, intervalMs: number): (err: unk
  */
 export const createPool = (url: string, onErrorOrOptions: ((err: Error) => void) | PoolOptions = {}): pg.Pool => {
   const opts: PoolOptions = typeof onErrorOrOptions === 'function' ? { onError: onErrorOrOptions } : onErrorOrOptions;
+  if (opts.max !== undefined && (!Number.isSafeInteger(opts.max) || opts.max < 1)) throw new Error('max must be a positive integer');
   const pool = new pg.Pool({
     connectionString: url,
-    max: 10,
+    max: opts.max ?? 10,
     keepAlive: true,
     keepAliveInitialDelayMillis: 30_000,
     // pg sends these as connection startup parameters, so they hold from the first statement on.

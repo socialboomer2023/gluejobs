@@ -77,8 +77,8 @@ const BEHIND: ReadonlySet<unknown> = new Set([ErrorCode.LEDGER_UNAVAILABLE, Erro
  * NOTHING about whether the money has moved: repeat the call with the same ids.
  */
 export class HttpWalletClient implements BetWallet {
-  /** `timeoutMs` covers one call from connecting to the end of the answer. */
-  constructor(private readonly baseUrl: string, private readonly timeoutMs = 10_000) {
+  /** `timeoutMs` covers one call from connecting to the end of the answer. `headers`: added to every request, for the authentication of the caller. */
+  constructor(private readonly baseUrl: string, private readonly timeoutMs = 10_000, private readonly headers: () => Record<string, string> = () => ({})) {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1) throw new Error('timeoutMs must be a positive integer');
   }
 
@@ -106,7 +106,7 @@ export class HttpWalletClient implements BetWallet {
     let text: string;
     try {
       const res = await fetch(`${this.baseUrl}${path}`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), redirect: 'manual', signal: AbortSignal.timeout(this.timeoutMs),
+        method: 'POST', headers: { ...this.headers(), 'content-type': 'application/json' }, body: JSON.stringify(body), redirect: 'manual', signal: AbortSignal.timeout(this.timeoutMs),
       });
       status = res.status;
       text = await readCapped(res);

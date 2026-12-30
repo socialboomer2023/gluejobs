@@ -71,7 +71,8 @@ const PASS_THROUGH: ReadonlySet<string> = new Set([ErrorCode.VALIDATION, ErrorCo
  */
 export class HttpRngClient {
   /** `timeoutMs` belongs to the client: it applies to each request separately, from connecting to the end of the answer. */
-  constructor(private readonly baseUrl: string, private readonly timeoutMs = 5000) {}
+  /** `headers`: added to every request, for the authentication of the caller. */
+  constructor(private readonly baseUrl: string, private readonly timeoutMs = 5000, private readonly headers: () => Record<string, string> = () => ({})) {}
 
   private async call(method: 'GET' | 'POST', path: string, body?: unknown): Promise<unknown> {
     let status: number;
@@ -79,7 +80,7 @@ export class HttpRngClient {
     try {
       const res = await fetch(`${this.baseUrl}${path}`, {
         method,
-        headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+        headers: { ...this.headers(), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(this.timeoutMs),
       });

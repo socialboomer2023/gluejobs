@@ -1,8 +1,13 @@
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import { ZodError } from 'zod';
 import { ErrorCode, PlatformError, UNSTORABLE_TEXT, holdsOnlyStorableText, httpStatusFor, validationDetail } from '@gp/contracts';
+import { checkAuthMode, type AuthMode } from './internal-auth';
+
+export * from './internal-auth';
 
 export interface CreateAppOptions {
+  /** How callers are recognised: `internalAuth(...)` for a service that only other services call. Required outside tests. */
+  auth?: AuthMode;
   /** Max request body in bytes (Fastify default 1 MiB). */
   bodyLimit?: number;
   /**
@@ -93,6 +98,7 @@ const causeMessageOf = (err: Error): string | undefined => {
 /** A Fastify app whose errors always come back as { error: { code, message, detail } }. */
 export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
   const { closeGraceMs = DEFAULT_CLOSE_GRACE_MS } = opts;
+  const auth = checkAuthMode(opts.auth);
   if (!Number.isSafeInteger(closeGraceMs) || closeGraceMs < 0) throw new Error('closeGraceMs must be a non-negative integer');
   const app = Fastify({
     logger: opts.logger ?? false,
@@ -108,6 +114,8 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
       return (reply as unknown as { status(n: number): { send(p: unknown): unknown } }).status(status).send(payload);
     },
   });
+  // First of all hooks, and before the body is read.
+  if (auth) app.addHook('onRequest', async (req) => auth.check(req));
   let closing = false;
   app.addHook('preClose', async () => {
     closing = true;

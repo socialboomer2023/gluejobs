@@ -42,8 +42,8 @@ const PASS_THROUGH: Record<number, ErrorCode> = { 400: ErrorCode.VALIDATION, 409
  */
 export class HttpRulesClient implements RulesClient {
   readonly [RULES_CLIENT] = true as const;
-  /** `timeoutMs` covers one check from connecting to the end of the answer. */
-  constructor(private readonly baseUrl: string, private readonly timeoutMs = 5000) {
+  /** `timeoutMs` covers one check from connecting to the end of the answer. `headers`: added to every request, for the authentication of the caller. */
+  constructor(private readonly baseUrl: string, private readonly timeoutMs = 5000, private readonly headers: () => Record<string, string> = () => ({})) {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1) throw new Error('timeoutMs must be a positive integer');
   }
 
@@ -60,7 +60,7 @@ export class HttpRulesClient implements RulesClient {
     let text: string;
     try {
       const res = await fetch(`${this.baseUrl}/v1/checks/${kind}`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(question), redirect: 'manual', signal: AbortSignal.timeout(this.timeoutMs),
+        method: 'POST', headers: { ...this.headers(), 'content-type': 'application/json' }, body: JSON.stringify(question), redirect: 'manual', signal: AbortSignal.timeout(this.timeoutMs),
       });
       status = res.status;
       text = await readCapped(res);
