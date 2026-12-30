@@ -62,7 +62,11 @@ jobs:
       - name: Start, seed, smoke test, stop, and all of it again
         env:
           GP_TABLE_WINDOW_MS: 8000
-        run: npm run dev:check
+          NO_COLOR: 1
+        # Without the passwords of the demo accounts, also in the log of this run.
+        run: |
+          npm run dev:check | Where-Object { $_ -notmatch '^\s*password:' } | Tee-Object -FilePath "$env:RUNNER_TEMP\dev-check.log"
+          if ($LASTEXITCODE -ne 0) { throw 'dev:check failed' }
 
       - name: Create an operator from PowerShell
         run: |
@@ -82,7 +86,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'dev:reset failed' }
 
       - name: Tests of the platform end to end
-        run: npx vitest run tools apps packages/service-kit packages/auth-kit services/cashier services/gateway services/backoffice
+        env:
+          NO_COLOR: 1
+        # Bash, because vitest writes its failures to stderr, and `pipefail` keeps the exit code.
+        shell: bash
+        run: >-
+          npx vitest run tools apps packages/service-kit packages/auth-kit services/cashier services/gateway services/backoffice
+          --reporter=default --reporter=junit --outputFile.junit="$RUNNER_TEMP/vitest.xml"
+          2>&1 | tee "$RUNNER_TEMP/vitest.log"
 
       - name: Keep the logs
         if: failure()
@@ -93,5 +104,8 @@ jobs:
           path: |
             .dev/logs/*.log
             ${{ runner.temp }}/postgres.log
+            ${{ runner.temp }}/dev-check.log
+            ${{ runner.temp }}/vitest.log
+            ${{ runner.temp }}/vitest.xml
           include-hidden-files: true
           if-no-files-found: ignore
