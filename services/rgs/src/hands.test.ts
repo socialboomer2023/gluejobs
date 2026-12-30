@@ -304,6 +304,17 @@ describe('a further stake', () => {
     await act(roundId, p, 'hit');
     expect((await k.query(`select state from bets where round_id = $1 and parent_bet_id is not null`, [roundId]))[0].state).toBe('CANCELLING');
   });
+  it('is not taken while the rules service gives no verdict, and can be asked for again', async () => {
+    const p = k.player(1_000n);
+    const roundId = await round(p);
+    k.wallet.rules = () => down(ErrorCode.RULES_UNAVAILABLE);
+    await expect(act(roundId, p, 'double', { actionId: 'x' })).rejects.toMatchObject({ code: ErrorCode.RULES_UNAVAILABLE });
+    expect([cash(p), reserved(p)]).toEqual([900n, 100n]);
+    expect(await actionsOf(roundId)).toEqual([]);
+    k.wallet.rules = () => null;
+    expect((await act(roundId, p, 'double', { actionId: 'x' })).round.state).toBe('SETTLED');
+    expect(cash(p)).toBe(1_200n);
+  });
   it('without an answer is given up for another action, and returned', async () => {
     const p = k.player(1_000n);
     const roundId = await round(p);

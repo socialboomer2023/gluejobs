@@ -42,7 +42,7 @@ it('many rounds with a shared shoe: ledger, engine and totals agree, and every r
   expect(await runVerifyCli(['--from', '2020-01-01T00:00:00Z'], { verifier: engines[0]!.runtime.service.verifier, print: (l) => lines.push(l) }), lines.join('\n')).toBe(0);
 }, 90_000);
 
-it('the rules, the wallet and the RNG service go away in the middle of a round: no hand is lost and no money stuck', async () => {
+it('the wallet and the RNG service go away in the middle of a round: no hand is lost and no money stuck', async () => {
   const players = await Promise.all(Array.from({ length: 5 }, () => funded()));
   const answers: [string, number, string | undefined][] = [];
   const during = async (stop: () => Promise<unknown>, back: () => Promise<unknown>) => {
