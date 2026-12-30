@@ -19,7 +19,7 @@ create trigger round_exposure_no_truncate before truncate on round_exposure for 
 -- What a player was told about a refused bet is written once, together with the refusal, and only refused bets have it.
 create function bets_refusal_guard() returns trigger language plpgsql as $$
 begin
-  if new.refusal is distinct from old.refusal and not (old.refusal is null and old.state = 'PENDING' and new.state in ('REJECTED', 'CANCELLING')) then
+  if new.refusal is distinct from old.refusal and not (old.state = 'PENDING' and new.state in ('REJECTED', 'CANCELLING')) then
     perform rgs_refuse('the refusal of a bet is written once');
   end if;
   if new.state in ('REJECTED', 'CANCELLING', 'CANCELLED') and new.refusal is null then perform rgs_refuse('a refused bet needs its refusal'); end if;

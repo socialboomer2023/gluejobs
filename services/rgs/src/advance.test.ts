@@ -567,6 +567,26 @@ describe('workers', () => {
     expect((await k.round(roundId)).state).toBe('SETTLED');
   });
 
+  it('of one kind leave the rounds of the other alone, and hand over what they have finished with', async () => {
+    const { roundId } = await k.liveRound();
+    await place(roundId, k.player());
+    const run = (phase: 'draw' | 'close') => k.service.advancer.runDue(1000, undefined, phase);
+    k.skewMs += 5_000; // nothing else that other tests have left behind
+    while ((await run('draw')) + (await run('close')) > 0);
+    k.skewMs += 20_000;
+    await k.service.advancer.lockDue();
+    const before = await k.round(roundId);
+    expect(before.state).toBe('LOCKED');
+    while ((await run('close')) > 0);
+    expect(await k.round(roundId)).toEqual(before);
+    expect(await run('draw')).toBeGreaterThan(0);
+    const drawn = await k.round(roundId);
+    expect(drawn.state).toBe('RESOLVED');
+    expect(drawn.due_at.getTime(), 'due at once, not only after the lease').toBeLessThanOrEqual(Date.now() + k.skewMs);
+    await run('close');
+    expect((await k.round(roundId)).state).toBe('SETTLED');
+  });
+
   it('a round played while a worker looks at it is not forgotten', async () => {
     const p = k.player(1000n);
     const { roundId } = await k.service.rounds.openInstant({ playerId: p, roundKey: 'w', tableId: 'solo' });

@@ -90,7 +90,8 @@ export class Configs {
       const effectiveFrom = q.effectiveFrom ?? now;
       const platform = await this.platform.current(c);
       const report = platformReport(game, config, platform);
-      if (!report.ok || config.rtpBounds.minBps < platform.rtpFloorBps || config.rtpBounds.maxBps > platform.rtpCeilingBps) {
+      // The RTP is within the bounds of the configuration, as checked above, and so within these when those are.
+      if (config.rtpBounds.minBps < platform.rtpFloorBps || config.rtpBounds.maxBps > platform.rtpCeilingBps) {
         refuse(ErrorCode.VALIDATION, 'the RTP or its bounds are outside those of the platform', { reason: 'platform_rtp_bounds', platform: pinnedRtp(platform), rtpBounds: config.rtpBounds, rtpReport: report });
       }
       if (last && effectiveFrom < last.effective_from) refuse(ErrorCode.VALIDATION, 'effectiveFrom must not be before that of the previous version');

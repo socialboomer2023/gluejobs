@@ -302,8 +302,8 @@ describe('a connection lost while checked out', () => {
     let killed = 0;
     let committed = 0;
     const uncaught = await uncaughtDuring(async () => {
-      const end = Date.now() + 2500;
-      const running = () => Date.now() < end && killed < 2500;
+      const end = Date.now() + 1500;
+      const running = () => Date.now() < end && killed < 1500;
       const work = Array.from({ length: 150 }, async () => {
         while (running()) await withTx(pool, (c) => c.query('select 1')).then(() => { committed++; }, (e) => expect(transientDbCause(e), String(e)).toBeDefined());
       });

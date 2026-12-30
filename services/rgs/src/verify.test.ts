@@ -134,6 +134,8 @@ describe('verifyRound', () => {
       const { roundId } = await k.liveRound('forged-old');
       const without = k.engine({ games: new GameRegistry([coinFlip], { allowTestGames: true }) });
       expect(await without.verifier.verifyRound(roundId)).toMatchObject({ problems: [], unchecked: ['resolution'] });
+      await asOwner(`update game_configs set config = jsonb_set(config, '{game,payouts,straight}', '34') where config_key = 'forged-old'`);
+      expect(await without.verifier.verifyRound(roundId), 'changed without its hash').toMatchObject({ problems: [{ code: 'config' }], unchecked: ['resolution'] });
       await forge('forged-old');
       expect(await without.verifier.verifyRound(roundId)).toMatchObject({ problems: [{ code: 'config' }], unchecked: ['resolution'] });
     });
@@ -231,15 +233,20 @@ describe('verifyRound', () => {
       events.splice(events.findIndex((x) => x.type === before), 0, e);
       return events;
     };
-    it.each<[string, Parameters<typeof rewrite>[1]]>([
+    const order = /^event \d+, \w+, is out of order$/;
+    it.each<[string, Parameters<typeof rewrite>[1], RegExp?]>([
+      ['a step that happened twice in a row', (e) => { const i = e.findIndex((x) => x.type === 'settling'); e.splice(i, 0, e[i]!); return e; }],
+      ['a bet settled after the end of the round', move('settled', 'bet_settled')],
       ['a bet accepted after the lock', move('locked', 'bet_accepted')], ['a draw before the lock', move('drawn', 'locked')], ['a draw before it was requested', move('drawn', 'draw_requested')],
       ['a payment before the result', move('bet_settled', 'resolved')], ['something before the opening', move('opened', 'locked')], ['a lock that happened twice', (e) => [...e, e.find((x) => x.type === 'locked')!]],
-      ['an event that nobody knows', (e) => [...e, { type: 'corrected', data: {}, at: e.at(-1)!.at }]],
-      ['an event dated before the one that it follows', (e) => { e.at(-1)!.at = new Date(e.at(-2)!.at.getTime() - 1001); return e; }],
-    ])('finds %s, although every hash is right', async (_what, change) => {
+      ['an event that nobody knows', (e) => [...e, { type: 'corrected', data: {}, at: e.at(-1)!.at }], /unknown type/],
+      ['an event dated before the one that it follows', (e) => { e.at(-1)!.at = new Date(e.at(-2)!.at.getTime() - 1001); return e; }, /dated before/],
+    ])('finds %s, although every hash is right', async (_what, change, problem = order) => {
       const { roundId } = await live();
       await rewrite(roundId, change);
-      expect(codes(await verify(roundId))).toEqual(['history']);
+      const v = await verify(roundId);
+      expect(codes(v)).toEqual(['history']);
+      expect(v.problems.map((p) => p.detail)).toContainEqual(expect.stringMatching(problem));
     });
     it('finds an acceptance after the time at which betting had to end', async () => {
       const { roundId, win } = await live();

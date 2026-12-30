@@ -121,6 +121,12 @@ describe('verification', () => {
     expect(await codes(honest.roundId)).toEqual(['rtp_bounds']);
     await asOwner('platform_rtp_bounds', `update platform_rtp_bounds set created_at = now() - interval '1 second' where version = $1`, [version]);
     expect(await codes(honest.roundId)).toEqual([]);
+    // Another version was in force already, and the round was opened under the old one all the same.
+    const newer = await next({ rtpFloorBps: 8600 });
+    expect(await codes(honest.roundId)).toEqual([]);
+    await asOwner('platform_rtp_bounds', `update platform_rtp_bounds set created_at = now() - interval '1 hour' where version = $1`, [newer.version]);
+    expect(await codes(honest.roundId)).toEqual(['rtp_bounds']);
+    await next({ loosen: true });
   });
   it('finds bounds that were edited, and a paytable outside of them', async () => {
     const { roundId } = await k.liveRound();
