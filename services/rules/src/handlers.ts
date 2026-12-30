@@ -85,12 +85,14 @@ const MAX_TIME_SKEW_MS = 60_000;
  * Whether the event is newer than the one that `what` came from; an older one, such as a replayed dead letter, changes nothing.
  * The number decides. The time must agree with it: if the outbox was numbered anew after a restore, or a clock went back, a new
  * self-exclusion could look old. That is a fault, so that the event is dead-lettered and the player refused until an operator has
- * looked, and never a silent skip.
+ * looked, and never a silent skip. The same goes for a number that is not higher when the time of the last event is unknown (rows
+ * from before migration 003): nothing then shows that the event is really old.
  */
 async function isNewer(tx: Tx, event: EventEnvelope, playerId: string, what: 'kyc' | 'status'): Promise<boolean> {
   await tx.query('insert into player_eligibility (player_id) values ($1) on conflict do nothing', [playerId]);
   const { rows: [r] } = await tx.query(`select ${what}_seq as seq, ${what}_at as at from player_eligibility where player_id = $1 for update`, [playerId]);
   const newer = outboxNumber(event) > BigInt(r.seq);
+  if (!newer && r.at === null) throw new NonRetryableError('the number of the event is not higher than the last one, whose time is not known: was the outbox of the producer numbered anew?');
   const later = r.at === null ? 0 : Date.parse(event.occurredAt) - r.at.getTime();
   if (newer ? later < -MAX_TIME_SKEW_MS : later > MAX_TIME_SKEW_MS) throw new NonRetryableError('the number and the time of the event contradict each other: was the outbox of the producer numbered anew?');
   return newer;

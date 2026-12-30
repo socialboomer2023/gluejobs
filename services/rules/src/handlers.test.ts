@@ -178,6 +178,20 @@ describe('eligibility', () => {
       await expect(kyc(n, 0, at(ms))).rejects.toThrow(NonRetryableError);
       expect(await raw()).toEqual(before);
     });
+    it('a number that is not higher is a fault too when the time of the last event is not known, as in rows from before it was kept', async () => {
+      await db.pool.query('update player_eligibility set status_at = null, kyc_at = null where player_id = $1', [p]);
+      const before = await raw();
+      for (const n of [3, 9]) {
+        await expect(status(n, 'self_excluded', '2030-01-01T00:00:00.000Z', at(HOUR)), String(n)).rejects.toThrow(NonRetryableError);
+        await expect(kyc(n, 0, at(HOUR)), String(n)).rejects.toThrow(NonRetryableError);
+      }
+      expect(await raw()).toEqual(before);
+      await status(10, 'self_excluded', '2030-01-01T00:00:00.000Z', at(HOUR)); // a higher one is applied, and its time is known from then on
+      await kyc(10, 3, at(HOUR));
+      expect(await read()).toMatchObject({ status: 'self_excluded', kycLevel: 3 });
+      await status(8, 'active', null, at(0));
+      expect((await read()).status).toBe('self_excluded');
+    });
     it('within a minute the number decides: the time is that of the start of a transaction, which may have waited', async () => {
       await status(10, 'self_excluded', '2030-01-01T00:00:00.000Z', at(-59_000));
       expect((await read()).status).toBe('self_excluded');

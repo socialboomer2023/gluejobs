@@ -129,6 +129,7 @@ Events are numbered by the outbox, and a restored database hands out numbers a s
 
 - The id was used before: the consumer reports `id_conflict`, and the player is refused.
 - The id is free, but number and time contradict each other by more than a minute: dead letter `handler_failed`, "the number and the time of the event contradict each other", and the player is refused. The same happens when the clock of that database goes back.
+- The id is free, its number is not higher than the last one, and the time of the last event is not known, because it came before migration 003 (`status_at` or `kyc_at` is null while `status_seq` or `kyc_seq` is above 0): dead letter `handler_failed`, "the number of the event is not higher than the last one, whose time is not known", and the player is refused. An old dead letter that is replayed for such a player ends there too, although it is only late: if it is older than what is stored, resolve it instead. The next event with a higher number brings the time.
 
 **Before the player service starts again** after a restore, move the sequence beyond every number used before, as in [transport-operations.md](transport-operations.md): `select setval('outbox_id_seq', <highest number seen> + 1000000)`. The highest one seen here: `select max(greatest(status_seq, kyc_seq)) from player_eligibility`. Then nothing of the above occurs. Afterwards compare status and `self_excluded_until` of all players in both databases: changes that the restore has lost are still in force here, and the player service must make them again.
 
