@@ -1,5 +1,6 @@
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { InMemoryBroker } from '@gp/broker';
@@ -78,8 +79,23 @@ describe('configuration that only a developer may have', () => {
   });
 });
 
+describe('the server of the web pages', () => {
+  it('shows both pages, and ends when the stack is gone, however that happened', async () => {
+    const { web } = await freePorts();
+    const child = fork(join(root, 'tools/dev-stack/src/web.ts'), [], { execArgv: ['--import', 'tsx'], cwd: root, env: { ...process.env, NODE_ENV: 'development', GP_WEB_PORT: String(web) }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    let text = '';
+    child.stdout!.on('data', (d) => { text += d; });
+    child.stderr!.on('data', (d) => { text += d; });
+    const exit = once(child, 'exit');
+    await Promise.race([once(child, 'message'), exit.then(() => { throw new Error(text); })]);
+    expect(await (await fetch(`http://localhost:${web}/admin/`)).text()).toContain('Admin console');
+    child.disconnect(); // all that a child sees of a parent that was killed
+    expect((await exit)[0], text).toBe(0);
+  });
+});
+
 describe('a service as a process of its own', () => {
-  const start = (args: string[], env: EnvSource) => fork(`${root}services/ledger/src/main.ts`, args, { execArgv: ['--import', 'tsx'], cwd: root, env: { ...process.env, ...env } as NodeJS.ProcessEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  const start = (args: string[], env: EnvSource) => fork(join(root, 'services/ledger/src/main.ts'), args, { execArgv: ['--import', 'tsx'], cwd: root, env: { ...process.env, ...env } as NodeJS.ProcessEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   const output = (c: ReturnType<typeof start>) => { let s = ''; c.stdout!.on('data', (d) => { s += d; }); c.stderr!.on('data', (d) => { s += d; }); return () => s; };
 
   it('starts, answers, and ends by itself on the message that also works on Windows', async () => {

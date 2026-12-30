@@ -123,8 +123,7 @@ function startSeparately(envs: Record<AppService, Record<string, string | undefi
   for (const [name, env] of Object.entries(envs)) follow(name, fork(join(ROOT, `services/${name}/src/main.ts`), ['--migrate'], childOptions({ ...base(), ...env })));
 }
 function startWeb(ports: Ports): void {
-  const vite = join(ROOT, 'node_modules/vite/bin/vite.js');
-  follow('web', spawn(process.execPath, [vite, '--clearScreen', 'false'], { cwd: join(ROOT, 'apps/web'), env: { ...base(), GP_WEB_PORT: String(ports.web), GP_GATEWAY_PORT: String(ports.gateway), GP_BACKOFFICE_PORT: String(ports.backoffice) } as NodeJS.ProcessEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }));
+  follow('web', fork(join(ROOT, 'tools/dev-stack/src/web.ts'), [], childOptions({ ...base(), NODE_ENV: 'development', GP_WEB_PORT: String(ports.web), GP_GATEWAY_PORT: String(ports.gateway), GP_BACKOFFICE_PORT: String(ports.backoffice) })));
 }
 
 async function main(): Promise<void> {
@@ -148,6 +147,7 @@ async function main(): Promise<void> {
   process.on('SIGINT', () => void stop(0));
   process.on('SIGTERM', () => void stop(0));
   process.on('SIGBREAK', () => void stop(0));
+  process.on('SIGHUP', () => void stop(0)); // the window was closed
   if (process.send) { process.on('message', (m) => { if (m === 'shutdown') void stop(0); }); process.on('disconnect', () => void stop(0)); }
 
   const envs = environments({
