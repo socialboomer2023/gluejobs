@@ -1,5 +1,5 @@
 import { NonRetryableError, type Handlers, type Tx } from '@gp/consumer';
-import { activityDeltas, type EventEnvelope, type EventPayload } from '@gp/contracts';
+import { activityDeltas, type ActivityDelta, type EventEnvelope, type EventPayload } from '@gp/contracts';
 import { AUTHORIZATIONS, COUNTERS_GROUP, ELIGIBILITY_GROUP } from './checks';
 import { bucketStart } from './periods';
 import { lockPlayer } from './store';
@@ -19,10 +19,10 @@ const bookReturn = (tx: Tx, playerId: string, currency: string, stakedAt: Date, 
   tx.query('update player_counters set returned = returned + $4 where player_id = $1 and currency = $2 and bucket_start = $3', [playerId, currency, bucketStart(stakedAt), amount]);
 
 /** Whether the entry is new. The same entry can come under two event ids, when a producer's outbox was filled again. */
-async function markApplied(tx: Tx, e: Entry, playerId: string, staked: bigint, refunded: bigint): Promise<boolean> {
+async function markApplied(tx: Tx, e: Entry, playerId: string, d: ActivityDelta): Promise<boolean> {
   const inserted = await tx.query(
-    `insert into applied_entries (client, idempotency_key, player_id, entry_id, kind, currency, staked, refunded, created_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict do nothing`,
-    [e.client, e.idempotencyKey, playerId, e.id, e.kind, e.currency, staked.toString(), refunded.toString(), e.createdAt],
+    `insert into applied_entries (client, idempotency_key, player_id, entry_id, kind, currency, staked, refunded, paid_out, deposited, created_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) on conflict do nothing`,
+    [e.client, e.idempotencyKey, playerId, e.id, e.kind, e.currency, d.staked.toString(), d.refunded.toString(), d.paidOut.toString(), d.deposited.toString(), e.createdAt],
   );
   if (inserted.rowCount) return true;
   const { rows: [r] } = await tx.query('select entry_id from applied_entries where client = $1 and idempotency_key = $2 and player_id = $3', [e.client, e.idempotencyKey, playerId]);
@@ -34,7 +34,7 @@ async function countEntry(e: Entry, tx: Tx): Promise<void> {
   // Sorted, so that two entries of the same players cannot wait for each other.
   for (const [playerId, d] of [...activityDeltas(e)].sort(([a], [b]) => (a < b ? -1 : 1))) {
     await lockPlayer(tx, playerId, e.currency);
-    if (!(await markApplied(tx, e, playerId, d.staked, d.refunded))) continue;
+    if (!(await markApplied(tx, e, playerId, d))) continue;
     await tx.query(
       `insert into player_counters as c (player_id, currency, bucket_start, staked, refunded, paid_out, deposited, entries) values ($1,$2,$3,$4,$5,$6,$7,1)
        on conflict (player_id, currency, bucket_start) do update set staked = c.staked + excluded.staked, refunded = c.refunded + excluded.refunded,

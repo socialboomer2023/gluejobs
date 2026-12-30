@@ -115,7 +115,9 @@ const COMPARE = `
   with counted as (
     select * from player_counters where player_id = $1 and currency = $2 and bucket_start >= $3 and bucket_start < $4
   ), booked as (
-    select ${BUCKET('created_at')} as bucket_start, sum(staked) as staked, sum(refunded) as refunded, count(*) as entries
+    select ${BUCKET('created_at')} as bucket_start, sum(staked) as staked, sum(refunded) as refunded, count(*) as entries,
+           -- null when one of the entries was counted before these amounts were kept (migration 004)
+           case when count(paid_out) = count(*) then sum(paid_out) end as paid_out, case when count(deposited) = count(*) then sum(deposited) end as deposited
     from applied_entries where player_id = $1 and currency = $2 and created_at >= $3 and created_at < $4 group by 1
   ), due as (
     select ${BUCKET('s.created_at')} as bucket_start, sum(least(s.staked, c.refunded)) as returned
@@ -125,14 +127,17 @@ const COMPARE = `
   ), b as (
     select coalesce(k.staked, 0) as staked, coalesce(k.refunded, 0) as refunded, coalesce(k.paid_out, 0) as paid_out, coalesce(k.deposited, 0) as deposited, coalesce(k.returned, 0) as returned,
            coalesce(k.entries, 0) as entries, coalesce(k.wagered, 0) as wagered, coalesce(k.net_loss, 0) as net_loss,
-           coalesce(e.staked, 0) as booked_staked, coalesce(e.refunded, 0) as booked_refunded, coalesce(e.entries, 0) as booked_entries, coalesce(d.returned, 0) as returned_due
+           coalesce(e.staked, 0) as booked_staked, coalesce(e.refunded, 0) as booked_refunded, coalesce(e.entries, 0) as booked_entries,
+           -- An unknown amount is taken to be right; \`openForService\` accepts no such entry.
+           case when e.entries is null then 0 else coalesce(e.paid_out, k.paid_out, 0) end as booked_paid_out, case when e.entries is null then 0 else coalesce(e.deposited, k.deposited, 0) end as booked_deposited,
+           coalesce(d.returned, 0) as returned_due
     from counted k full join booked e using (bucket_start) full join due d using (bucket_start)
   )
   select coalesce(sum(staked), 0)::text as staked, coalesce(sum(refunded), 0)::text as refunded, coalesce(sum(paid_out), 0)::text as "paidOut", coalesce(sum(deposited), 0)::text as deposited,
          coalesce(sum(entries), 0)::text as entries, coalesce(sum(returned), 0)::text as returned, coalesce(sum(wagered), 0)::text as wagered, coalesce(sum(net_loss), 0)::text as "netLoss",
          coalesce(sum(booked_staked), 0)::text as "bookedStaked", coalesce(sum(booked_refunded), 0)::text as "bookedRefunded", coalesce(sum(booked_entries), 0)::text as "bookedEntries",
          coalesce(sum(returned_due), 0)::text as returned_due,
-         count(*) filter (where (staked, refunded, entries, returned, wagered, net_loss) is distinct from (booked_staked, booked_refunded, booked_entries, returned_due, staked - returned, staked - returned - paid_out))::text as buckets
+         count(*) filter (where (staked, refunded, paid_out, deposited, entries, returned, wagered, net_loss) is distinct from (booked_staked, booked_refunded, booked_paid_out, booked_deposited, booked_entries, returned_due, staked - returned, staked - returned - paid_out))::text as buckets
   from b`;
 
 function checkWindow({ from, to }: Window): void {

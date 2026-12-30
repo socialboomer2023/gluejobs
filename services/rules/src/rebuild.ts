@@ -57,7 +57,7 @@ const LOOK_BACK_MS = 33 * 86_400_000;
 
 /**
  * Lets the service answer checks, for the first time or after a rebuild, once its counters are proven to agree with the ledger:
- * both consumers have read everything, nothing lies in the dead letters, and every player's counters equal the ledger over the
+ * both consumers have read everything, nothing lies in the dead letters, every entry was counted with all its amounts, and every player's counters equal the ledger over the
  * time that limits look back to. Otherwise throws and leaves the service as it is.
  */
 export async function openForService({ pool, broker, ledger, reconciler, currencies, now = databaseTime }: OpenOptions): Promise<ReconcileSummary> {
@@ -78,7 +78,11 @@ export async function openForService({ pool, broker, ledger, reconciler, currenc
   }
 
   const end = bucketStart(await readTime(pool, now)).getTime() + BUCKET_MS;
-  const summary = await reconciler.reconcileAll({ from: new Date(end - LOOK_BACK_MS), to: new Date(end) });
+  const from = new Date(end - LOOK_BACK_MS);
+  // Without these amounts, payouts and deposits can be compared only over the whole time and not for each quarter of an hour.
+  const { rows: [old] } = await pool.query('select count(*)::int as n from applied_entries where created_at >= $1 and (paid_out is null or deposited is null)', [from]);
+  if (old.n > 0) refuse(`${old.n} counted entries do not say what they paid out or deposited, because an older version counted them: rebuild the counters`);
+  const summary = await reconciler.reconcileAll({ from, to: new Date(end) });
   if (summary.behind.length > 0) refuse('events were still arriving during the comparison with the ledger; try again');
   if (summary.drifted.length > 0) refuse(`the counters of ${summary.drifted.length} player(s) or more differ from the ledger, see reconciliation_findings`);
   const opened = await pool.query(`update service_state set serving = true, reason = 'reconciled', changed_at = now() where generation = $1`, [generation]);

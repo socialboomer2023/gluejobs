@@ -234,9 +234,16 @@ Compared is every column that a limit uses. In `differences`, `counter` is what 
 | `returned` | returned stakes, recomputed from the counted entries, each at the time of its stake |
 | `wagered`, `netLoss` | what follows from the ledger and `returned` |
 | `bookedStaked`, `bookedRefunded`, `bookedEntries` | the ledger: the counted entries (`applied_entries`) are not those of the ledger |
-| `buckets` | 0: the number of quarters of an hour that do not follow from the counted entries, also when all sums are right |
+| `buckets` | 0: the number of quarters of an hour whose stakes, refunds, payouts, deposits, returned stakes or number of entries are not those of the counted entries in them, also when all sums are right |
 
-Not seen: a deposit that was moved to another day within the window. A run over single days finds it.
+So a stake, payout or deposit that was moved to another day in the counters is found in a window of any length, and `open` refuses.
+
+Not seen:
+
+- An amount that was moved in `player_counters` **and** in the same way in `applied_entries`, within the window. The ledger is asked only for the whole window. The daily run over a single day finds it, unless it stays within that day.
+- An amount moved between quarters of an hour with an entry that was counted before migration 004: those do not say what they paid out or deposited, and for these two amounts such a quarter is taken to be right. The sums over the window are compared all the same.
+
+**After the update to migration 004**, a service that is open stays open. But `open` refuses as long as such an entry lies in the last 33 days, so if the service is closed for any reason within that time, [rebuild the counters](#rebuilding-the-counters) first. That is the reason to plan one rebuild with the update: it also makes the old entries comparable. `select count(*) from applied_entries where created_at >= now() - interval '33 days' and (paid_out is null or deposited is null)` says how many there are. Stop all instances of the old version before: they go on writing such entries.
 
 A difference is looked at five times over four seconds, and does not count while the consumer has lag. Then it is stored in `reconciliation_findings` and reported. Nothing is ever corrected by itself.
 
@@ -256,7 +263,7 @@ Counters below the ledger let players exceed limits. If many players are affecte
 2. Stop every instance of the service. The consumer group must be empty.
 3. `... rebuild --execute`. It closes the service, resets the offsets, checks that the broker will deliver the events again, copies `player_counters` and `applied_entries`, and clears them together with the marks. If it fails, the counters are unchanged and the service stays closed.
 4. Start the service, and wait until the lag of `rules-counters` is 0. `/ready` says `not_serving`.
-5. `... open --currency ...`. It refuses while there is lag, an open dead letter, or a single difference in any of the fields above over the last 33 days. If it does not open, find the cause; **do not set `service_state.serving` by hand.**
+5. `... open --currency ...`. It refuses while there is lag, an open dead letter, a counted entry without its amounts (from before migration 004), or a single difference in any of the fields above over the last 33 days. If it does not open, find the cause; **do not set `service_state.serving` by hand.**
 6. Drop the copies (`..._before_rebuild_...`).
 
 Verdicts, authorizations, limits and the audit trail are not touched. Player data has its own consumer group and stays in force.
