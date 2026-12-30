@@ -6,6 +6,7 @@ import { createApp, type CreateAppOptions, type FastifyInstance } from '@gp/http
 import { isCurrencyCode } from '@gp/money';
 import { Upstream, mapDbErrors, path } from '@gp/service-kit';
 import type { Accounts, Identity, Origin, Tokens } from './accounts';
+import type { RealtimeStore } from './realtime';
 
 declare module 'fastify' {
   interface FastifyRequest { /** Who is logged in. Set for every route that is not marked `public`. */ me?: Identity }
@@ -26,6 +27,8 @@ export interface GatewayAppOptions {
   jurisdictions: readonly string[];
   /** What a player can choose, in days. */
   exclusionDays: readonly number[];
+  /** For the ticket that opens a socket. */
+  realtime?: Pick<RealtimeStore, 'issueTicket'>;
   limits?: Partial<{ address: Rate; login: Rate; money: Rate }>;
 }
 interface Rate { capacity: number; perSecond: number }
@@ -221,6 +224,9 @@ export function buildGatewayApp(accounts: Accounts, up: Upstreams, o: GatewayApp
   app.post('/v1/rounds/:roundId/play', async (req) => up.rgs.call('POST', path`/v1/rounds/${param(req, 'roundId')}/play`, { body: { ...PlayBody.parse(req.body), playerId: player(req) }, requestId: req.id }));
   app.get('/v1/bets/:betId', async (req) => up.rgs.call('GET', path`/v1/players/${player(req)}/bets/${param(req, 'betId')}`, { requestId: req.id }));
   app.get('/v1/history', async (req) => up.rgs.call('GET', path`/v1/players/${player(req)}/history`, { query: HistoryQuery.parse(req.query), requestId: req.id }));
+
+  const { realtime } = o;
+  if (realtime) app.post('/v1/realtime/ticket', async (req) => { NoBody.parse(req.body); return realtime.issueTicket(me(req)); });
 
   // ---- responsible gambling ----
 

@@ -9,6 +9,7 @@
     "@gp/broker": "*",
     "@gp/cashier": "*",
     "@gp/db": "*",
+    "@gp/gateway": "*",
     "@gp/http-kit": "*",
     "@gp/ledger": "*",
     "@gp/player": "*",

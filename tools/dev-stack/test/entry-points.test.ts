@@ -20,6 +20,8 @@ beforeAll(async () => {
   stack = await startAll(envs, broker);
 });
 afterAll(async () => { await stack?.stop(); await broker.close(); for (const d of dbs.values()) await d.drop(); });
+/** Where the other services reach it. That of the gateway is not the one for players. */
+const internal = (s: Running): string => (s.name === 'gateway' ? s.urls[0]! : s.url);
 const byName = (n: string): Running => stack.running.find((r) => r.name === n)!;
 
 describe('every service as it runs in production', () => {
@@ -36,7 +38,7 @@ describe('every service as it runs in production', () => {
       expect(routes.size, s.name).toBeGreaterThan(1);
       for (const r of routes) {
         const [method, pattern] = r!.split(' ') as [string, string];
-        const res = await fetch(s.url + pattern.replace(/:\w+/g, 'x'), { method, ...(method === 'GET' || method === 'DELETE' ? {} : { headers: { 'content-type': 'application/json' }, body: '{}' }) });
+        const res = await fetch(internal(s) + pattern.replace(/:\w+/g, 'x'), { method, ...(method === 'GET' || method === 'DELETE' ? {} : { headers: { 'content-type': 'application/json' }, body: '{}' }) });
         expect(res.status, `${s.name} ${r}`).toBe(401);
       }
     }
@@ -57,7 +59,7 @@ describe('every service as it runs in production', () => {
         const headers = createServiceIdentity(caller, envs[caller as AppService].SERVICE_PRIVATE_KEY!).headersFor(s.name)();
         for (const r of routes!) {
           const [method, pattern] = r.split(' ') as [string, string];
-          const res = await fetch(s.url + pattern.replace(/:\w+/g, 'x'), { method, headers: { ...headers, ...(method === 'GET' || method === 'DELETE' ? {} : { 'content-type': 'application/json' }) }, ...(method === 'GET' || method === 'DELETE' ? {} : { body: '{}' }) });
+          const res = await fetch(internal(s) + pattern.replace(/:\w+/g, 'x'), { method, headers: { ...headers, ...(method === 'GET' || method === 'DELETE' ? {} : { 'content-type': 'application/json' }) }, ...(method === 'GET' || method === 'DELETE' ? {} : { body: '{}' }) });
           const text = await res.text();
           expect(text, `${s.name} ${r}`).not.toContain('route not found');
           expect(res.status, `${s.name} ${r}`).not.toBe(403);

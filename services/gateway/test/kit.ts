@@ -1,4 +1,5 @@
 import { DbClock, JwtIssuer, PasswordHasher, authMigrations } from '@gp/auth-kit';
+import { consumerMigrations } from '@gp/consumer';
 import { ErrorCode, PlatformError } from '@gp/contracts';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { generateServiceKey, type FastifyInstance } from '@gp/http-kit';
@@ -51,7 +52,7 @@ export class Kit {
   readonly app: FastifyInstance;
   private n = 0;
   constructor(readonly db: TestDatabase, readonly log: string[] = []) { this.accounts = this.newAccounts(); this.app = this.newApp(); }
-  static async create(label: string): Promise<Kit> { return new Kit(await createTestDatabase(label, [authMigrations, gatewayMigrations])); }
+  static async create(label: string): Promise<Kit> { return new Kit(await createTestDatabase(label, [consumerMigrations, authMigrations, gatewayMigrations])); }
   readonly jwt = new JwtIssuer({ privateKey: KEY, issuer: 'gp-gateway', audience: 'gp-player', ttlMs: 600_000, now: () => Date.now() + this.skewMs });
   newAccounts(o: Partial<AccountsOptions> = {}): Accounts {
     return new Accounts({ pool: this.db.pool, players: this.players, jwt: this.jwt, hasher: new PasswordHasher({ logN: 10, maxQueue: 1000 }), clock: new DbClock(() => this.skewMs), jurisdictions: ['MT', 'DE'], freeAddressAttempts: 1000, ...o });

@@ -1,10 +1,13 @@
 import { z } from 'zod';
 import { JwtIssuer, PasswordHasher, authMigrations } from '@gp/auth-kit';
+import { consume, consumerMigrations } from '@gp/consumer';
 import { ErrorCode, PlatformError } from '@gp/contracts';
 import { ConfigError, Loop, Upstream, defineService, flag, httpUrl, integer, isDevelopment, list, path, text, type ServiceContext } from '@gp/service-kit';
 import { Accounts, type PlayerDirectory } from './accounts';
 import { buildGatewayApp, buildGatewayInternalApp, type Upstreams } from './app';
 import { gatewayMigrations } from './migrations';
+import { REALTIME_GROUP, REALTIME_IGNORED, REALTIME_TOPICS, RealtimeStore, realtimeHandlers } from './realtime';
+import { Sockets } from './sockets';
 
 const env = {
   INTERNAL_PORT: integer(0, 65_535),
@@ -50,7 +53,7 @@ export const gatewayProcess = defineService({
   name: 'gateway',
   env,
   consumes: true,
-  migrations: [authMigrations, gatewayMigrations],
+  migrations: [consumerMigrations, authMigrations, gatewayMigrations],
   check(e) {
     const bad = (m: string) => { throw new ConfigError(`invalid configuration: ${m}`); };
     if (!e.COOKIE_SECURE && !isDevelopment(e.NODE_ENV)) bad('COOKIE_SECURE: false is refused outside development');
@@ -61,17 +64,25 @@ export const gatewayProcess = defineService({
     if (e.EXCLUSION_DAYS.length === 0 || !e.EXCLUSION_DAYS.every((d) => /^[1-9]\d{0,4}$/.test(d))) bad('EXCLUSION_DAYS needs whole numbers');
   },
   async start(ctx) {
-    const { env: e, pool, report } = ctx;
+    const { env: e, pool, broker, log, report } = ctx;
     const up = createUpstreams(ctx);
     const accounts = new Accounts({
       pool, players: playerDirectory(up.player, e.REGISTRATION_KYC_LEVEL), hasher: new PasswordHasher({ logN: e.SCRYPT_LOG_N }), jurisdictions: e.JURISDICTIONS,
       jwt: new JwtIssuer({ privateKey: e.PLAYER_JWT_KEY, issuer: 'gp-gateway', audience: 'gp-player', ttlMs: 10 * 60_000 }),
     });
+    const store = new RealtimeStore(pool, accounts);
     const app = buildGatewayApp(accounts, up, {
+      realtime: store,
       allowedOrigins: e.ALLOWED_ORIGINS, secureCookies: e.COOKIE_SECURE, cookiePath: e.COOKIE_PATH, addressPepper: e.ADDRESS_PEPPER, jurisdictions: e.JURISDICTIONS, exclusionDays: e.EXCLUSION_DAYS.map(Number),
       limits: { address: { capacity: e.RATE_ADDRESS_PER_SECOND * 4, perSecond: e.RATE_ADDRESS_PER_SECOND } },
     }, { ...ctx.publicAppOptions, trustedProxies: e.TRUSTED_PROXIES });
+    const sockets = new Sockets({ store, allowedOrigins: e.ALLOWED_ORIGINS, onError: (x) => report('realtime', x) });
+    sockets.attach(app);
+    const consumer = await consume({
+      pool, broker, group: REALTIME_GROUP, topics: REALTIME_TOPICS, ignore: REALTIME_IGNORED, handlers: realtimeHandlers(() => sockets.wake()),
+      hooks: { onDeadLetter: ({ id, eventId, reason }) => log.error({ operation: 'consume', deadLetter: id, eventId, reason }, 'event dead-lettered') },
+    });
     const janitor = new Loop(3_600_000, () => accounts.prune(), (x) => report('prune', x)).start();
-    return { app, others: [{ app: buildGatewayInternalApp(accounts, ctx.appOptions), port: e.INTERNAL_PORT }], stop: () => janitor.stop() };
+    return { app, others: [{ app: buildGatewayInternalApp(accounts, ctx.appOptions), port: e.INTERNAL_PORT }], stop: () => Promise.all([janitor.stop(), consumer.stop()]) };
   },
 });

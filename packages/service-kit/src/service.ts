@@ -70,6 +70,9 @@ export interface StartOptions {
   stopStepMs?: number;
 }
 
+/** For apps that ask for a login wherever a route does not say this. */
+const OPEN = { config: { public: true } as object };
+
 const topicsOf = (names: readonly EventName[]) => [...new Set(names.map((n) => EVENTS[n].topic))].map((topic) => ({ topic }));
 
 /** Names of migrations that have not been applied. */
@@ -157,8 +160,8 @@ export async function startService<S extends ZodRawShape>(def: ServiceDefinition
     const urls: string[] = [];
     for (const { app, port, host } of listeners) {
       undo.push(['http', () => app.close()]);
-      if (!app.hasRoute({ method: 'GET', url: '/health' })) app.get('/health', async () => ({ status: 'ok' }));
-      if (!app.hasRoute({ method: 'GET', url: '/ready' })) app.get('/ready', async (_req, reply) => { const r = await ready(); return reply.status(r.ready ? 200 : 503).send(r); });
+      if (!app.hasRoute({ method: 'GET', url: '/health' })) app.get('/health', OPEN, async () => ({ status: 'ok' }));
+      if (!app.hasRoute({ method: 'GET', url: '/ready' })) app.get('/ready', OPEN, async (_req, reply) => { const r = await ready(); return reply.status(r.ready ? 200 : 503).send(r); });
       urls.push((await app.listen({ port, host: host ?? env.HOST })).replace('[::1]', 'localhost'));
     }
     log.info({ url: urls[0] }, 'started');

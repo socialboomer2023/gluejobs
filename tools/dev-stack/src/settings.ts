@@ -34,6 +34,10 @@ export const DEMO_CURRENCIES = [
   { code: 'FUN', kind: 'virtual', exponent: 2, cashoutAllowed: false },
 ] as const;
 
+/** A placeholder: which places a licence covers is not decided. */
+export const DEMO_JURISDICTIONS = ['MT'];
+export const webOrigins = (ports: Pick<Ports, 'web'>): string[] => ['localhost', '127.0.0.1'].map((h) => `http://${h}:${ports.web}`);
+
 export interface StackSettings {
   secrets: Secrets;
   ports: Ports;
@@ -61,7 +65,12 @@ export function environments({ secrets, ports, databaseUrl, broker, common = {},
       LEDGER_URL: at(ports.ledger), RULES_URL: at(ports.rules), WALLET_URL: at(ports.wallet), PAYMENTS_MODE: 'sandbox', PSP_WEBHOOK_SECRET: secrets.PSP_WEBHOOK_SECRET,
       CASHIER_CURRENCIES: JSON.stringify(Object.fromEntries(DEMO_CURRENCIES.map((c) => [c.code, { provider: 'sandbox', min: '100', max: '1000000' }]))),
     },
-    gateway: {},
+    gateway: {
+      INTERNAL_PORT: String(ports.gatewayInternal), PLAYER_URL: at(ports.player), WALLET_URL: at(ports.wallet), LEDGER_URL: at(ports.ledger), RULES_URL: at(ports.rules), RGS_URL: at(ports.rgs), CASHIER_URL: at(ports.cashier),
+      PLAYER_JWT_KEY: secrets.PLAYER_JWT_KEY, ADDRESS_PEPPER: secrets.ADDRESS_PEPPER, ALLOWED_ORIGINS: webOrigins(ports).join(','), JURISDICTIONS: DEMO_JURISDICTIONS.join(','),
+      // Plain HTTP on this machine, and the API below /api of the web server.
+      COOKIE_SECURE: 'false', COOKIE_PATH: '/api/v1/auth', TRUSTED_PROXIES: '1', ...(nodeEnv === 'test' ? { SCRYPT_LOG_N: '10' } : {}),
+    },
     backoffice: {},
   };
   return Object.fromEntries(APP_SERVICES.map((s) => [s, {
