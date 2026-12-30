@@ -67,6 +67,17 @@ describe('guessing passwords', () => {
     await expect(accounts.login('nobody.at.all.either', 'x', { addressKey: 'a', device: 'd' })).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
     expect(work).toBe(1);
   });
+  it('user name and e-mail address have one count of attempts together', async () => {
+    const { username } = await k.register();
+    const row = async () => (await k.login(username)).status;
+    const email = (await k.db.pool.query('select email from accounts where username = $1', [username])).rows[0].email as string;
+    for (let i = 0; i < 5; i++) expect((await k.login(i % 2 ? email.toUpperCase() : username, 'wrong password here')).status, String(i)).toBe(401);
+    for (const name of [username, email]) expect((await k.login(name)).status).toBe(429);
+    k.skewMs += 61_000;
+    expect(await row()).toBe(200); // and a success ends the count for both
+    for (let i = 0; i < 4; i++) expect((await k.login(email, 'wrong password here')).status).toBe(401);
+    expect(await row()).toBe(200);
+  });
   it('a hundred guesses at once are not more than five, for names that exist and names that do not', async () => {
     const { username } = await k.register();
     for (const name of [username, 'no.such.player']) {

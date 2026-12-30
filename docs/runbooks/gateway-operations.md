@@ -59,7 +59,7 @@ The tokens are bearer tokens. Without TLS between the services, whoever reads th
 ## Accounts and sessions
 
 - Passwords: scrypt. 12 to 128 characters, a short list of common ones is refused. A breach service can be plugged in (`breached`); none is.
-- Guessing: 5 attempts per name, then a wait of 1 minute that doubles up to an hour. 50 per address and hour. Names that do not exist are treated the same. Anybody can make a known name wait that way; the player then has to wait too.
+- Guessing: 5 attempts per account, user name and e-mail address together, then a wait of 1 minute that doubles up to an hour. 50 per address and hour, where an IPv6 network (/64) is one address. Names that do not exist are treated the same, each by itself. The price: whoever uses up the attempts of a user name and is then told to wait for an e-mail address as well has learnt that the two belong together. Anybody can make a known name wait that way; the player then has to wait too.
 - Access token: 10 minutes, and the session is looked up with every request, so that a logout, a new password and a block hold at once.
 - Refresh token: one use. **`refresh_reuse`** in `sessions.revoke_reason` means that a token was used twice: a copy was stolen, or the browser lost an answer and tried again. One case is nothing; a wave is an incident.
 - All of a player's sessions: `update sessions set revoked_at = now(), revoke_reason = 'incident' where revoked_at is null and account_id = (select account_id from accounts where player_id = '...')`. Sockets follow within 5 seconds.

@@ -99,10 +99,11 @@ export class Accounts {
 
   /** `identifier`: user name or e-mail address. The answer to a wrong one is the same as to a wrong password, and takes as long. */
   async login(identifier: string, password: string, from: Origin): Promise<Tokens> {
-    const name = this.nameKey('login', keyOf(identifier));
+    const { rows: [a] } = await this.o.pool.query('select * from accounts where username_key = $1 or email_key = $1', [keyOf(identifier)]);
+    // User name and address of one account count together: five attempts for each would be ten.
+    const name = a ? this.nameKey('login_account', a.account_id) : this.nameKey('login', keyOf(identifier));
     const address = this.addressKey('login_address', from.addressKey);
     await this.throttle.attempt([address, name]);
-    const { rows: [a] } = await this.o.pool.query('select * from accounts where username_key = $1 or email_key = $1', [keyOf(identifier)]);
     const { ok, outdated } = await this.o.hasher.verify(password, a?.password_hash ?? null);
     if (!a || !ok) throw wrong();
     await this.throttle.succeeded([name], [address]);
