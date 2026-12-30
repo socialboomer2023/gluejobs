@@ -84,8 +84,8 @@ export class RgsService {
     this.blocked = o.workersReady ?? (() => 'not_running');
     this.guard = new Guard(o.onFailure);
     this.configs = new Configs({ pool, games, now });
-    this.tables = new Tables({ pool, configs: this.configs, now });
-    this.rounds = new Rounds({ pool, configs: this.configs, rng, guard: this.guard, now, maxOpenInstantRounds: positive('maxOpenInstantRounds', o.maxOpenInstantRounds, 5) });
+    this.tables = new Tables({ pool, configs: this.configs, now, reservationTtlMs });
+    this.rounds = new Rounds({ pool, configs: this.configs, rng, guard: this.guard, now, reservationTtlMs, maxOpenInstantRounds: positive('maxOpenInstantRounds', o.maxOpenInstantRounds, 5) });
     this.bets = new Bets({ pool, configs: this.configs, wallet, guard: this.guard, now, reservationTtlMs });
     this.hands = new Hands({ pool, configs: this.configs, bets: this.bets, rounds: this.rounds, guard: this.guard, now });
     this.verifier = new Verifier({ pool, configs: this.configs, rounds: this.rounds, rng, ledger: o.ledger, now });

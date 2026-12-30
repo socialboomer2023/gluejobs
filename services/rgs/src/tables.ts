@@ -1,9 +1,11 @@
 import { z } from 'zod';
 import type { Pool } from '@gp/db';
 import { CONFIG_KEY_RE, ErrorCode, ROUND_MODES, TABLE_ID_RE, type RoundMode } from '@gp/contracts';
+import type { AnyInteractive } from '@gp/game-sdk';
 import { RESUME } from './breaker';
 import type { Configs, LoadedConfig } from './configs';
 import { parseInput, refuse } from './errors';
+import { STAKE_WAIT_MS } from './play';
 import { lockName, readTime, recordAction, transaction, type Clock } from './store';
 
 const DAY_MS = 86_400_000;
@@ -11,6 +13,14 @@ const duration = z.number().int().positive().max(DAY_MS);
 const actor = z.string().min(1).max(100);
 const pause = z.number().int().min(0).max(DAY_MS);
 const timings = { bettingWindowMs: duration, cadenceMs: duration.optional(), drawDeadlineMs: duration, decisionMs: duration.optional(), resultPauseMs: pause.optional() };
+/** What must be left of the life of a stake when the longest hand has ended, for paying: an outage of the wallet can last that long. */
+export const PAYING_MARGIN_MS = DAY_MS;
+/**
+ * The longest time to decide at a table, so that no hand can outlive its stakes: after `reservationTtlMs` the wallet returns them, and a win
+ * could not be paid. Every decision of a seat may take its whole time, and the wait for the wallet on top.
+ */
+export const maxDecisionMs = (game: AnyInteractive, t: Pick<Table, 'bettingWindowMs' | 'drawDeadlineMs'>, reservationTtlMs: number): number =>
+  Math.floor((reservationTtlMs - PAYING_MARGIN_MS - t.bettingWindowMs - t.drawDeadlineMs) / game.maxDecisions) - STAKE_WAIT_MS;
 const consistent = (t: { mode: RoundMode; bettingWindowMs: number; cadenceMs?: number | null | undefined }) => (t.mode === 'live' ? t.cadenceMs != null && t.cadenceMs >= t.bettingWindowMs : t.cadenceMs == null);
 const CADENCE_RULE = 'a live table needs a cadence of at least its betting window, an instant table has none';
 
@@ -46,13 +56,17 @@ export const toTable = (r: any): Table => ({
 
 /** Tables are data. A change applies to the rounds that are opened after it. */
 export class Tables {
-  constructor(private readonly o: { pool: Pool; configs: Configs; now: Clock }) {}
+  constructor(private readonly o: { pool: Pool; configs: Configs; now: Clock; reservationTtlMs: number }) {}
 
   private async configOf(configKey: string): Promise<LoadedConfig> { return (await this.o.configs.newest(configKey)) ?? refuse(ErrorCode.NOT_FOUND, 'unknown configuration', { configKey }); }
   /** Whether the game can be played at such a table. */
-  private checkGame({ game, config }: LoadedConfig, t: Pick<Table, 'mode' | 'decisionMs' | 'resultPauseMs'>): void {
+  private checkGame({ game, config }: LoadedConfig, t: Pick<Table, 'mode' | 'bettingWindowMs' | 'drawDeadlineMs' | 'decisionMs' | 'resultPauseMs'>): void {
     if ((game.kind === 'interactive') !== (t.decisionMs !== null)) refuse(ErrorCode.VALIDATION, 'a table needs decisionMs if its players decide, and only then');
     if (t.mode === 'instant' && t.resultPauseMs > 0) refuse(ErrorCode.VALIDATION, 'only live tables pause after a result');
+    if (game.kind === 'interactive') {
+      const most = maxDecisionMs(game, t, this.o.reservationTtlMs);
+      if (t.decisionMs! > most) refuse(ErrorCode.VALIDATION, 'with so much time for each decision a hand could last longer than its stakes are reserved', { reason: 'hand_outlives_stakes', maxDecisionMs: Math.max(0, most) });
+    }
     const problem = game.kind === 'interactive' && t.mode === 'instant' ? game.singlePlayer(config.game) : null;
     if (problem !== null) refuse(ErrorCode.VALIDATION, problem, { reason: 'not_for_one_player' });
   }
@@ -61,7 +75,7 @@ export class Tables {
     const q = parseInput(NewTableSchema, input);
     const conf = await this.configOf(q.configKey);
     const gameId = conf.game.id;
-    this.checkGame(conf, { mode: q.mode, decisionMs: q.decisionMs ?? null, resultPauseMs: q.resultPauseMs ?? 0 });
+    this.checkGame(conf, { mode: q.mode, bettingWindowMs: q.bettingWindowMs, drawDeadlineMs: q.drawDeadlineMs, decisionMs: q.decisionMs ?? null, resultPauseMs: q.resultPauseMs ?? 0 });
     return transaction(this.o.pool, async (c) => {
       await lockName(c, `table:${q.tableId}`);
       const now = await readTime(c, this.o.now);
@@ -85,7 +99,9 @@ export class Tables {
     const { tableId, actor: who, ...changes } = parseInput(UpdateSchema, input);
     const { rows: [before] } = await this.o.pool.query('select config_key from tables where table_id = $1', [tableId]);
     if (!before) return refuse(ErrorCode.NOT_FOUND, 'unknown table', { tableId });
-    const conf = changes.configKey === undefined && changes.decisionMs === undefined && changes.resultPauseMs === undefined ? undefined : await this.configOf(changes.configKey ?? before.config_key);
+    // Closing must always be possible, also when the settings would be refused today.
+    const checked = [changes.configKey, changes.decisionMs, changes.resultPauseMs, changes.bettingWindowMs, changes.drawDeadlineMs].some((v) => v !== undefined);
+    const conf = !checked ? undefined : await this.configOf(changes.configKey ?? before.config_key);
     return transaction(this.o.pool, async (c) => {
       const { rows: [row] } = await c.query('select * from tables where table_id = $1 for update', [tableId]);
       if (!row) return refuse(ErrorCode.NOT_FOUND, 'unknown table', { tableId });

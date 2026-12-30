@@ -19,7 +19,7 @@ POST /v1/tables
 
 | Of the table | Meaning |
 |---|---|
-| `decisionMs` | How long a player may think, for each decision. Needed here, refused for roulette |
+| `decisionMs` | How long a player may think, for each decision. Needed here, refused for roulette. So short that the longest hand anybody could play, 80 decisions, ends a day before the wallet returns its stakes: at most (`reservationTtlMs` − 1 day − `bettingWindowMs` − `drawDeadlineMs`) / 80 − 5 s, with the default of 7 days about 1 h 47 min. More is refused with `hand_outlives_stakes` and the maximum. If `reservationTtlMs` is lowered later, a table that no longer fits opens no rounds (`openRound`, `table_settings`) |
 | `cadenceMs`, `resultPauseMs` | The next round opens when the later of both is over: `cadenceMs` from the opening of the last one, `resultPauseMs` from its result. While a hand is played no other round opens |
 | `mode: "instant"` | A hand for one player on demand, provably fair. Needs `seats: 1` and `shuffle: "every-round"` |
 

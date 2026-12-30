@@ -11,7 +11,7 @@ import type { Configs, LoadedConfig } from './configs';
 import { parseInput, refuse, unavailable, type Guard } from './errors';
 import { STAKE_WAIT_MS, handViewOf, loadPlay, storedDraws } from './play';
 import { lockName, readTime, recordAction, transaction, type Clock } from './store';
-import { toTable, type Table } from './tables';
+import { maxDecisionMs, toTable, type Table } from './tables';
 
 /** What the engine needs of the RNG service. */
 export type RngPort = Pick<HttpRngClient, 'hold' | 'release' | 'draw' | 'commit' | 'setClientSeed' | 'close' | 'reveal' | 'listDraws'>;
@@ -173,6 +173,7 @@ export interface RoundsDeps {
   rng: RngPort;
   guard: Guard;
   now: Clock;
+  reservationTtlMs: number;
   /** Most rounds of one player that are open and not played. */
   maxOpenInstantRounds: number;
 }
@@ -214,6 +215,8 @@ export class Rounds {
     const { game } = conf;
     const interactive = game.kind === 'interactive';
     if (interactive && table.decisionMs === null) throw unavailable('the table has no time for decisions', 'table_settings', false);
+    // The table was checked when it was changed, perhaps by an engine whose stakes live longer.
+    if (interactive && table.decisionMs! > maxDecisionMs(game, table, this.o.reservationTtlMs)) throw unavailable('the time for each decision is too long for the life of a stake', 'table_settings', false);
     const shoe = interactive ? await this.shoeFor(c, table, conf, now) : null;
     const plan = shoe ? [] : planOf(game, r.roundId, conf.config);
     const play = interactive ? { decisionMs: table.decisionMs!, stakeWaitMs: STAKE_WAIT_MS, shoe: shoe ?? { roundId: r.roundId, start: 0, commitment: null } } : null;

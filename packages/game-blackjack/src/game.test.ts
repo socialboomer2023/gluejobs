@@ -384,6 +384,22 @@ describe('rules as data', () => {
     const longest = shoe(r, ['5 4 2 2 2', 'T 8']);
     expect(blackjack.resolve(longest, play(longest, 'hit hit hit stand').s).end, 'as far as the longest column').toBe(10);
   });
+  it('nobody has more decisions than the game says, however small the cards are', () => {
+    const r = rules({ decks: 8, resplitAces: true, hitSplitAces: true });
+    const longest = Math.max(...['A '.repeat(26), `${'A A 2 '.repeat(8)}A A`, `2 2 2 2 ${'A 2 '.repeat(11)}`, `A A A A ${'2 '.repeat(22)}`].map((cards) => {
+      const c = shoe(r, [cards.trim(), 'A 5']);
+      let s = blackjack.begin(c, [bet()]);
+      let n = 0;
+      for (; blackjack.waiting(c, s).length > 0; n++) {
+        const legal = blackjack.legalActions(c, s, 0).map((a) => a.action);
+        const action = ['no_insurance', 'split', 'hit', 'stand'].find((a) => legal.includes(a))!;
+        s = blackjack.apply(c, s, 0, action, action === 'split' ? `s${n}` : null);
+      }
+      return n;
+    }));
+    expect(longest).toBeGreaterThan(20);
+    expect(longest).toBeLessThanOrEqual(blackjack.maxDecisions);
+  });
   it('a table for one player has one seat and a shoe for each round', () => {
     expect(blackjack.singlePlayer(rules())).toBeNull();
     expect(blackjack.singlePlayer(rules({ seats: 2 }))).toMatch(/one seat/);

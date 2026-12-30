@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { ErrorCode, PlatformError } from '@gp/contracts';
+import { blackjack } from '@gp/game-blackjack';
 import { Kit } from '../test/kit';
 import type { PlaceBet } from './index';
 
@@ -21,6 +22,28 @@ describe('tables of a game with decisions', () => {
     expect(t).toMatchObject({ gameId: 'blackjack', decisionMs: 9_000, resultPauseMs: 4_000 });
     expect(await tables.update({ tableId: t.tableId, actor: 't', decisionMs: 7_000, status: 'closed' })).toMatchObject({ decisionMs: 7_000, resultPauseMs: 4_000 });
     await expect(tables.update({ tableId: t.tableId, actor: 't', configKey: 'roulette' })).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE });
+  });
+  it('leave so much time that the longest hand has ended a day before the wallet returns the stakes', async () => {
+    const [DAY, HOUR] = [86_400_000, 3_600_000];
+    const engine = k.engine({ reservationTtlMs: 5 * DAY });
+    // Betting and the draw take a day each, a day is left for paying: two for the hand, and each decision can take 5 s more.
+    const most = (2 * DAY) / blackjack.maxDecisions - 5_000;
+    const slow = { ...table, bettingWindowMs: DAY, cadenceMs: DAY, drawDeadlineMs: DAY, configKey: key };
+    const refused = { code: ErrorCode.VALIDATION, detail: { reason: 'hand_outlives_stakes', maxDecisionMs: most } };
+    await expect(engine.tables.create({ ...slow, tableId: 'too-slow', decisionMs: most + 1 })).rejects.toMatchObject(refused);
+    const { tableId } = await engine.tables.create({ ...slow, tableId: k.id('slow'), decisionMs: most });
+    await expect(engine.tables.update({ tableId, actor: 't', decisionMs: most + 1 })).rejects.toMatchObject(refused);
+    // Every other time counts too.
+    await engine.tables.update({ tableId, actor: 't', bettingWindowMs: DAY - HOUR, decisionMs: most + 1 });
+    await expect(engine.tables.update({ tableId, actor: 't', bettingWindowMs: DAY })).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+    await engine.tables.update({ tableId, actor: 't', drawDeadlineMs: HOUR });
+    await expect(engine.tables.update({ tableId, actor: 't', bettingWindowMs: DAY, drawDeadlineMs: DAY })).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+    // An engine whose stakes live shorter opens no round there, and the table can still be closed.
+    const hasty = k.engine({ reservationTtlMs: 3 * DAY });
+    expect(await hasty.rounds.openDue()).toBe(0);
+    expect(k.failures).toMatchObject([{ operation: 'openRound', causeMessage: expect.stringContaining('decision') }]);
+    expect(await hasty.tables.update({ tableId, actor: 't', status: 'closed' })).toMatchObject({ status: 'closed' });
+    expect(await hasty.tables.update({ tableId: 'solo', actor: 't', drawDeadlineMs: DAY, bettingWindowMs: DAY }), 'without decisions there is no hand').toMatchObject({ decisionMs: null });
   });
   it('a table for one player needs rules for one', async () => {
     const solo = { tableId: k.id('solo'), mode: 'instant' as const, bettingWindowMs: 1_000, drawDeadlineMs: 1_000, decisionMs: 1_000, actor: 't' };

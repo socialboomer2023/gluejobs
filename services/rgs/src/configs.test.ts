@@ -19,7 +19,7 @@ const games = new GameRegistry([europeanRoulette, coinFlip, { ...coinFlip, versi
 beforeAll(async () => {
   db = await createTestDatabase('rgs_conf', [outboxMigrations, consumerMigrations, rgsMigrations]);
   configs = new Configs({ pool: db.pool, games, now });
-  tables = new Tables({ pool: db.pool, configs, now });
+  tables = new Tables({ pool: db.pool, configs, now, reservationTtlMs: 7 * 86_400_000 });
 });
 afterAll(async () => { await db?.drop(); });
 

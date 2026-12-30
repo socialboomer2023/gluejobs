@@ -207,6 +207,11 @@ export const blackjack: InteractiveGame<Rules, BlackjackSelection, BlackjackStat
   seatOf: (bet) => bet.selection.seat,
   seats: (rules) => rules.seats,
   seatsPerPlayer: (rules) => rules.maxSeatsPerPlayer,
+  /**
+   * Insurance, three splits, and for each of four hands 19: an ace counts at least 1, so nobody decides on a hand of more than 20 cards, and
+   * it begins with two. Real hands stay far below.
+   */
+  maxDecisions: 1 + 3 + 4 * 19,
   singlePlayer: (r) => (r.seats !== 1 ? 'a table for one player has one seat' : r.shuffle !== 'every-round' ? 'a table for one player shuffles for every round' : null),
   commitment: (draws) => shoeCommitment(orderOf(draws), draws[1]!.value as string),
   begin: (c, bets) => ({

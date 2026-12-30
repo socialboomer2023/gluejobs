@@ -123,6 +123,8 @@ export interface InteractiveGame<C = unknown, S = unknown, T = unknown> extends 
   seats(config: C): number;
   /** How many seats one player may hold in a round. */
   seatsPerPlayer(config: C): number;
+  /** The most decisions that one seat can have in a round, one after the other, whatever the configuration. */
+  readonly maxDecisions: number;
   /** Why a table for one player cannot use this configuration, or null. */
   singlePlayer(config: C): string | null;
   /** Binds to the draws without telling them. 64 hex digits. */
