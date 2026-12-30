@@ -11,6 +11,7 @@
     "@gp/contracts": "*",
     "@gp/db": "*",
     "@gp/fair": "*",
+    "@gp/game-blackjack": "*",
     "@gp/game-roulette": "*",
     "@gp/game-sdk": "*",
     "@gp/http-kit": "*",
