@@ -53,6 +53,8 @@ async function rich(finish = true) {
   expect(await k.service.advancer.advance(roundId)).toBe('SETTLED');
   return { roundId, tableId, a, b };
 }
+/** Nobody decides any more. After the question of insurance, the time begins anew. */
+const runOut = async (roundId: string) => { while ((await k.round(roundId)).state === 'PLAYING') { k.skewMs += 15_100; await k.service.advancer.advance(roundId); } };
 /** Three rounds with one shoe, and the first of the next. */
 async function shoes() {
   const p = k.player(10_000n);
@@ -68,7 +70,7 @@ async function shoes() {
     ids.push(id);
     await bet(id, 0, p);
     await deal(id);
-    if ((await k.round(id)).state === 'PLAYING') { k.skewMs += 15_100; await k.service.advancer.advance(id); }
+    await runOut(id);
   }
   return { ids, tableId, p };
 }
@@ -77,7 +79,7 @@ async function solo() {
   const { roundId } = await k.service.openInstant({ playerId: p, roundKey: k.id('r'), tableId: 'solo-bj' });
   await bet(roundId, 0, p);
   await k.service.play({ roundId, playerId: p, clientSeed: 'seed' });
-  for (let i = 0; i < 5; i++) { k.skewMs += 15_100; await k.service.advancer.advance(roundId); }
+  await runOut(roundId);
   return roundId;
 }
 

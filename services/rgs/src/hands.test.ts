@@ -435,8 +435,9 @@ describe('a round for one player', () => {
     await k.service.play({ roundId, playerId: p, clientSeed: 'mine' });
     await expect(k.service.ownHand(roundId, k.player())).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
     await expect(k.service.rounds.void({ roundId, actor: 'ops', reason: 'x' })).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE });
-    k.skewMs += 60_000;
-    expect(await advance(roundId)).toBe('SETTLED');
+    // Any cards: after the question of insurance, the time begins anew.
+    while ((await k.round(roundId)).state === 'PLAYING') { k.skewMs += 15_100; await advance(roundId); }
+    expect((await k.round(roundId)).state).toBe('SETTLED');
   });
 });
 
