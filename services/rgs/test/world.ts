@@ -11,7 +11,7 @@ import { HttpRngClient } from '@gp/rng-client';
 import { HttpWalletClient } from '@gp/wallet-client';
 import { World, type Instance } from '../../rules/test/world';
 import { RTP_GROUP, RTP_TOPICS, RgsRuntime, buildRgsApp, productionGames, rgsMigrations, type FailureInfo, type RuntimeOptions } from '../src/index';
-import { ROULETTE_CONFIG } from './kit';
+import { ROULETTE_CONFIG, blackjackConfig } from './kit';
 
 /** An HTTP app that can be stopped and come back under its old address. */
 export class Server {
@@ -83,6 +83,16 @@ export class Platform {
     await call(i, 'POST', '/v1/game-configs', { configKey: 'roulette', version: 1, gameId: 'european-roulette', gameVersion: '1.0.0', config: ROULETTE_CONFIG, createdBy: 'ops' });
     await call(i, 'POST', '/v1/tables', { tableId: 'live', configKey: 'roulette', mode: 'live', bettingWindowMs: 60_000, cadenceMs: 60_000, drawDeadlineMs: 60_000, actor: 'ops' });
     await call(i, 'POST', '/v1/tables', { tableId: 'solo', configKey: 'roulette', mode: 'instant', bettingWindowMs: 60_000, drawDeadlineMs: 60_000, actor: 'ops' });
+  }
+
+  /** A live table of blackjack whose shoe serves several rounds, and one for a single player. */
+  async setUpHands(i: RgsInstance): Promise<void> {
+    await call(i, 'POST', '/v1/platform/rtp-bounds', { version: 2, rtpFloorBps: 8500, rtpCeilingBps: 9995, loosen: true, createdBy: 'ops', reason: 'blackjack' });
+    const make = async (configKey: string, game: object) => { const r = await call(i, 'POST', '/v1/game-configs', { configKey, version: 1, gameId: 'blackjack', gameVersion: '1.0.0', config: blackjackConfig(game), createdBy: 'ops' }); if (r.status !== 201) throw new Error(JSON.stringify(r.body)); };
+    await make('bj-live', { decks: 4, seats: 5, maxHands: 3, shuffle: 'cut-card', cutCard: 45 });
+    await make('bj-solo', { decks: 4, seats: 1, maxSeatsPerPlayer: 1, maxHands: 3 });
+    await call(i, 'POST', '/v1/tables', { tableId: 'hands', configKey: 'bj-live', mode: 'live', bettingWindowMs: 60_000, cadenceMs: 60_000, drawDeadlineMs: 60_000, decisionMs: 60_000, actor: 'ops' });
+    await call(i, 'POST', '/v1/tables', { tableId: 'hands-solo', configKey: 'bj-solo', mode: 'instant', bettingWindowMs: 60_000, drawDeadlineMs: 60_000, decisionMs: 60_000, actor: 'ops' });
   }
 
   async fund(playerId: string, amount: string): Promise<void> {

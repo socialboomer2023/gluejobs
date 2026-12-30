@@ -298,6 +298,28 @@ describe('a further stake', () => {
     expect(cash(p)).toBe(1_100n);
     expect(reserved(p)).toBe(0n);
   });
+  it('that comes back when something else was chosen is there again for the next decision', async () => {
+    const p = k.player(250n);
+    const { roundId } = await dealt(['8 8 3 T 9', '', '', '7 T'], [p]);
+    let go!: () => void;
+    const hang = new Promise<void>((ok) => { go = ok; });
+    let asked!: () => void;
+    const asking = new Promise<void>((ok) => { asked = ok; });
+    k.wallet.faults.on = (op, at) => { if (op === 'reserve' && at === 'after') { asked(); return hang; } return undefined; };
+    const first = reasonOf(act(roundId, p, 'double'));
+    await asking;
+    k.wallet.faults.on = undefined;
+    const second = reasonOf(act(roundId, p, 'split')); // the 150 are reserved for the double
+    expect(await second).toBe(ErrorCode.INSUFFICIENT_FUNDS);
+    go();
+    expect(await first).toBe('superseded');
+    expect([cash(p), reserved(p)]).toEqual([150n, 100n]);
+    expect((await k.service.verifier.verifyRound(roundId))).toMatchObject({ ok: true, state: 'PLAYING' });
+    await act(roundId, p, 'split');
+    k.skewMs += 60_000;
+    expect(await advance(roundId)).toBe('SETTLED');
+    expect((await k.service.verifier.verifyRound(roundId)).ok).toBe(true);
+  });
   it('that comes back after the hand has gone on is returned at once', async () => {
     const p = k.player(1_000n);
     const roundId = await round(p);

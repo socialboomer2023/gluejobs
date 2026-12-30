@@ -87,8 +87,10 @@ export class Hands {
     if (asked === null) return;
     const verdict = await this.o.bets.askWallet(asked.bet, asked.round);
     const outcome = await this.conclude(asked.bet.bet_id, asked.round.round_id, verdict);
-    await this.o.bets.returnIfLate(outcome, verdict);
-    if (outcome.refusal) rethrow(outcome.refusal);
+    if (!outcome.refusal) return;
+    // The workers return it only after the hand. Until then the player could miss it for the next decision.
+    if ('reserved' in verdict) await this.o.bets.returnNow(outcome);
+    rethrow(outcome.refusal);
   }
 
   /** Null: done, now or by an earlier attempt. Otherwise the stake to ask the wallet for. */

@@ -168,7 +168,10 @@ export class Bets {
    * the stake again. If returning it fails, the wallet does so when the reservation expires.
    */
   async returnIfLate(bet: BetRow, verdict: Verdict): Promise<void> {
-    if (bet.state !== 'CANCELLED' || !('reserved' in verdict)) return;
+    if (bet.state === 'CANCELLED' && 'reserved' in verdict) await this.returnNow(bet);
+  }
+  /** Returns a stake that is known to be reserved and that nobody wants any more. If that fails, somebody else will do it later. */
+  async returnNow(bet: BetRow): Promise<void> {
     try { await this.o.wallet.refund(bet.bet_id); } catch (e) { this.o.guard.report('returnLateStake', e, { roundId: bet.round_id, betId: bet.bet_id }); }
   }
 

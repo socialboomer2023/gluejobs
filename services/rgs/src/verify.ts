@@ -508,6 +508,7 @@ function ledgerProblems(b: BetRow, { reserve, close }: { reserve: LedgerEntry | 
   if (accepted && !reserve) problems.push('the stake was never reserved');
   if (reserve && !matches(reserve, ['reserve'], [[cash, -amount], [reserved, amount]])) problems.push('the reservation is another one');
   if (close && !reserve) problems.push('closed without a reservation');
+  if (b.state === 'CANCELLING' && close && ['refund', 'expire'].includes(close.kind)) return problems; // on its way back, and here already
   if (b.closed_at === null) { if (close) problems.push(`closed in the ledger (${close.kind}), and open here`); return problems; }
   if (reserve && !close) problems.push('the stake is still reserved');
   if (!close) return problems;
