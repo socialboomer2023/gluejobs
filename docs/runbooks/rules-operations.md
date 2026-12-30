@@ -264,10 +264,10 @@ Counters below the ledger let players exceed limits. If many players are affecte
 
 ## Rebuilding the counters
 
-**From step 2 until step 5 has passed, no bet and no deposit is accepted.** Announce it. Settlements and refunds go on.
+**From step 1 until step 5 has passed, no bet and no deposit is accepted.** Announce it. Settlements and refunds go on.
 
-1. Dry run: `npx tsx services/rules/scripts/rebuild-counters.ts rebuild`. Needs `RULES_DATABASE_URL`, `LEDGER_URL` and `KAFKA_BROKERS`.
-2. Stop every instance of the service. The consumer group must be empty.
+1. Stop every instance of the service. The consumer group must be empty, for the dry run too: with a running instance both end with "the group still has members". The broker can count a killed instance as a member until its session has timed out.
+2. Dry run: `npx tsx services/rules/scripts/rebuild-counters.ts rebuild`. Needs `RULES_DATABASE_URL`, `LEDGER_URL` and `KAFKA_BROKERS`. It shows the offsets and changes nothing; to go back, start the instances again.
 3. `... rebuild --execute`. It closes the service, resets the offsets, checks that the broker will deliver the events again, copies `player_counters` and `applied_entries`, and clears them together with the marks. If it fails, the counters are unchanged and the service stays closed.
 4. Start the service, and wait until the lag of `rules-counters` is 0. `/ready` says `not_serving`.
 5. `... open --currency ...`. It refuses while there is lag, an open dead letter, a counted entry without its amounts (from before migration 004), or a single difference in any of the fields above over the last 33 days. If it does not open, find the cause; **do not set `service_state.serving` by hand.**
