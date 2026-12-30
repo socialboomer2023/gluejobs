@@ -13,6 +13,7 @@
     "test:slow": "vitest run --config vitest.slow.config.ts",
     "test:kafka": "vitest run --config vitest.kafka.config.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
+    "posttypecheck": "tsc --noEmit -p apps/web/tsconfig.json",
     "db:up": "docker compose up -d --wait postgres",
     "broker:up": "docker compose up -d --wait kafka",
     "dev:stack": "node --import tsx tools/dev-stack/src/stack.ts",
@@ -21,7 +22,8 @@
     "dev:smoke": "node --import tsx tools/dev-stack/src/smoke.ts",
     "dev:reset": "node --import tsx tools/dev-stack/src/reset.ts",
     "admin:create": "node --import tsx tools/dev-stack/src/admin.ts create",
-    "admin:verify-audit": "node --import tsx tools/dev-stack/src/admin.ts verify-audit"
+    "admin:verify-audit": "node --import tsx tools/dev-stack/src/admin.ts verify-audit",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
@@ -29,7 +31,8 @@
     "fast-check": "^3.23.0",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0",
-    "vitest": "^2.1.0"
+    "vitest": "^2.1.0",
+    "playwright": "1.63.0"
   },
   "dependencies": {
     "fastify": "^5.0.0",

@@ -8,8 +8,8 @@ const root = resolve(__dirname, '../../..');
 const code = (template: string): string => template.replaceAll('M@th', 'Math'); // so that this file does not match itself
 
 describe('randomness policy', () => {
-  it('no source file in packages/ or services/ uses the non-cryptographic generator', () => {
-    const files = ['packages', 'services'].flatMap((d) => sourceFiles(join(root, d)));
+  it('no source file in packages/, services/, apps/ or tools/ uses the non-cryptographic generator', () => {
+    const files = ['packages', 'services', 'apps', 'tools'].flatMap((d) => sourceFiles(join(root, d)));
     expect(files.length).toBeGreaterThan(50); // the scan really covers the repo
     expect(files).toContain(__filename);
     expect(files.filter((f) => f.includes('node_modules'))).toEqual([]);

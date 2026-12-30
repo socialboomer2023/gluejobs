@@ -1,3 +1,4 @@
+/// <reference path="./qrcode-terminal.d.ts" />
 import { hostname, userInfo } from 'node:os';
 import { parseArgs } from 'node:util';
 import qrcode from 'qrcode-terminal';

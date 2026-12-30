@@ -1,37 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { InMemoryBroker } from '@gp/broker';
 import { TEST_CARDS } from '@gp/cashier';
-import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { createServiceIdentity } from '@gp/http-kit';
-import type { EnvSource } from '@gp/service-kit';
-import { DEFINITIONS, completeSecrets, environments, freePorts, seed, serviceKey, smoke, startAll, until, webOrigins, type AppService, type Login, type Ports, type SeedResult } from '../src/index';
+import { serviceKey, smoke, until, webOrigins, type Login, type Ports } from '../src/index';
+import { startPlatform, type Platform } from './platform';
 
-// The whole platform as `npm run dev:stack` runs it: every service on a port of its own, over HTTP, with internal authentication, real
-// databases, and events through a broker. Only the operating system processes are missing.
-
-const dbs = new Map<string, TestDatabase>();
-const broker = new InMemoryBroker();
-const secrets = completeSecrets({});
-const log: string[] = [];
+let platform: Platform;
+let dbs: Platform['dbs'];
+let secrets: Platform['secrets'];
+let log: string[];
 let ports: Ports;
-let envs: Record<AppService, EnvSource>;
-let stack: Awaited<ReturnType<typeof startAll>>;
-let people: SeedResult;
+let people: Platform['people'];
 let origin: string;
 /** Whatever must not turn up anywhere. */
 const confidential: string[] = [];
 
 beforeAll(async () => {
-  await Promise.all(DEFINITIONS.map(async (d) => { dbs.set(d.name, await createTestDatabase(`e2e_${d.name}`, d.migrations)); }));
-  for (const d of dbs.values()) await d.pool.query('select 1');
-  ports = await freePorts();
+  platform = await startPlatform('e2e', { only: { cashier: { SANDBOX_PROCESSING_MS: '500' } }, seed: { windowMs: 3_000, pauseMs: 500 } });
+  ({ dbs, secrets, log, ports, people } = platform);
   origin = webOrigins(ports)[0]!;
-  envs = environments({ secrets, ports, broker: 'memory', nodeEnv: 'test', databaseUrl: (s) => dbs.get(s)!.url, common: { DB_POOL_MAX: '3', LOG_LEVEL: 'debug' }, only: { cashier: { SANDBOX_PROCESSING_MS: '500' } } });
-  stack = await startAll(envs, broker, { logStream: { write: (l: string) => { log.push(l); } } });
-  people = await seed({ secrets, ports, envs, windowMs: 3_000, pauseMs: 500 });
 }, 60_000);
-afterAll(async () => { await stack?.stop(); await broker.close(); await Promise.all([...dbs.values()].map((d) => d.drop())); }, 60_000);
+afterAll(async () => { await platform?.stop(); }, 60_000);
 
 const http = async (port: keyof Ports, method: string, path: string, token?: string, body?: object, headers: Record<string, string> = {}) => {
   const r = await fetch(`http://127.0.0.1:${ports[port]}${path}`, { method, headers: { origin, ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}), ...headers }, ...(body ? { body: JSON.stringify(body) } : {}) });
