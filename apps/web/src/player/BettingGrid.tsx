@@ -13,7 +13,7 @@ export interface GridProps {
 
 const WIDE = '(min-width: 760px)';
 /** The table lies on wide screens and stands on narrow ones, where its numbers would be too small to hit otherwise. */
-function useWide(): boolean {
+export function useWide(): boolean {
   const [wide, set] = useState(() => typeof matchMedia === 'function' && matchMedia(WIDE).matches);
   useEffect(() => { if (typeof matchMedia !== 'function') return; const m = matchMedia(WIDE); const changed = () => set(m.matches); m.addEventListener('change', changed); return () => m.removeEventListener('change', changed); }, []);
   return wide;

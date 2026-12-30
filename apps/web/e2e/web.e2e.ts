@@ -1,7 +1,9 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
-import { createServer, type ViteDevServer } from 'vite';
+import { build, createServer, preview, type PreviewServer, type ViteDevServer } from 'vite';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { startPlatform, type Platform } from '../../../tools/dev-stack/test/platform';
 
@@ -10,6 +12,8 @@ let web: ViteDevServer;
 let browser: Browser;
 let base: string;
 const open: BrowserContext[] = [];
+let built: PreviewServer;
+let dist: string;
 /** Whatever the browser complains about. */
 const complaints: string[] = [];
 const PASSWORD = 'a password for the browser';
@@ -24,7 +28,7 @@ beforeAll(async () => {
   base = `http://localhost:${ports.web}`;
   browser = await chromium.launch();
 });
-afterAll(async () => { await browser?.close(); await web?.close(); await platform?.stop(); });
+afterAll(async () => { await browser?.close(); await web?.close(); built?.httpServer.close(); if (dist) rmSync(dist, { recursive: true, force: true }); await platform?.stop(); });
 afterEach(async () => { for (const c of open.splice(0)) await c.close(); expect(complaints.splice(0)).toEqual([]); });
 
 async function page(o: Parameters<Browser['newContext']>[0] = {}): Promise<Page> {
@@ -134,6 +138,25 @@ describe('a player', () => {
     await p.locator('[data-spot="odd"]').tap();
     await p.getByRole('button', { name: /Place bets: 2.00/ }).tap();
     await p.getByText('2 bets placed').waitFor();
+    // The whole menu is in sight, above all the way to limits and exclusion.
+    for (const name of ['Lobby', 'Deposit', 'Safer gambling']) {
+      const box = (await p.getByRole('navigation').getByRole('link', { name, exact: true }).boundingBox())!;
+      expect(box.x >= 0 && box.x + box.width <= 390, `${name}: ${JSON.stringify(box)}`).toBe(true);
+    }
+    // Nothing lies on the table, wherever somebody has scrolled to: each place can be hit.
+    const covered = await p.evaluate(async () => {
+      const bad: string[] = [];
+      for (const spot of document.querySelectorAll<HTMLElement>('[data-spot]')) {
+        for (const block of ['start', 'center', 'end'] as const) {
+          spot.scrollIntoView({ block });
+          const r = spot.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+          if (hit?.closest('.controls')) bad.push(`${spot.dataset.spot} at the ${block}`);
+        }
+      }
+      return bad;
+    });
+    expect(covered).toEqual([]);
     // Nothing sticks out to the side.
     expect(await p.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
     await shot(p, 'phone-table');
@@ -213,5 +236,32 @@ describe('operators', () => {
     await p.getByRole('button', { name: 'Log in' }).click();
     await p.getByRole('heading', { name: 'Players' }).waitFor();
     expect(await p.getByRole('link', { name: 'Operators' }).count()).toBe(0);
+  });
+});
+
+describe('the built site', () => {
+  it('works under the policy of production: a player deposits and sees live balances, an operator logs in, and the browser refuses nothing', async () => {
+    const configFile = fileURLToPath(new URL('../vite.config.ts', import.meta.url));
+    dist = mkdtempSync(join(tmpdir(), 'gp-dist-'));
+    await build({ configFile, logLevel: 'error', build: { outDir: dist, emptyOutDir: true } });
+    await web.close(); // the services accept only the origin with this port
+    built = await preview({ configFile, logLevel: 'error', build: { outDir: dist }, preview: { port: platform.ports.web, strictPort: true } });
+    const p = await page();
+    const response = await p.goto(base);
+    expect(response!.headers()['content-security-policy']).toContain("style-src 'self';");
+    await register(p);
+    await p.goto(`${base}/#/table/roulette-live`);
+    await p.getByTestId('round-state').getByText(/Place your bets/).waitFor();
+    await p.locator('[data-spot="straight:0"]').waitFor();
+    const box = (await p.locator('[data-spot="straight:36"]').boundingBox())!;
+    expect(box.x).toBeGreaterThan((await p.locator('[data-spot="straight:0"]').boundingBox())!.x); // positions come from styles that scripts set
+    await deposit(p, /4242 4242 4242 4242/, '10');
+    await balance(p, '10.00 DEMO');
+    await operator(platform.people.admin!);
+    expect(complaints).toEqual([]);
+    // The policy is in force: a script that somebody gets into the page does not run.
+    await p.evaluate(() => { const s = document.createElement('script'); s.textContent = 'window.injected = true'; document.body.append(s); });
+    expect(await p.evaluate(() => (window as unknown as { injected?: boolean }).injected)).toBeUndefined();
+    expect(complaints.splice(0).filter((c) => !/Content Security Policy/.test(c))).toEqual([]);
   });
 });

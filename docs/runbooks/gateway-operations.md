@@ -84,6 +84,12 @@ Events are kept for an hour. A client that was away longer gets `resync` and loa
 
 Limits per instance, not per platform: requests per address, per login and per player, sockets (5 000). With n instances they are n times as high. There is no limit yet for attempts to open sockets with wrong tickets beyond the limits of the proxy in front.
 
+## The web pages
+
+`npm run build -w @gp/web` makes the pages for players and the console in `apps/web/dist`. Serve them over HTTPS from two origins of their own, each with its API below the same origin (`/api`, `/admin-api`): the pages call nothing else. There is no production web server in this repository.
+
+**Whoever serves them must send the security headers**: `Content-Security-Policy` (own scripts and styles only, no script in a page, no frames), `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`. They are defined in `apps/web/security.ts`. The build writes them into `dist/_headers`, which some hosts read by themselves; for others copy them from there. Add `Strict-Transport-Security` where TLS ends. If an API has another origin, name it for the build with `GP_GATEWAY_ORIGIN` or `GP_BACKOFFICE_ORIGIN`, so that the policy allows it; the pages themselves do not know other origins yet. The development server sends the same headers and only allows styles in the page in addition. Check with `curl -sI`.
+
 ## Alarms
 
 There are no metrics yet beyond what the services had; alarms rest on the log.

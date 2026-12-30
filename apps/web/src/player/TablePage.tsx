@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, messageOf, newKey } from '../shared/api';
 import { amountText, moneyText } from '../shared/money';
 import { Button, Dialog, Notice, useAction } from '../shared/ui';
-import { BettingGrid } from './BettingGrid';
+import { BettingGrid, useWide } from './BettingGrid';
 import { Live } from './live';
 import { applyEvent, betsOf, colorOf, roundOf, selectionText, spotKey, stakeOn, totalOf, type Chips, type Round, type Selection } from './roulette';
 import { playedText } from './Safer';
@@ -20,6 +20,7 @@ export function TablePage({ tableId }: { tableId: string }) {
   const [state, setState] = useState<'live' | 'connecting'>('connecting');
   const [chips, setChips] = useState<Chips>([]);
   const [chip, setChip] = useState(CHIPS[0]!);
+  const wide = useWide();
   const [mine, setMine] = useState<MyBet[]>([]);
   const [last, setLast] = useState<{ roundId: string; number: number }[]>([]);
   const [message, setMessage] = useState<{ kind: 'success' | 'info'; text: string }>();
@@ -103,6 +104,19 @@ export function TablePage({ tableId }: { tableId: string }) {
   const paid = settled.reduce((a, b) => a + BigInt(b.payout ?? 0), 0n);
   const total = totalOf(chips);
   const seconds = Math.ceil(left / 1000);
+  // On a wide screen they stay in sight below the table. On a phone they would cover it, so they stand above.
+  const controls = (
+    <section className="controls card" aria-label="Chips">
+      <div className="chips" role="radiogroup" aria-label="Value of a chip">
+        {CHIPS.map((c) => <label key={String(c)} className={`chip v${c}`}><input type="radio" name="chip" checked={chip === c} onChange={() => setChip(c)} /><span>{String(c)}</span></label>)}
+      </div>
+      <div className="actions">
+        <Button disabled={chips.length === 0 || place.busy} onClick={() => setChips((c) => c.slice(0, -1))}>Undo</Button>
+        <Button disabled={chips.length === 0 || place.busy} onClick={() => setChips([])}>Clear</Button>
+        <Button kind="primary" disabled={chips.length === 0 || !open} busy={place.busy} onClick={() => void place.go()}>{total === 0n ? 'Place bets' : `Place bets: ${moneyText(total, currency.exponent, code)}`}</Button>
+      </div>
+    </section>
+  );
   return (
     <div className="table-page">
       <h1 className="visually-hidden">European Roulette</h1>
@@ -118,18 +132,10 @@ export function TablePage({ tableId }: { tableId: string }) {
         <ol className="last" aria-label="Last results">{last.map((r) => <li key={r.roundId} className={colorOf(r.number)}>{r.number}</li>)}</ol>
       </section>
       {error && <Notice kind="error">{error}</Notice>}
+      {!wide && controls}
       <BettingGrid disabled={!open || place.busy} staged={(k) => stakeOn(chips, k)} placed={(k) => placed.get(k) ?? 0n} result={round?.number ?? null} text={(n) => amountText(n, currency.exponent).replace(/\.0+$/, '')}
         onBet={(spot) => setChips((c) => [...c, { spot, amount: chip * unit }])} />
-      <section className="controls card" aria-label="Chips">
-        <div className="chips" role="radiogroup" aria-label="Value of a chip">
-          {CHIPS.map((c) => <label key={String(c)} className={`chip v${c}`}><input type="radio" name="chip" checked={chip === c} onChange={() => setChip(c)} /><span>{String(c)}</span></label>)}
-        </div>
-        <div className="actions">
-          <Button disabled={chips.length === 0 || place.busy} onClick={() => setChips((c) => c.slice(0, -1))}>Undo</Button>
-          <Button disabled={chips.length === 0 || place.busy} onClick={() => setChips([])}>Clear</Button>
-          <Button kind="primary" disabled={chips.length === 0 || !open} busy={place.busy} onClick={() => void place.go()}>{total === 0n ? 'Place bets' : `Place bets: ${moneyText(total, currency.exponent, code)}`}</Button>
-        </div>
-      </section>
+      {wide && controls}
       {place.error && <Notice kind="error">{place.error}</Notice>}
       {message && <Notice kind={message.kind}>{message.text}</Notice>}
       <section className="card" aria-labelledby="my-bets">

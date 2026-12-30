@@ -69,5 +69,5 @@ dialog { background: var(--panel); color: var(--text); border: 1px solid var(--l
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1rem; margin: 0; } .facts dt { color: var(--soft); } .facts dd { margin: 0; overflow-wrap: anywhere; }
 .search { display: flex; gap: .6rem; align-items: end; } .search .field { flex: 1; margin: 0; } .request { display: grid; gap: .5rem; } .request p { margin: 0; } pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; font-size: .8rem; }
 
-@media (max-width: 759px) { .top nav { order: 3; flex-basis: 100%; overflow-x: auto; flex-wrap: nowrap; } nav a { white-space: nowrap; } .wallet { margin-left: auto; } main { padding: 1rem .6rem 2rem; } .controls { padding: .7rem; gap: .6rem; } .controls .actions { flex: 1 0 100%; flex-wrap: nowrap; } .controls .primary { flex: 1; } }
+@media (max-width: 759px) { .top nav { order: 3; flex-basis: 100%; gap: .1rem; } nav a { white-space: nowrap; padding: .5rem .45rem; font-size: .92rem; } .wallet { margin-left: auto; } main { padding: 1rem .6rem 2rem; } .controls { position: static; padding: .7rem; gap: .6rem; } .controls .actions { flex: 1 0 100%; flex-wrap: nowrap; } .controls .primary { flex: 1; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
