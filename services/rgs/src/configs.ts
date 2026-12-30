@@ -4,7 +4,8 @@ import { CONFIG_KEY_RE, ErrorCode, GAME_ID_RE, GAME_VERSION_RE } from '@gp/contr
 import { checkRtp, parseGameConfig, type AnyGame, type GameConfig, type GameRegistry, type RtpReport } from '@gp/game-sdk';
 import { fingerprint } from '@gp/idempotency';
 import type { Queryable } from '@gp/outbox';
-import { parseInput, refuse, unavailable } from './errors';
+import { parseInput, refuse, toRgsError, unavailable } from './errors';
+import { PlatformRtpBounds, pinnedRtp, platformReport, type NewPlatformRtp, type PlatformRtp, type StoredPlatformRtp } from './platform';
 import { lockName, readTime, recordAction, transaction, type Clock } from './store';
 
 const NewConfigSchema = z
@@ -58,9 +59,13 @@ const toStored = (r: any): StoredConfig => ({
 /** Versioned game configurations. A stored version never changes; a new one takes effect at its time, for rounds opened from then on. */
 export class Configs {
   private readonly cache = new Map<string, LoadedConfig>();
-  constructor(private readonly o: { pool: Pool; games: GameRegistry; now: Clock }) {}
+  readonly platform: PlatformRtpBounds;
+  constructor(private readonly o: { pool: Pool; games: GameRegistry; now: Clock }) { this.platform = new PlatformRtpBounds(o); }
 
-  /** Refuses a paytable whose theoretical RTP is outside the bounds: VALIDATION with `detail.rtpReport`. */
+  /**
+   * Refuses a paytable whose theoretical RTP is outside its bounds, VALIDATION with `detail.rtpReport`, and bounds or a paytable outside
+   * those of the platform, with `detail.platform` too.
+   */
   async create(input: NewGameConfig): Promise<StoredConfig & { replayed: boolean }> {
     const q = parseInput(NewConfigSchema, input);
     const game = this.o.games.get(q.gameId, q.gameVersion);
@@ -83,15 +88,39 @@ export class Configs {
       if (last && last.game_id !== q.gameId) refuse(ErrorCode.INVALID_STATE, 'a configuration key belongs to one game', { configKey: q.configKey, gameId: last.game_id });
       if (q.effectiveFrom && q.effectiveFrom < now) refuse(ErrorCode.VALIDATION, 'effectiveFrom must not be in the past');
       const effectiveFrom = q.effectiveFrom ?? now;
+      const platform = await this.platform.current(c);
+      const report = platformReport(game, config, platform);
+      if (!report.ok || config.rtpBounds.minBps < platform.rtpFloorBps || config.rtpBounds.maxBps > platform.rtpCeilingBps) {
+        refuse(ErrorCode.VALIDATION, 'the RTP or its bounds are outside those of the platform', { reason: 'platform_rtp_bounds', platform: pinnedRtp(platform), rtpBounds: config.rtpBounds, rtpReport: report });
+      }
       if (last && effectiveFrom < last.effective_from) refuse(ErrorCode.VALIDATION, 'effectiveFrom must not be before that of the previous version');
       const { rows: [row] } = await c.query(
         `insert into game_configs (config_key, version, game_id, game_version, config, config_hash, rtp_report, effective_from, created_by, created_at)
          values ($1,$2,$3,$4,$5::jsonb,$6,$7::jsonb,$8,$9,$10) returning *`,
         [q.configKey, q.version, q.gameId, q.gameVersion, JSON.stringify(config.json), configHash, JSON.stringify(rtpReport), effectiveFrom, q.createdBy, now],
       );
-      await recordAction(c, now, q.createdBy, 'config_created', `${q.configKey}@${q.version}`, { configHash, gameVersion: q.gameVersion, effectiveFrom: effectiveFrom.toISOString() });
+      await recordAction(c, now, q.createdBy, 'config_created', `${q.configKey}@${q.version}`, { configHash, gameVersion: q.gameVersion, platformRtpVersion: platform.version, effectiveFrom: effectiveFrom.toISOString() });
       return { ...toStored(row), replayed: false };
     });
+  }
+
+  /** The bounds that a round opened now is played under. Refuses a configuration that pays more or less than they allow. */
+  async platformFor(db: Queryable, conf: LoadedConfig): Promise<PlatformRtp> {
+    const platform = await this.platform.current(db);
+    if (!platformReport(conf.game, conf.config, platform).ok) throw unavailable(`the RTP of ${conf.configKey}@${conf.version} is outside the bounds of the platform`, 'platform_rtp_bounds', false);
+    return pinnedRtp(platform);
+  }
+
+  /** Changes the bounds of the platform. `outside`: configurations of open tables that they stop, because their RTP does not fit. */
+  async setPlatformRtp(input: NewPlatformRtp): Promise<StoredPlatformRtp & { replayed: boolean; outside: string[] }> {
+    const stored = await this.platform.set(input);
+    const { rows } = await this.o.pool.query(`select distinct config_key from tables where status = 'open' order by config_key`);
+    const now = await readTime(this.o.pool, this.o.now);
+    const outside: string[] = [];
+    for (const { config_key: key } of rows) {
+      try { await this.platformFor(this.o.pool, await this.resolve(this.o.pool, key, now)); } catch (e) { if (toRgsError(e).detail.cause === 'platform_rtp_bounds') outside.push(key); }
+    }
+    return { ...stored, outside };
   }
 
   /** The version in force at a time. */

@@ -8,7 +8,7 @@ gateway ──> rgs ──> wallet ──> rules     rgs ──> rng       rgs �
              │ outbox ──> relay ──> Kafka: rgs.round (key: round), rgs.bet (key: player)
 ```
 
-**Internal networks only.** The API has no authentication. The gateway must vouch for `playerId`, and keep players away from `/v1/audit`, `/v1/game-configs`, `/v1/rtp`, and from every call that creates, changes or voids.
+**Internal networks only.** The API has no authentication. The gateway must vouch for `playerId`, and keep players away from `/v1/audit`, `/v1/game-configs`, `/v1/platform`, `/v1/rtp`, and from every call that creates, changes or voids.
 
 ## Starting an instance
 
@@ -138,6 +138,7 @@ npx tsx services/rgs/scripts/verify-rounds.ts --from 2026-12-01T00:00:00Z --to 2
 |---|---|
 | `chain`, `history` | The records of the round were changed after the fact, or do not fit each other. `history` also covers the order of the events, for example a bet accepted after the lock, and all times |
 | `config` | The configuration was changed after it was stored, also when its hash was changed with it: the round knows the hash that it was opened with |
+| `rtp_bounds` | The paytable returns more or less than the platform allowed when the round was opened, or the round names bounds that were not in force |
 | `draw_log` | Draws, plan and the log of the RNG service differ |
 | `drawn_before_lock` | The RNG service made a draw of the round before betting had ended: by its position in the draw log before the release, or by its time. The time may be up to a second early, for clocks differ. Without a recorded release every millisecond counts. **A settled round with this problem was played with a result that somebody may have known** |
 | `voided_but_drawn` | The RNG service has draws for a voided round. One such round is a lost answer. **Several are a pattern: somebody may be voiding results they do not like** |
@@ -188,10 +189,25 @@ What verification cannot show: the chains have no secret key. Whoever owns all t
 - Amounts are minor units as decimal strings. A bet type without a limit of its own and without `default` is not offered.
 - `max` holds for the sum of one player's bets on one position in a round, however many bets that is.
 - `exposureCap`: the sum of the worst case of every bet in the round. Bets that exclude each other are added all the same, so the cap is reached early, never late.
-- The exact theoretical RTP of every bet type is computed and must lie within `rtpBounds`, or the configuration is refused with the report. The report is stored with the version. The values shown are defaults of the software, **not of any licence**. The bounds are part of the same configuration: who may write one can also widen them, so the gateway must control who that is.
+- The exact theoretical RTP of every bet type is computed and must lie within `rtpBounds`, or the configuration is refused with the report. The report is stored with the version. `rtpBounds` themselves, and the RTP, must lie within the [bounds of the platform](#rtp-bounds-of-the-platform), which no game configuration can widen. If those are stricter than 85 to 99 %, name `rtpBounds` in every configuration: the default would be refused.
 - European roulette pays 36/37 = 97.297 % on every bet with the default payouts.
 
 **New game version.** Deploy the build with old and new definition everywhere first, then create a configuration version that names the new one. An instance that lacks the version reports `configuration` in `/ready` and opens no rounds with it.
+
+## RTP bounds of the platform
+
+One pair of values, floor and ceiling, holds for every game, table and currency, whatever its configuration says. Every version is an immutable row, the highest is in force, and each round is pinned to the version that it was opened under; the verifier checks that (`rtp_bounds`).
+
+**The values that the software comes with, 8500 and 9900, are placeholders, not those of any licence. Replace them before the first real bet.** Where jurisdictions differ, take the strictest: there is one pair per platform.
+
+```json
+POST /v1/platform/rtp-bounds
+{ "version": 2, "rtpFloorBps": 9000, "rtpCeilingBps": 9850, "createdBy": "compliance", "reason": "licence 123, section 4" }
+```
+
+- `version` is one more than the last, so that of two writers one wins and a retry is recognised. `GET /v1/platform/rtp-bounds` lists all versions.
+- Less strict bounds, a lower floor or a higher ceiling, need `"loosen": true` and are marked `loosened`. Every change is in `operator_actions` with old and new values. There is no authentication yet: the gateway must keep this call to those who answer for the licence.
+- They hold at once. Running rounds are finished as they were opened. **A table whose paytable no longer fits opens no further round**, and `openRound` reports `platform_rtp_bounds`. The answer names these configurations in `outside`: create a version that fits for each of them, best before.
 
 ## Running RTP
 

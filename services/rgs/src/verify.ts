@@ -8,6 +8,7 @@ import { toBet, type Bet, type BetRow } from './bets';
 import { readRoundEvents, verifyChain, type RoundEvent } from './chain';
 import type { Configs, LoadedConfig, StoredConfig } from './configs';
 import { refuse, toRgsError } from './errors';
+import { pinnedRtp, platformReport, type PlatformRtp } from './platform';
 import { readTime, type Clock } from './store';
 import type { RngPort, Rounds, RoundRow, RoundState, RoundView } from './rounds';
 
@@ -18,6 +19,8 @@ export type ProblemCode =
   | 'history'
   /** The configuration is not the one that was stored. */
   | 'config'
+  /** The RTP is outside the bounds of the platform, or the round names other bounds than those that were in force. */
+  | 'rtp_bounds'
   /** The stored draws and the log of the RNG service, or the registered plan, differ. */
   | 'draw_log'
   /** The RNG service was asked for a draw before betting had ended: somebody may have known the result while it could be bet on. */
@@ -59,6 +62,8 @@ export interface LedgerRef { entryId: string; seq: number; kind: string; created
 export interface AuditBundle {
   round: RoundView;
   config: StoredConfig & { config: JsonObject };
+  /** The bounds of the platform that the round was opened under. */
+  platformRtp: PlatformRtp | null;
   draws: { purpose: string; drawSeq: number; value: unknown; drawId: string }[];
   /** Null when the RNG service did not answer. */
   drawLog: LoggedDraw[] | null;
@@ -190,6 +195,7 @@ export class Verifier {
       else if (detail.cause === 'invalid_configuration' || detail.cause === 'no_configuration') { if (intact) problem('config', 'the configuration cannot be read'); }
       else throw e;
     }
+    await this.checkPlatform(round, events, conf, (detail) => problem('rtp_bounds', detail));
     if (round.outcome !== null) {
       if (outcomeHashOf(round.outcome) !== round.outcome_hash) problem('outcome_hash', 'the stored outcome does not match its hash');
       if (conf) {
@@ -217,6 +223,17 @@ export class Verifier {
     return { roundId: round.round_id, state: round.state, finished: round.finished_at !== null, overdueMs: round.finished_at !== null ? 0 : Math.max(0, now.getTime() - round.closes_at.getTime()), ok: problems.length === 0 && unchecked.length === 0, problems, unchecked };
   }
 
+  private async checkPlatform(round: RoundRow, events: RoundEvent[], conf: LoadedConfig | undefined, problem: (detail: string) => void): Promise<void> {
+    const versions = await this.o.configs.platform.list();
+    const own = versions.find((v) => v.version === round.rtp_bounds_version);
+    if (!own) return problem('the round names no bounds of the platform');
+    if (!same(pinnedRtp(own), events.find((e) => e.type === 'opened')?.data.rtpBounds)) problem('the bounds of the platform are not those that the round was opened under');
+    const opened = round.opened_at.getTime();
+    const next = versions.find((v) => v.version === own.version + 1);
+    if (own.createdAt.getTime() > opened + this.tolerance || (next && next.createdAt.getTime() < opened - this.tolerance)) problem(`version ${own.version} of the bounds was not in force when the round was opened`);
+    if (conf) for (const b of platformReport(conf.game, conf.config, own).betTypes) if (!b.ok) problem(`the RTP of ${b.betType}, ${b.returned}/${b.staked}, is outside the bounds`);
+  }
+
   private async checkExposure(round: RoundRow, bets: BetRow[], conf: LoadedConfig | undefined, problem: (detail: string) => void): Promise<void> {
     const worst = new Map<string, bigint>();
     for (const b of bets) if (b.accepted_at !== null || b.state === 'PENDING') worst.set(b.currency, (worst.get(b.currency) ?? 0n) + BigInt(b.max_payout));
@@ -234,7 +251,7 @@ export class Verifier {
       roundId: round.round_id, tableId: round.table_id, gameId: round.game_id, gameVersion: round.game_version, rulesVersion: round.rules_version, configKey: round.config_key, configVersion: round.config_version,
       sequence: Number(round.sequence), mode: round.mode, drawMode: round.draw_mode, closesAt: round.closes_at.toISOString(), drawPlan: round.draw_plan, commitment: round.commitment,
     };
-    const { configHash: _hash, ...recorded } = opened ?? {};
+    const { configHash: _hash, rtpBounds: _bounds, ...recorded } = opened ?? {}; // these two are checked on their own
     if (!same(recorded, facts)) problem('what the round was opened with');
     if (round.locked_at !== null && one('locked')?.clientSeed !== round.client_seed) problem('the lock or the client seed');
     if (round.server_seed !== null && one('revealed')?.serverSeed !== round.server_seed) problem('the server seed');
@@ -313,14 +330,14 @@ export class Verifier {
 
   private async collect(roundId: string): Promise<{ seen: RoundRow; bundle: AuditBundle }> {
     const { round, bets } = await this.read(roundId);
-    const [log, entries, view, draws, events, { rows: exposure }, configs] = await Promise.all([
+    const [log, entries, view, draws, events, { rows: exposure }, configs, platform] = await Promise.all([
       this.logged(roundId), this.entries(bets), this.o.rounds.get(roundId), storedDraws(this.o.pool, roundId), readRoundEvents(this.o.pool, roundId),
-      this.o.pool.query('select currency, liability::text from round_exposure where round_id = $1 order by currency', [roundId]), this.o.configs.list(round.config_key),
+      this.o.pool.query('select currency, liability::text from round_exposure where round_id = $1 order by currency', [roundId]), this.o.configs.list(round.config_key), this.o.configs.platform.list(),
     ]);
     const { rows: [raw] } = await this.o.pool.query('select config from game_configs where config_key = $1 and version = $2', [round.config_key, round.config_version]);
     const ref = (e: LedgerEntry | null): LedgerRef | null => (e ? { entryId: e.id, seq: e.seq, kind: e.kind, createdAt: e.createdAt.toISOString() } : null);
     return { seen: round, bundle: {
-      round: view, config: { ...configs.find((c) => c.version === round.config_version)!, config: raw.config }, draws, drawLog: log, events, exposure,
+      round: view, config: { ...configs.find((c) => c.version === round.config_version)!, config: raw.config }, platformRtp: platform.map(pinnedRtp).find((p) => p.version === round.rtp_bounds_version) ?? null, draws, drawLog: log, events, exposure,
       bets: bets.map((b) => { const e = entries?.get(b.bet_id); return { ...toBet(b), ledger: e ? { reserve: ref(e.reserve), close: ref(e.close) } : null }; }),
       verification: await this.check(round, bets, log, entries),
     } };

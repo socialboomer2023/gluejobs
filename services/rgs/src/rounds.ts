@@ -31,6 +31,7 @@ export interface RoundRow {
   config_key: string;
   config_version: number;
   draw_plan: PlannedDraw[];
+  rtp_bounds_version: number | null;
   player_id: string | null;
   round_key: string | null;
   commitment: string | null;
@@ -159,15 +160,16 @@ export class Rounds {
   private async insert(c: PoolClient, table: Table, conf: LoadedConfig, now: Date, r: { roundId: string; plan: PlannedDraw[]; playerId?: string; roundKey?: string; commitment?: string }): Promise<void> {
     const { game } = conf;
     const { rows: [{ last_sequence: sequence }] } = await c.query('update tables set last_sequence = last_sequence + 1 where table_id = $1 returning last_sequence', [table.tableId]);
+    const rtpBounds = await this.o.configs.platformFor(c, conf);
     const closesAt = new Date(now.getTime() + table.bettingWindowMs);
     const { rows: [round] } = await c.query(
-      `insert into rounds (round_id, table_id, sequence, mode, draw_mode, game_id, game_version, rules_version, config_key, config_version, draw_plan, player_id, round_key, commitment, state, opened_at, closes_at, draw_deadline_ms, due_at)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,'OPEN',$15,$16,$17,$16) returning *`,
-      [r.roundId, table.tableId, sequence, table.mode, table.drawMode, game.id, game.version, game.rulesVersion, conf.configKey, conf.version, JSON.stringify(r.plan), r.playerId ?? null, r.roundKey ?? null, r.commitment ?? null, now, closesAt, table.drawDeadlineMs],
+      `insert into rounds (round_id, table_id, sequence, mode, draw_mode, game_id, game_version, rules_version, config_key, config_version, draw_plan, player_id, round_key, commitment, state, opened_at, closes_at, draw_deadline_ms, due_at, rtp_bounds_version)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,'OPEN',$15,$16,$17,$16,$18) returning *`,
+      [r.roundId, table.tableId, sequence, table.mode, table.drawMode, game.id, game.version, game.rulesVersion, conf.configKey, conf.version, JSON.stringify(r.plan), r.playerId ?? null, r.roundKey ?? null, r.commitment ?? null, now, closesAt, table.drawDeadlineMs, rtpBounds.version],
     );
     const facts = { sequence: Number(sequence), mode: table.mode, drawMode: table.drawMode, closesAt: closesAt.toISOString() };
     await appendRoundEvent(c, r.roundId, 'opened', {
-      ...roundRef(round), ...pinned(round), ...facts, rulesVersion: game.rulesVersion, configHash: conf.configHash, drawPlan: r.plan as unknown as JsonObject[], commitment: r.commitment ?? null,
+      ...roundRef(round), ...pinned(round), ...facts, rulesVersion: game.rulesVersion, configHash: conf.configHash, drawPlan: r.plan as unknown as JsonObject[], commitment: r.commitment ?? null, rtpBounds: { ...rtpBounds },
     }, now);
     await emitRound(c, 'opened', r.roundId, { ...roundRef(round), ...pinned(round), ...facts, openedAt: now.toISOString() });
   }

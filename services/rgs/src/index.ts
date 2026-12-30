@@ -1,6 +1,7 @@
 export * from './migrations';
 export * from './errors';
 export * from './chain';
+export * from './platform';
 export * from './configs';
 export * from './tables';
 export * from './rounds';

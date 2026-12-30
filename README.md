@@ -99,7 +99,7 @@ Services write events to an outbox in the same transaction as the state change. 
 
 - Plan and failure analysis: `docs/superpowers/plans/2026-12-29-game-engine.md`
 - [Operations](docs/runbooks/rgs-operations.md): round lifecycle, stuck rounds, voiding, verification, configurations and RTP checks, incidents
-- Games are pure functions (`packages/game-sdk`, `packages/game-roulette`). Paytables, limits, exposure caps and RTP bounds are data. No certification by a test laboratory.
+- Games are pure functions (`packages/game-sdk`, `packages/game-roulette`). Paytables, limits, exposure caps and RTP bounds are data. A floor and a ceiling for the RTP hold for the whole platform and cannot be widened by a game; the values in the repository are placeholders, to be set per jurisdiction. No certification by a test laboratory.
 
 ## RNG service
 

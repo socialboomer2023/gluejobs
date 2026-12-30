@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { AmountString, isIsoInstant } from '@gp/contracts';
 import { createApp, type CreateAppOptions, type FastifyInstance } from '@gp/http-kit';
 import type { NewGameConfig } from './configs';
+import type { NewPlatformRtp } from './platform';
 import type { RgsService } from './service';
 import type { NewTable, TableUpdate } from './tables';
 
@@ -16,6 +17,7 @@ const PlayBody = z.object({ playerId: text, clientSeed: text }).strict();
 const InstantBody = z.object({ playerId: text, roundKey: text, tableId: text }).strict();
 const VoidBody = z.object({ actor: text, reason: text }).strict();
 const ConfigBody = z.object({ configKey: text, version: z.number(), gameId: text, gameVersion: text, config: z.record(z.unknown()), effectiveFrom: instant.optional(), createdBy: text }).strict();
+const BoundsBody = z.object({ version: z.number(), rtpFloorBps: z.number(), rtpCeilingBps: z.number(), loosen: z.boolean().optional(), createdBy: text, reason: text }).strict();
 const TableBody = z.record(z.unknown());
 const HistoryQuery = z.object({ limit: digits.optional(), cursor: text.optional() }).strict();
 const RtpQuery = z.object({ gameId: text.optional(), tableId: text.optional() }).strict();
@@ -32,7 +34,7 @@ const param = (req: { params: unknown }, name: string): string => (req.params as
  * Internal API for the gateway, operators and auditors.
  *
  * - Unauthenticated: internal networks only until the gateway plan. The caller vouches for `playerId` and for operators' names, and
- *   must keep players away from everything under /v1/audit, /v1/game-configs, /v1/rtp, and from creating, changing and voiding.
+ *   must keep players away from everything under /v1/audit, /v1/game-configs, /v1/platform, /v1/rtp, and from creating, changing and voiding.
  * - `/health` says that the process runs, `/ready` whether rounds are moving. Do not restart an instance because it is not ready.
  * - Pass `opts.logger`: causes of failures are only in the log, never in a response. Paths are logged, and hold player ids where
  *   the route has one; bodies are not.
@@ -68,6 +70,12 @@ export function buildRgsApp(service: RgsService, opts: CreateAppOptions = {}): F
     return reply.status(stored.replayed ? 200 : 201).send(stored);
   });
   app.get('/v1/game-configs/:configKey', async (req) => ({ versions: await guard.run('listConfigs', () => configs.list(param(req, 'configKey'))) }));
+  app.get('/v1/platform/rtp-bounds', async () => ({ versions: await guard.run('listRtpBounds', () => configs.platform.list()) }));
+  app.post('/v1/platform/rtp-bounds', async (req, reply) => {
+    const b = BoundsBody.parse(req.body);
+    const stored = await guard.run('setRtpBounds', () => configs.setPlatformRtp(b as NewPlatformRtp));
+    return reply.status(stored.replayed ? 200 : 201).send(stored);
+  });
   app.get('/v1/rtp', async (req) => { const q = RtpQuery.parse(req.query); return wire({ totals: await service.rtp({ ...(q.gameId === undefined ? {} : { gameId: q.gameId }), ...(q.tableId === undefined ? {} : { tableId: q.tableId }) }) }); });
 
   // ---- auditors ----
