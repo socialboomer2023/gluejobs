@@ -1,0 +1,88 @@
+import { z } from 'zod';
+import type { Pool } from '@gp/db';
+import { CONFIG_KEY_RE, ErrorCode, ROUND_MODES, TABLE_ID_RE, type RoundMode } from '@gp/contracts';
+import type { Configs } from './configs';
+import { parseInput, refuse } from './errors';
+import { lockName, readTime, recordAction, transaction, type Clock } from './store';
+
+const DAY_MS = 86_400_000;
+const duration = z.number().int().positive().max(DAY_MS);
+const actor = z.string().min(1).max(100);
+const timings = { bettingWindowMs: duration, cadenceMs: duration.optional(), drawDeadlineMs: duration };
+const consistent = (t: { mode: RoundMode; bettingWindowMs: number; cadenceMs?: number | null | undefined }) => (t.mode === 'live' ? t.cadenceMs != null && t.cadenceMs >= t.bettingWindowMs : t.cadenceMs == null);
+const CADENCE_RULE = 'a live table needs a cadence of at least its betting window, an instant table has none';
+
+const NewTableSchema = z.object({ tableId: z.string().regex(TABLE_ID_RE), configKey: z.string().regex(CONFIG_KEY_RE), mode: z.enum(ROUND_MODES), ...timings, actor }).strict().refine(consistent, CADENCE_RULE);
+const UpdateSchema = z
+  .object({ tableId: z.string().regex(TABLE_ID_RE), actor, status: z.enum(['open', 'closed']).optional(), configKey: z.string().regex(CONFIG_KEY_RE).optional(), bettingWindowMs: duration.optional(), cadenceMs: duration.optional(), drawDeadlineMs: duration.optional() })
+  .strict();
+/** `cadenceMs`: from the opening of one round to that of the next. `drawDeadlineMs`: from the lock until a round without result is voided. */
+export type NewTable = z.input<typeof NewTableSchema>;
+export type TableUpdate = z.input<typeof UpdateSchema>;
+
+export interface Table {
+  tableId: string;
+  gameId: string;
+  configKey: string;
+  /** live: rounds for everybody, one after the other. instant: a round for one player, on demand, provably fair. */
+  mode: RoundMode;
+  drawMode: 'standard' | 'fair';
+  /** A closed table finishes its round and opens no other. */
+  status: 'open' | 'closed';
+  bettingWindowMs: number;
+  cadenceMs: number | null;
+  drawDeadlineMs: number;
+}
+
+export const toTable = (r: any): Table => ({
+  tableId: r.table_id, gameId: r.game_id, configKey: r.config_key, mode: r.mode, drawMode: r.draw_mode, status: r.status, bettingWindowMs: r.betting_window_ms, cadenceMs: r.cadence_ms, drawDeadlineMs: r.draw_deadline_ms,
+});
+
+/** Tables are data. A change applies to the rounds that are opened after it. */
+export class Tables {
+  constructor(private readonly o: { pool: Pool; configs: Configs; now: Clock }) {}
+
+  private async gameOf(configKey: string): Promise<string> {
+    const [first] = await this.o.configs.list(configKey);
+    return first ? first.gameId : refuse(ErrorCode.NOT_FOUND, 'unknown configuration', { configKey });
+  }
+
+  async create(input: NewTable): Promise<Table> {
+    const q = parseInput(NewTableSchema, input);
+    const gameId = await this.gameOf(q.configKey);
+    return transaction(this.o.pool, async (c) => {
+      await lockName(c, `table:${q.tableId}`);
+      const now = await readTime(c, this.o.now);
+      const wanted: Table = { tableId: q.tableId, gameId, configKey: q.configKey, mode: q.mode, drawMode: q.mode === 'live' ? 'standard' : 'fair', status: 'open', bettingWindowMs: q.bettingWindowMs, cadenceMs: q.cadenceMs ?? null, drawDeadlineMs: q.drawDeadlineMs };
+      const { rows: [existing] } = await c.query('select * from tables where table_id = $1', [q.tableId]);
+      if (existing) {
+        const t = toTable(existing);
+        if (JSON.stringify({ ...t, status: 'open' }) !== JSON.stringify(wanted)) refuse(ErrorCode.IDEMPOTENCY_CONFLICT, 'the table exists with other settings', { tableId: q.tableId });
+        return t;
+      }
+      await c.query(
+        `insert into tables (table_id, game_id, config_key, mode, draw_mode, status, betting_window_ms, cadence_ms, draw_deadline_ms, created_at) values ($1,$2,$3,$4,$5,'open',$6,$7,$8,$9)`,
+        [wanted.tableId, gameId, wanted.configKey, wanted.mode, wanted.drawMode, wanted.bettingWindowMs, wanted.cadenceMs, wanted.drawDeadlineMs, now],
+      );
+      await recordAction(c, now, q.actor, 'table_created', q.tableId, wanted);
+      return wanted;
+    });
+  }
+
+  async update(input: TableUpdate): Promise<Table> {
+    const { tableId, actor: who, ...changes } = parseInput(UpdateSchema, input);
+    const gameId = changes.configKey === undefined ? undefined : await this.gameOf(changes.configKey);
+    return transaction(this.o.pool, async (c) => {
+      const { rows: [row] } = await c.query('select * from tables where table_id = $1 for update', [tableId]);
+      if (!row) return refuse(ErrorCode.NOT_FOUND, 'unknown table', { tableId });
+      const t: Table = { ...toTable(row), ...changes };
+      if (gameId !== undefined && gameId !== t.gameId) refuse(ErrorCode.INVALID_STATE, 'the configuration is for another game', { gameId });
+      if (!consistent(t)) refuse(ErrorCode.VALIDATION, CADENCE_RULE);
+      await c.query('update tables set status = $2, config_key = $3, betting_window_ms = $4, cadence_ms = $5, draw_deadline_ms = $6 where table_id = $1', [tableId, t.status, t.configKey, t.bettingWindowMs, t.cadenceMs, t.drawDeadlineMs]);
+      await recordAction(c, await readTime(c, this.o.now), who, 'table_updated', tableId, changes);
+      return t;
+    });
+  }
+
+  async list(): Promise<Table[]> { return (await this.o.pool.query('select * from tables order by table_id')).rows.map(toTable); }
+}

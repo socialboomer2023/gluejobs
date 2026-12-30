@@ -1,0 +1,124 @@
+import { z } from 'zod';
+import type { Pool } from '@gp/db';
+import { CONFIG_KEY_RE, ErrorCode, GAME_ID_RE, GAME_VERSION_RE } from '@gp/contracts';
+import { checkRtp, parseGameConfig, type AnyGame, type GameConfig, type GameRegistry, type RtpReport } from '@gp/game-sdk';
+import { fingerprint } from '@gp/idempotency';
+import type { Queryable } from '@gp/outbox';
+import { parseInput, refuse, unavailable } from './errors';
+import { lockName, readTime, recordAction, transaction, type Clock } from './store';
+
+const NewConfigSchema = z
+  .object({
+    configKey: z.string().regex(CONFIG_KEY_RE),
+    version: z.number().int().positive().max(1_000_000_000),
+    gameId: z.string().regex(GAME_ID_RE),
+    gameVersion: z.string().regex(GAME_VERSION_RE),
+    config: z.unknown(),
+    effectiveFrom: z.date().optional(),
+    createdBy: z.string().min(1).max(100),
+  })
+  .strict();
+
+export interface NewGameConfig {
+  configKey: string;
+  /** The version that this creates: one more than the last. So a retry is recognised, and two writers cannot both succeed. */
+  version: number;
+  gameId: string;
+  gameVersion: string;
+  config: unknown;
+  /** Not in the past, and not before the previous version. Default: now. */
+  effectiveFrom?: Date;
+  createdBy: string;
+}
+
+export interface StoredConfig {
+  configKey: string;
+  version: number;
+  gameId: string;
+  gameVersion: string;
+  configHash: string;
+  effectiveFrom: Date;
+  createdBy: string;
+  rtpReport: RtpReport;
+}
+
+/** A version ready for use. */
+export interface LoadedConfig {
+  configKey: string;
+  version: number;
+  configHash: string;
+  game: AnyGame;
+  config: GameConfig<any>;
+}
+
+const toStored = (r: any): StoredConfig => ({
+  configKey: r.config_key, version: r.version, gameId: r.game_id, gameVersion: r.game_version, configHash: r.config_hash, effectiveFrom: r.effective_from, createdBy: r.created_by, rtpReport: r.rtp_report,
+});
+
+/** Versioned game configurations. A stored version never changes; a new one takes effect at its time, for rounds opened from then on. */
+export class Configs {
+  private readonly cache = new Map<string, LoadedConfig>();
+  constructor(private readonly o: { pool: Pool; games: GameRegistry; now: Clock }) {}
+
+  /** Refuses a paytable whose theoretical RTP is outside the bounds: VALIDATION with `detail.rtpReport`. */
+  async create(input: NewGameConfig): Promise<StoredConfig & { replayed: boolean }> {
+    const q = parseInput(NewConfigSchema, input);
+    const game = this.o.games.get(q.gameId, q.gameVersion);
+    const config = parseGameConfig(game, q.config);
+    const rtpReport = checkRtp(game, config);
+    if (!rtpReport.ok) refuse(ErrorCode.VALIDATION, 'the theoretical RTP is outside the bounds', { rtpReport });
+    const configHash = fingerprint(config.json);
+    return transaction(this.o.pool, async (c) => {
+      await lockName(c, `config:${q.configKey}`);
+      const now = await readTime(c, this.o.now);
+      const { rows: [last] } = await c.query('select * from game_configs where config_key = $1 order by version desc limit 1', [q.configKey]);
+      const { rows: [same] } = await c.query('select * from game_configs where config_key = $1 and version = $2', [q.configKey, q.version]);
+      if (same) {
+        const equal = same.config_hash === configHash && same.game_id === q.gameId && same.game_version === q.gameVersion && (q.effectiveFrom === undefined || same.effective_from.getTime() === q.effectiveFrom.getTime());
+        if (!equal) refuse(ErrorCode.IDEMPOTENCY_CONFLICT, 'this version exists with other content', { configKey: q.configKey, version: q.version });
+        return { ...toStored(same), replayed: true };
+      }
+      const expected = (last?.version ?? 0) + 1;
+      if (q.version !== expected) refuse(ErrorCode.INVALID_STATE, 'not the next version', { configKey: q.configKey, expected });
+      if (last && last.game_id !== q.gameId) refuse(ErrorCode.INVALID_STATE, 'a configuration key belongs to one game', { configKey: q.configKey, gameId: last.game_id });
+      if (q.effectiveFrom && q.effectiveFrom < now) refuse(ErrorCode.VALIDATION, 'effectiveFrom must not be in the past');
+      const effectiveFrom = q.effectiveFrom ?? now;
+      if (last && effectiveFrom < last.effective_from) refuse(ErrorCode.VALIDATION, 'effectiveFrom must not be before that of the previous version');
+      const { rows: [row] } = await c.query(
+        `insert into game_configs (config_key, version, game_id, game_version, config, config_hash, rtp_report, effective_from, created_by, created_at)
+         values ($1,$2,$3,$4,$5::jsonb,$6,$7::jsonb,$8,$9,$10) returning *`,
+        [q.configKey, q.version, q.gameId, q.gameVersion, JSON.stringify(config.json), configHash, JSON.stringify(rtpReport), effectiveFrom, q.createdBy, now],
+      );
+      await recordAction(c, now, q.createdBy, 'config_created', `${q.configKey}@${q.version}`, { configHash, gameVersion: q.gameVersion, effectiveFrom: effectiveFrom.toISOString() });
+      return { ...toStored(row), replayed: false };
+    });
+  }
+
+  /** The version in force at a time. */
+  async resolve(db: Queryable, configKey: string, now: Date): Promise<LoadedConfig> {
+    const { rows: [r] } = await db.query('select version from game_configs where config_key = $1 and effective_from <= $2 order by version desc limit 1', [configKey, now]);
+    if (!r) throw unavailable('no configuration is in force', 'no_configuration', false);
+    return this.load(db, configKey, r.version);
+  }
+
+  /** Versions are immutable, so a loaded one is kept. `fresh` reads it again, for auditors. */
+  async load(db: Queryable, configKey: string, version: number, fresh = false): Promise<LoadedConfig> {
+    const key = `${configKey}@${version}`;
+    const known = fresh ? undefined : this.cache.get(key);
+    if (known) return known;
+    const { rows: [r] } = await db.query('select * from game_configs where config_key = $1 and version = $2', [configKey, version]);
+    if (!r) throw unavailable('unknown configuration', 'no_configuration', false);
+    if (!this.o.games.has(r.game_id, r.game_version)) throw unavailable('this build does not have the game of the configuration', 'game_not_available', false);
+    const game = this.o.games.get(r.game_id, r.game_version);
+    let config: GameConfig<any> | undefined;
+    try { config = parseGameConfig(game, r.config); } catch { /* reported below */ }
+    if (!config || fingerprint(r.config) !== r.config_hash || fingerprint(config.json) !== r.config_hash) throw unavailable('a stored configuration is damaged', 'invalid_configuration', false);
+    const loaded = { configKey, version, configHash: r.config_hash, game, config };
+    if (!fresh) this.cache.set(key, loaded);
+    return loaded;
+  }
+
+  async list(configKey: string): Promise<StoredConfig[]> {
+    return (await this.o.pool.query('select * from game_configs where config_key = $1 order by version', [configKey])).rows.map(toStored);
+  }
+}
