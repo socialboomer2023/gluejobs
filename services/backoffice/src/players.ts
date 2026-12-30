@@ -4,7 +4,7 @@ import { path, type Upstream } from '@gp/service-kit';
 export interface PlayerSources { player: Upstream; wallet: Upstream; ledger: Upstream; rules: Upstream; rgs: Upstream; cashier: Upstream; gateway: Upstream }
 export interface PlayerRecord { id: string; status: PlayerStatus; selfExcludedUntil: string | null; jurisdiction: string; kycLevel: number }
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Players as operators see them, put together from the services that own the data. Nothing is stored here. */
 export class PlayerDesk {

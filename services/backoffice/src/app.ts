@@ -8,7 +8,7 @@ import { isCurrencyCode } from '@gp/money';
 import { mapDbErrors } from '@gp/service-kit';
 import type { Admins, AdminChange, Me } from './admins';
 import { audit, readAudit, verifyAudit, type Actor, type AuditInput } from './audit';
-import type { PlayerDesk } from './players';
+import { UUID_RE, type PlayerDesk } from './players';
 import type { AdjustmentCurrency, Reason, Requests } from './requests';
 
 /** `public`: no login. `any`: every operator. `password`: also those who must change their password first. Else a permission of a role. */
@@ -83,7 +83,7 @@ export function buildBackofficeApp({ admins, requests, desk }: { admins: Admins;
       'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", 'Cache-Control': 'no-store', 'Cross-Origin-Resource-Policy': 'same-site', Vary: 'Origin',
       ...(o.secure ? { 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains' } : {}),
     });
-    spend(perAddress, req.ip);
+    spend(perAddress, admins.networkOf(req.ip));
     if (origin !== undefined) {
       if (!origins.has(origin)) throw new PlatformError(ErrorCode.FORBIDDEN, 'this web site may not use the API', { reason: 'origin' });
       reply.header('Access-Control-Allow-Origin', origin);
@@ -111,13 +111,13 @@ export function buildBackofficeApp({ admins, requests, desk }: { admins: Admins;
   // ---- the operator ----
 
   app.post('/v1/auth/login', access('public'), async (req) => {
-    spend(perLogin, req.ip);
+    spend(perLogin, admins.networkOf(req.ip));
     const q = LoginBody.parse(req.body);
     return admins.login(q, { address: req.ip, requestId: req.id });
   });
   // The first login of an operator, with the code that others have handed over. Only they see the second factor.
-  app.post('/v1/auth/activation', access('public'), async (req) => { spend(perLogin, req.ip); return admins.startActivation(ActivationBody.parse(req.body), { address: req.ip, requestId: req.id }); });
-  app.post('/v1/auth/activation/complete', access('public'), async (req) => { spend(perLogin, req.ip); await admins.activate(ActivateBody.parse(req.body), { address: req.ip, requestId: req.id }); return { ok: true }; });
+  app.post('/v1/auth/activation', access('public'), async (req) => { spend(perLogin, admins.networkOf(req.ip)); return admins.startActivation(ActivationBody.parse(req.body), { address: req.ip, requestId: req.id }); });
+  app.post('/v1/auth/activation/complete', access('public'), async (req) => { spend(perLogin, admins.networkOf(req.ip)); await admins.activate(ActivateBody.parse(req.body), { address: req.ip, requestId: req.id }); return { ok: true }; });
   app.post('/v1/auth/renew', access('password'), async (req) => { NoBody.parse(req.body); return admins.renew(me(req)); });
   app.post('/v1/auth/logout', access('password'), async (req) => { NoBody.parse(req.body); await admins.logout(me(req), actorOf(req)); return { ok: true }; });
   app.post('/v1/auth/password', access('password'), async (req) => { const q = PasswordBody.parse(req.body); await admins.changePassword(me(req), actorOf(req), q.currentPassword, q.newPassword); return { ok: true }; });
@@ -129,7 +129,14 @@ export function buildBackofficeApp({ admins, requests, desk }: { admins: Admins;
 
   // ---- players ----
 
-  app.get('/v1/players', access('player.read'), async (req) => ({ players: await desk.search(SearchQuery.parse(req.query).q, req.id) }));
+  app.get('/v1/players', access('player.read'), async (req) => {
+    const { q } = SearchQuery.parse(req.query);
+    // Whom somebody looks for is on record, but the trail is for ever and must not collect names and addresses.
+    const detail = { kind: UUID_RE.test(q) ? 'player_id' : q.includes('@') ? 'email' : 'name', length: q.length, search: admins.pseudonym(q) };
+    let players: Awaited<ReturnType<PlayerDesk['search']>> | null = null;
+    try { players = await desk.search(q, req.id); } finally { await write(actorOf(req), { action: 'player_searched', detail: { ...detail, players: (players ?? []).slice(0, 20).map((p) => p.playerId), failed: players === null } }); }
+    return { players };
+  });
   app.get('/v1/players/:playerId', access('player.read'), async (req) => {
     const d = await desk.detail(param(req, 'playerId'), req.id);
     await write(actorOf(req), { action: 'player_viewed', target: { type: 'player', id: d.player.id } });

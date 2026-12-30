@@ -49,6 +49,34 @@ describe('login', () => {
     expect(await k.query(`select distinct actor_name, actor_id from admin_audit where target_id = $1`, [a.adminId])).toEqual(expect.arrayContaining([{ actor_name: a.username, actor_id: a.adminId }]));
     expect(await k.query(`select 1 from admin_audit where actor_id = $1 and detail->>'reason' = 'too_many_attempts'`, [a.adminId])).toHaveLength(1);
   });
+  it('an IPv6 network has one count of attempts, whatever its addresses', async () => {
+    const all = await Promise.allSettled(Array.from({ length: 30 }, (_, i) => k.admins.login({ username: `v6.nobody${i}`, password: 'x' }, { address: `2001:db8:77:1::${i + 1}` })));
+    expect(all.filter((r) => (r as PromiseRejectedResult).reason.code === 'RATE_LIMITED')).toHaveLength(10);
+    await expect(k.admins.login({ username: 'v6.nobody', password: 'x' }, { address: '2001:db8:77:2::1' })).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+  });
+  it('a flood of guesses leaves some entries and a sum in the trail, not an entry for each', async () => {
+    const own = await Kit.create('backoffice_flood');
+    const a = await own.admin(['viewer']);
+    const rows = async (reason: string) => Number((await own.query(`select count(*) as n from admin_audit where action = 'login_failed' and detail->>'reason' = $1`, [reason]))[0].n);
+    const flood = (n: number, username: (i: number) => string) => Promise.allSettled(Array.from({ length: n }, (_, i) => own.admins.login({ username: username(i), password: 'x' }, { address: `10.9.${i % 200}.${Math.floor(i / 200)}` })));
+    await flood(150, (i) => `nobody.${i}`);
+    expect(await rows('unknown')).toBe(20);
+    await flood(100, () => a.username);
+    expect([await rows('password'), await rows('too_many_attempts')]).toEqual([5, 3]);
+    await own.admins.prune();
+    const sums = () => own.query(`select target_id, detail from admin_audit where action = 'login_failed_sum' order by target_id nulls first`);
+    expect(await sums()).toEqual([]); // the hour is not over
+    own.skewMs += 3_600_000;
+    await Promise.all([own.admins.prune(), own.admins.prune()]);
+    expect(await sums()).toEqual([{ target_id: a.adminId, detail: { attempts: 95, entries: 3, hour: expect.any(String) } }, { target_id: null, detail: { attempts: 150, entries: 20, hour: expect.any(String) } }].sort((x, y) => (x.target_id === null ? -1 : 0) - (y.target_id === null ? -1 : 0)));
+    expect(await own.query('select * from admin_login_failures')).toEqual([]);
+    await flood(1, () => 'nobody.again');
+    own.skewMs += 3_600_000;
+    await own.admins.prune();
+    expect(await sums()).toHaveLength(2); // all of it is there already
+    expect((await verifyAudit(own.db.pool)).ok).toBe(true);
+    await own.db.drop();
+  });
   it('a hundred guesses at once are five', async () => {
     const a = await k.admin(['viewer']);
     const all = await Promise.allSettled(Array.from({ length: 100 }, (_, i) => k.admins.login({ username: a.username, password: `guess number ${i}` }, { address: `10.1.0.${i}` })));

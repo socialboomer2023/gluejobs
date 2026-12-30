@@ -1,5 +1,5 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { DbClock, JwtIssuer, PasswordHasher, Throttle, checkPassword, base32, newTotpSecret, open, otpauthUri, seal, unauthenticated, verifyTotp, type ThrottleKey } from '@gp/auth-kit';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { DbClock, JwtIssuer, PasswordHasher, Throttle, checkPassword, base32, newTotpSecret, addressKey, open, otpauthUri, seal, unauthenticated, verifyTotp, type ThrottleKey } from '@gp/auth-kit';
 import { ErrorCode, PlatformError } from '@gp/contracts';
 import { withTx, type Pool, type PoolClient } from '@gp/db';
 import { audit, type Actor, type AuditInput } from './audit';
@@ -38,6 +38,9 @@ export const SESSION_MS = 8 * 60 * MINUTE;
 const ROTATION_GRACE_MS = 30_000;
 /** Use is written down at most this often. */
 const TOUCH_MS = 30_000;
+/** Entries in the trail per hour for what anybody can cause without a login: for all unknown names together, and for one operator who has to wait. The rest is counted. */
+export const UNKNOWN_ENTRIES = 20;
+export const WAITING_ENTRIES = 3;
 /** How long the code for the first login is good. */
 export const ACTIVATION_MS = 72 * 60 * MINUTE;
 export const USERNAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{2,29}$/;
@@ -89,13 +92,34 @@ export class Admins {
   readonly clock: DbClock;
   readonly pool: Pool;
   private readonly throttle: Throttle;
+  /** For what must be recognisable again, but not readable: made of the key that is not in the database. */
+  private readonly pepper: string;
   constructor(private readonly o: AdminsOptions) {
     this.pool = o.pool;
     this.clock = o.clock ?? new DbClock();
     this.throttle = new Throttle(o.pool, this.clock);
+    this.pepper = createHmac('sha256', o.sealKey).update('pseudonyms').digest('hex');
   }
 
   private async note(actor: Actor, input: AuditInput): Promise<void> { await withTx(this.pool, async (c) => audit(c, await this.clock.now(c), actor, input)); }
+
+  /** What limits count for: one IPv6 customer usually has a whole /64. */
+  networkOf(address: string): string { return addressKey(address, this.pepper); }
+  /** The same text gives the same value, and only here. */
+  pseudonym(text: string): string { return createHmac('sha256', this.pepper).update(`text:${text.normalize('NFKC').trim().toLowerCase()}`).digest('hex').slice(0, 16); }
+
+  /** As `note`, but only `limit` times in an hour for one subject. `prune` writes down the sum. */
+  private async noteSome(subject: string, limit: number, actor: Actor, input: AuditInput): Promise<void> {
+    await withTx(this.pool, async (c) => {
+      const now = await this.clock.now(c);
+      const { rows: [f] } = await c.query(
+        `insert into admin_login_failures as f (hour, subject, attempts, entries) values (date_trunc('hour', $1::timestamptz), $2, 1, 1)
+         on conflict (hour, subject) do update set attempts = f.attempts + 1, entries = least(f.entries + 1, $3) returning attempts`, [now, subject, limit]);
+      if (Number(f.attempts) <= limit) await audit(c, now, actor, input);
+    });
+  }
+
+  private addressLimit(address: string): ThrottleKey { return { scope: 'admin_address', key: this.networkOf(address), free: 20, baseMs: MINUTE, maxMs: 60 * MINUTE, forgetMs: 60 * MINUTE }; }
 
   // ---- login and sessions ----
 
@@ -104,13 +128,16 @@ export class Admins {
     // A name that nobody has is not written down: people type passwords into the wrong field, and the trail is for ever.
     const who: Actor = a ? { id: a.admin_id, name: a.username, ...from } : { ...UNKNOWN, ...from };
     const name: ThrottleKey = { scope: 'admin', key: keyOf(q.username), free: 5, baseMs: MINUTE, maxMs: 60 * MINUTE, forgetMs: 24 * 60 * MINUTE };
-    const address: ThrottleKey = { scope: 'admin_address', key: from.address, free: 20, baseMs: MINUTE, maxMs: 60 * MINUTE, forgetMs: 60 * MINUTE };
+    const address = this.addressLimit(from.address);
     try { await this.throttle.attempt([address, name]); } catch (e) {
-      await this.note(who, { action: 'login_failed', ...(a ? { target: { type: 'admin', id: a.admin_id } } : {}), detail: { reason: 'too_many_attempts' } });
+      const input = { action: 'login_failed', ...(a ? { target: { type: 'admin', id: a.admin_id } } : {}), detail: { reason: 'too_many_attempts' } };
+      await this.noteSome(a?.admin_id ?? 'unknown', a ? WAITING_ENTRIES : UNKNOWN_ENTRIES, who, input);
       throw e;
     }
     const failed = async (reason: string, answer: PlatformError): Promise<never> => {
-      await this.note(who, { action: 'login_failed', ...(a ? { target: { type: 'admin', id: a.admin_id } } : {}), detail: { reason } });
+      // For a name that exists, the wait after five attempts limits how many there can be.
+      const write = a ? (i: AuditInput) => this.note(who, i) : (i: AuditInput) => this.noteSome('unknown', UNKNOWN_ENTRIES, who, i);
+      await write({ action: 'login_failed', ...(a ? { target: { type: 'admin', id: a.admin_id } } : {}), detail: { reason } });
       throw answer;
     };
     const { ok } = await this.o.hasher.verify(q.password, a?.password_hash ?? null);
@@ -347,7 +374,7 @@ export class Admins {
   /** The account that this code is for. Whatever is wrong with it, the answer is the same. */
   private async withCode(q: { username: string; code: string }, from: { address: string; requestId?: string }): Promise<any> {
     const name: ThrottleKey = { scope: 'admin_activation', key: keyOf(q.username), free: 5, baseMs: MINUTE, maxMs: 60 * MINUTE, forgetMs: 24 * 60 * MINUTE };
-    const address: ThrottleKey = { scope: 'admin_address', key: from.address, free: 20, baseMs: MINUTE, maxMs: 60 * MINUTE, forgetMs: 60 * MINUTE };
+    const address = this.addressLimit(from.address);
     await this.throttle.attempt([address, name]);
     const { rows: [a] } = await this.pool.query('select * from admins where username_key = $1', [keyOf(q.username)]);
     const now = await this.clock.now(this.pool);
@@ -355,7 +382,8 @@ export class Admins {
     const right = a?.activation_hash != null && code.length === 2 * HALF && activationHash(halfHash(code.slice(0, HALF)), halfHash(code.slice(HALF))) === a.activation_hash;
     const reason = !a ? 'unknown' : !right ? 'code' : a.status !== 'active' ? 'disabled' : a.activation_expires_at <= now ? 'expired' : null;
     if (reason !== null) {
-      await this.note(a ? { id: a.admin_id, name: a.username, ...from } : { ...UNKNOWN, ...from }, { action: 'activation_failed', ...(a ? { target: { type: 'admin', id: a.admin_id } } : {}), detail: { reason } });
+      if (a) await this.note({ id: a.admin_id, name: a.username, ...from }, { action: 'activation_failed', target: { type: 'admin', id: a.admin_id }, detail: { reason } });
+      else await this.noteSome('unknown', UNKNOWN_ENTRIES, { ...UNKNOWN, ...from }, { action: 'activation_failed', detail: { reason } });
       throw new PlatformError(ErrorCode.UNAUTHENTICATED, 'this name and code are not good, or not any more: ask for a new code');
     }
     await this.throttle.succeeded([name], [address]);
@@ -396,5 +424,12 @@ export class Admins {
     const now = await this.clock.now(this.pool);
     await this.pool.query('delete from admin_sessions where expires_at < $1', [new Date(now.getTime() - 90 * 24 * 60 * MINUTE)]);
     await this.throttle.prune(2 * 24 * 60 * MINUTE);
+    await withTx(this.pool, async (c) => {
+      const { rows } = await c.query(`delete from admin_login_failures where hour < date_trunc('hour', $1::timestamptz) returning hour, subject, attempts, entries`, [now]);
+      for (const r of rows) {
+        const attempts = Number(r.attempts);
+        if (attempts > r.entries) await audit(c, now, UNKNOWN, { action: 'login_failed_sum', ...(r.subject === 'unknown' ? {} : { target: { type: 'admin', id: r.subject } }), detail: { attempts, entries: r.entries, hour: r.hour.toISOString() } });
+      }
+    });
   }
 }

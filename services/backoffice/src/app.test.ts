@@ -101,6 +101,19 @@ describe('players', () => {
     expect(await k.auditOf(player)).toContain('player_viewed');
     for (const id of [randomUUID(), 'x', '%2e%2e']) expect((await k.request('GET', `/v1/players/${id}`, { token })).status, id).toBe(404);
   });
+  it('every search is on record: who, what kind and whom it showed, but not the text', async () => {
+    const { token } = people.viewer;
+    const last = async () => (await k.query(`select actor_id, detail from admin_audit where action = 'player_searched' order by seq desc limit 1`))[0];
+    const search = async (q: string) => { await k.request('GET', `/v1/players?q=${encodeURIComponent(q)}`, { token }); return last(); };
+    const a = await search('Somebody.Private@example.com');
+    expect(a).toEqual({ actor_id: people.viewer.me.adminId, detail: { kind: 'email', length: 28, search: expect.stringMatching(/^[0-9a-f]{16}$/), players: [player], failed: false } });
+    expect((await search(' somebody.private@EXAMPLE.com ')).detail.search).toBe(a.detail.search); // the same search can be found again
+    expect((await search('somebody.else')).detail).toMatchObject({ kind: 'name', search: expect.not.stringMatching(a.detail.search) });
+    expect((await search(player)).detail).toMatchObject({ kind: 'player_id' });
+    k.down.add('gateway');
+    try { expect((await search('while it is away')).detail).toMatchObject({ failed: true, players: [] }); } finally { k.down.clear(); }
+    expect(JSON.stringify(await k.query('select * from admin_audit')).toLowerCase()).not.toMatch(/somebody\.private|somebody\.else|while it is away/);
+  });
   it('a service that is away leaves a gap and not an error, except for the player itself', async () => {
     const { token } = people.viewer;
     k.down.add('rgs').add('wallet');
@@ -146,6 +159,12 @@ describe('the outside', () => {
     expect((await k.request('OPTIONS', '/v1/requests', { headers: { origin: ORIGIN } })).headers['access-control-allow-origin']).toBe(ORIGIN);
     expect((await k.request('GET', '/v1/config', { headers: { origin: 'https://play.example.com' }, token: people.viewer.token })).status).toBe(403);
     expect((await k.request('GET', '/v1/config')).headers).toMatchObject({ 'x-frame-options': 'DENY', 'cache-control': 'no-store', 'strict-transport-security': expect.any(String) });
+  });
+  it('counts an IPv6 network as one address, like the gateway', async () => {
+    const app = k.newApp({ limits: { address: { capacity: 2, perSecond: 0.001 } } }, k.requests, k.admins, { trustedProxies: 1 });
+    const from = async (address: string) => (await k.request('GET', '/v1/me', { app, headers: { 'x-forwarded-for': address } })).status;
+    expect([await from('2001:db8:1:2::1'), await from('2001:db8:1:2:ffff::2'), await from('2001:db8:1:2:3::3'), await from('2001:db8:1:3::1')]).toEqual([401, 401, 429, 401]);
+    await app.close();
   });
   it('has limits for logins and for changes', async () => {
     const app = k.newApp({ limits: { address: { capacity: 1e6, perSecond: 1 }, login: { capacity: 2, perSecond: 0.001 }, admin: { capacity: 2, perSecond: 0.001 } } });

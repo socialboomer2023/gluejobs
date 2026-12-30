@@ -60,7 +60,7 @@ When two superadmins decide, each of them is shown **one half**: the maker with 
 
 ## Sessions
 
-Password, then a code (RFC 6238, each works once). 15 minutes without use or 8 hours end a session. 5 wrong attempts make a name wait for 1 minute, doubling up to an hour; 20 per address and hour. The page keeps its token in memory only: loading it again means logging in again.
+Password, then a code (RFC 6238, each works once). 15 minutes without use or 8 hours end a session. 5 wrong attempts make an account wait for 1 minute, doubling up to an hour; 20 per address and hour, where an IPv6 network (/64) is one address. The page keeps its token in memory only: loading it again means logging in again.
 
 ## Adjustments
 
@@ -107,7 +107,11 @@ Besides the [common ones](gateway-operations.md#settings-of-every-service):
 
 ## Audit trail
 
-`admin_audit` holds logins and failed logins, refusals for lack of rights, every look at a player, every request and decision, and every change to operators, with person, address, request id, before and after. It is written in the transaction of the change; for changes that other services make (status, limits) there is one entry before and one after.
+`admin_audit` holds logins and failed logins, refusals for lack of rights, every search for players, every look at a player, every request and decision, and every change to operators, with person, address, request id, before and after. It is written in the transaction of the change; for changes that other services make (status, limits) there is one entry before and one after.
+
+A **search** is recorded with its kind (name, e-mail, player id), its length, the players that it showed, and a keyed hash of the text: the same search has the same value, but nobody can read it. The key is made of `ADMIN_SEAL_KEY`.
+
+**Guessing does not fill the trail.** Per hour it takes 20 entries for unknown names together, and 3 for each operator who has to wait after too many attempts. The rest is counted, and an hour later one entry `login_failed_sum` says how many there were. A large number there is an attack: the log of the proxy has the addresses.
 
 A user name that nobody has is recorded as `unknown` and never as it was typed: people type passwords into the wrong field. Versions before 2026-12-30 wrote it down. Those entries (`login_failed` without an `actor_id`) cannot be removed without breaking the chain; in a development database that matters, start over with `npm run dev:reset`. Only development databases should have such entries.
 
