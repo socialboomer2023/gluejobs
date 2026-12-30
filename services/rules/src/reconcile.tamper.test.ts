@@ -105,6 +105,14 @@ it('payouts moved to today, where they would make the loss limit too loose, alth
 it('deposits moved to another day', async () => {
   await tampered('player_counters', `update player_counters set ${moved('deposited', 400)}`, () => expectRefused(['buckets']));
 });
+it.each(['paid_out', 'deposited'])('%s in quarters of an hour without any entry', async (column) => {
+  const add = (hours: number, amount: number) => `($1, 'USD', date_bin('15 minutes', $2::timestamptz, 'epoch') - interval '${hours} hours', ${amount}, ${column === 'paid_out' ? -amount : 0}, 0)`;
+  await tampered('player_counters', 'update player_counters set staked = staked', async () => {
+    await db.pool.query(`insert into player_counters (player_id, currency, bucket_start, ${column}, net_loss, wagered) values ${add(3, 400)}, ${add(30, -400)}`, [P, NOW]);
+    const r = await compare();
+    expect(r).toEqual({ status: 'drift', differences: { buckets: { counter: '2', ledger: '0' } } });
+  });
+});
 it.each([['paid_out', 'close:e'], ['deposited', 'deposit:1']])('%s of a counted entry that is not that of the ledger', async (column, key) => {
   await tampered('applied_entries', `update applied_entries set ${column} = ${column} + 1 where idempotency_key = '${key}'`, () => expectRefused(['buckets']));
 });

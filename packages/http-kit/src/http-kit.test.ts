@@ -332,6 +332,16 @@ describe('closing', () => {
       await app.close();
       agent.destroy();
     });
+    it('no timer goes on after close', async () => {
+      const [set, clear] = [vi.spyOn(globalThis, 'setInterval'), vi.spyOn(globalThis, 'clearInterval')];
+      try {
+        const app = createApp();
+        await app.listen({ port: 0, host: '127.0.0.1' });
+        await app.close();
+        expect(set).toHaveBeenCalledTimes(1);
+        expect(clear.mock.calls.flat()).toContain(set.mock.results[0]!.value);
+      } finally { set.mockRestore(); clear.mockRestore(); }
+    });
     it('an app that never listened closes at once and leaves no timer behind', async () => {
       const interval = vi.spyOn(globalThis, 'setInterval');
       try { await createApp().close(); expect(interval).not.toHaveBeenCalled(); } finally { interval.mockRestore(); }
