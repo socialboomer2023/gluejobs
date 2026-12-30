@@ -203,3 +203,13 @@ Recorded in `docs/superpowers/plans/2026-12-29-foundations-ledger-wallet-player.
 - The round engine must settle or refund a bet before its reservation TTL; an expired reservation is returned to cash and can no longer be settled.
 - Self-exclusion has a `self_excluded_until` marker with a configurable minimum period. The marker, not the status, governs: no move to `active` is possible before it passes, and moves to `blocked` or `suspended` keep it. Authorisation of who may change status belongs to the gateway/rules plan.
 - All service APIs are unauthenticated and for internal networks only until the gateway/auth plan.
+
+## 15. Refinements made while building the game engine
+
+Recorded in `docs/superpowers/plans/2026-12-29-game-engine.md`; they replace the wording of section 9 where they differ:
+
+- The service is `services/rgs`; games are packages (`packages/game-<name>`) on `packages/game-sdk`, not a `/games` directory.
+- Round states: `OPEN -> LOCKED -> DRAWING -> RESOLVED -> SETTLING -> SETTLED`, or `VOIDED` while no draw is stored. A round whose result exists is never voided.
+- `resolve` returns the payouts together with the outcome, and a game declares its draws (`plan`), its worst case (`maxExposure`) and its exact theoretical RTP (`rtpModel`). `payout` and `playerView` are not separate functions; `playerView` comes with the first game that has hidden information. The version of the game takes the place of `schemaHash`.
+- There is no actor that owns a round. The state is in the database, workers claim due rounds for a limited time, and row locks and unique keys keep them correct when two work on the same one.
+- A bet is stored before the wallet is asked and accepted after it has reserved the stake. The rules are asked by the wallet.

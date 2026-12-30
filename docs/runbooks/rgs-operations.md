@@ -1,0 +1,170 @@
+# Game engine (RGS): operations
+
+`services/rgs` runs rounds: it takes bets, has the RNG service draw, computes results and payouts, and closes every bet through the wallet. Design and failure analysis: `docs/superpowers/plans/2026-12-29-game-engine.md`. Not certified by anybody.
+
+```
+             bets                                 draw           payout per bet
+gateway ──> rgs ──> wallet ──> rules     rgs ──> rng       rgs ──> wallet ──> ledger
+             │ outbox ──> relay ──> Kafka: rgs.round (key: round), rgs.bet (key: player)
+```
+
+**Internal networks only.** The API has no authentication. The gateway must vouch for `playerId`, and keep players away from `/v1/audit`, `/v1/game-configs`, `/v1/rtp`, and from every call that creates, changes or voids.
+
+## Starting an instance
+
+An entry point composes the library; there is none in the repository yet.
+
+```ts
+const pool = createTransportPool(process.env.RGS_DATABASE_URL!);          // a pool without query timeout is refused
+await migrate(pool, [outboxMigrations, consumerMigrations, rgsMigrations]);
+const runtime = new RgsRuntime({
+  pool, broker, games: productionGames(),
+  rng: new HttpRngClient(RNG_URL), wallet: new HttpWalletClient(WALLET_URL), ledger: new HttpLedgerClient(LEDGER_URL),
+  onFailure: (f) => log.error(f), onMetric: (m) => metrics.record(m), closeAfterStop: [() => broker.close(), () => pool.end()],
+});
+await runtime.start();
+const app = buildRgsApp(runtime.service, { logger: true });
+// An OutboxRelay with producer 'rgs' on the same database publishes the events.
+// Shutdown: await app.close(); await runtime.stop();
+```
+
+Run any number of instances. Run the service as a database role that owns nothing and has neither `TRIGGER` nor `TRUNCATE`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `reservationTtlMs` | 7 days | After this the wallet returns a stake by itself, and a winning bet **can no longer be paid**. Must exceed the longest outage that settlement is to survive. 3 to 30 days |
+| `cancelGraceMs` | 60 s | How long "the wallet does not know this bet" is not believed. Must exceed the timeout of the wallet client plus the longest time the wallet can work on a request |
+| `leaseMs` | 30 s | A round whose worker died is taken over after this |
+| `pollMs` | 100 ms | How late a round may lock or open |
+| `closeConcurrency` | 4 | Payments at the same time per instance. Keep it below the connections of the pool |
+| `playWaitMs` | 10 s | How long `play` waits for the result before it answers with the round as it stands |
+| `maxOpenInstantRounds` | 5 | Rounds that one player may have open and not played |
+
+## The life of a round
+
+| State | What is true | What happens next |
+|---|---|---|
+| `OPEN` | Configuration version, game version and draw plan are fixed. Bets are taken until `closesAt`, by the time of the database | Live: locked at `closesAt`. Single player: locked by `play`; voided (`not_played`) if nobody plays |
+| `LOCKED` | No bet is accepted any more. Bets that were not accepted yet are cancelled | At once `DRAWING` |
+| `DRAWING` | The draws are requested, stored, and then evaluated | `RESOLVED`, or `VOIDED` at the draw deadline if no draw could be stored |
+| `RESOLVED` | Result and every payout are stored, and can no longer change | At once `SETTLING` |
+| `SETTLING` | Bets are being closed in the wallet | `SETTLED` when none is open |
+| `SETTLED` | Every bet is closed. End | A fair round is revealed, if that has not happened yet |
+| `VOIDED` | There is no result. Stakes are being returned; `finishedAt` is set when all are | End |
+
+A bet is `PENDING` until the wallet has reserved the stake **and** the round was still open when that was recorded. Only then it is `ACCEPTED`, and only then the caller gets a 201. Any other bet does not take part. Bets that were refused after some doubt are `CANCELLING` until it is certain that nothing is reserved for them, then `CANCELLED`. That can take `cancelGraceMs`, and the round is not `SETTLED` before.
+
+**Retries.** Every call can be repeated: a bet with the same `betKey`, `play` with the same client seed, `instant-rounds` with the same `roundKey`. After a 503 the caller does not know whether the bet was accepted, and must repeat the request with the same key. A refusal by wallet or rules is final for its key; a refusal by the table's own limits is not stored.
+
+**Single-player rounds.** The order is the [provably-fair protocol](../fairness/provably-fair-v1.md): `POST /v1/instant-rounds` returns the commitment and the draw plan. **The front end must show both before it asks for the client seed.** Then bets, then `POST /v1/rounds/:id/play`. The reveal is in the answer, or in `GET /v1/rounds/:id` a little later.
+
+## Alerts
+
+`onFailure` gets operation, code, ids and a clipped cause. `onMetric` gets `round_state`, `bets_per_round`, `draw_latency_ms` (lock to stored draw) and `settlement_lag_ms` (result to last closed bet). `runtime.status()` gives the unfinished rounds by state, `dueLagMs`, and `contradictions`.
+
+| Signal | Meaning | Action |
+|---|---|---|
+| `status().contradictions > 0`, or operation `closeBet` with `INVALID_STATE`, `NOT_FOUND` or `IDEMPOTENCY_CONFLICT` | The wallet says something about a bet that cannot be. The round stays `SETTLING` | [A bet that cannot be closed](#a-bet-that-cannot-be-closed). At once |
+| `drawMismatch` | The RNG service gave different draws for one round. The first stored ones count | Stop opening rounds, have the RNG audited |
+| `resolve` | A round is drawn but this build cannot evaluate it. It is retried for ever and never voided | Deploy a build that can. Nobody is told the draw meanwhile |
+| `reveal` with `seed_mismatch` | A revealed seed is not the committed one | Incident of the RNG service. The seed is not published |
+| `draw` | A draw failed. Retried until the deadline, then the round is voided | See the RNG runbook |
+| `dueLagMs` grows | Workers stand still or do not keep up | `/ready`, database, then more instances |
+| Unpublished rows in `outbox` | The relay stands still. Rounds go on, totals and other consumers do not | Transport runbook |
+
+`/ready` gives the reasons `not_running`, `worker_stalled` (one run of a worker takes longer than `maxStallMs`), `database_unavailable`, and `configuration` (this build lacks the game version of an open table, or a stored configuration is damaged). Do not restart an instance because it is not ready.
+
+## Incidents
+
+**RNG service away.** Bets of the running round are still taken. After the lock the draw is retried, at most every 10 s. At the deadline (`drawDeadlineMs` after the lock) there is one last attempt, then the round is voided and every stake returned. A live table opens no other round before that, so an outage costs one round per deadline. If it lasts, close the tables. Single-player rounds cannot be opened.
+
+**Wallet, rules or ledger away.** Bets are refused with a 503. Drawn rounds stay `SETTLING`; payments are retried and nothing is lost for as long as `reservationTtlMs`. **If an outage approaches that time, raise the alarm: the wallet's reaper would return stakes of bets that have won.** Stop the reaper until the rounds are settled.
+
+**Database of the engine away.** Everything is refused with a retryable 503. Afterwards rounds go on where they were. A round that was open longer than planned is locked then, not voided; no bet was taken after `closesAt`.
+
+**Crash.** Nothing to do. Another instance, or the restarted one, goes on after `leaseMs` at most.
+
+**Lost or restored database.** After a restore to an earlier point, rounds and bets of the lost time are missing while their money has moved. Do not start the engine. List the entries of the ledger with client `wallet` and a `ref` (the round id) that the engine does not know. The wallet's reaper returns stakes that nobody closes.
+
+## Stuck rounds
+
+```sql
+select round_id, table_id, state, attempts, due_at, locked_at, draw_deadline_at from rounds where finished_at is null and state <> 'OPEN' order by opened_at;
+select bet_id, player_id, state, payout, close_attempts, last_error, due_at from bets where round_id = '...' and closed_at is null;
+```
+
+`attempts` counts failures in a row, `due_at` says when the next one is. To have a round looked at now: `update rounds set due_at = now() where round_id = '...' and finished_at is null`.
+
+### A bet that cannot be closed
+
+| `last_error` | Cause | What to do |
+|---|---|---|
+| `INVALID_STATE` | Mostly: the reservation has expired, the player has the stake back, and the payout is owed | Compare `reserve:<betId>` and `close:<betId>` in the ledger. The platform has no operation for a manual credit yet: record the debt, pay it by the operator's own procedure. The round stays `SETTLING` on purpose |
+| `IDEMPOTENCY_CONFLICT` | The bet was settled with another payout | Verify the round. If it verifies except for the ledger, someone else has closed the bet |
+| `NOT_FOUND` | The wallet has lost the reservation | Restored wallet database? Compare with the ledger |
+| `WALLET_PENDING` | The wallet cannot find out from the ledger whether the stake was reserved | Resolves itself when the ledger answers |
+
+Never edit `bets`, `rounds`, `round_draws` or `round_events`: triggers refuse it, and verification finds it.
+
+## Voiding by hand
+
+`POST /v1/rounds/:roundId/void` with `{ "actor", "reason" }`. Possible only before drawing, and never once a player has given a client seed: from then on the result is determined, and whoever could void could choose which results count. Stakes are returned, and the action is recorded in `operator_actions`.
+
+To take a table out of service: `PATCH /v1/tables/:tableId` with `{ "actor", "status": "closed" }`. The running round is finished, no other is opened.
+
+## Verification
+
+`verifyRound` works a round out again from the pinned configuration, the stored draws and the stored bets, and compares the result with the stored outcome and payouts, the round's hash chain, the draw log of the RNG service (missing **and additional** draws), the seeds of a fair round, and the ledger entries of every bet. It writes nothing.
+
+```bash
+npx tsx services/rgs/scripts/verify-rounds.ts --round <roundId>
+npx tsx services/rgs/scripts/verify-rounds.ts --from 2026-12-01T00:00:00Z --to 2026-12-02T00:00:00Z   # exit code 1: something is wrong or unchecked
+```
+
+`GET /v1/audit/rounds/:roundId` returns everything a regulator needs to repeat this: configuration, plan, draws, log entries, bets with their ledger entries, history and verdict. Run the command daily for the previous day. It makes two requests to the ledger per bet, so give it a quiet time.
+
+| Problem | Meaning |
+|---|---|
+| `chain`, `history` | The records of the round were changed after the fact, or do not fit each other |
+| `config` | The configuration was changed after it was stored |
+| `draw_log` | Draws, plan and the log of the RNG service differ |
+| `voided_but_drawn` | The RNG service has draws for a voided round. One such round is a lost answer. **Several are a pattern: somebody may be voiding results they do not like** |
+| `fairness` | A fair draw does not follow from its seeds |
+| `outcome`, `payout`, `outcome_hash` | The stored result is not the one the draws give |
+| `ledger` | The money did not move as the bet says |
+| `unfinished_bet` | A finished round has an open bet |
+
+`unchecked` is not `ok`: a service did not answer, or this build lacks the version of the game. **Keep every game version that was ever played in `productionGames()`.**
+
+What verification cannot show: the chains have no secret key. Whoever owns all the databases can rewrite a round consistently in all of them. An event at the end of the chain can be missing only if the round row was changed too.
+
+## Configurations
+
+`POST /v1/game-configs` creates the next version of a key. Versions never change. A new one applies to rounds opened from `effectiveFrom` on, by default now; a running round keeps its own. To go back, create a new version with the old content.
+
+```json
+{ "configKey": "roulette-standard", "version": 1, "gameId": "european-roulette", "gameVersion": "1.0.0", "createdBy": "anna",
+  "config": {
+    "rtpBounds": { "minBps": 8500, "maxBps": 9900 },
+    "maxBetsPerPlayer": 100, "maxBetsPerRound": 10000,
+    "currencies": { "USD": { "exposureCap": "50000000", "limits": { "default": { "min": "100", "max": "1000000" }, "straight": { "min": "100", "max": "50000" } } } },
+    "game": { "payouts": { "straight": 35 } } } }
+```
+
+- Amounts are minor units as decimal strings. A bet type without a limit of its own and without `default` is not offered.
+- `max` holds for the sum of one player's bets on one position in a round, however many bets that is.
+- `exposureCap`: the sum of the worst case of every bet in the round. Bets that exclude each other are added all the same, so the cap is reached early, never late.
+- The exact theoretical RTP of every bet type is computed and must lie within `rtpBounds`, or the configuration is refused with the report. The report is stored with the version. The values shown are defaults of the software, **not of any licence**. The bounds are part of the same configuration: who may write one can also widen them, so the gateway must control who that is.
+- European roulette pays 36/37 = 97.297 % on every bet with the default payouts.
+
+**New game version.** Deploy the build with old and new definition everywhere first, then create a configuration version that names the new one. An instance that lacks the version reports `configuration` in `/ready` and opens no rounds with it.
+
+## Running RTP
+
+`GET /v1/rtp` gives wagered, paid and their ratio per table, configuration version and currency, from `rgs.bet.settled` events. Compare it with the theoretical RTP of the version, and only over many rounds: after 10 000 even-money bets of the same size the ratio still differs by up to 2 percentage points in one of twenty cases, for single numbers by 11.
+
+`compareRtp(pool)` compares the totals with the bets; differences are normal while events are on their way. To build the totals again, stop every instance and use `rebuildConsumer` as described in the [transport runbook](transport-operations.md), with group `rgs-rtp`, topic `rgs.bet`, and `delete from rtp_totals` as `clearDerived`.
+
+## Adding a game
+
+Implement `GameDefinition` of `packages/game-sdk` as pure functions, prove every bet type by enumeration as in `packages/game-roulette/src/roulette.test.ts`, add the definition to `services/rgs/src/games.ts`, and create a configuration and a table. The engine needs no change for games in which all bets of a round share one outcome.

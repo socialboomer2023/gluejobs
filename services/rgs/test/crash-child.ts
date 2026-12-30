@@ -19,7 +19,7 @@ let left = Number(CHILD_DIE_AFTER);
 const countdown = () => { if (--left === 0) process.kill(process.pid, 'SIGKILL'); };
 
 if (CHILD_ROLE === 'consumer') {
-  const deadly: Broker = { ...broker, subscribe: (o) => broker.subscribe({ ...o, handler: async (m) => { await o.handler(m); countdown(); } }) };
+  const deadly: Broker = { ...broker, subscribe: (o) => broker.subscribe({ ...o, handler: async (m) => { await o.handler(m); if (m.value && Buffer.from(m.value).includes('"rgs.bet.settled"')) countdown(); } }) }; // the others have no effect
   void consume({ pool, broker: deadly, group: RTP_GROUP, topics: RTP_TOPICS, handlers: rtpHandlers, ignore: RTP_IGNORED });
 } else {
   class DeadlyWallet extends HttpWalletClient {

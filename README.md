@@ -10,6 +10,7 @@ Services:
 - `wallet` (seamless wallet: deposit, reserve, settle, refund, reaper, reconciliation; one `close:<betId>` ledger key per bet)
 - `player` (accounts, audited status changes, self-exclusion cool-off marker)
 - `rules` (permission for every bet and deposit: player status, self-exclusion, jurisdiction, KYC, limits, sessions; versioned configuration, append-only audit trail; internal HTTP API)
+- `rgs` (game engine: rounds, bets, draws, results, settlement, round history and verification; games are pure plug-ins of `packages/game-sdk`; internal HTTP API)
 - `rng` (random number generation: HMAC-DRBG, unbiased draws, hash-chained draw log, provably-fair rounds; internal HTTP API)
 
 Shared packages for events: `contracts` (versioned event schemas), `outbox`, `outbox-relay`, `broker` (Kafka and in-memory), `consumer`; see [Event transport](#event-transport).
@@ -18,7 +19,7 @@ Design: docs/superpowers/specs/2026-12-29-gaming-platform-design.md; plan: docs/
 
 ## Security status
 
-All service APIs (`ledger`, `wallet`, `player`, `rules`, `rng`) are unauthenticated. They are for internal networks only: do not expose them to players or the internet until the gateway and authentication plan is delivered.
+All service APIs (`ledger`, `wallet`, `player`, `rules`, `rng`, `rgs`) are unauthenticated. They are for internal networks only: do not expose them to players or the internet until the gateway and authentication plan is delivered.
 
 ## Changes to shared packages made with the RNG service
 
@@ -33,7 +34,7 @@ These also apply to `ledger`, `wallet` and `player`:
 - Pooled database connections use TCP keepalive.
 - `app.close()` cuts connections that are still open after 20 seconds (`closeGraceMs` of `createApp`; 0: no limit), in all services. A client connection that never sends a request otherwise holds up a shutdown for a minute or more. Connections of clients that keep them open are closed as soon as the request in hand is answered.
 
-The body limit of 64 KiB and empty JSON bodies apply to `rng` and `rules` only; the others keep Fastify's 1 MiB and refuse an empty JSON body.
+The body limit of 64 KiB and empty JSON bodies apply to `rng`, `rules` and `rgs` only; the others keep Fastify's 1 MiB and refuse an empty JSON body.
 
 ## Known follow-ups
 
@@ -52,7 +53,8 @@ The body limit of 64 KiB and empty JSON bodies apply to `rng` and `rules` only; 
 - RNG: rotation of the seal key, with a key id stored with each round.
 - RNG: a script or migration that creates the restricted database role of the service (rights listed in its runbook), and separate roles for operators and auditors.
 - RNG: include the state changes of a round (client seed, close, reveal) in a hash chain.
-- RNG: the service does not enforce contiguous `drawSeq` or a registered draw plan, so after the client seed is set an operator can evaluate other labels and show only the one it likes (`docs/fairness/provably-fair-v1.md`, section 6). Register the draw plan at commit time, or return the round's complete draw list at reveal and have the verifier check it.
+- RNG: the service does not enforce contiguous `drawSeq` or a registered draw plan (`docs/fairness/provably-fair-v1.md`, section 6). The game engine registers its plan in its own database before the client seed exists, and its verifier compares the plan with the complete list of logged draws; the RNG service itself still accepts any label.
+- Game engine: a manual credit for a winning bet whose reservation expired; jackpots; games with several decisions per round; exposure limits across tables; publication of round hashes to an external store.
 - RNG: record when the client seed was set (`client_seed_at`, done) and put round state changes in a hash chain (listed above), so the order commit → client seed is not only a recorded time.
 - RNG: the 7 remaining SP 800-22 tests; compare the published example values in the validation report, which are from memory, with the NIST PDF.
 - Rules: notice events that are stuck in the outbox of the player service, so that a self-exclusion cannot wait there unnoticed; until then the alert on the relay lag matters ([runbook](docs/runbooks/rules-operations.md#self-exclusion)).
@@ -90,6 +92,14 @@ Services write events to an outbox in the same transaction as the state change. 
 - Design: section 5 of `docs/superpowers/specs/2026-12-29-rules-and-rng-design.md`; plan and failure analysis: `docs/superpowers/plans/2026-12-29-rules-service.md`
 - [Operations](docs/runbooks/rules-operations.md): first start, configuration, limits, self-exclusion, reconciliation, rebuild, incidents
 - A new installation refuses everything until it has a configuration and `rebuild-counters.ts open` has compared its counters with the ledger.
+
+## Game engine
+
+`rgs` runs rounds as a persisted state machine that any instance can continue after a crash: open, lock, draw, resolve, settle, or void with all stakes returned. A bet counts only when its stake is reserved and the round was still open at that moment. Payouts are computed by the server from the stored bets, the stored draws and a versioned configuration, a round is drawn at most once, and every round can be worked out again and compared with the draw log and the ledger. European Roulette runs as a live table with standard draws and as a provably-fair game for one player.
+
+- Plan and failure analysis: `docs/superpowers/plans/2026-12-29-game-engine.md`
+- [Operations](docs/runbooks/rgs-operations.md): round lifecycle, stuck rounds, voiding, verification, configurations and RTP checks, incidents
+- Games are pure functions (`packages/game-sdk`, `packages/game-roulette`). Paytables, limits, exposure caps and RTP bounds are data. No certification by a test laboratory.
 
 ## RNG service
 
