@@ -1,0 +1,254 @@
+import type { Pool } from '@gp/db';
+import { ErrorCode, HOUSE_PAYOUTS, HOUSE_WAGERS, playerAccount, type LedgerClient, type LedgerEntry, type LoggedDraw } from '@gp/contracts';
+import { resolveChecked, type JsonObject } from '@gp/game-sdk';
+import { fingerprint } from '@gp/idempotency';
+import { verifyFairDraw } from '@gp/rng/src/fair';
+import { outcomeHashOf, payoutsHashOf, placedBetOf, storedDraws } from './advance';
+import { toBet, type Bet, type BetRow } from './bets';
+import { readRoundEvents, verifyChain, type RoundEvent } from './chain';
+import type { Configs, LoadedConfig, StoredConfig } from './configs';
+import { refuse, toRgsError } from './errors';
+import type { RngPort, Rounds, RoundRow, RoundState, RoundView } from './rounds';
+
+export type ProblemCode =
+  /** The hash chain of the round is broken. */
+  | 'chain'
+  /** What is stored about the round differs from what its history says. */
+  | 'history'
+  /** The configuration is not the one that was stored. */
+  | 'config'
+  /** The stored draws and the log of the RNG service, or the registered plan, differ. */
+  | 'draw_log'
+  /** A round without result for which the RNG service has made draws. */
+  | 'voided_but_drawn'
+  /** The draws do not follow from the seeds of the round, or the seeds from the commitment. */
+  | 'fairness'
+  /** Resolving the round again gives another result, another payout, or none. */
+  | 'outcome' | 'payout'
+  /** The outcome does not match its own hash. */
+  | 'outcome_hash'
+  /** A bet of a finished round is not closed. */
+  | 'unfinished_bet'
+  /** The money did not move as the bets say. */
+  | 'ledger';
+
+export interface Verification {
+  roundId: string;
+  state: RoundState;
+  /** False: only what has happened so far could be checked. */
+  finished: boolean;
+  /** Everything was checked and nothing is wrong. */
+  ok: boolean;
+  problems: { code: ProblemCode; detail: string }[];
+  /** What could not be checked, because a service did not answer or this build lacks the version of the game. */
+  unchecked: ('draw_log' | 'ledger' | 'resolution')[];
+}
+
+export interface LedgerRef { entryId: string; seq: number; kind: string; createdAt: string }
+export interface AuditBundle {
+  round: RoundView;
+  config: StoredConfig & { config: JsonObject };
+  draws: { purpose: string; drawSeq: number; value: unknown; drawId: string }[];
+  /** Null when the RNG service did not answer. */
+  drawLog: LoggedDraw[] | null;
+  bets: (Bet & { ledger: { reserve: LedgerRef | null; close: LedgerRef | null } | null })[];
+  events: RoundEvent[];
+  exposure: { currency: string; liability: string }[];
+  verification: Verification;
+}
+
+export interface VerifierDeps {
+  pool: Pool;
+  configs: Configs;
+  rounds: Rounds;
+  rng: Pick<RngPort, 'listDraws'>;
+  ledger: Pick<LedgerClient, 'find'>;
+}
+
+type Entries = Map<string, { reserve: LedgerEntry | null; close: LedgerEntry | null }>;
+const same = (a: unknown, b: unknown): boolean => { try { return fingerprint(a) === fingerprint(b); } catch { return false; } };
+const LEDGER_LOOKUPS = 8;
+
+/**
+ * Works a round out again from what is stored: the pinned configuration, the draws and the bets, and compares the result with the
+ * stored outcome and payouts, the history of the round, the log of the RNG service and the entries of the ledger. Changes nothing.
+ */
+export class Verifier {
+  constructor(private readonly o: VerifierDeps) {}
+
+  async verifyRound(roundId: string): Promise<Verification> {
+    const { round, bets } = await this.read(roundId);
+    return this.check(round, bets, await this.logged(roundId), await this.entries(bets));
+  }
+
+  private async read(roundId: string): Promise<{ round: RoundRow; bets: BetRow[] }> {
+    const { rows: [round] } = (await this.o.pool.query('select * from rounds where round_id = $1', [roundId])) as { rows: RoundRow[] };
+    if (!round) return refuse(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
+    return { round, bets: (await this.o.pool.query('select * from bets where round_id = $1 order by seq', [roundId])).rows };
+  }
+
+  private async logged(roundId: string): Promise<LoggedDraw[] | null> {
+    try { return await this.o.rng.listDraws(roundId); } catch { return null; }
+  }
+
+  private async entries(bets: readonly BetRow[]): Promise<Entries | null> {
+    const found: Entries = new Map();
+    try {
+      for (let i = 0; i < bets.length; i += LEDGER_LOOKUPS) {
+        await Promise.all(bets.slice(i, i + LEDGER_LOOKUPS).map(async ({ bet_id: id }) => {
+          const [reserve, close] = await Promise.all([this.o.ledger.find('wallet', `reserve:${id}`), this.o.ledger.find('wallet', `close:${id}`)]);
+          found.set(id, { reserve, close });
+        }));
+      }
+      return found;
+    } catch { return null; }
+  }
+
+  private async check(round: RoundRow, bets: BetRow[], log: LoggedDraw[] | null, entries: Entries | null): Promise<Verification> {
+    const problems: Verification['problems'] = [];
+    const unchecked: Verification['unchecked'] = [];
+    const problem = (code: ProblemCode, detail: string) => { problems.push({ code, detail }); };
+    const events = await readRoundEvents(this.o.pool, round.round_id);
+    for (const p of verifyChain(round.round_id, events, { count: round.events_count, hash: round.events_hash })) problem('chain', p);
+
+    const draws = await storedDraws(this.o.pool, round.round_id);
+    this.checkHistory(round, bets, draws, events, (detail) => problem('history', detail));
+
+    // The draws against the plan and the log of the RNG service.
+    if (log === null) unchecked.push('draw_log');
+    else if (round.state === 'VOIDED') { if (log.length > 0) problem('voided_but_drawn', `the RNG service has ${log.length} draws for a voided round`); }
+    else if (draws.length > 0) {
+      const fits = log.length === draws.length && round.draw_plan.length === draws.length && draws.every((d, i) => {
+        const plan = round.draw_plan[i]!;
+        const l = log.find((x) => x.drawId === d.drawId);
+        return l !== undefined && l.mode === round.draw_mode && l.purpose === plan.spec.purpose && l.drawSeq === plan.drawSeq && same(l.spec, plan.spec) && same(l.value, d.value) && d.purpose === l.purpose && d.drawSeq === l.drawSeq;
+      });
+      if (!fits) problem('draw_log', 'the draws of the round, its plan and the log of the RNG service differ');
+    }
+    if (round.server_seed !== null && round.state !== 'VOIDED') {
+      for (const [i, d] of draws.entries()) {
+        const fair = round.draw_plan[i] !== undefined && verifyFairDraw({ serverSeedHex: round.server_seed, commitment: round.commitment!, clientSeed: round.client_seed, roundId: round.round_id, drawSeq: d.drawSeq, spec: round.draw_plan[i]!.spec, claimed: d.value });
+        if (!fair) problem('fairness', `draw ${d.purpose} ${d.drawSeq} does not follow from the seeds`);
+      }
+    }
+
+    // The result, worked out again.
+    let conf: LoadedConfig | undefined;
+    try { conf = await this.o.configs.load(this.o.pool, round.config_key, round.config_version, true); } catch (e) {
+      const { detail } = toRgsError(e);
+      if (detail.cause === 'game_not_available') unchecked.push('resolution');
+      else if (detail.cause === 'invalid_configuration' || detail.cause === 'no_configuration') problem('config', 'the configuration is damaged or missing');
+      else throw e;
+    }
+    if (round.outcome !== null) {
+      if (outcomeHashOf(round.outcome) !== round.outcome_hash) problem('outcome_hash', 'the stored outcome does not match its hash');
+      if (conf) {
+        const played = bets.filter((b) => b.accepted_at !== null);
+        try {
+          const again = resolveChecked(conf.game, { roundId: round.round_id, config: conf.config, bets: played.map(placedBetOf) }, round.draw_plan, draws.map(({ drawId: _d, ...d }) => d));
+          if (!same({ results: again.results, display: again.display }, round.outcome)) problem('outcome', 'the draws give another outcome');
+          again.payouts.forEach((p, i) => { if (played[i]!.payout !== p.payout.toString()) problem('payout', `bet ${p.betId} is due ${p.payout}, stored is ${played[i]!.payout}`); });
+        } catch (e) {
+          problem('outcome', `the round cannot be resolved again: ${e instanceof Error ? e.message.slice(0, 200) : 'unknown'}`);
+        }
+      }
+    }
+
+    if (round.finished_at !== null) for (const b of bets) if (b.closed_at === null) problem('unfinished_bet', `bet ${b.bet_id} is ${b.state}`);
+    if (entries === null) unchecked.push('ledger');
+    else for (const b of bets) for (const p of ledgerProblems(b, entries.get(b.bet_id)!)) problem('ledger', `bet ${b.bet_id}: ${p}`);
+
+    return { roundId: round.round_id, state: round.state, finished: round.finished_at !== null, ok: problems.length === 0 && unchecked.length === 0, problems, unchecked };
+  }
+
+  /** The rows against the events that were written together with them. */
+  private checkHistory(round: RoundRow, bets: BetRow[], draws: { purpose: string; drawSeq: number; value: unknown; drawId: string }[], events: RoundEvent[], problem: (detail: string) => void): void {
+    const one = (type: string): JsonObject | undefined => events.find((e) => e.type === type)?.data;
+    const opened = one('opened');
+    const facts = {
+      roundId: round.round_id, tableId: round.table_id, gameId: round.game_id, gameVersion: round.game_version, rulesVersion: round.rules_version, configKey: round.config_key, configVersion: round.config_version,
+      sequence: Number(round.sequence), mode: round.mode, drawMode: round.draw_mode, closesAt: round.closes_at.toISOString(), drawPlan: round.draw_plan, commitment: round.commitment,
+    };
+    const { configHash: _hash, ...recorded } = opened ?? {};
+    if (!same(recorded, facts)) problem('what the round was opened with');
+    if (round.locked_at !== null && one('locked')?.clientSeed !== round.client_seed) problem('the lock or the client seed');
+    if (round.server_seed !== null && one('revealed')?.serverSeed !== round.server_seed) problem('the server seed');
+    const drawn = one('drawn')?.draws as JsonObject[] | undefined;
+    if (!same((drawn ?? []).map(({ logSeq: _l, ...d }) => d), draws.map((d) => ({ ...d })))) problem('the draws');
+    const played = bets.filter((b) => b.accepted_at !== null);
+    const resolved = one('resolved');
+    if ((resolved?.outcomeHash ?? null) !== round.outcome_hash) problem('the outcome');
+    if (resolved && (resolved.bets !== played.length || resolved.payoutsHash !== payoutsHashOf(played.map((b) => ({ betId: b.bet_id, payout: BigInt(b.payout ?? -1) }))))) problem('the payouts');
+    if ((one('voided')?.reason ?? null) !== round.void_reason) problem('the reason for voiding');
+    if (round.finished_at !== null && !one(round.state === 'VOIDED' ? 'refunded' : 'settled')) problem('the end of the round');
+
+    const accepted = new Map(events.filter((e) => e.type === 'bet_accepted').map((e) => [e.data.betId, e.data]));
+    for (const b of played) {
+      const said = accepted.get(b.bet_id);
+      if (!same(said, { betId: b.bet_id, playerId: b.player_id, currency: b.currency, amount: b.amount, betType: b.bet_type, selection: b.selection, maxPayout: b.max_payout })) problem(`the acceptance of bet ${b.bet_id}`);
+    }
+    if (accepted.size !== played.length) problem('the number of accepted bets');
+    const closed = new Map(events.filter((e) => /^bet_(settled|voided|cancelled)$/.test(e.type)).map((e) => [e.data.betId, e]));
+    for (const b of bets) {
+      const said = closed.get(b.bet_id);
+      const expected = b.closed_at === null || b.state === 'REJECTED' ? undefined : `bet_${b.state.toLowerCase()}`;
+      if (said?.type !== expected || (expected === 'bet_settled' && said!.data.payout !== b.payout)) problem(`the closing of bet ${b.bet_id}`);
+    }
+  }
+
+  async bundle(roundId: string): Promise<AuditBundle> {
+    const { round, bets } = await this.read(roundId);
+    const [log, entries, view, draws, events, { rows: exposure }, configs] = await Promise.all([
+      this.logged(roundId), this.entries(bets), this.o.rounds.get(roundId), storedDraws(this.o.pool, roundId), readRoundEvents(this.o.pool, roundId),
+      this.o.pool.query('select currency, liability::text from round_exposure where round_id = $1 order by currency', [roundId]), this.o.configs.list(round.config_key),
+    ]);
+    const { rows: [raw] } = await this.o.pool.query('select config from game_configs where config_key = $1 and version = $2', [round.config_key, round.config_version]);
+    const ref = (e: LedgerEntry | null): LedgerRef | null => (e ? { entryId: e.id, seq: e.seq, kind: e.kind, createdAt: e.createdAt.toISOString() } : null);
+    return {
+      round: view, config: { ...configs.find((c) => c.version === round.config_version)!, config: raw.config }, draws, drawLog: log, events, exposure,
+      bets: bets.map((b) => { const e = entries?.get(b.bet_id); return { ...toBet(b), ledger: e ? { reserve: ref(e.reserve), close: ref(e.close) } : null }; }),
+      verification: await this.check(round, bets, log, entries),
+    };
+  }
+
+  /** Verifies every round opened in [from, to), oldest first, and tells `onRound` about each. */
+  async verifyAll(o: { from: Date; to?: Date; onRound?: (v: Verification) => unknown; signal?: AbortSignal }): Promise<{ rounds: number; ok: number; withProblems: number; unchecked: number; unfinished: number }> {
+    const sum = { rounds: 0, ok: 0, withProblems: 0, unchecked: 0, unfinished: 0 };
+    let after = { at: o.from, id: '' };
+    for (;;) {
+      const { rows } = await this.o.pool.query('select round_id, opened_at from rounds where (opened_at, round_id) > ($1, $2) and ($3::timestamptz is null or opened_at < $3) order by opened_at, round_id limit 100', [after.at, after.id, o.to ?? null]);
+      if (rows.length === 0) return sum;
+      for (const r of rows) {
+        if (o.signal?.aborted) return sum;
+        const v = await this.verifyRound(r.round_id);
+        sum.rounds++;
+        if (v.ok) sum.ok++; else if (v.problems.length > 0) sum.withProblems++; else sum.unchecked++;
+        if (!v.finished) sum.unfinished++;
+        o.onRound?.(v);
+      }
+      const last = rows.at(-1)!;
+      after = { at: last.opened_at, id: last.round_id };
+    }
+  }
+}
+
+/** How the money of a bet should have moved, compared with what the ledger holds. */
+function ledgerProblems(b: BetRow, { reserve, close }: { reserve: LedgerEntry | null; close: LedgerEntry | null }): string[] {
+  const amount = BigInt(b.amount);
+  const cash = playerAccount(b.player_id, 'cash');
+  const reserved = playerAccount(b.player_id, 'reserved');
+  const matches = (e: LedgerEntry, kinds: string[], postings: [string, bigint][]): boolean =>
+    kinds.includes(e.kind) && e.ref === b.round_id && e.currency === b.currency && e.postings.length === postings.length && postings.every(([account, n]) => e.postings.some((p) => p.accountId === account && p.amount === n));
+  const problems: string[] = [];
+  const accepted = b.accepted_at !== null;
+  if (accepted && !reserve) problems.push('the stake was never reserved');
+  if (reserve && !matches(reserve, ['reserve'], [[cash, -amount], [reserved, amount]])) problems.push('the reservation is another one');
+  if (close && !reserve) problems.push('closed without a reservation');
+  if (b.closed_at === null) return problems;
+  if (reserve && !close) problems.push('the stake is still reserved');
+  if (!close) return problems;
+  const payout = BigInt(b.payout ?? 0);
+  const expected: [string, bigint][] = b.state !== 'SETTLED' ? [[reserved, -amount], [cash, amount]] : [[reserved, -amount], [HOUSE_WAGERS, amount], ...(payout > 0n ? [[HOUSE_PAYOUTS, -payout], [cash, payout]] as [string, bigint][] : [])];
+  if (!matches(close, b.state === 'SETTLED' ? ['settle'] : ['refund', 'expire'], expected)) problems.push('the closing entry is another one');
+  return problems;
+}

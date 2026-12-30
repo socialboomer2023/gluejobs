@@ -79,7 +79,7 @@ export interface HistoryItem extends Omit<Bet, 'playerId'> {
   results: JsonObject | null;
 }
 
-const toBet = (r: BetRow): Bet => ({
+export const toBet = (r: BetRow): Bet => ({
   betId: r.bet_id, betKey: r.bet_key, roundId: r.round_id, playerId: r.player_id, currency: r.currency, amount: BigInt(r.amount), betType: r.bet_type, selection: r.selection, state: r.state,
   payout: r.payout === null ? null : BigInt(r.payout), refusal: r.refusal, createdAt: r.created_at, acceptedAt: r.accepted_at, closedAt: r.closed_at,
 });

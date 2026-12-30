@@ -10,6 +10,7 @@ import { Guard, type FailureInfo } from './errors';
 import { Rounds, type RngPort, type RoundView } from './rounds';
 import { databaseTime, type Clock } from './store';
 import { Tables } from './tables';
+import { Verifier } from './verify';
 
 const DAY_MS = 86_400_000;
 const positive = (name: string, value: number | undefined, fallback: number): number => {
@@ -53,6 +54,7 @@ export class RgsService {
   readonly bets: Bets;
   readonly guard: Guard;
   readonly advancer: Advancer;
+  readonly verifier: Verifier;
 
   constructor(o: RgsServiceOptions) {
     assertQueryTimeout(o.pool, 'rgs');
@@ -64,6 +66,7 @@ export class RgsService {
     this.tables = new Tables({ pool, configs: this.configs, now });
     this.rounds = new Rounds({ pool, configs: this.configs, rng, guard: this.guard, now, maxOpenInstantRounds: positive('maxOpenInstantRounds', o.maxOpenInstantRounds, 5) });
     this.bets = new Bets({ pool, configs: this.configs, wallet, now, reservationTtlMs });
+    this.verifier = new Verifier({ pool, configs: this.configs, rounds: this.rounds, rng, ledger: o.ledger });
     this.advancer = new Advancer({
       pool, configs: this.configs, rng, wallet, guard: this.guard, now, reservationTtlMs, metric: (m) => notify(o.onMetric, m),
       cancelGraceMs: positive('cancelGraceMs', o.cancelGraceMs, 60_000), leaseMs: positive('leaseMs', o.leaseMs, 30_000), closeConcurrency: positive('closeConcurrency', o.closeConcurrency, 4),
