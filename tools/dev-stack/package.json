@@ -1,0 +1,21 @@
+{
+  "name": "@gp/dev-stack",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "dependencies": {
+    "@gp/broker": "*",
+    "@gp/db": "*",
+    "@gp/http-kit": "*",
+    "@gp/ledger": "*",
+    "@gp/player": "*",
+    "@gp/rgs": "*",
+    "@gp/rng": "*",
+    "@gp/rules": "*",
+    "@gp/service-kit": "*",
+    "@gp/wallet": "*",
+    "tsx": "^4.19.0"
+  }
+}

@@ -9,12 +9,14 @@
     "@gp/contracts": "*",
     "@gp/db": "*",
     "@gp/http-kit": "*",
+    "@gp/ledger-client": "*",
     "@gp/money": "*",
     "@gp/outbox": "*",
+    "@gp/rules-client": "*",
+    "@gp/service-kit": "*",
     "zod": "^3.23.0"
   },
   "devDependencies": {
-    "@gp/ledger": "*",
-    "@gp/ledger-client": "*"
+    "@gp/ledger": "*"
   }
 }

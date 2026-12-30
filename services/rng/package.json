@@ -11,6 +11,7 @@
     "@gp/fair": "*",
     "@gp/http-kit": "*",
     "@gp/idempotency": "*",
+    "@gp/service-kit": "*",
     "zod": "^3.23.0"
   }
 }

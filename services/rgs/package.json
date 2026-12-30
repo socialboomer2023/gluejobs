@@ -19,6 +19,7 @@
     "@gp/money": "*",
     "@gp/outbox": "*",
     "@gp/rng-client": "*",
+    "@gp/service-kit": "*",
     "@gp/wallet-client": "*",
     "zod": "^3.23.0"
   },

@@ -12,6 +12,7 @@
     "@gp/idempotency": "*",
     "@gp/money": "*",
     "@gp/outbox": "*",
+    "@gp/service-kit": "*",
     "zod": "^3.23.0"
   },
   "devDependencies": {
