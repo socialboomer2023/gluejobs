@@ -492,3 +492,12 @@ describe('rng HTTP unexpected database errors', () => {
     } finally { await app5.close(); await svc5.shutdown(); await db5.drop(); }
   });
 });
+
+it('a NUL in any text is a 400, never an outage', async () => {
+  const x = 'a\u0000';
+  for (const [url, body] of [['/v1/draws', { roundId: x, drawSeq: 0, spec }], ['/v1/draws', { roundId: 'r', drawSeq: 0, spec: { ...spec, purpose: x } }], ['/v1/rounds/r/client-seed', { clientSeed: x }], ...['commit', 'close', 'reveal', 'hold', 'release'].map((a) => [`/v1/rounds/a%00/${a}`, {}] as const)] as const) {
+    const res = await post(url, body);
+    expect([res.statusCode, res.json().error.code], url).toEqual([400, 'VALIDATION']);
+  }
+  expect((await app.inject({ method: 'GET', url: '/v1/rounds/a%00/draws' })).statusCode).toBe(400);
+});

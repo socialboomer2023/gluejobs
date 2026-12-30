@@ -148,6 +148,6 @@ export class Configs {
   }
 
   async list(configKey: string): Promise<StoredConfig[]> {
-    return (await this.o.pool.query('select * from game_configs where config_key = $1 order by version', [configKey])).rows.map(toStored);
+    return (await this.o.pool.query('select * from game_configs where config_key = $1 order by version', [parseInput(z.string(), configKey)])).rows.map(toStored);
   }
 }

@@ -121,3 +121,10 @@ describe('audit serialisation', () => {
     } finally { await a.close(); await t.drop(); }
   });
 });
+
+it('a NUL in any text is a 400, never an outage', async () => {
+  const x = 'a\u0000';
+  const body = requestToJson(dep('nul', 1n)) as Record<string, unknown>;
+  for (const over of [{ client: x }, { idempotencyKey: x }, { kind: x }, { ref: x }, { currency: x }]) expect((await app.inject({ method: 'POST', url: '/v1/entries', payload: { ...body, ...over } })).statusCode, JSON.stringify(over)).toBe(400);
+  for (const url of ['/v1/entries/lookup?client=a%00&idempotencyKey=k', '/v1/entries/lookup?client=a&idempotencyKey=k%00', '/v1/balances/U%00/player:a:cash', '/v1/balances/USD/a%00', '/v1/balances/U%00', '/v1/players/a%00/activity', '/v1/audit/U%00']) expect((await app.inject({ method: 'GET', url })).statusCode, url).toBe(400);
+});

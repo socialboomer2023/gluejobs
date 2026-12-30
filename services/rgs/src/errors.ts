@@ -1,6 +1,6 @@
 import { ZodError, type ZodType, type ZodTypeDef } from 'zod';
 import { errorText, notify } from '@gp/broker';
-import { ErrorCode, PlatformError, httpStatusFor, validationDetail } from '@gp/contracts';
+import { ErrorCode, PlatformError, UNSTORABLE_TEXT, holdsOnlyStorableText, httpStatusFor, validationDetail } from '@gp/contracts';
 import { TransactionAbortedError, transientDbCause } from '@gp/db';
 
 /** Nothing was decided, or nobody can tell. `cause` is a code that callers may see; what exactly happened is only in the logs. */
@@ -11,6 +11,7 @@ export const refuse = (code: ErrorCode, message: string, detail: Record<string, 
 
 /** Checks arguments. What does not fit is VALIDATION, whoever calls. */
 export function parseInput<T>(schema: ZodType<T, ZodTypeDef, unknown>, input: unknown): T {
+  if (!holdsOnlyStorableText(input)) throw new PlatformError(ErrorCode.VALIDATION, UNSTORABLE_TEXT.message, { ...UNSTORABLE_TEXT.detail });
   const parsed = schema.safeParse(input);
   if (!parsed.success) throw new PlatformError(ErrorCode.VALIDATION, 'invalid request', validationDetail(parsed.error));
   return parsed.data;
@@ -35,6 +36,7 @@ export interface FailureInfo {
   retryable: boolean;
   roundId?: string;
   betId?: string;
+  tableId?: string;
   /** For the operator's logs, not for callers. */
   causeMessage?: string;
 }
@@ -54,7 +56,7 @@ export class Guard {
   }
 
   /** Also for refusals of other services, when they contradict what this one knows. */
-  report(operation: string, raw: unknown, at: { roundId?: string; betId?: string } = {}): void {
+  report(operation: string, raw: unknown, at: { roundId?: string; betId?: string; tableId?: string } = {}): void {
     const e = toRgsError(raw);
     const text = e.cause instanceof Error ? errorText(e.cause) : e.message;
     notify(this.onFailure, { operation, code: e.code, retryable: e.detail.retryable === true, ...at, causeMessage: text.slice(0, 500) });

@@ -158,3 +158,17 @@ it('logs name the cause of an outage and never the free text of a request', asyn
   expect(logs.join('')).toContain('ECONNREFUSED');
   expect(logs.join('')).not.toContain('gambling-debts');
 });
+
+it('a NUL in any text is a 400, never an outage', async () => {
+  const x = 'a\u0000';
+  const asks: [Parameters<typeof call>[0], string, object?][] = [
+    ['POST', '/v1/checks/bet', bet({ betId: x })], ['POST', '/v1/checks/bet', bet({ roundId: x })], ['POST', '/v1/checks/bet', bet({ game: x })], ['POST', '/v1/checks/deposit', deposit({ depositId: x })],
+    ['PUT', `/v1/players/${player}/limits`, limit({ reason: x })], ['PUT', `/v1/players/${player}/limits`, limit({ actor: x })], ['POST', '/v1/configs', { scope: 'global', scopeKey: '*', version: 2, rules: GLOBAL_RULES, createdBy: x }],
+    ['POST', '/v1/configs', { scope: 'player', scopeKey: x, version: 1, rules: {}, createdBy: 'c' }], ['GET', '/v1/players/a%00/limits'], ['GET', '/v1/players/a%00/session'], ['POST', '/v1/sessions/a%00/end'], ['POST', '/v1/sessions/a%00/reality-check'],
+    ['DELETE', `/v1/players/${player}/limits/pending?currency=USD&kind=loss&period=day&actor=a&reason=a%00`],
+  ];
+  for (const [method, url, body] of asks) {
+    const res = await call(method, url, body);
+    expect([res.statusCode, res.json().error.code], `${method} ${url} ${JSON.stringify(body)}`).toEqual([400, 'VALIDATION']);
+  }
+});

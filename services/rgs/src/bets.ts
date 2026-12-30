@@ -181,6 +181,8 @@ export class Bets {
         [q.roundId, q.playerId, position, q.currency],
       );
       if (BigInt(mine.staked) + q.amount > limits.max) violation('bet_max', 'the stakes on this position exceed the maximum', { max: limits.max.toString() });
+      // Every attempt of the player counts, also those that were refused, or one player could fill the table `bets`. The limit of the
+      // round counts only bets that take part or still may: otherwise players without money could keep all others out.
       if (Number(mine.n) >= config.maxBetsPerPlayer) violation('max_bets_per_player', 'too many bets of this player', { max: config.maxBetsPerPlayer });
       if (round.bets_count >= config.maxBetsPerRound) violation('max_bets_per_round', 'too many bets in this round', { max: config.maxBetsPerRound });
       const { rows: [exposure] } = await c.query('select liability from round_exposure where round_id = $1 and currency = $2', [q.roundId, q.currency]);
@@ -220,7 +222,7 @@ export class Bets {
         [betId, final ? 'REJECTED' : 'CANCELLING', JSON.stringify(refusal), final ? now : null, final ? null : now],
       );
       await c.query('update round_exposure set liability = liability - $3 where round_id = $1 and currency = $2', [roundId, bet!.currency, bet!.max_payout]); // after the bet: the database compares them
-      if (!final) await c.query('update rounds set due_at = least(due_at, $2) where round_id = $1', [roundId, now]);
+      await c.query('update rounds set bets_count = bets_count - 1, due_at = case when $3 then due_at else least(due_at, $2) end where round_id = $1', [roundId, now, final]);
       return refused;
     });
   }

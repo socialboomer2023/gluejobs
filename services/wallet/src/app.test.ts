@@ -153,3 +153,12 @@ describe('wallet HTTP', () => {
     expect((await app.inject({ method: 'GET', url: '/v1/players/w2/balances/USD' })).json()).toEqual({ cash: '1200', reserved: '0' });
   });
 });
+
+it.each<[string, 'GET' | 'POST', string, object?]>([
+  ['a deposit key', 'POST', '/v1/deposits', { playerId: 'w1', currency: 'USD', amount: '1', idempotencyKey: 'a\u0000' }], ['a bet id', 'POST', '/v1/reservations', { betId: 'a\u0000', roundId: 'r', playerId: 'w1', currency: 'USD', amount: '1' }],
+  ['a game', 'POST', '/v1/reservations', { betId: 'nul', roundId: 'r', playerId: 'w1', currency: 'USD', amount: '1', game: 'a\u0000' }], ['the path of a settlement', 'POST', '/v1/reservations/a%00/settle', { payout: '0' }], ['the path of a refund', 'POST', '/v1/reservations/a%00/refund'],
+  ['a round', 'POST', '/v1/rounds/a%00/refund'], ['the path of a balance', 'GET', '/v1/players/a%00/balances/USD'], ['a currency', 'GET', '/v1/players/a/balances/U%00'],
+])('a NUL in %s is a 400, never an outage', async (_what, method, url, payload) => {
+  const res = await app.inject({ method, url, ...(payload ? { payload } : {}) });
+  expect([res.statusCode, res.json().error.code]).toEqual([400, 'VALIDATION']);
+});

@@ -53,6 +53,10 @@ describe('PlayerService', () => {
     const changed = await app.inject({ method: 'PUT', url: `/v1/players/${id}/status`, payload: { status: 'suspended', reason: 'review', actor: 'ops' } });
     expect(changed.json().status).toBe('suspended');
     expect((await app.inject({ method: 'PUT', url: `/v1/players/${id}/status`, payload: { status: 'bogus', reason: 'r', actor: 'a' } })).statusCode).toBe(400);
+    // Text that Postgres cannot store is the caller's fault, never an outage.
+    for (const over of [{ reason: 'a\u0000' }, { actor: 'a\u0000' }]) expect((await app.inject({ method: 'PUT', url: `/v1/players/${id}/status`, payload: { status: 'suspended', reason: 'r', actor: 'a', ...over } })).statusCode).toBe(400);
+    for (const over of [{ externalRef: 'a\u0000' }, { jurisdiction: 'a\u0000' }]) expect((await app.inject({ method: 'POST', url: '/v1/players', payload: { jurisdiction: 'DE', ...over } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/v1/players/a%00' })).statusCode).toBe(400);
     await app.close();
   });
 

@@ -7,6 +7,7 @@ export * from './tables';
 export * from './rounds';
 export * from './bets';
 export * from './advance';
+export * from './breaker';
 export * from './verify';
 export * from './verify-cli';
 export * from './rtp';

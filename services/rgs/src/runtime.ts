@@ -29,10 +29,16 @@ class Loop {
   }
 }
 
+/** Stopped tables are looked for less often than everything else. */
+const PROBE_POLLS = 10;
+
 export interface RuntimeOptions extends Omit<RgsServiceOptions, 'workersReady'> {
   /** For the running RTP. The events themselves are published by an OutboxRelay on the same database. */
   broker: Broker;
-  /** Pause between two looks at what is due. Default 100. Bounds how late a round locks and opens. */
+  /**
+   * Pause between two looks at what is due. Default 100. Rounds are opened, locked, drawn and paid by a loop each, so that a slow wallet
+   * delays neither locking nor drawing, and a slow RNG service neither locking nor payments.
+   */
   pollMs?: number;
   /** A run of a worker longer than this makes the instance not ready. Default 60 000. */
   maxStallMs?: number;
@@ -54,6 +60,8 @@ export interface RuntimeStatus {
   dueLagMs: number;
   /** Bets that cannot be closed because the wallet says something else. Each needs an operator. */
   contradictions: number;
+  /** Tables that have stopped by themselves because their rounds could not be drawn. */
+  pausedTables: number;
   rtpConsumer: ConsumerStatus;
 }
 
@@ -68,11 +76,13 @@ export class RgsRuntime {
 
   constructor(private readonly o: RuntimeOptions) {
     this.service = new RgsService({ ...o, workersReady: () => this.blocked() });
-    const { rounds, advancer, guard } = this.service;
+    const { rounds, advancer, breaker, guard } = this.service;
     const pollMs = o.pollMs ?? 100;
     this.loops = [
       new Loop(pollMs, (signal) => rounds.openDue(signal), (e) => guard.report('openDue', e)),
-      new Loop(pollMs, async (signal) => { while ((await advancer.runDue(undefined, signal)) > 0 && !signal.aborted); }, (e) => guard.report('runDue', e)),
+      new Loop(pollMs, (signal) => advancer.lockDue(signal), (e) => guard.report('lockDue', e)),
+      ...(['draw', 'close'] as const).map((phase) => new Loop(pollMs, async (signal) => { while ((await advancer.runDue(undefined, signal, phase)) > 0 && !signal.aborted); }, (e) => guard.report('runDue', e))),
+      new Loop(pollMs * PROBE_POLLS, (signal) => breaker.probeDue(signal), (e) => guard.report('probeDue', e)),
     ];
   }
 

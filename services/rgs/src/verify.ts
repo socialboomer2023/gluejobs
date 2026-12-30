@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import type { Pool } from '@gp/db';
 import { ErrorCode, HOUSE_PAYOUTS, HOUSE_WAGERS, playerAccount, type LedgerClient, type LedgerEntry, type LoggedDraw } from '@gp/contracts';
 import { resolveChecked, type JsonObject } from '@gp/game-sdk';
@@ -7,7 +8,7 @@ import { outcomeHashOf, payoutsHashOf, placedBetOf, storedDraws } from './advanc
 import { toBet, type Bet, type BetRow } from './bets';
 import { readRoundEvents, verifyChain, type RoundEvent } from './chain';
 import type { Configs, LoadedConfig, StoredConfig } from './configs';
-import { refuse, toRgsError } from './errors';
+import { parseInput, refuse, toRgsError } from './errors';
 import { pinnedRtp, platformReport, type PlatformRtp } from './platform';
 import { readTime, type Clock } from './store';
 import type { RngPort, Rounds, RoundRow, RoundState, RoundView } from './rounds';
@@ -129,7 +130,7 @@ export class Verifier {
   }
 
   private async read(roundId: string): Promise<{ round: RoundRow; bets: BetRow[] }> {
-    const { rows: [round] } = (await this.o.pool.query('select * from rounds where round_id = $1', [roundId])) as { rows: RoundRow[] };
+    const { rows: [round] } = (await this.o.pool.query('select * from rounds where round_id = $1', [parseInput(z.string(), roundId)])) as { rows: RoundRow[] };
     if (!round) return refuse(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
     return { round, bets: (await this.o.pool.query('select * from bets where round_id = $1 order by seq', [roundId])).rows };
   }

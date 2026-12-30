@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { TestBroker, deferred, until } from '@gp/broker/testing';
 import { createPool } from '@gp/db';
-import { Kit, RED, ROULETTE_CONFIG } from '../test/kit';
+import { ErrorCode, PlatformError } from '@gp/contracts';
+import { Kit, RED, ROULETTE_CONFIG, down } from '../test/kit';
 import { RgsRuntime, RgsService, type Metric, type RuntimeOptions } from './index';
 
 let k: Kit;
@@ -41,6 +42,50 @@ describe('RgsRuntime', () => {
     const status = await a!.status();
     expect(status).toMatchObject({ ready: true, reasons: [], unfinishedRounds: { OPEN: 1 }, contradictions: 0 });
     expect(k.failures).toEqual([]);
+  });
+
+  describe('while the wallet hangs', () => {
+    /** Rounds whose bets are being paid by a wallet that does not answer: more than the engine pays at once. */
+    const hanging = async () => {
+      const gate = deferred();
+      const paid = await Promise.all(Array.from({ length: 6 }, () => k.liveRound()));
+      for (const { roundId } of paid) await k.service.placeBet({ roundId, playerId: k.player(), betKey: 'b', currency: 'USD', amount: 10n, selection: RED });
+      k.wallet.faults.on = (op, at) => (at === 'before' && (op === 'settle' || op === 'refund') ? gate.promise : undefined);
+      return { gate, paid };
+    };
+
+    it('other tables are locked, drawn and opened in time', async () => {
+      const { gate, paid } = await hanging();
+      k.skewMs = 20_000;
+      const r = await start();
+      await until(async () => (await k.query(`select 1 from rounds where round_id = any($1) and state in ('RESOLVED', 'SETTLING')`, [paid.map((p) => p.roundId)])).length === 6, 'the payments to hang');
+      const others = await Promise.all(Array.from({ length: 4 }, () => k.liveRound()));
+      k.skewMs = 40_000;
+      for (const o of others) await until(async () => !['OPEN', 'LOCKED', 'DRAWING'].includes((await k.round(o.roundId)).state), 'another round to have its result');
+      k.skewMs = 51_000;
+      for (const o of others) await until(async () => (await k.service.rounds.current(o.tableId))!.sequence === 2, 'its table to open the next round');
+      expect((await k.query('select state from rounds where round_id = any($1)', [paid.map((p) => p.roundId)])).every((x) => ['RESOLVED', 'SETTLING'].includes(x.state))).toBe(true);
+      gate.resolve();
+      await until(async () => Object.keys((await r.status()).unfinishedRounds).every((x) => x === 'OPEN'), 'everything to be paid');
+    });
+
+    it('a round is locked in time although a stake of it is just being returned', async () => {
+      const { roundId } = await k.liveRound();
+      const p = k.player();
+      for (const e of ['after', 'before'] as const) {
+        k.wallet.faults.failNext('reserve', e, e === 'after' ? down(ErrorCode.WALLET_UNAVAILABLE) : new PlatformError(ErrorCode.RULE_VIOLATION, 'no', { rule: 'x' }));
+        await expect(k.service.placeBet({ roundId, playerId: p, betKey: 'x', currency: 'USD', amount: 10n, selection: RED })).rejects.toThrow();
+      }
+      const gate = deferred();
+      let returning = false;
+      k.wallet.faults.on = (op, at) => { if (op === 'refund' && at === 'before') { returning = true; return gate.promise; } return undefined; };
+      await start();
+      await until(() => returning, 'the stake to be on its way back');
+      k.skewMs = 20_000;
+      await until(async () => (await k.round(roundId)).state !== 'OPEN', 'the lock');
+      gate.resolve();
+      await until(async () => (await k.round(roundId)).state === 'SETTLED', 'the end of the round');
+    });
   });
 
   it('is not ready before it has started, when the database does not answer, and when a table has no usable configuration', async () => {

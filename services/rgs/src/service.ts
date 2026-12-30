@@ -4,6 +4,7 @@ import type { GameRegistry } from '@gp/game-sdk';
 import { notify, withTimeout } from '@gp/broker';
 import type { BetWallet } from '@gp/wallet-client';
 import { Advancer, type Metric } from './advance';
+import { DrawBreaker } from './breaker';
 import { Bets, type PlaceBet, type PlacedBetResult } from './bets';
 import { Configs } from './configs';
 import { Guard, unavailable, type FailureInfo } from './errors';
@@ -42,6 +43,10 @@ export interface RgsServiceOptions {
   retry?: { baseMs: number; maxMs: number };
   /** Calls to the wallet at the same time while closing bets. Fewer than the connections of the pool. Default 4. */
   closeConcurrency?: number;
+  /** A table stops opening rounds after so many in a row that could not be drawn. Default 5. */
+  drawBreakerThreshold?: number;
+  /** How often a stopped table is tried again. Default 30 000. */
+  probeIntervalMs?: number;
   /** Longest time that `play` waits for the result. Then it answers with the round as it stands, and the workers finish it. Default 10 000. */
   playWaitMs?: number;
   /** Why this instance does not move rounds on, or null. RgsRuntime supplies it. */
@@ -63,6 +68,7 @@ export class RgsService {
   readonly bets: Bets;
   readonly guard: Guard;
   readonly advancer: Advancer;
+  readonly breaker: DrawBreaker;
   readonly verifier: Verifier;
 
   constructor(o: RgsServiceOptions) {
@@ -70,7 +76,7 @@ export class RgsService {
     const { pool, games, rng, wallet, now = databaseTime, reservationTtlMs = 7 * DAY_MS } = o;
     // A table may keep a round open for a day and wait another for the draw.
     if (!Number.isSafeInteger(reservationTtlMs) || reservationTtlMs < 3 * DAY_MS || reservationTtlMs > 30 * DAY_MS) throw new Error('reservationTtlMs must be from 3 to 30 days');
-        this.pool = pool;
+    this.pool = pool;
     this.now = now;
     this.playWaitMs = positive('playWaitMs', o.playWaitMs, 10_000);
     this.blocked = o.workersReady ?? (() => 'not_running');
@@ -80,8 +86,10 @@ export class RgsService {
     this.rounds = new Rounds({ pool, configs: this.configs, rng, guard: this.guard, now, maxOpenInstantRounds: positive('maxOpenInstantRounds', o.maxOpenInstantRounds, 5) });
     this.bets = new Bets({ pool, configs: this.configs, wallet, guard: this.guard, now, reservationTtlMs });
     this.verifier = new Verifier({ pool, configs: this.configs, rounds: this.rounds, rng, ledger: o.ledger, now });
+    const metric = (m: Metric) => notify(o.onMetric, m);
+    this.breaker = new DrawBreaker({ pool, configs: this.configs, rng, guard: this.guard, now, metric, threshold: positive('drawBreakerThreshold', o.drawBreakerThreshold, 5), probeIntervalMs: positive('probeIntervalMs', o.probeIntervalMs, 30_000) });
     this.advancer = new Advancer({
-      pool, configs: this.configs, rng, wallet, guard: this.guard, now, reservationTtlMs, metric: (m) => notify(o.onMetric, m),
+      pool, configs: this.configs, rng, wallet, guard: this.guard, breaker: this.breaker, now, reservationTtlMs, metric,
       cancelGraceMs: positive('cancelGraceMs', o.cancelGraceMs, 60_000), leaseMs: positive('leaseMs', o.leaseMs, 30_000), closeConcurrency: positive('closeConcurrency', o.closeConcurrency, 4),
       retry: { baseMs: positive('retry.baseMs', o.retry?.baseMs, 250), maxMs: positive('retry.maxMs', o.retry?.maxMs, 10_000) },
     });
@@ -104,14 +112,15 @@ export class RgsService {
   }
 
   /** What is left to do, for RuntimeStatus. */
-  async workload(): Promise<{ unfinishedRounds: Partial<Record<RoundState, number>>; dueLagMs: number; contradictions: number }> {
+  async workload(): Promise<{ unfinishedRounds: Partial<Record<RoundState, number>>; dueLagMs: number; contradictions: number; pausedTables: number }> {
     const now = await readTime(this.pool, this.now);
-    const [{ rows: states }, { rows: [due] }, { rows: [stuck] }] = await Promise.all([
+    const [{ rows: states }, { rows: [due] }, { rows: [stuck] }, pausedTables] = await Promise.all([
       this.pool.query('select state, count(*)::int as n from rounds where finished_at is null group by state'),
       this.pool.query('select min(due_at) as oldest from rounds where due_at is not null'),
       this.pool.query(`select count(*)::int as n from bets b join rounds r using (round_id) where r.finished_at is null and b.closed_at is null and b.last_error is not null and b.last_error <> 'WALLET_PENDING'`),
+      this.breaker.paused(this.pool),
     ]);
-    return { unfinishedRounds: Object.fromEntries(states.map((s) => [s.state, s.n])), dueLagMs: due.oldest === null ? 0 : Math.max(0, now.getTime() - due.oldest.getTime()), contradictions: stuck.n };
+    return { unfinishedRounds: Object.fromEntries(states.map((s) => [s.state, s.n])), dueLagMs: due.oldest === null ? 0 : Math.max(0, now.getTime() - due.oldest.getTime()), contradictions: stuck.n, pausedTables };
   }
 
   /** Whether this instance takes part in the game, and if not, why. Never throws. */

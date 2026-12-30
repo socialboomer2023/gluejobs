@@ -7,15 +7,17 @@ import { VirtualProvider } from '@gp/rng-client';
 import { sha256Hex } from '@gp/rng/src/fair';
 import type { BetWallet, ReserveBet } from '@gp/wallet-client';
 import { emitBet, type BetRow } from './bets';
+import type { DrawBreaker } from './breaker';
 import { appendRoundEvent } from './chain';
 import type { Configs } from './configs';
 import { toRgsError, unavailable, type Guard } from './errors';
-import { emitRound, isOpen, lockRound, lockRow, pinned, roundRef, voidRound, type RngPort, type RoundRow, type RoundState } from './rounds';
+import { ROUND_STATES, emitRound, isOpen, lockRound, lockRow, pinned, roundRef, voidRound, type RngPort, type RoundRow, type RoundState } from './rounds';
 import { readTime, transaction, type Clock } from './store';
 
 /** For metrics. Names and labels never hold player data. */
 export interface Metric {
-  name: 'round_state' | 'bets_per_round' | 'draw_latency_ms' | 'settlement_lag_ms';
+  /** `table_paused`: 1 when a table has stopped because its rounds could not be drawn, 0 when it goes on. */
+  name: 'round_state' | 'bets_per_round' | 'draw_latency_ms' | 'settlement_lag_ms' | 'table_paused';
   value: number;
   labels: { tableId: string; gameId: string; state?: RoundState };
 }
@@ -26,6 +28,7 @@ export interface AdvancerDeps {
   rng: RngPort;
   wallet: BetWallet;
   guard: Guard;
+  breaker: DrawBreaker;
   now: Clock;
   metric: (m: Metric) => void;
   reservationTtlMs: number;
@@ -41,6 +44,9 @@ export interface AdvancerDeps {
 /** What a stored draw looks like to a game. */
 interface StoredDraw extends PlanDraw { drawId: string }
 
+/** Work that waits for the RNG service, and work that waits for the wallet. A worker for each, so that neither holds up the other. */
+export type Phase = 'draw' | 'close';
+const PHASES: Record<Phase, readonly RoundState[]> = { draw: ['LOCKED', 'DRAWING'], close: ['OPEN', 'RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED'] };
 const CLOSE_BATCH = 200;
 const ROUNDS_AT_ONCE = 4;
 /** A contradiction between wallet and engine does not go away by itself; asking for it often helps nobody. */
@@ -83,30 +89,53 @@ export class Advancer {
 
   // ---- work queue ----
 
-  /** Claims due rounds and advances them. Returns how many were claimed. */
-  async runDue(limit = 20, signal?: AbortSignal): Promise<number> {
+  /**
+   * Ends the betting of every round whose time is over, and nothing else: no call to another service, so that nothing but the database
+   * can delay it. Does not wait for a lease either, which a worker may have that returns a stake. Returns how many rounds it has ended.
+   */
+  async lockDue(signal?: AbortSignal): Promise<number> {
+    const now = await readTime(this.o.pool, this.o.now);
+    const { rows } = (await this.o.pool.query(`select * from rounds where state = 'OPEN' and finished_at is null and closes_at <= $1 order by closes_at limit 200`, [now])) as { rows: RoundRow[] };
+    let ended = 0;
+    for (const round of rows) {
+      if (signal?.aborted) break;
+      try { if (await this.end(round)) ended++; } catch (e) { this.o.guard.report('lock', e, { roundId: round.round_id }); }
+    }
+    return ended;
+  }
+
+  /**
+   * Claims due rounds and advances them. Returns how many were claimed. With a phase, only rounds in one of its states are claimed, and
+   * they are left to the next phase when they have reached it: what one service delays does not hold up the work that waits for another.
+   */
+  async runDue(limit = 20, signal?: AbortSignal, phase?: Phase): Promise<number> {
+    const states = phase ? PHASES[phase] : ROUND_STATES;
     const now = await readTime(this.o.pool, this.o.now);
     const { rows } = await this.o.pool.query(
-      `update rounds set due_at = $2 where round_id in (select round_id from rounds where due_at <= $1 order by due_at limit $3 for update skip locked) returning round_id`,
-      [now, new Date(now.getTime() + this.o.leaseMs), limit],
+      `update rounds set due_at = $2 where round_id in (select round_id from rounds where due_at <= $1 and state = any($4) order by due_at limit $3 for update skip locked) returning round_id`,
+      [now, new Date(now.getTime() + this.o.leaseMs), limit, states],
     );
     const queue = rows.map((r) => r.round_id as string);
     const work = async () => {
       for (let id = queue.shift(); id !== undefined && !signal?.aborted; id = queue.shift()) {
         // The lease brings the round back if this fails.
-        try { await this.advance(id, signal); } catch (e) { this.o.guard.report('advance', e, { roundId: id }); }
+        try { await this.advance(id, signal, phase); } catch (e) { this.o.guard.report('advance', e, { roundId: id }); }
       }
     };
     await Promise.all(Array.from({ length: ROUNDS_AT_ONCE }, work));
     return rows.length;
   }
 
-  /** Does everything that can be done for the round now, and returns the state it is left in. Throws only when our own database fails. */
-  async advance(roundId: string, signal?: AbortSignal): Promise<RoundState> {
+  /** Does everything that can be done for the round now, or in the phase, and returns the state it is left in. Throws only when our own database fails. */
+  async advance(roundId: string, signal?: AbortSignal, phase?: Phase): Promise<RoundState> {
     for (;;) {
       const { rows: [round] } = (await this.o.pool.query('select * from rounds where round_id = $1', [roundId])) as { rows: RoundRow[] };
       if (!round) throw new PlatformError(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
       if (signal?.aborted) return round.state; // the lease brings it back
+      if (phase && !PHASES[phase].includes(round.state)) {
+        await this.o.pool.query('update rounds set due_at = $2 where round_id = $1 and state = $3 and due_at is not null', [roundId, await readTime(this.o.pool, this.o.now), round.state]);
+        return round.state;
+      }
       if (!(await this.step(round))) return round.state;
     }
   }
@@ -172,6 +201,11 @@ export class Advancer {
 
   private async endBetting(round: RoundRow): Promise<boolean> {
     const outage = await this.closeBets(round);
+    return (await this.end(round)) || this.rest(round, outage);
+  }
+
+  /** Ends the betting if its time is over. */
+  private async end(round: RoundRow): Promise<boolean> {
     let ended = false;
     await this.inState(round, async (c, locked, now) => {
       if (isOpen(locked, now)) return;
@@ -179,7 +213,7 @@ export class Advancer {
       if (locked.mode === 'instant') await voidRound(c, locked, now, 'not_played'); else await lockRound(c, locked, now);
       ended = true;
     });
-    if (!ended) return this.rest(round, outage);
+    if (!ended) return false;
     this.metric('round_state', 1, round, round.mode === 'instant' ? 'VOIDED' : 'LOCKED');
     return true;
   }
@@ -248,12 +282,15 @@ export class Advancer {
   /** After a failed attempt: voids the round if its deadline has passed, otherwise tries again later. */
   private async giveUpIfLate(round: RoundRow): Promise<boolean> {
     let voided = false;
+    let paused = false;
     await this.inState(round, async (c, locked, now) => {
       if (now < locked.draw_deadline_at!) return;
       if ((await c.query('select 1 from round_draws where round_id = $1 limit 1', [round.round_id])).rowCount) return; // another worker had more luck
       await voidRound(c, locked, now, 'draw_timeout');
+      paused = await this.o.breaker.failed(c, locked, now);
       voided = true;
     });
+    if (paused) this.o.breaker.alarm(round);
     if (!voided) return this.rest(round, true);
     this.metric('round_state', 1, round, 'VOIDED');
     return true;
@@ -262,14 +299,17 @@ export class Advancer {
   /** Stores the draws, in a transaction of their own, before anything is computed from them. Returns what is stored, whoever stored it. */
   private async storeDraws(round: RoundRow, results: DrawResult[], release: RoundRelease): Promise<StoredDraw[]> {
     let latency: number | undefined;
+    let resumed = false;
     await this.inState(round, async (c, locked, now) => {
       if ((await c.query('select 1 from round_draws where round_id = $1 limit 1', [round.round_id])).rowCount) return;
       for (const [idx, d] of results.entries()) {
         await c.query('insert into round_draws (round_id, idx, purpose, draw_seq, mode, draw_id, log_seq, value, created_at) values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)', [round.round_id, idx, d.purpose, d.drawSeq, d.mode, d.drawId, d.seq, JSON.stringify(d.value), now]);
       }
       await appendRoundEvent(c, round.round_id, 'drawn', { draws: results.map((d) => ({ purpose: d.purpose, drawSeq: d.drawSeq, drawId: d.drawId, logSeq: d.seq, value: d.value })), release: { ...release } }, now);
+      resumed = await this.o.breaker.succeeded(c, round.table_id, now);
       latency = now.getTime() - locked.locked_at!.getTime();
     });
+    if (resumed) this.o.breaker.resumed(round.table_id, round.game_id);
     if (latency !== undefined) this.metric('draw_latency_ms', latency, round);
     const stored = await storedDraws(this.o.pool, round.round_id);
     if (stored.length > 0 && stored.some((s, i) => s.drawId !== results[i]?.drawId || fingerprint(s.value) !== fingerprint(results[i]!.value))) {

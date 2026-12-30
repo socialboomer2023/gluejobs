@@ -57,6 +57,46 @@ describe('a live table over HTTP', () => {
     k.skewMs = 0;
   });
 
+  /** What Postgres cannot store: a NUL, and half of a surrogate pair. */
+  describe.each([['NUL', '\u0000', '%00'], ['half a character', '\ud800', null]] as const)('text with %s is a 400, never an outage', (_name, bad, encoded) => {
+    const x = `a${bad}b`;
+    const config = { configKey: 'nul', version: 1, gameId: 'european-roulette', gameVersion: '1.0.0', config: { currencies: {} }, createdBy: 'c' };
+    const table = { tableId: 'nul', configKey: 'roulette', mode: 'live', bettingWindowMs: 1, cadenceMs: 1, drawDeadlineMs: 1, actor: 'a' };
+    const bounds = { version: 2, rtpFloorBps: 8600, rtpCeilingBps: 9900, createdBy: 'c', reason: 'r' };
+    const bodies: [string, 'POST' | 'PATCH', string, object][] = [
+      ...(['playerId', 'betKey', 'currency', 'amount', 'selection'] as const).map((f): [string, 'POST', string, object] => [`bet.${f}`, 'POST', '/v1/rounds/r/bets', bet({ [f]: x })]),
+      ['bet.selection.type', 'POST', '/v1/rounds/r/bets', bet({ selection: { type: x } })], ['a key in bet.selection', 'POST', '/v1/rounds/r/bets', bet({ selection: { [x]: 1 } })],
+      ...(['playerId', 'roundKey', 'tableId'] as const).map((f): [string, 'POST', string, object] => [`instant.${f}`, 'POST', '/v1/instant-rounds', { playerId: 'p', roundKey: 'k', tableId: 'solo', [f]: x }]),
+      ...(['playerId', 'clientSeed'] as const).map((f): [string, 'POST', string, object] => [`play.${f}`, 'POST', '/v1/rounds/r/play', { playerId: 'p', clientSeed: 's', [f]: x }]),
+      ...(['actor', 'reason'] as const).map((f): [string, 'POST', string, object] => [`void.${f}`, 'POST', '/v1/rounds/r/void', { actor: 'a', reason: 'b', [f]: x }]),
+      ...(['configKey', 'gameId', 'gameVersion', 'createdBy', 'effectiveFrom'] as const).map((f): [string, 'POST', string, object] => [`config.${f}`, 'POST', '/v1/game-configs', { ...config, [f]: x }]),
+      ['config.config', 'POST', '/v1/game-configs', { ...config, config: { currencies: { [x]: 1 } } }],
+      ...(['tableId', 'configKey', 'mode', 'actor'] as const).map((f): [string, 'POST', string, object] => [`table.${f}`, 'POST', '/v1/tables', { ...table, [f]: x }]),
+      ...(['actor', 'configKey', 'status'] as const).map((f): [string, 'PATCH', string, object] => [`update.${f}`, 'PATCH', '/v1/tables/solo', { actor: 'a', [f]: x }]),
+      ...(['createdBy', 'reason'] as const).map((f): [string, 'POST', string, object] => [`bounds.${f}`, 'POST', '/v1/platform/rtp-bounds', { ...bounds, [f]: x }]),
+    ];
+    it.each(bodies)('in %s', async (_what, method, url, body) => {
+      const r = await call(method, url, body);
+      expect([r.statusCode, r.json().error.code]).toEqual([400, 'VALIDATION']);
+      expect(r.body, 'and it is not sent back').not.toMatch(/\\u0000|\\ud800/);
+    });
+    if (encoded !== null) it('in every path and query', async () => {
+      const e = `a${encoded}`;
+      for (const [method, url, body] of [
+        ['GET', `/v1/tables/${e}/round`], ['GET', `/v1/rounds/${e}`], ['POST', `/v1/rounds/${e}/bets`, bet()], ['POST', `/v1/rounds/${e}/play`, { playerId: 'p', clientSeed: 's' }], ['POST', `/v1/rounds/${e}/void`, { actor: 'a', reason: 'b' }],
+        ['GET', `/v1/players/${e}/bets/b`], ['GET', `/v1/players/p/bets/${e}`], ['GET', `/v1/players/${e}/history`], ['GET', `/v1/players/p/history?cursor=${e}`], ['GET', `/v1/players/p/history?limit=${e}`], ['PATCH', `/v1/tables/${e}`, { actor: 'a' }],
+        ['GET', `/v1/game-configs/${e}`], ['GET', `/v1/rtp?gameId=${e}`], ['GET', `/v1/rtp?tableId=${e}`], ['GET', `/v1/audit/rounds/${e}`], ['POST', `/v1/audit/rounds/${e}/verify`],
+      ] as const) expect((await call(method, url, body)).statusCode, `${method} ${url}`).toBe(400);
+    });
+    it('in calls that do not come over HTTP', async () => {
+      const { configs, rounds, tables, verifier } = k.service;
+      for (const ask of [
+        () => configs.create({ ...config, config: { currencies: {} }, createdBy: x }), () => configs.list(x), () => configs.setPlatformRtp({ ...bounds, reason: x }), () => rounds.void({ roundId: 'r', actor: x, reason: 'b' }), () => rounds.void({ roundId: 'r', actor: 'a', reason: x }),
+        () => tables.create({ ...table, mode: 'live', actor: x }), () => tables.update({ tableId: 'solo', actor: x }), () => verifier.verifyRound(x), () => verifier.bundle(x),
+      ]) await expect(ask(), String(ask)).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+    });
+  });
+
   it.each([ErrorCode.WALLET_UNAVAILABLE, ErrorCode.RULES_UNAVAILABLE, ErrorCode.LEDGER_UNAVAILABLE])('%s is a 503 that says when to come back', async (code) => {
     const { roundId } = await k.liveRound();
     k.wallet.faults.failNext('reserve', 'before', down(code));

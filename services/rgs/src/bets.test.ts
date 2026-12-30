@@ -98,6 +98,8 @@ describe('is refused, and nothing is reserved', () => {
     await expect(place(roundId, p, { amount: 5n })).rejects.toMatchObject(violates('max_bets_per_player'));
     const other = k.player();
     await place(roundId, other); await place(roundId, other);
+    // The two that were refused have given their places in the round back.
+    await place(roundId, k.player()); await place(roundId, k.player());
     await expect(place(roundId, k.player())).rejects.toMatchObject(violates('max_bets_per_round'));
   });
 });
@@ -114,6 +116,21 @@ describe('exposure', () => {
     await place(roundId, p, { currency: 'EUR', amount: 18n });
     expect(await k.liability(roundId, 'EUR')).toBe(3600n);
     await expect(place(roundId, k.player(), { currency: 'EUR', amount: 10n })).rejects.toMatchObject(violates('exposure_limit'));
+  });
+  it('and the places of a round are not used up by players without money', async () => {
+    await k.service.configs.create({ configKey: 'small', version: 1, gameId: 'european-roulette', gameVersion: '1.0.0', createdBy: 't', config: { maxBetsPerPlayer: 3, maxBetsPerRound: 2, currencies: { USD: { exposureCap: '400', limits: { default: { min: '1', max: '1000' } } } }, game: {} } });
+    const { roundId } = await k.liveRound('small');
+    for (let i = 0; i < 5; i++) await expect(place(roundId, k.player(1n))).rejects.toMatchObject({ code: ErrorCode.INSUFFICIENT_FUNDS });
+    expect([await k.liability(roundId), (await k.round(roundId)).bets_count]).toEqual([0n, 0]);
+    // Also when the answer to an earlier attempt was lost, and it is not certain yet that nothing is reserved.
+    k.wallet.faults.failNext('reserve', 'before', down(ErrorCode.WALLET_UNAVAILABLE));
+    const doubtful = k.player(1n);
+    await expect(place(roundId, doubtful, { betKey: 'x' })).rejects.toMatchObject({ code: ErrorCode.WALLET_UNAVAILABLE });
+    expect((await k.round(roundId)).bets_count, 'as long as it may be accepted it has its place').toBe(1);
+    await expect(place(roundId, doubtful, { betKey: 'x' })).rejects.toMatchObject({ code: ErrorCode.INSUFFICIENT_FUNDS });
+    expect([await k.liability(roundId), (await k.round(roundId)).bets_count]).toEqual([0n, 0]);
+    await place(roundId, k.player()); await place(roundId, k.player());
+    await expect(place(roundId, k.player(), { amount: 1n })).rejects.toMatchObject(violates('max_bets_per_round'));
   });
   it('is given back by a bet that the wallet refuses', async () => {
     const { roundId } = await k.liveRound();

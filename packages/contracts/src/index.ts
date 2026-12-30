@@ -8,3 +8,4 @@ export * from './rgs';
 export * from './time';
 export * from './events';
 export * from './activity';
+export * from './text';

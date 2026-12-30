@@ -8,7 +8,7 @@ import type { HttpRngClient } from '@gp/rng-client';
 import { CLIENT_SEED_RE } from '@gp/rng/src/fair';
 import { appendRoundEvent } from './chain';
 import type { Configs, LoadedConfig } from './configs';
-import { parseInput, refuse, type Guard } from './errors';
+import { parseInput, refuse, unavailable, type Guard } from './errors';
 import { lockName, readTime, recordAction, transaction, type Clock } from './store';
 import { toTable, type Table } from './tables';
 
@@ -127,7 +127,7 @@ const VoidSchema = z.object({ roundId: id, actor: z.string().min(1).max(100), re
 /** The finished states of a table's last round after which the next one may open: it has a result, or never will. */
 const NEXT_DUE = `
   select t.* from tables t left join lateral (select state, opened_at from rounds r where r.table_id = t.table_id order by sequence desc limit 1) last on true
-  where t.status = 'open' and t.mode = 'live' and (last.state is null or (last.state in ('RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED') and last.opened_at + t.cadence_ms * interval '1 ms' <= $1))`;
+  where t.status = 'open' and t.paused_at is null and t.mode = 'live' and (last.state is null or (last.state in ('RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED') and last.opened_at + t.cadence_ms * interval '1 ms' <= $1))`;
 
 export interface RoundsDeps {
   pool: Pool;
@@ -225,6 +225,7 @@ export class Rounds {
       const { rows: [row] } = await db.query('select * from tables where table_id = $1', [q.tableId]);
       if (!row) return refuse(ErrorCode.NOT_FOUND, 'unknown table', { tableId: q.tableId });
       if (row.mode !== 'instant' || row.status !== 'open') refuse(ErrorCode.INVALID_STATE, 'this table opens no rounds on demand', { tableId: q.tableId, mode: row.mode, status: row.status });
+      if (row.paused_at !== null) throw unavailable('the rounds of this table cannot be drawn at the moment', 'table_paused');
       if (Number((await db.query(`select count(*) as n from rounds where player_id = $1 and state = 'OPEN' and mode = 'instant'`, [q.playerId])).rows[0].n) >= this.o.maxOpenInstantRounds) {
         refuse(ErrorCode.INVALID_STATE, 'play or wait for the open rounds first', { reason: 'too_many_open_rounds', max: this.o.maxOpenInstantRounds });
       }

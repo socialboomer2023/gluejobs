@@ -1,6 +1,6 @@
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import { ZodError } from 'zod';
-import { ErrorCode, PlatformError, httpStatusFor, validationDetail } from '@gp/contracts';
+import { ErrorCode, PlatformError, UNSTORABLE_TEXT, holdsOnlyStorableText, httpStatusFor, validationDetail } from '@gp/contracts';
 
 export interface CreateAppOptions {
   /** Max request body in bytes (Fastify default 1 MiB). */
@@ -120,6 +120,11 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
   });
   // A client that keeps its connection would otherwise hold up close after its last answer.
   app.addHook('onSend', async (_req, reply) => { if (closing) reply.header('Connection', 'close'); });
+  // Every service stores in Postgres, which refuses such text in the middle of a transaction. Found here it is the fault of the caller,
+  // found there it looks like an outage.
+  app.addHook('preValidation', async (req) => {
+    if (!holdsOnlyStorableText([req.params, req.query, req.body])) throw new PlatformError(ErrorCode.VALIDATION, UNSTORABLE_TEXT.message, { ...UNSTORABLE_TEXT.detail });
+  });
   if (opts.allowEmptyJsonBody === true) {
     const secureParse = app.getDefaultJsonParser('error', 'error');
     app.removeContentTypeParser('application/json');

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { Pool } from '@gp/db';
 import { CONFIG_KEY_RE, ErrorCode, ROUND_MODES, TABLE_ID_RE, type RoundMode } from '@gp/contracts';
+import { RESUME } from './breaker';
 import type { Configs } from './configs';
 import { parseInput, refuse } from './errors';
 import { lockName, readTime, recordAction, transaction, type Clock } from './store';
@@ -79,10 +80,13 @@ export class Tables {
       if (gameId !== undefined && gameId !== t.gameId) refuse(ErrorCode.INVALID_STATE, 'the configuration is for another game', { gameId });
       if (!consistent(t)) refuse(ErrorCode.VALIDATION, CADENCE_RULE);
       await c.query('update tables set status = $2, config_key = $3, betting_window_ms = $4, cadence_ms = $5, draw_deadline_ms = $6 where table_id = $1', [tableId, t.status, t.configKey, t.bettingWindowMs, t.cadenceMs, t.drawDeadlineMs]);
+      // Who says that the table is open means it, also when it has stopped by itself.
+      if (changes.status === 'open') await c.query(`update tables set ${RESUME} where table_id = $1`, [tableId]);
       await recordAction(c, await readTime(c, this.o.now), who, 'table_updated', tableId, changes);
       return t;
     });
   }
 
-  async list(): Promise<Table[]> { return (await this.o.pool.query('select * from tables order by table_id')).rows.map(toTable); }
+  /** `pausedAt`: the table has stopped by itself, because its rounds could not be drawn. */
+  async list(): Promise<(Table & { pausedAt: string | null })[]> { return (await this.o.pool.query('select * from tables order by table_id')).rows.map((r) => ({ ...toTable(r), pausedAt: r.paused_at?.toISOString() ?? null })); }
 }

@@ -35,7 +35,9 @@ Run any number of instances. Run the service as a database role that owns nothin
 | `reservationTtlMs` | 7 days | After this the wallet returns a stake by itself, and a winning bet **can no longer be paid**. Must exceed the longest outage that settlement is to survive. 3 to 30 days |
 | `cancelGraceMs` | 60 s | How long "the wallet does not know this bet" is not believed. Must exceed the timeout of the wallet client plus the longest time the wallet can work on a request |
 | `leaseMs` | 30 s | A round whose worker died is taken over after this |
-| `pollMs` | 100 ms | How late a round may lock or open |
+| `pollMs` | 100 ms | Pause between two looks at what is due. Opening, locking, drawing, paying and probing have a loop each. A round is locked at most about this much late, however slow the wallet and the RNG service are, for locking needs only the database. Opening also waits for one call to the RNG service per table. Paying has no such bound: it takes what the wallet takes, for 4 rounds and `closeConcurrency` bets at a time |
+| `drawBreakerThreshold` | 5 | After so many rounds in a row that could not be drawn, a table stops |
+| `probeIntervalMs` | 30 s | How often a stopped table is tried |
 | `closeConcurrency` | 4 | Payments at the same time per instance. Keep it below the connections of the pool |
 | `playWaitMs` | 10 s | How long `play` waits for the result before it answers with the round as it stands |
 | `maxOpenInstantRounds` | 5 | Rounds that one player may have open and not played |
@@ -70,6 +72,8 @@ A bet is `PENDING` until the wallet has reserved the stake **and** the round was
 | `resolve` | A round is drawn but this build cannot evaluate it. It is retried for ever and never voided | Deploy a build that can. Nobody is told the draw meanwhile |
 | `reveal` with `seed_mismatch` | A revealed seed is not the committed one | Incident of the RNG service. The seed is not published |
 | `returnLateStake` | A reservation landed after its bet had been given up, and could not be returned. The wallet returns it when it expires | Raise `cancelGraceMs` if this happens more than once. To help the player sooner, call `refund` of the wallet for the bet |
+| `tablePaused`, `status().pausedTables > 0`, metric `table_paused` 1 | A table has stopped opening rounds, because 5 in a row were voided at the draw deadline | [A table that has stopped by itself](#a-table-that-has-stopped-by-itself) |
+| `probe` | The draw that a stopped table was tried with failed | As for `draw` |
 | `draw` | A draw failed. Retried until the deadline, then the round is voided | See the RNG runbook |
 | `dueLagMs` grows | Workers stand still or do not keep up | `/ready`, database, then more instances |
 | Unpublished rows in `outbox` | The relay stands still. Rounds go on, totals and other consumers do not | Transport runbook |
@@ -78,7 +82,7 @@ A bet is `PENDING` until the wallet has reserved the stake **and** the round was
 
 ## Incidents
 
-**RNG service away.** Bets of the running round are still taken. After the lock the draw is retried, at most every 10 s. At the deadline (`drawDeadlineMs` after the lock) there is one last attempt, then the round is voided and every stake returned. A live table opens no other round before that. No round can be opened, for each must first be put on hold in the RNG service.
+**RNG service away.** Bets of the running round are still taken. After the lock the draw is retried, at most every 10 s. At the deadline (`drawDeadlineMs` after the lock) there is one last attempt, then the round is voided and every stake returned. After 5 such rounds in a row the table stops by itself. A live table opens no other round before that. No round can be opened, for each must first be put on hold in the RNG service.
 
 **Wallet, rules or ledger away.** Bets are refused with a 503. Drawn rounds stay `SETTLING`; payments are retried and nothing is lost for as long as `reservationTtlMs`. **If an outage approaches that time, raise the alarm: the wallet's reaper would return stakes of bets that have won.** Stop the reaper until the rounds are settled.
 
@@ -96,6 +100,14 @@ Round id and draw plan are public while betting is open. So the engine puts each
 2. Look at the bets of the round. Whoever bet a lot on the drawn value knew it.
 3. Run the audit of the RNG service, and verify the other rounds of the period: `drawn_before_lock` is what to look for.
 4. Until the gateway phase brings authentication, the hold stops mistakes and calls in the wrong order. Somebody inside the network could release a round too; that is then found, voided and reported, not prevented. It can also be used to have rounds voided on purpose.
+
+### A table that has stopped by itself
+
+When rounds can be opened but not drawn, a table would take bets and give them back, round after round. After `drawBreakerThreshold` rounds in a row that ended with `draw_timeout` it is paused: the running round is finished, no other is opened, and `POST /v1/instant-rounds` answers with a 503 and `cause: table_paused`. One result in between begins the count anew. Rounds voided by an operator, not played or `predrawn` do not count.
+
+Every 30 seconds one instance tries a draw with the game and the draw mode of the table, under a round id of its own (`probe-…`) that nobody can bet on. When that succeeds the table goes on by itself. In the log of the RNG service these draws stay, as they should; they belong to no round of the engine.
+
+`GET /v1/tables` shows `pausedAt`, and `operator_actions` has `table_paused` and `table_resumed` by `rgs`. To start a table by hand: `PATCH /v1/tables/:tableId` with `{ "actor", "status": "open" }`. To keep it stopped, set `closed`: closed tables are not tried.
 
 ## Stuck rounds
 
@@ -187,10 +199,13 @@ What verification cannot show: the chains have no secret key. Whoever owns all t
 ```
 
 - Amounts are minor units as decimal strings. A bet type without a limit of its own and without `default` is not offered.
+- `maxBetsPerRound` counts the bets that take part or still may. A refused bet gives its place and its exposure back at once; while the wallet is being asked, and after an answer that got lost, it keeps both. `maxBetsPerPlayer` counts every attempt of a player in the round, refused ones too: that bounds how much one player can write.
 - `max` holds for the sum of one player's bets on one position in a round, however many bets that is.
 - `exposureCap`: the sum of the worst case of every bet in the round. Bets that exclude each other are added all the same, so the cap is reached early, never late.
 - The exact theoretical RTP of every bet type is computed and must lie within `rtpBounds`, or the configuration is refused with the report. The report is stored with the version. `rtpBounds` themselves, and the RTP, must lie within the [bounds of the platform](#rtp-bounds-of-the-platform), which no game configuration can widen. If those are stricter than 85 to 99 %, name `rtpBounds` in every configuration: the default would be refused.
 - European roulette pays 36/37 = 97.297 % on every bet with the default payouts.
+
+**An urgent change while another version is scheduled.** Versions take effect in their order, so a new one cannot be in force before one that waits for its time. Do not wait: create version 1 of a **new** key with the urgent content and move the table to it, `PATCH /v1/tables/:tableId` with `{ "actor", "configKey" }`. It holds from the next round on. The scheduled version does not apply to the table any more: schedule its content again under the new key. To stop play at once, close the table.
 
 **New game version.** Deploy the build with old and new definition everywhere first, then create a configuration version that names the new one. An instance that lacks the version reports `configuration` in `/ready` and opens no rounds with it.
 
@@ -214,6 +229,28 @@ POST /v1/platform/rtp-bounds
 `GET /v1/rtp` gives wagered, paid and their ratio per table, configuration version and currency, from `rgs.bet.settled` events. Compare it with the theoretical RTP of the version, and only over many rounds: after 10 000 even-money bets of the same size the ratio still differs by up to 2 percentage points in one of twenty cases, for single numbers by 11.
 
 `compareRtp(pool)` compares the totals with the bets; differences are normal while events are on their way. To build the totals again, stop every instance and use `rebuildConsumer` as described in the [transport runbook](transport-operations.md), with group `rgs-rtp`, topic `rgs.bet`, and `delete from rtp_totals` as `clearDerived`.
+
+## Retention and archiving
+
+Nothing in the engine deletes data, and there is no archiving job yet. Plan for growth: a round without bets is one row in `rounds`, about ten in `round_events` and about ten in `outbox`; each bet adds one row in `bets`, two events and two rows in `outbox`.
+
+**The rule: audit data is never deleted before it has been archived, and the archive has been verified.** How long it must be kept, often several years after the end of the customer relationship, is for the licence and the law of each jurisdiction to say. This document names no period.
+
+| Table | Kind | Rule |
+|---|---|---|
+| `rounds`, `round_events`, `round_draws`, `round_exposure`, `bets`, `game_configs`, `platform_rtp_bounds`, `operator_actions` | audit | Never deleted by the service: triggers refuse it. Archive as below. Configurations, bounds and operator actions are few: keep them for good |
+| `outbox` | transport | May be deleted once published, after the time described in the [transport runbook](transport-operations.md). The rounds and bets hold the same facts |
+| `processed_events` | transport | Only older than anything that can still be delivered or replayed, see there. Deleting too early counts bets twice |
+| `rtp_totals` | derived | Small. **After rounds have been removed `--rtp` differs and the totals can no longer be built from the bets**: keep a copy of the totals at each archiving |
+| `draw_log`, `round_gates`, `reseed_log`, `rounds` of the RNG service, entries of the ledger | audit, other services | The verifier needs them as long as a round is to be verified. Archive them together with the rounds, never earlier. The hash chains there span all rounds: removing old entries breaks the audit from the beginning, so an archive must hold the head at which it ends |
+
+To archive a period:
+
+1. Every round of it is finished, and `verify-rounds.ts --from … --to …` exits with 0. A round with a problem is not archived but investigated.
+2. Export `GET /v1/audit/rounds/:roundId` for every round of the period. The bundle holds all that is needed to work the round out again, with the draw log and the ledger entries.
+3. **Verify the export, not only the database**: load it into a separate database, run the verifier against that, and compare the number of rounds and bets and the sums of stakes and payouts per currency with the source. Keep the output with the archive.
+4. Store it where nobody who operates the platform can change it, with a checksum kept elsewhere. Bundles hold player ids: protect them like the database, and treat requests for erasure by the rules of the jurisdiction.
+5. Only then may the owner of the tables remove the rounds: bets, events, draws and exposures first. That means switching triggers off, so two people do it, and it is recorded outside this database. Test it on a copy. For large volumes, partition by month before that is needed.
 
 ## Adding a game
 

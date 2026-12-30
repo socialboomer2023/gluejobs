@@ -367,3 +367,25 @@ describe('closing', () => {
   });
   it('refuses a grace that is not a non-negative integer', () => { for (const closeGraceMs of [-1, 1.5, NaN, Infinity]) expect(() => createApp({ closeGraceMs })).toThrow(/closeGraceMs/); });
 });
+
+describe('text that a database cannot store', () => {
+  const build = () => {
+    const app = createApp();
+    app.post('/echo/:id', async (req) => ({ params: req.params, query: req.query, body: req.body }));
+    return app;
+  };
+  const post = (url: string, payload: string) => build().inject({ method: 'POST', url, headers: { 'content-type': 'application/json' }, payload });
+  it.each<[string, string, string]>([
+    ['NUL in a body', '/echo/a', '{"a":"x\\u0000"}'], ['NUL deep in a body', '/echo/a', '{"a":[1,{"b":["\\u0000"]}]}'], ['NUL in a key', '/echo/a', '{"a":{"\\u0000":1}}'], ['NUL as the body', '/echo/a', '"\\u0000"'],
+    ['half a surrogate pair', '/echo/a', '{"a":"\\ud83d"}'], ['NUL in the path', '/echo/a%00b', '{}'], ['NUL in the query', '/echo/a?q=%00', '{}'], ['NUL in a repeated query', '/echo/a?q=1&q=%00', '{}'], ['NUL in the name of a query', '/echo/a?%00=1', '{}'],
+  ])('is refused with a typed 400 before any handler sees it: %s', async (_what, url, body) => {
+    const res = await post(url, body);
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ error: { code: 'VALIDATION', message: 'text must not contain NUL or incomplete characters', detail: { reason: 'unstorable_text' } } });
+  });
+  it('and all other text passes, also from beyond the basic plane and however deep', async () => {
+    const res = await post('/echo/%C3%BC?q=%F0%9F%98%80', JSON.stringify({ a: ['\u0001\n', '😀', null, 1, true] }));
+    expect(res.json()).toEqual({ params: { id: 'ü' }, query: { q: '😀' }, body: { a: ['\u0001\n', '😀', null, 1, true] } });
+    expect((await post('/echo/a', `${'['.repeat(100_000)}${']'.repeat(100_000)}`)).statusCode, 'no overflow').not.toBe(400);
+  });
+});
