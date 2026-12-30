@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { until } from './wait';
 
 export interface SmokeOptions {
@@ -81,6 +81,29 @@ export async function smoke(o: SmokeOptions): Promise<{ playerId: string; balanc
     await until(async () => ['round.locked', 'round.resolved', 'bet.settled', 'balance.changed'].every((e) => events.some((m) => m.event === e)), 'the live events of the round');
     check(events.every((m) => m.channel === undefined || m.channel === 'me' || m.channel === 'table:roulette-live'), 'only own channels');
     say(`bet on red and on 17; the ball fell on ${number}; the balance is ${balance}, and the live connection said so`);
+
+    // ---- a hand of blackjack ----
+    const before = await cash();
+    const solo = await ok(o.gateway, 'POST', '/v1/instant-rounds', token, { roundKey: randomUUID(), tableId: 'blackjack-solo' });
+    check(/^[0-9a-f]{64}$/.test(solo.commitment) && solo.play.hand === null, 'the commitment comes before the cards');
+    await ok(o.gateway, 'POST', `/v1/rounds/${solo.roundId}/bets`, token, { betKey: randomUUID(), currency: CURRENCY, amount: '200', selection: { seat: 0 } });
+    await ok(o.gateway, 'POST', `/v1/rounds/${solo.roundId}/play`, token, { clientSeed: randomBytes(16).toString('hex') });
+    let hand = await ok(o.gateway, 'GET', `/v1/rounds/${solo.roundId}/hand`, token);
+    for (let i = 0; hand.round.state === 'PLAYING'; i++) {
+      check(i < 30 && hand.round.play.hand.dealer.cards.length === 1 && hand.round.draws.length === 0, 'the hand comes to an end, and the hole card stays hidden until then');
+      const { seat, turn, active, hands } = hand.round.play.hand.seats[0];
+      const free = (hand.seats[0].legal as { action: string; stake: string | null }[]).filter((a) => a.stake === null).map((a) => a.action);
+      const action = free.includes('no_insurance') ? 'no_insurance' : free.includes('hit') && hands[active].total < 17 ? 'hit' : 'stand';
+      hand = await ok(o.gateway, 'POST', `/v1/rounds/${solo.roundId}/actions`, token, { seat, turn, action, actionId: randomUUID() });
+    }
+    await until(async () => { hand = await ok(o.gateway, 'GET', `/v1/rounds/${solo.roundId}/hand`, token); return hand.round.state === 'SETTLED' && hand.round.serverSeed !== null; }, 'the hand to be paid and its seed to be told');
+    check(createHash('sha256').update(Buffer.from(hand.round.serverSeed, 'hex')).digest('hex') === solo.commitment, 'the seed is the one that was committed to');
+    const result: string = hand.round.results.seats[0].hands[0].result;
+    const due = ({ win: 400n, blackjack: 500n, push: 200n } as Record<string, bigint>)[result] ?? 0n;
+    check(BigInt(hand.seats[0].stakes[0].payout) === due, `${result} pays ${due}`);
+    balance = before.cash - 200n + due;
+    await until(async () => { const b = await cash(); return b.cash === balance && b.reserved === 0n; }, 'the balance after the hand');
+    say(`played a hand of blackjack: ${result}, dealer ${hand.round.results.dealer.total}; the seed fits the commitment`);
 
     // ---- back office ----
     const enter = async (who: { username: string; password: string }) => (await ok(o.backoffice, 'POST', '/v1/auth/login', undefined, who)).token as string;

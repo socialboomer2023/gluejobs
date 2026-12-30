@@ -24,11 +24,11 @@ export const dropDatabases = (adminUrl: string): Promise<string[]> => withAdmin(
 
 /**
  * The memory broker has forgotten everything that was published before this start, also what no consumer had read yet. So everything is
- * published again; consumers know what they have processed. Only rounds from before the last minutes are left out: nobody waits for them.
+ * published again; consumers know what they have processed. Only rounds and hands from before the last minutes are left out: nobody waits for them.
  */
 export async function publishAgain(url: string): Promise<number> {
   return withAdmin(url, async (pool) => {
     if (!(await pool.query(`select to_regclass('outbox') is not null as there`)).rows[0].there) return 0;
-    return (await pool.query(`update outbox set published_at = null where published_at is not null and (topic not like 'rgs.round.%' or created_at > now() - interval '10 minutes')`)).rowCount ?? 0;
+    return (await pool.query(`update outbox set published_at = null where published_at is not null and ((topic not like 'rgs.round.%' and topic not like 'rgs.hand.%') or created_at > now() - interval '10 minutes')`)).rowCount ?? 0;
   });
 }

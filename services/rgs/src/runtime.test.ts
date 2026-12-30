@@ -3,7 +3,7 @@ import { TestBroker, deferred, until } from '@gp/broker/testing';
 import { createPool } from '@gp/db';
 import { ErrorCode, PlatformError } from '@gp/contracts';
 import { Kit, RED, ROULETTE_CONFIG, down } from '../test/kit';
-import { RgsRuntime, RgsService, type Metric, type RuntimeOptions } from './index';
+import { RgsRuntime, RgsService, developmentGames, productionGames, rgsProcess, type Metric, type RuntimeOptions } from './index';
 
 let k: Kit;
 let broker: TestBroker;
@@ -163,5 +163,18 @@ describe('RgsRuntime', () => {
     const base = { games: k.games, rng: k.rng, wallet: k.wallet, ledger: k.wallet.ledger };
     expect(() => new RgsService({ ...base, pool })).toThrow('query timeout');
     for (const bad of [{ reservationTtlMs: 1000 }, { reservationTtlMs: 31 * 86_400_000 }, { leaseMs: 0 }, { cancelGraceMs: 1.5 }, { closeConcurrency: 0 }, { maxOpenInstantRounds: 0 }, { retry: { baseMs: 0, maxMs: 1 } }]) expect(() => new RgsService({ ...base, pool: k.db.pool, ...bad }), JSON.stringify(bad)).toThrow();
+  });
+});
+
+describe('games for tests', () => {
+  const env = (o: object) => () => rgsProcess.check!({ NODE_ENV: 'production', ALLOW_TEST_GAMES: true, ...o } as never);
+  it('are refused outside development, by the service and by the registry', async () => {
+    for (const NODE_ENV of ['production', 'staging', 'Development', '']) expect(env({ NODE_ENV }), NODE_ENV).toThrow('ALLOW_TEST_GAMES');
+    for (const NODE_ENV of ['test', 'development']) expect(env({ NODE_ENV })).not.toThrow();
+    expect(env({ ALLOW_TEST_GAMES: false })).not.toThrow();
+    expect(productionGames().has('blackjack-scripted', '1.0.0')).toBe(false);
+    expect((await developmentGames()).has('blackjack-scripted', '1.0.0')).toBe(true);
+    const before = process.env.NODE_ENV;
+    try { process.env.NODE_ENV = 'production'; await expect(developmentGames()).rejects.toThrow('test game'); } finally { process.env.NODE_ENV = before; }
   });
 });

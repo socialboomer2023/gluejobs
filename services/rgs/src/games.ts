@@ -11,6 +11,11 @@ import { Verifier } from './verify';
 
 /** The games of this build. To add a game, or a version of one, add its definition here; never remove a version that was played. */
 export const productionGames = (): GameRegistry => new GameRegistry([europeanRoulette, blackjack]);
+/** With a blackjack whose first cards are in its configuration. The registry refuses it unless NODE_ENV is `test` or `development`; its code is not loaded before. */
+export async function developmentGames(): Promise<GameRegistry> {
+  const { scriptedBlackjack } = await import('@gp/game-blackjack/testing');
+  return new GameRegistry([europeanRoulette, blackjack, scriptedBlackjack], { allowTestGames: true });
+}
 
 /** A verifier on its own, for the command line: it needs no wallet and can use a read-only connection. */
 export function createVerifier(o: { pool: Pool; rng: RngPort; ledger: Pick<LedgerClient, 'find'>; games?: GameRegistry }): Verifier {

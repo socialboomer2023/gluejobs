@@ -18,14 +18,27 @@ export const DEMO_RULES = {
   limitRaiseCoolingOffMs: 24 * 60 * MINUTE,
 };
 
-export const DEMO_RTP_BOUNDS = { version: 2, rtpFloorBps: 9_000, rtpCeilingBps: 9_900, createdBy: 'dev-seed', reason: 'PLACEHOLDER for development, not a licence value' };
+/** In order, for each is a version of its own. Blackjack returns more than 99 % to whoever plays it well. */
+export const DEMO_RTP_BOUNDS = [
+  { version: 2, rtpFloorBps: 9_000, rtpCeilingBps: 9_900, createdBy: 'dev-seed', reason: 'PLACEHOLDER for development, not a licence value' },
+  { version: 3, rtpFloorBps: 9_000, rtpCeilingBps: 9_975, loosen: true, createdBy: 'dev-seed', reason: 'PLACEHOLDER for development: blackjack with basic strategy returns about 99.7 %' },
+];
 
 export const DEMO_GAME = {
   configKey: 'roulette-demo', version: 1, gameId: 'european-roulette', gameVersion: '1.0.0', createdBy: 'dev-seed',
   config: { rtpBounds: { minBps: 9_000, maxBps: 9_900 }, currencies: both({ exposureCap: '100000000', limits: { default: { min: '10', max: '100000' }, straight: { min: '10', max: '20000' } } }), game: {} },
 };
+const blackjack = (configKey: string, game: object) => ({
+  configKey, version: 1, gameId: 'blackjack', gameVersion: '1.0.0', createdBy: 'dev-seed',
+  // Insurance is half of a stake, and the rules above allow no bet below 10.
+  config: { rtpBounds: { minBps: 9_000, maxBps: 9_975 }, currencies: both({ exposureCap: '100000000', limits: { default: { min: '100', max: '50000' } } }), game: { decks: 6, surrender: 'late', ...game } },
+});
+export const DEMO_BLACKJACK = [blackjack('blackjack-demo', { seats: 5, maxSeatsPerPlayer: 3 }), blackjack('blackjack-solo-demo', { seats: 1 })];
+
 /** `windowMs`: how long bets are taken. `pauseMs`: from then until the next round, so that people see the result. */
 export const demoTables = (windowMs: number, pauseMs = 8_000) => [
   { tableId: 'roulette-live', configKey: 'roulette-demo', mode: 'live', bettingWindowMs: windowMs, cadenceMs: windowMs + pauseMs, drawDeadlineMs: 60_000, actor: 'dev-seed' },
   { tableId: 'roulette-solo', configKey: 'roulette-demo', mode: 'instant', bettingWindowMs: 10 * MINUTE, drawDeadlineMs: 60_000, actor: 'dev-seed' },
+  { tableId: 'blackjack-live', configKey: 'blackjack-demo', mode: 'live', bettingWindowMs: windowMs, cadenceMs: windowMs, drawDeadlineMs: 60_000, decisionMs: 20_000, resultPauseMs: pauseMs, actor: 'dev-seed' },
+  { tableId: 'blackjack-solo', configKey: 'blackjack-solo-demo', mode: 'instant', bettingWindowMs: 10 * MINUTE, drawDeadlineMs: 60_000, decisionMs: 5 * MINUTE, actor: 'dev-seed' },
 ];
