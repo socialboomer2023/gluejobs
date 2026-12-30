@@ -29,21 +29,31 @@ const HEADER = `# Made by the development stack on its first start. Everything i
 #   GP_PORT_GATEWAY=8085
 `;
 
+/** PowerShell 5 writes UTF-16 with `>`. Read as UTF-8, the file would look as if it held nothing. */
+const readText = (file: string): string => { const b = readFileSync(file); return b[0] === 0xff && b[1] === 0xfe ? b.subarray(2).toString('utf16le') : b.toString('utf8').replace(/^\uFEFF/, ''); };
+/** Readable for the owner only. On Windows the mode means nothing: there the rights of the folder count. */
+const writeText = (file: string, text: string): void => { writeFileSync(file, text, { mode: 0o600 }); if (process.platform !== 'win32') chmodSync(file, 0o600); };
+const withEnd = (text: string): string => (text === '' || text.endsWith('\n') ? text : `${text}\n`);
+
+/** Adds one line to the file. */
+export function saveSetting(name: string, value: string, root = ROOT): void {
+  const file = join(root, ENV_FILE);
+  writeText(file, `${withEnd(readText(file))}${name}=${value}\n`);
+}
+
 export interface LocalEnv { env: Env; secrets: Secrets; created: boolean }
 /** Variables of the shell win over the file. Missing secrets are made and written into it. */
 export function loadLocalEnv(root = ROOT, shell: Env = process.env): LocalEnv {
   if (shell.NODE_ENV !== undefined && shell.NODE_ENV !== '' && shell.NODE_ENV !== 'development' && shell.NODE_ENV !== 'test') throw new ConfigError(`the development stack does not run with NODE_ENV=${shell.NODE_ENV}`);
   const file = join(root, ENV_FILE);
   const there = existsSync(file);
-  const stored = there ? parseEnvFile(readFileSync(file, 'utf8')) : {};
+  const text = there ? readText(file) : HEADER;
+  const stored = parseEnvFile(there ? text : '');
   const have = Object.fromEntries(Object.entries(stored).filter(([k]) => SECRET_NAMES.includes(k)));
   const secrets = completeSecrets(have);
   const missing = Object.keys(secrets).filter((k) => !(k in have));
-  if (missing.length > 0) {
-    const before = there ? readFileSync(file, 'utf8').replace(/\n?$/, '\n') : HEADER;
-    writeFileSync(file, before + missing.map((k) => `${k}=${secrets[k]}\n`).join(''), { mode: 0o600 });
-    try { chmodSync(file, 0o600); } catch { /* Windows keeps it to the user's profile */ }
-  }
+  const complete = missing.length > 0 ? withEnd(text) + missing.map((k) => `${k}=${secrets[k]}\n`).join('') : text;
+  if (!there || complete !== readFileSync(file, 'utf8')) writeText(file, complete);
   return { env: { ...stored, ...Object.fromEntries(Object.entries(shell).filter(([, v]) => v !== undefined && v !== '')) }, secrets, created: !there };
 }
 

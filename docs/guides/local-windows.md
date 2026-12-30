@@ -40,7 +40,7 @@ Set-Content .env.local "DATABASE_ADMIN_URL=postgres://postgres:YOUR-PASSWORD@loc
 npm run dev:up
 ```
 
-This makes random secrets (`.env.local`), creates nine databases whose names begin with `gp_dev_`, starts the services and the pages, and loads demo data. At the end it shows the addresses and, **once**, the user names and passwords of three demo accounts. They are also in the file `dev-credentials.txt`. Neither file is ever committed.
+This makes random secrets (`.env.local`), creates nine databases whose names begin with `gp_dev_`, starts the services and the pages, and loads demo data. At the end it shows the addresses and, **once**, the user names and passwords of three demo accounts. They are also in the file `dev-credentials.txt`. Neither file is ever committed. On Windows they are as private as the folder they are in: below your user folder (`C:\Users\you`) other accounts of the laptop cannot read them, in a folder such as `C:\src` they usually can.
 
 Leave this window open: the stack runs in it. **Ctrl+C** stops it. Later, start it with `npm run dev:stack` (or `dev:up` again; it changes nothing that is there).
 
@@ -112,6 +112,8 @@ npm run test:e2e
 npm test                          # all other tests, some minutes
 ```
 
+The workflow runs only a part of `npm test` on Windows: the web, gateway, cashier, back office and stack. Of the older tests at least one, in `services/rng`, makes symbolic links, for which Windows needs its developer mode or an administrator.
+
 ## When something does not work
 
 | What you see | What to do |
@@ -124,7 +126,7 @@ npm test                          # all other tests, some minutes
 | the same, and no program has the port | Windows can reserve ranges: `netsh interface ipv4 show excludedportrange protocol=tcp`. Take a port outside. |
 | Windows Firewall asks about Node.js | You may decline. Everything listens on this machine only. |
 | `running scripts is disabled on this system` | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, or use `cmd`, or write `npm.cmd` instead of `npm`. |
-| errors about long paths while cloning | `git config --global core.longpaths true`, and clone into a short folder such as `C:\src`. |
+| errors about long paths while cloning | `git config --global core.longpaths true`, and clone directly below your user folder. |
 | migrations or scripts complain about strange characters | Line endings. `.gitattributes` asks for LF; if an editor changed them: `git add --renormalize .` and look at `git status`. |
 | "No table is open" or "No currency is set up yet" | The demo data is missing: `npm run dev:seed` in a second window. |
 | the demo passwords are lost | They cannot be looked up. Stop the stack, `npm run dev:reset`, `npm run dev:up`. |

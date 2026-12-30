@@ -4,13 +4,13 @@
  */
 import { fork, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { errorText } from '@gp/broker';
 import { ConfigError } from '@gp/service-kit';
 import { createDatabases } from './databases';
-import { ENV_FILE, ROOT, databaseUrl, loadLocalEnv, portsFrom } from './local-env';
+import { ENV_FILE, ROOT, databaseUrl, loadLocalEnv, portsFrom, saveSetting } from './local-env';
 import { DEFAULT_PORTS, environments, type AppService, type Ports } from './settings';
 
 const LOGS = join(ROOT, '.dev', 'logs');
@@ -88,7 +88,7 @@ async function postgres(env: Record<string, string | undefined>, kafka: boolean)
     }
     if (!password && services.includes('postgres')) {
       password = randomBytes(18).toString('base64url');
-      appendFileSync(join(ROOT, ENV_FILE), `GP_POSTGRES_PASSWORD=${password}\n`);
+      saveSetting('GP_POSTGRES_PASSWORD', password);
     }
     say(`Starting ${services.join(' and ')} in Docker (the first time takes some minutes) ...`);
     const r = docker([...COMPOSE, 'up', '-d', '--wait', ...services], { GP_POSTGRES_PASSWORD: password ?? 'unused' });

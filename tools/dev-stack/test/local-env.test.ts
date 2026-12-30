@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { APP_SERVICES, DEFAULT_PORTS, SECRET_NAMES, databaseUrl, environments, fromNpm, loadLocalEnv, parseEnvFile, portsFrom, completeSecrets, ROOT } from '../src/index';
+import { APP_SERVICES, DEFAULT_PORTS, SECRET_NAMES, databaseUrl, environments, fromNpm, loadLocalEnv, parseEnvFile, portsFrom, completeSecrets, saveSetting, ROOT } from '../src/index';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'gp-env-')); });
@@ -27,6 +27,20 @@ describe('.env.local', () => {
     expect(env).toMatchObject({ DATABASE_ADMIN_URL: 'postgres://me:p=w@localhost:5432/postgres', GP_PORT_WEB: '7000' });
     const file = parseEnvFile(readFileSync(join(dir, '.env.local'), 'utf8'));
     expect(file).toMatchObject({ GP_PORT_WEB: '6000', ...secrets });
+  });
+  it('is read as PowerShell writes it with `>`, in UTF-16, and is UTF-8 from then on', () => {
+    const file = join(dir, '.env.local');
+    writeFileSync(file, Buffer.from('\uFEFFDATABASE_ADMIN_URL=postgres://me@localhost/x\r\n', 'utf16le'));
+    expect(loadLocalEnv(dir, {}).env.DATABASE_ADMIN_URL).toBe('postgres://me@localhost/x');
+    expect(readFileSync(file, 'utf8')).toMatch(/^DATABASE_ADMIN_URL=postgres:\/\/me@localhost\/x\r?\n/);
+    expect(loadLocalEnv(dir, {}).env.DATABASE_ADMIN_URL).toBe('postgres://me@localhost/x');
+  });
+  it('keeps settings apart when the last line has no end', () => {
+    loadLocalEnv(dir, {});
+    const file = join(dir, '.env.local');
+    writeFileSync(file, `${readFileSync(file, 'utf8')}GP_PORT_WEB=6000`);
+    saveSetting('GP_POSTGRES_PASSWORD', 'x', dir);
+    expect(loadLocalEnv(dir, {}).env).toMatchObject({ GP_PORT_WEB: '6000', GP_POSTGRES_PASSWORD: 'x' });
   });
   it('is refused in production', () => { for (const NODE_ENV of ['production', 'staging']) expect(() => loadLocalEnv(dir, { NODE_ENV })).toThrow('NODE_ENV'); });
   it('and the files with passwords are not for the repository', () => {
