@@ -71,7 +71,14 @@ export function environments({ secrets, ports, databaseUrl, broker, common = {},
       // Plain HTTP on this machine, and the API below /api of the web server.
       COOKIE_SECURE: 'false', COOKIE_PATH: '/api/v1/auth', TRUSTED_PROXIES: '1', ...(nodeEnv === 'test' ? { SCRYPT_LOG_N: '10' } : {}),
     },
-    backoffice: {},
+    backoffice: {
+      PLAYER_URL: at(ports.player), WALLET_URL: at(ports.wallet), LEDGER_URL: at(ports.ledger), RULES_URL: at(ports.rules), RGS_URL: at(ports.rgs), CASHIER_URL: at(ports.cashier), GATEWAY_INTERNAL_URL: at(ports.gatewayInternal),
+      ADMIN_JWT_KEY: secrets.ADMIN_JWT_KEY, ADMIN_SEAL_KEY: secrets.ADMIN_SEAL_KEY, ALLOWED_ORIGINS: webOrigins(ports).join(','), TRUSTED_PROXIES: '1',
+      // Placeholders: 100.00 without a second person, 10 000.00 per person and day.
+      ADJUSTMENT_CURRENCIES: JSON.stringify(Object.fromEntries(DEMO_CURRENCIES.map((c) => [c.code, { autoApproveBelow: '10000', dailyCapPerAdmin: '1000000' }]))),
+      // So that one person can try everything alone. Every such approval is marked. Production refuses both.
+      ADMIN_2FA: 'optional', ALLOW_SELF_APPROVAL: 'true', ...(nodeEnv === 'test' ? { SCRYPT_LOG_N: '10' } : {}),
+    },
   };
   return Object.fromEntries(APP_SERVICES.map((s) => [s, {
     NODE_ENV: nodeEnv, BROKER: broker, INTERNAL_AUTH: 'required', LOG_LEVEL: 'warn', DB_POOL_MAX: '6', PORT: String(ports[s]), DATABASE_URL: databaseUrl(s),

@@ -1,5 +1,6 @@
 import { createServer, type AddressInfo } from 'node:net';
 import type { Broker } from '@gp/broker';
+import { backofficeProcess } from '@gp/backoffice';
 import { cashierProcess } from '@gp/cashier';
 import { gatewayProcess } from '@gp/gateway';
 import { ledgerProcess } from '@gp/ledger';
@@ -12,7 +13,7 @@ import { walletProcess } from '@gp/wallet';
 import { DEFAULT_PORTS, type AppService, type Ports } from './settings';
 
 /** In the order in which they start: each finds those it calls. */
-export const DEFINITIONS: ServiceDefinition<any>[] = [ledgerProcess, playerProcess, rngProcess, rulesProcess, walletProcess, rgsProcess, cashierProcess, gatewayProcess];
+export const DEFINITIONS: ServiceDefinition<any>[] = [ledgerProcess, playerProcess, rngProcess, rulesProcess, walletProcess, rgsProcess, cashierProcess, gatewayProcess, backofficeProcess];
 
 /** All services in this process, each on its own port, over one broker. */
 export async function startAll(envs: Record<AppService, EnvSource>, broker: Broker, o: Omit<StartOptions, 'broker'> = {}, definitions = DEFINITIONS): Promise<{ running: Running[]; stop(): Promise<void> }> {
