@@ -347,9 +347,10 @@ export class Rounds {
 
   // ---- reading ----
 
-  async view(db: Queryable, r: RoundRow): Promise<RoundView> {
+  /** `damaged`: also of a round whose records do not fit together, then without its hand. For auditors. */
+  async view(db: Queryable, r: RoundRow, damaged = false): Promise<RoundView> {
     const now = await readTime(db, this.o.now);
-    const play = r.decision_ms === null ? undefined : await this.playView(db, r);
+    const play = r.decision_ms === null ? undefined : await this.playView(db, r, damaged);
     // Until the round is resolved, a stored draw is known to nobody. And the order of a shoe not before no other round uses it.
     const draws = r.outcome !== null && play?.shoe.finished !== false ? await storedDraws(db, r.shoe_round_id ?? r.round_id) : [];
     return {
@@ -362,12 +363,12 @@ export class Rounds {
     };
   }
 
-  private async playView(db: Queryable, r: RoundRow): Promise<NonNullable<RoundView['play']>> {
+  private async playView(db: Queryable, r: RoundRow, damaged: boolean): Promise<NonNullable<RoundView['play']>> {
     const { rows: [shoe] } = await db.query('select shoe_finished_at from rounds where round_id = $1', [r.shoe_round_id]);
     const { rows: taken } = await db.query(`select seat from bets where round_id = $1 and parent_bet_id is null and state in ('PENDING', 'ACCEPTED', 'SETTLED', 'VOIDED') order by seat`, [r.round_id]);
     return {
       decisionMs: r.decision_ms!, shoe: { roundId: r.shoe_round_id!, start: r.shoe_start!, commitment: r.shoe_commitment, finished: shoe.shoe_finished_at !== null }, taken: taken.map((t) => t.seat),
-      hand: r.dealt_at === null ? null : handViewOf(r, await loadPlay(db, this.o.configs, r)),
+      hand: r.dealt_at === null ? null : await loadPlay(db, this.o.configs, r).then((p) => handViewOf(r, p), (e) => { if (damaged) return null; throw e; }),
     };
   }
 
