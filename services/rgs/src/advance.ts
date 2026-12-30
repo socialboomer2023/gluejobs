@@ -143,20 +143,18 @@ export class Advancer {
     return true;
   }
 
-  /**
-   * Stops working on a round for now and says when to look again. Whoever has changed the round since it was read wins: then it is due
-   * at once, so that no change is slept over.
-   */
+  /** Stops working on a round for now and says when to look again. */
   private async rest(round: RoundRow, failed: boolean): Promise<false> {
     await transaction(this.o.pool, async (c) => {
       const locked = (await lockRow(c, round.round_id))!;
       const now = await readTime(c, this.o.now);
-      let due: Date | null = now;
+      let due: Date | null;
       let attempts = 0;
       if (failed) {
         attempts = locked.attempts + 1;
         due = this.after(now, locked.attempts);
-      } else if (locked.state === round.state) {
+      } else {
+        // By the state found under the lock, not by the one that the worker has seen: whatever has happened since, nothing is slept over.
         const { rows: [open] } = await c.query('select min(due_at) as next from bets where round_id = $1 and closed_at is null', [round.round_id]);
         const next: Date | null = open.next;
         if (locked.state === 'OPEN') due = next && next < locked.closes_at ? next : locked.closes_at;
@@ -259,8 +257,8 @@ export class Advancer {
     await this.inState(round, async (c, _locked, now) => {
       const { rows: bets } = (await c.query(`select * from bets where round_id = $1 and state = 'ACCEPTED' order by seq`, [round.round_id])) as { rows: BetRow[] };
       const { results, display, payouts } = resolveChecked(game, { roundId: round.round_id, config: config as GameConfig, bets: bets.map(placedBetOf) }, round.draw_plan, draws.map(({ drawId: _d, ...d }) => d));
-      const updated = await c.query('update bets set payout = x.payout from unnest($2::text[], $3::bigint[]) as x(bet_id, payout) where bets.bet_id = x.bet_id and bets.round_id = $1', [round.round_id, payouts.map((p) => p.betId), payouts.map((p) => p.payout.toString())]);
-      if (updated.rowCount !== bets.length) throw new Error('not every bet has got its payout');
+      // The database refuses RESOLVED unless every accepted bet has got its payout.
+      await c.query('update bets set payout = x.payout from unnest($2::text[], $3::bigint[]) as x(bet_id, payout) where bets.bet_id = x.bet_id and bets.round_id = $1', [round.round_id, payouts.map((p) => p.betId), payouts.map((p) => p.payout.toString())]);
       const outcomeHash = outcomeHashOf({ results, display });
       await c.query(`update rounds set state = 'RESOLVED', outcome = $2::jsonb, outcome_hash = $3, resolved_at = $4, attempts = 0 where round_id = $1`, [round.round_id, JSON.stringify({ results, display }), outcomeHash, now]);
       await appendRoundEvent(c, round.round_id, 'resolved', { results, outcomeHash, bets: bets.length, payoutsHash: payoutsHashOf(payouts) }, now);

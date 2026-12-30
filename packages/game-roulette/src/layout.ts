@@ -11,10 +11,10 @@ const columnOf = (n: number): number => (n - 1) % COLUMNS; // 0..2, for n >= 1
 export const INSIDE_SIZES = { straight: 1, split: 2, street: 3, corner: 4, six_line: 6 } as const;
 export type InsideType = keyof typeof INSIDE_SIZES;
 
-/** Whether the numbers, ascending and different, fill the rectangle that they span, and it is `rows` high and `columns` wide. */
+/** Whether the numbers, ascending and different, are a rectangle of the table that is `rows` high and `columns` wide. */
 function isBlock(numbers: readonly number[], rows: number, columns: number): boolean {
   const first = numbers[0]!;
-  if (first === 0 || numbers.length !== rows * columns || columnOf(first) + columns > COLUMNS) return false;
+  if (first === 0 || numbers.length !== rows * columns) return false;
   return numbers.every((n, i) => rowOf(n) === rowOf(first) + Math.floor(i / columns) && columnOf(n) === columnOf(first) + (i % columns));
 }
 

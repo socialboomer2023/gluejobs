@@ -42,6 +42,7 @@ export class FakeWallet implements BetWallet {
   /** Every movement that was made, never more than one reservation and one closing per bet. */
   readonly movements: string[] = [];
   readonly calls: string[] = [];
+  readonly requests: ReserveBet[] = [];
   /** The verdict of the rules. */
   rules: (bet: ReserveBet) => PlatformError | null = () => null;
   realityCheckDue = false;
@@ -83,6 +84,7 @@ export class FakeWallet implements BetWallet {
   }
 
   reserve(bet: ReserveBet): Promise<WalletBet> {
+    this.requests.push(bet);
     return this.call('reserve', () => {
       const known = this.bets.get(bet.betId);
       if (known && known.state !== 'PENDING') {

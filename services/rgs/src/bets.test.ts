@@ -22,7 +22,7 @@ describe('a bet', () => {
     expect(await k.liability(roundId)).toBe(3600n);
     expect(await k.events(roundId)).toEqual(['opened', 'bet_accepted']);
     expect((await k.outbox(roundId))[1]).toMatchObject({ topic: 'rgs.bet.placed', partition_key: p, payload: { betId: b.betId, tableId, betType: 'straight', amount: '100', configVersion: 1 } });
-    expect(k.wallet.bets.get(b.betId)).toMatchObject({ roundId, playerId: p });
+    expect(k.wallet.requests.at(-1)).toEqual({ betId: b.betId, roundId, playerId: p, currency: 'USD', amount: 100n, game: 'european-roulette', ttlMs: 7 * 86_400_000 });
   });
 
   it('is placed once per key, whoever asks and however often', async () => {
@@ -224,7 +224,7 @@ describe('reading bets', () => {
   it('the history of a player has pages, newest first, without gaps or repetitions', async () => {
     const p = k.player();
     const ids: string[] = [];
-    for (let i = 0; i < 5; i++) { const { roundId } = await k.liveRound(); ids.push((await place(roundId, p)).betId); await place(roundId, k.player()); }
+    for (let i = 0; i < 5; i++) { const { roundId } = await k.liveRound(); ids.push((await place(roundId, p)).betId); if (i % 2) await place(roundId, k.player()); }
     const seen: string[] = [];
     let cursor: string | undefined;
     do {

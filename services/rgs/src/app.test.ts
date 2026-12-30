@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { deferred, until } from '@gp/broker/testing';
 import { COIN_CONFIG } from '@gp/game-sdk/testing';
 import { ErrorCode, PlatformError } from '@gp/contracts';
 import { Kit, RED, down, straight } from '../test/kit';
@@ -91,6 +92,21 @@ describe('a provably-fair round over HTTP', () => {
     k.rng.faults.down.clear();
     expect((await call('POST', `/v1/rounds/${roundId}/play`, { playerId: p, clientSeed: 's' })).json()).toMatchObject({ state: 'SETTLED' });
   });
+});
+
+it('a player does not wait for ever for a result', async () => {
+  const quick = buildRgsApp(k.engine({ playWaitMs: 50 }));
+  const p = k.player(1000n);
+  const { roundId } = (await call('POST', '/v1/instant-rounds', { playerId: p, roundKey: 'slow', tableId: 'solo' })).json();
+  await call('POST', `/v1/rounds/${roundId}/bets`, bet({ playerId: p }));
+  const gate = deferred();
+  k.rng.faults.on = (op, at) => (op === 'draw' && at === 'before' ? gate.promise : undefined);
+  const r = await quick.inject({ method: 'POST', url: `/v1/rounds/${roundId}/play`, payload: { playerId: p, clientSeed: 's' } });
+  expect([r.statusCode, r.json()]).toMatchObject([200, { state: 'DRAWING', results: null }]);
+  k.rng.faults.on = undefined;
+  gate.resolve();
+  await until(async () => (await k.round(roundId)).state === 'SETTLED', 'the round to be finished all the same');
+  await quick.close();
 });
 
 describe('operators', () => {

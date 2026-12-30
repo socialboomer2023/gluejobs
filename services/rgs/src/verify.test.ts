@@ -201,6 +201,7 @@ describe('verification of many rounds', () => {
     const { roundId } = await live();
     k.rng.faults.down.add('listDraws');
     expect(await run('--round', roundId)).toMatchObject({ code: 1, text: expect.stringContaining('unchecked: draw_log') });
+    expect(await run('--from', (await k.round(roundId)).opened_at.toISOString())).toMatchObject({ code: 1, text: expect.stringContaining('0 ok, 0 with problems, 1 unchecked') });
     expect((await run('--round', 'nope')).code).toBe(1);
     for (const bad of [[], ['--from', 'yesterday'], ['--all'], ['--round', 'a', '--from', '2026-01-01T00:00:00Z']]) expect((await run(...bad)).code, bad.join(' ')).toBe(2);
   });

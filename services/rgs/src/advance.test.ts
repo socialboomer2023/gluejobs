@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { ErrorCode, PlatformError } from '@gp/contracts';
 import { europeanRoulette } from '@gp/game-roulette';
 import { GameRegistry } from '@gp/game-sdk';
+import { COIN_CONFIG } from '@gp/game-sdk/testing';
 import { verifyFairDraw } from '@gp/rng/src/fair';
 import { Kit, RED, down, straight } from '../test/kit';
 import type { PlaceBet, RgsService } from './index';
@@ -116,6 +117,18 @@ describe('drawing', () => {
     expect(k.rng.log.filter((d) => d.roundId === roundId)).toEqual([]);
   });
 
+  it('a stake that the wallet has returned by itself is as good as refunded', async () => {
+    const { roundId } = await k.liveRound();
+    const p = k.player(1000n);
+    const b = await place(roundId, p);
+    k.wallet.expire(b.betId);
+    await k.service.rounds.void({ roundId, actor: 'a', reason: 'b' });
+    expect(await advance(roundId)).toBe('VOIDED');
+    expect((await k.round(roundId)).finished_at).not.toBeNull();
+    expect((await k.bet(b.betId)).state).toBe('VOIDED');
+    expect(k.wallet.balance(`player:${p}:cash`)).toBe(1000n);
+  });
+
   it('uses a draw that arrives in the last attempt after the deadline', async () => {
     const { roundId } = await k.liveRound();
     close();
@@ -147,6 +160,36 @@ describe('drawing', () => {
     expect((await k.service.rounds.get(roundId)).results).toEqual({ number: 1 });
     expect(k.wallet.balance(`player:${p}:cash`)).toBe(4500n);
     expect(k.failures).toContainEqual(expect.objectContaining({ operation: 'drawMismatch', roundId }));
+  });
+
+  it('a second worker with another answer finds the draw stored but not evaluated: it uses the stored one, also after the deadline', async () => {
+    for (const late of [false, true]) {
+      const { roundId } = await k.liveRound();
+      const p = k.player(1000n);
+      await place(roundId, p, { selection: straight(1) });
+      close();
+      const answer = (value: number) => ({ drawId: `y${value}-${roundId}`, roundId, drawSeq: 0, purpose: 'spin', mode: 'standard', value, seq: value });
+      const faulty = k.engine({ games: new GameRegistry([{ ...europeanRoulette, resolve: () => { throw new Error('bug'); } }]), rng: Object.assign(Object.create(k.rng), { draw: async () => answer(1) }) });
+      k.failures.length = 0;
+      const slow = k.engine({ rng: Object.assign(Object.create(k.rng), { draw: async () => { await advance(roundId, faulty); if (late) { k.skewMs += 120_000; throw down(ErrorCode.RNG_UNAVAILABLE); } return answer(2); } }) });
+      expect(await advance(roundId, slow)).toBe(late ? 'DRAWING' : 'SETTLED');
+      if (late) expect(await advance(roundId)).toBe('SETTLED');
+      else expect(k.failures.map((f) => f.operation)).toEqual(['resolve', 'drawMismatch']);
+      expect((await k.service.rounds.get(roundId)).results).toEqual({ number: 1 });
+      expect(k.wallet.balance(`player:${p}:cash`)).toBe(4500n);
+      k.skewMs = 0;
+    }
+  });
+
+  it('is evaluated with the configuration that the round was opened with, not with a newer one', async () => {
+    const { roundId } = await k.liveRound('coin');
+    const p = k.player(1000n);
+    await place(roundId, p, { selection: { type: 'single', side: 'heads' } });
+    await k.service.configs.create({ configKey: 'coin', version: 2, gameId: 'coin-flip', gameVersion: '1.0.0', config: { ...COIN_CONFIG, game: { profitPercent: 90 } }, createdBy: 't' });
+    close();
+    k.rng.next = [0, 0];
+    expect(await advance(roundId, k.engine())).toBe('SETTLED');
+    expect(k.wallet.balance(`player:${p}:cash`)).toBe(1000n - 100n + 195n);
   });
 
   it('a value outside the plan is not stored', async () => {
@@ -213,6 +256,19 @@ describe('settling', () => {
     expect((await k.outbox(roundId)).filter((e) => e.topic === 'rgs.bet.settled')).toHaveLength(5);
   });
 
+  it('a bet that another worker has closed while the wallet was answering is not recorded twice', async () => {
+    const { roundId } = await k.liveRound();
+    const p = k.player(1000n);
+    await place(roundId, p, { selection: straight(4) });
+    close();
+    k.rng.next = [4];
+    let once = false;
+    k.wallet.faults.on = async (op, at) => { if (op === 'settle' && at === 'after' && !once) { once = true; expect(await advance(roundId, k.engine())).toBe('SETTLED'); k.skewMs += 10; } };
+    expect(await advance(roundId)).toBe('SETTLED');
+    expect((await k.events(roundId)).filter((e) => e === 'bet_settled')).toHaveLength(1);
+    expect((await k.outbox(roundId)).filter((e) => e.topic === 'rgs.bet.settled')).toHaveLength(1);
+  });
+
   it('a wallet that contradicts the engine keeps the round open and raises an alarm; the other bets are paid', async () => {
     const { roundId } = await k.liveRound();
     const [p, q] = [k.player(1000n), k.player(1000n)];
@@ -274,6 +330,20 @@ describe('bets that were not accepted', () => {
     expect(await advance(other.roundId)).toBe('SETTLED');
   });
 
+  it('unknown to the wallet: the time runs from the last attempt, not from the first', async () => {
+    const { roundId, p, betId } = await doubtful('before');
+    k.skewMs = 15_000;
+    k.wallet.faults.failNext('reserve', 'before', down(ErrorCode.WALLET_UNAVAILABLE));
+    await expect(place(roundId, p, { betKey: 'x' })).rejects.toThrow();
+    close();
+    await advance(roundId);
+    k.skewMs = 65_000; // more than the grace after the first attempt, less after the second
+    expect(await advance(roundId)).toBe('SETTLING');
+    expect((await k.bet(betId)).state).toBe('CANCELLING');
+    k.skewMs = 80_000;
+    expect(await advance(roundId)).toBe('SETTLED');
+  });
+
   it.each<[string, () => void]>([['would now allow it', () => undefined], ['would now deny it', () => { k.wallet.rules = () => new PlatformError(ErrorCode.RULE_VIOLATION, 'no', { rule: 'x' }); }]])('pending in the wallet itself, whose rules %s: a decision is forced and the stake is back', async (_w, setRules) => {
     const { roundId, p, betId } = await doubtful('before');
     k.wallet.bets.set(betId, { betId, roundId, playerId: p, currency: 'USD', amount: 100n, state: 'PENDING', payout: null });
@@ -290,6 +360,19 @@ describe('bets that were not accepted', () => {
     close();
     expect(await advance(roundId)).toBe('SETTLED');
     expect((await k.bet(betId)).state).toBe('CANCELLED');
+  });
+
+  it('are looked at again when their time comes, however long the round stays open', async () => {
+    const p = k.player(1000n);
+    const { roundId } = await k.service.rounds.openInstant({ playerId: p, roundKey: 'long', tableId: 'solo' });
+    for (const error of [down(ErrorCode.WALLET_UNAVAILABLE), new PlatformError(ErrorCode.RULE_VIOLATION, 'no', { rule: 'x' })]) {
+      k.wallet.faults.failNext('reserve', 'before', error);
+      await expect(place(roundId, p, { betKey: 'x' })).rejects.toThrow();
+    }
+    expect(await advance(roundId)).toBe('OPEN');
+    const [bet] = await k.query('select state, due_at, last_attempt_at from bets where round_id = $1', [roundId]);
+    expect(bet).toMatchObject({ state: 'CANCELLING', due_at: new Date(bet.last_attempt_at.getTime() + 60_000) });
+    expect((await k.round(roundId)).due_at).toEqual(bet.due_at);
   });
 
   it('are cleared while the round is still open, and their absence is not mistaken for the end of betting', async () => {
@@ -348,6 +431,16 @@ describe('a fair round', () => {
     await advance(roundId, liar);
     expect((await k.service.rounds.get(roundId)).serverSeed).toBeNull();
     expect(k.failures).toContainEqual(expect.objectContaining({ operation: 'reveal', roundId }));
+  });
+
+  it('raises the same alarm when the client seed is not the one that the player gave', async () => {
+    const { roundId } = await played();
+    const other = k.engine({ rng: Object.assign(Object.create(k.rng), { reveal: async () => ({ ...(await k.rng.reveal(roundId)), clientSeed: 'another' }) }) });
+    await advance(roundId, other);
+    expect((await k.service.rounds.get(roundId)).serverSeed).toBeNull();
+    expect(k.failures).toContainEqual(expect.objectContaining({ operation: 'reveal', roundId }));
+    await advance(roundId);
+    expect((await k.service.rounds.get(roundId)).serverSeed).not.toBeNull();
   });
 
   it('that nobody plays is voided at the end of its time, refunded and revealed', async () => {
