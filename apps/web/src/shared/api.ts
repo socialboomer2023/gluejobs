@@ -73,6 +73,7 @@ export function newKey(): string {
 }
 
 const WORDS: Record<string, string> = {
+  seat_taken: 'Somebody else has just taken this seat.', max_seats_per_player: 'You cannot take more seats.', decision_time_over: 'The time to decide was over.', illegal_action: 'That is not possible with this hand.', hand_over: 'This hand is over.', nothing_to_decide: 'There is nothing to decide for this seat.', superseded: 'You have chosen something else meanwhile.',
   betting_closed: 'Betting is closed for this round.', bet_min: 'This stake is below the minimum.', bet_max: 'This stake is above the maximum for this position.', exposure_limit: 'The table cannot take a bet of this size.', loss_limit: 'This would exceed your loss limit.',
   wager_limit: 'This would exceed your wager limit.', deposit_limit: 'This would exceed a deposit limit.', session_limit: 'You have reached the longest play time. Take a break first.', player_status: 'Your account cannot play or deposit at the moment.', self_exclusion: 'You have excluded yourself from playing.',
   self_approval: 'Somebody else has to approve this.', daily_cap: 'This exceeds what one operator may move in a day.', override_required: 'This player is not active. A credit needs a reason for the exception.', permission: 'Your role does not allow this.', operator_maximum: 'This is more than the operator allows.',

@@ -38,7 +38,7 @@ describe('a round', () => {
   it('opens with an unknown shoe and says who may sit where', async () => {
     const { roundId } = await k.handRound(key);
     const v = await k.service.rounds.get(roundId);
-    expect(v).toMatchObject({ state: 'OPEN', draws: [], play: { decisionMs: 15_000, shoe: { roundId, start: 0, commitment: null, finished: false }, taken: [], hand: null } });
+    expect(v).toMatchObject({ state: 'OPEN', draws: [], play: { decisionMs: 15_000, seats: 3, shoe: { roundId, start: 0, commitment: null, finished: false }, taken: [], hand: null } });
     expect(v.drawPlan.map((p) => p.spec)).toEqual([{ kind: 'shuffle', purpose: 'shoe', n: 104 }, { kind: 'bytes', purpose: 'shoe-salt', n: 32 }]);
     const p = k.player();
     const b = await place(roundId, 1, p);

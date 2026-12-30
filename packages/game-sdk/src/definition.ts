@@ -119,6 +119,8 @@ export interface InteractiveGame<C = unknown, S = unknown, T = unknown> extends 
   liability(bet: PlacedBet<S>, config: C): bigint;
   /** One bet per seat. */
   seatOf(bet: PlacedBet<S>): number;
+  /** How many seats there are, from 0 on. */
+  seats(config: C): number;
   /** How many seats one player may hold in a round. */
   seatsPerPlayer(config: C): number;
   /** Why a table for one player cannot use this configuration, or null. */

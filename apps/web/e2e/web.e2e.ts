@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { build, createServer, preview, type PreviewServer, type ViteDevServer } from 'vite';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { createServiceIdentity } from '@gp/http-kit';
+import { serviceKey } from '../../../tools/dev-stack/src/index';
 import { startPlatform, type Platform } from '../../../tools/dev-stack/test/platform';
 
 let platform: Platform;
@@ -20,7 +23,7 @@ const PASSWORD = 'a password for the browser';
 
 beforeAll(async () => {
   // Two people for large amounts, as in production.
-  platform = await startPlatform('web', { only: { backoffice: { ALLOW_SELF_APPROVAL: 'false' }, cashier: { SANDBOX_PROCESSING_MS: '1500' } }, seed: { windowMs: 9_000, pauseMs: 4_000 } });
+  platform = await startPlatform('web', { only: { backoffice: { ALLOW_SELF_APPROVAL: 'false' }, cashier: { SANDBOX_PROCESSING_MS: '1500' }, rgs: { ALLOW_TEST_GAMES: 'true' } }, seed: { windowMs: 9_000, pauseMs: 4_000 } });
   const { ports } = platform;
   Object.assign(process.env, { GP_WEB_PORT: String(ports.web), GP_GATEWAY_PORT: String(ports.gateway), GP_BACKOFFICE_PORT: String(ports.backoffice) });
   web = await createServer({ configFile: fileURLToPath(new URL('../vite.config.ts', import.meta.url)), logLevel: 'error' });
@@ -170,6 +173,92 @@ describe('a player', () => {
     await p.getByRole('button', { name: 'Yes, exclude me' }).click();
     await p.getByText(/You have excluded yourself until/).waitFor();
     await shot(p, 'phone-safer');
+  });
+});
+
+describe('blackjack', () => {
+  const sideways = (p: Page) => p.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+  it('a player splits, doubles, insures and loses a hand, alone with cards that are known, and the balance is that of the ledger', async () => {
+    await platform.scriptedTable('bj-browser-split', '8S 6D 8H TD 3S TC TH 2C 9S 4C'); // 11 doubled to 20, and 18, against 26
+    await platform.scriptedTable('bj-browser-ace', 'TS AD 9H KD'); // a blackjack of the dealer
+    await platform.scriptedTable('bj-browser-bust', 'TS 7D 6H TD KS'); // 26
+    const p = await page({ viewport: { width: 1200, height: 900 } });
+    const { playerId } = await register(p);
+    await deposit(p, /4242 4242 4242 4242/, '50');
+    await balance(p, '50.00 DEMO');
+    const start = async (table: string, chip: string) => {
+      await p.goto(`${base}/#/table/${table}`);
+      await p.getByTestId('round-state').getByText('Place your bet').waitFor();
+      await p.getByRole('button', { name: `Add ${chip}` }).click();
+      await p.getByRole('button', { name: `Deal: ${chip}` }).click();
+    };
+    await start('bj-browser-split', '5.00 DEMO');
+    await p.getByRole('button', { name: 'Split: 5.00 DEMO' }).click();
+    await p.getByRole('list', { name: 'Cards of you, hand 2' }).waitFor();
+    await balance(p, '40.00 DEMO');
+    const dealer = p.getByTestId('dealer');
+    expect(await dealer.getByRole('img').evaluateAll((e) => e.map((x) => x.getAttribute('aria-label')))).toEqual(['6 of diamonds', 'a card face down']);
+    await shot(p, 'blackjack-split');
+    // The page is loaded again in the middle of the hand, and goes on where it was.
+    await p.reload();
+    await p.getByRole('button', { name: 'Double: 5.00 DEMO' }).click();
+    await p.getByRole('button', { name: 'Stand' }).click();
+    await p.getByTestId('outcome').getByText('You get 30.00 DEMO').waitFor();
+    expect(await dealer.getByRole('img').count()).toBe(3);
+    await balance(p, '65.00 DEMO');
+    await shot(p, 'blackjack-result');
+    await p.getByText('How to check that this hand is fair').click();
+    const [commitment, serverSeed] = [await p.getByTestId('commitment').textContent(), await p.getByTestId('server-seed').textContent()];
+    expect(createHash('sha256').update(Buffer.from(serverSeed!, 'hex')).digest('hex')).toBe(commitment);
+
+    await start('bj-browser-ace', '1.00 DEMO');
+    await p.getByText('The dealer shows an ace. Insurance?').waitFor();
+    await p.getByRole('button', { name: 'Insurance: 0.50 DEMO' }).click();
+    await p.getByTestId('outcome').getByText('Your stake comes back: 1.50 DEMO').waitFor();
+    await balance(p, '65.00 DEMO');
+    await start('bj-browser-bust', '25.00 DEMO');
+    await p.getByRole('button', { name: 'Hit' }).click();
+    await p.getByTestId('outcome').getByText('No win this time').waitFor();
+    await balance(p, '40.00 DEMO');
+    await p.getByRole('button', { name: 'Next hand' }).click();
+    await p.getByTestId('round-state').getByText('Place your bet').waitFor();
+
+    const headers = createServiceIdentity('operator', serviceKey(platform.secrets, 'operator')).headersFor('ledger')();
+    const account = encodeURIComponent(`player:${playerId}:cash`);
+    expect(((await (await fetch(`http://127.0.0.1:${platform.ports.ledger}/v1/balances/DEMO/${account}`, { headers })).json()) as any).balance).toBe('4000');
+    await p.getByRole('link', { name: 'History' }).click();
+    await p.getByRole('cell', { name: 'Double, seat 1' }).waitFor();
+    await p.getByRole('cell', { name: 'Dealer blackjack' }).first().waitFor();
+    await shot(p, 'blackjack-history');
+  });
+
+  it('at the live table on a phone: takes a seat, decides or is decided for, and sees the next round', async () => {
+    const p = await page({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+    await register(p);
+    await deposit(p, /5555 5555 5555 4444/, '30');
+    await balance(p, '30.00 DEMO');
+    await p.goto(`${base}/#/`);
+    await p.getByRole('link', { name: /Blackjack Five seats/ }).tap();
+    const state = p.getByTestId('round-state');
+    await state.getByText(/Place your bets: [5-9] s/).waitFor();
+    await p.getByRole('button', { name: 'Add 5.00 DEMO' }).tap();
+    await p.getByTestId('seat-2').getByRole('button', { name: 'Bet 5.00 DEMO here' }).tap();
+    await p.getByTestId('seat-2').getByText('You').waitFor();
+    await balance(p, '25.00 DEMO');
+    expect(await sideways(p)).toBe(true);
+    await shot(p, 'blackjack-phone-bet');
+    await state.getByText(/Your turn|The hand is over/).waitFor();
+    expect(await sideways(p)).toBe(true);
+    await shot(p, 'blackjack-phone-turn');
+    for (let i = 0; i < 4 && (await state.textContent()) !== 'The hand is over'; i++) {
+      const button = p.getByRole('region', { name: 'Your decision' }).getByRole('button', { name: /^(Stand|No insurance)$/ });
+      await Promise.race([button.tap().catch(() => undefined), state.getByText('The hand is over').waitFor()]);
+    }
+    await p.getByTestId('outcome').getByText(/You get|Your stake comes back|No win/).waitFor();
+    expect(await sideways(p)).toBe(true);
+    await shot(p, 'blackjack-phone-result');
+    await state.getByText(/Place your bets/).waitFor();
+    expect(await p.getByTestId('dealer').getByRole('img').count()).toBe(0);
   });
 });
 

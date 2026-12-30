@@ -14,6 +14,7 @@ const even: InteractiveGame<{ seats: number }, { seat: number }, State> = {
   rtpModel: () => [{ betType: 'main', returned: 9n, staked: 10n }],
   liability: (b) => b.amount * 4n,
   seatOf: (b) => b.selection.seat,
+  seats: ({ seats }) => seats,
   seatsPerPlayer: () => 1,
   singlePlayer: ({ seats }) => (seats === 1 ? null : 'one seat only'),
   commitment: (draws) => String(draws.length).padStart(64, 'a'),

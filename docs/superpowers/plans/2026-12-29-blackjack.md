@@ -110,7 +110,7 @@ docs/runbooks/blackjack-operations.md, docs/fairness/provably-fair-v1.md
 interface InteractiveGame<C, S, T> {
   kind: 'interactive'; /* id, version, rulesVersion, testOnly, configSchema, validateBet, plan, maxExposure, rtpModel as before */
   liability(bet: PlacedBet<S>, config: C): bigint;                       // most that the bet can cost with everything that may follow
-  seatOf(bet: PlacedBet<S>): number;  seatsPerPlayer(config: C): number;  singlePlayer(config: C): string | null;
+  seatOf(bet: PlacedBet<S>): number;  seats(config: C): number;  seatsPerPlayer(config: C): number;  singlePlayer(config: C): string | null;
   begin(ctx: PlayContext<C>, bets: PlacedBet<S>[]): T;
   waiting(ctx, state: T): number[];                                       // seats that have to decide; none: the round can be resolved
   legalActions(ctx, state: T, seat: number): LegalAction[];               // { action, stake: { betType, amount } | null }

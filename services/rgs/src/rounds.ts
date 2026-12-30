@@ -110,7 +110,8 @@ export interface RoundView {
     decisionMs: number;
     /** `commitment` binds to the order of the shoe: null while that does not exist. `finished`: the order is in `draws`, everybody can check it. */
     shoe: { roundId: string; start: number; commitment: string | null; finished: boolean };
-    /** Which seats are taken, by anybody. */
+    /** How many seats there are, and which are taken, by anybody. */
+    seats: number;
     taken: number[];
     /** From the deal on. */
     hand: HandView | null;
@@ -366,8 +367,9 @@ export class Rounds {
   private async playView(db: Queryable, r: RoundRow, damaged: boolean): Promise<NonNullable<RoundView['play']>> {
     const { rows: [shoe] } = await db.query('select shoe_finished_at from rounds where round_id = $1', [r.shoe_round_id]);
     const { rows: taken } = await db.query(`select seat from bets where round_id = $1 and parent_bet_id is null and state in ('PENDING', 'ACCEPTED', 'SETTLED', 'VOIDED') order by seat`, [r.round_id]);
+    const { game, config } = await this.o.configs.load(db, r.config_key, r.config_version);
     return {
-      decisionMs: r.decision_ms!, shoe: { roundId: r.shoe_round_id!, start: r.shoe_start!, commitment: r.shoe_commitment, finished: shoe.shoe_finished_at !== null }, taken: taken.map((t) => t.seat),
+      decisionMs: r.decision_ms!, seats: game.kind === 'interactive' ? game.seats(config.game) : 0, shoe: { roundId: r.shoe_round_id!, start: r.shoe_start!, commitment: r.shoe_commitment, finished: shoe.shoe_finished_at !== null }, taken: taken.map((t) => t.seat),
       hand: r.dealt_at === null ? null : await loadPlay(db, this.o.configs, r).then((p) => handViewOf(r, p), (e) => { if (damaged) return null; throw e; }),
     };
   }

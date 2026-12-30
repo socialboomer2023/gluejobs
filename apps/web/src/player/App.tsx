@@ -1,16 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Api } from '../shared/api';
 import { moneyText } from '../shared/money';
-import { Button, Notice, useRoute } from '../shared/ui';
+import { Button, Notice, useLoaded, useRoute } from '../shared/ui';
 import { Auth } from './Auth';
 import { Deposit } from './Deposit';
 import { History } from './History';
-import { Lobby } from './Lobby';
+import { Lobby, isBlackjack, type TableInfo } from './Lobby';
 import { Safer } from './Safer';
-import { SessionContext, type Balance, type Profile, type Session } from './session';
+import { SessionContext, useSession, type Balance, type Profile, type Session } from './session';
+import { BlackjackPage } from './BlackjackPage';
 import { TablePage } from './TablePage';
 
 const PAGES = [['', 'Lobby'], ['deposit', 'Deposit'], ['history', 'History'], ['safer', 'Safer gambling']] as const;
+
+/** The page for the game that is played at the table. */
+function Table({ tableId }: { tableId: string }) {
+  const { api } = useSession();
+  const { data, error } = useLoaded<{ tables: TableInfo[] }>(() => api.get('/v1/tables'), [api]);
+  if (error) return <Notice kind="error">{error}</Notice>;
+  if (!data) return <p role="status">Loading …</p>;
+  const t = data.tables.find((x) => x.tableId === tableId);
+  if (!t) return <Notice kind="warning">There is no such table.</Notice>;
+  return isBlackjack(t) ? <BlackjackPage tableId={tableId} solo={t.mode === 'instant'} /> : <TablePage tableId={tableId} />;
+}
 
 /** The refresh cookie is good for one use, so two tabs must not send it at the same time. */
 const alone = <T,>(run: () => Promise<T>): Promise<T> => (navigator.locks ? navigator.locks.request('gp-refresh', run) as Promise<T> : run());
@@ -67,7 +79,7 @@ export function App() {
       </header>
       {me.status === 'self_excluded' && <Notice kind="warning">You have excluded yourself{me.selfExcludedUntil && ` until ${new Date(me.selfExcludedUntil).toLocaleDateString()}`}. You can look at your account, but not play or deposit.</Notice>}
       <main id="main" tabIndex={-1}>
-        {table ? <TablePage tableId={table} /> : route === 'deposit' ? <Deposit /> : route === 'history' ? <History /> : route === 'safer' ? <Safer onStatus={enter} /> : <Lobby />}
+        {table ? <Table key={table} tableId={table} /> : route === 'deposit' ? <Deposit /> : route === 'history' ? <History /> : route === 'safer' ? <Safer onStatus={enter} /> : <Lobby />}
       </main>
       <footer>Play money only. <a href="#/safer">Set limits or take a break</a></footer>
     </SessionContext.Provider>

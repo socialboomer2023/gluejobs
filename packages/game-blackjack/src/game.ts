@@ -205,6 +205,7 @@ export const blackjack: InteractiveGame<Rules, BlackjackSelection, BlackjackStat
   liability: ({ amount }, r) => amount * 2n * BigInt(Math.max(2, r.maxHands * (r.doubleAfterSplit ? 2 : 1))),
   rtpModel: (rules) => blackjackRtp(rules).model,
   seatOf: (bet) => bet.selection.seat,
+  seats: (rules) => rules.seats,
   seatsPerPlayer: (rules) => rules.maxSeatsPerPlayer,
   singlePlayer: (r) => (r.seats !== 1 ? 'a table for one player has one seat' : r.shuffle !== 'every-round' ? 'a table for one player shuffles for every round' : null),
   commitment: (draws) => shoeCommitment(orderOf(draws), draws[1]!.value as string),
