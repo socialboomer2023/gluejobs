@@ -29,7 +29,7 @@ export const RULES_BODY_LIMIT = 64 * 1024;
  * Internal API for the wallet, the gateway and operators. A check that was evaluated is a 200, whatever the verdict. Everything
  * else is an error, and an error never means "allowed".
  *
- * - Unauthenticated: internal networks only until the gateway plan. It will also decide who may raise limits or write
+ * - Pass `opts.auth`: it says which service may use which route, and with that who may raise limits or write
  *   configurations; the cooling-off period and the operator's maximum hold for everybody.
  * - `/health` says that the process runs, `/ready` whether checks are answered. Do not restart an instance because it is not
  *   ready: it refuses on purpose.

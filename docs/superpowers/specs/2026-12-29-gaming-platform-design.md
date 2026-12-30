@@ -202,7 +202,7 @@ Recorded in `docs/superpowers/plans/2026-12-29-foundations-ledger-wallet-player.
 - A reservation whose ledger post never confirmed is given up as `EXPIRED` or `REJECTED` but stays in a recovery queue (`reserve_unconfirmed_until`) so a late-landing reserve is detected and returned. `wallet.reservation.expired` can therefore be emitted twice for one bet (`stakeReturned` false, then true); consumers must be idempotent per bet.
 - The round engine must settle or refund a bet before its reservation TTL; an expired reservation is returned to cash and can no longer be settled.
 - Self-exclusion has a `self_excluded_until` marker with a configurable minimum period. The marker, not the status, governs: no move to `active` is possible before it passes, and moves to `blocked` or `suspended` keep it. Authorisation of who may change status belongs to the gateway/rules plan.
-- All service APIs are unauthenticated and for internal networks only until the gateway/auth plan.
+- Internal calls are authenticated with signed service tokens and a list of routes per caller since the gateway plan; the network still needs TLS.
 
 ## 15. Refinements made while building the game engine
 
@@ -213,3 +213,13 @@ Recorded in `docs/superpowers/plans/2026-12-29-game-engine.md`; they replace the
 - `resolve` returns the payouts together with the outcome, and a game declares its draws (`plan`), its worst case (`maxExposure`) and its exact theoretical RTP (`rtpModel`). `payout` and `playerView` are not separate functions; `playerView` comes with the first game that has hidden information. The version of the game takes the place of `schemaHash`.
 - There is no actor that owns a round. The state is in the database, workers claim due rounds for a limited time, and row locks and unique keys keep them correct when two work on the same one.
 - A bet is stored before the wallet is asked and accepted after it has reserved the stake. The rules are asked by the wallet.
+
+## 16. Refinements made while building gateway, cashier, back office and web
+
+Recorded in `docs/superpowers/plans/2026-12-29-gateway-cashier-backoffice-web.md`; they replace the wording of section 10 where they differ:
+
+- One service, `services/gateway`, does the work of `api-gateway` and `tables-gateway`. Players place bets over HTTP, not over the socket: a request with a key can be repeated safely. The socket only tells.
+- Channels are numbered per channel in the database of the gateway, and every instance sends from there. No sticky routing is needed.
+- `services/cashier` takes deposits through a `PaymentProvider`. Only a sandbox exists. Withdrawals are not built.
+- `services/backoffice` is a realm of its own: operators, roles as data, requests that a second person approves, a hash-chained audit trail. Manual credits and debits are ledger entries of the kind `adjustment` against `house:adjustments`, and count towards no limit.
+- Chat is not built.

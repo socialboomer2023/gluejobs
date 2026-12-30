@@ -1,0 +1,135 @@
+# Run everything on a Windows laptop
+
+> **How far this is proven:** the same commands were run on Linux. On Windows they are checked by the workflow [windows-smoke.yml](../../.github/workflows/windows-smoke.yml). As long as that has not been green for the version you have, treat Windows as untested. It checks the way with an installed PostgreSQL. The way with Docker Desktop has not been run by anybody yet.
+
+You get the site for players, the admin console, and all services behind them, on your machine only, with money that is worth nothing.
+
+## 1. What you need
+
+| | Why | How (PowerShell) |
+|---|---|---|
+| Windows 10 or 11, 8 GB memory | | |
+| Node.js 22 LTS | runs everything | `winget install OpenJS.NodeJS.LTS` (check: `node --version` says v22 or later) |
+| Git | gets the code | `winget install Git.Git` |
+| **One of these two** | the database | |
+| a) Docker Desktop with WSL 2 | starts PostgreSQL for you | `winget install Docker.DockerDesktop`, then restart Windows and start Docker Desktop |
+| b) PostgreSQL 16 | without Docker | `winget install PostgreSQL.PostgreSQL.16`, and remember the password you choose |
+
+Open a **new** PowerShell window after installing, so that it finds the programs. Kafka is not needed: events stay in memory.
+
+## 2. Get the code
+
+```powershell
+git config --global core.longpaths true
+cd $HOME
+git clone <address of the repository> gluejobs
+cd gluejobs
+git checkout claude/exciting-albattani-ifc6py
+npm install
+```
+
+Only for b), PostgreSQL without Docker: tell the stack where it is. Replace `YOUR-PASSWORD`; characters such as `@ : / #` in it must be written as `%40 %3A %2F %23`.
+
+```powershell
+Set-Content .env.local "DATABASE_ADMIN_URL=postgres://postgres:YOUR-PASSWORD@localhost:5432/postgres"
+```
+
+## 3. Start
+
+```powershell
+npm run dev:up
+```
+
+This makes random secrets (`.env.local`), creates nine databases whose names begin with `gp_dev_`, starts the services and the pages, and loads demo data. At the end it shows the addresses and, **once**, the user names and passwords of three demo accounts. They are also in the file `dev-credentials.txt`. Neither file is ever committed.
+
+Leave this window open: the stack runs in it. **Ctrl+C** stops it. Later, start it with `npm run dev:stack` (or `dev:up` again; it changes nothing that is there).
+
+| | Address |
+|---|---|
+| Site for players | http://localhost:5173/ |
+| Admin console | http://localhost:5173/admin/ |
+
+## 4. Be a player
+
+1. Open http://localhost:5173/ and choose **Create an account**. The password needs 12 characters.
+2. The lobby shows your **player id**. It is unique, and it is what an operator needs to find you. Copy it.
+3. **Deposit**: click a test card on the right, it fills in the form. Never enter a real card; the site refuses it.
+
+   | Card | What happens |
+   |---|---|
+   | 4242 4242 4242 4242 | approved |
+   | 5555 5555 5555 4444 | approved (Mastercard) |
+   | 4000 0000 0000 0002 | declined |
+   | 4000 0000 0000 9995 | declined, not enough money |
+   | 4000 0000 0000 0069 | declined, expired |
+   | 4000 0000 0000 0077 | approved after some seconds |
+
+   Any date in the future and any three digits will do.
+4. **Lobby → Play**: choose a chip, click places on the table, **Place bets**, and wait for the ball. A chip on a line between numbers covers both.
+
+## 5. Be an operator
+
+Use another browser or a private window, so that you can see both sides at once.
+
+1. Open http://localhost:5173/admin/ and log in as `demo.admin` with the password from `dev-credentials.txt`.
+2. Paste the player id (or type the user name) into the search.
+3. Under **Add or remove money**: amount, reason, a note of at least 10 characters, **Add money**.
+   - Below 100.00 it happens at once. Watch the balance on the player's table change.
+   - From 100.00 on it waits under **Requests** until somebody approves it. In this development stack you may approve your own. To see the real rule, log in as `demo.approver` in a third window and approve it there.
+4. **Audit trail** shows all of it.
+
+The player sees such a credit as "Adjustment by the operator" and not as a deposit: see [the runbook](../runbooks/backoffice-operations.md#adjustments).
+
+### An admin account of your own
+
+In a second PowerShell window, while the stack runs or after it has run once:
+
+```powershell
+npm run admin:create -- --username your.name --role superadmin --role finance
+```
+
+It asks for a password, twice, and does not show it. `superadmin` manages operators, `finance` moves money; one person can have both. Add `--totp` for a second factor: it shows a QR code for an app such as Microsoft Authenticator, once.
+
+Should your shell get the options wrong, call it directly:
+
+```powershell
+node --import tsx tools/dev-stack/src/admin.ts create --username your.name --role superadmin --role finance
+```
+
+## 6. Check it, start over, stop
+
+```powershell
+npm run dev:smoke    # second window, while the stack runs: plays an evening through and checks the books
+npm run dev:reset    # with the stack stopped: deletes the development databases, nothing else
+```
+
+For the tests in a browser, with b) or any other PostgreSQL 16:
+
+```powershell
+$env:TEST_DATABASE_ADMIN_URL = "postgres://postgres:YOUR-PASSWORD@localhost:5432/postgres"
+npx playwright install chromium   # once
+npm run test:e2e
+npm test                          # all other tests, some minutes
+```
+
+## When something does not work
+
+| What you see | What to do |
+|---|---|
+| `Docker is not running` | Start Docker Desktop, wait until it says "running", try again. Or use b). |
+| `docker compose failed` | Docker Desktop → Settings → General → "Use the WSL 2 based engine". `wsl --update` in a PowerShell as administrator. |
+| `PostgreSQL does not let us in` | Wrong password or port in `.env.local`. Is the service running? `Get-Service postgresql*` |
+| `password authentication failed` with Docker, after deleting `.env.local` | The old database still has the old password: `docker compose -p gp-dev down --volumes` deletes it with everything in it, then `npm run dev:up`. |
+| `port ... is in use` | Is the stack running in another window? Otherwise find the program: `Get-NetTCPConnection -LocalPort 8080 \| Select-Object OwningProcess`, or take another port with a line in `.env.local`, such as `GP_PORT_GATEWAY=8085`. The names are `GP_PORT_` and `LEDGER WALLET PLAYER RNG RULES RGS CASHIER GATEWAY GATEWAY_INTERNAL BACKOFFICE WEB`. |
+| the same, and no program has the port | Windows can reserve ranges: `netsh interface ipv4 show excludedportrange protocol=tcp`. Take a port outside. |
+| Windows Firewall asks about Node.js | You may decline. Everything listens on this machine only. |
+| `running scripts is disabled on this system` | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, or use `cmd`, or write `npm.cmd` instead of `npm`. |
+| errors about long paths while cloning | `git config --global core.longpaths true`, and clone into a short folder such as `C:\src`. |
+| migrations or scripts complain about strange characters | Line endings. `.gitattributes` asks for LF; if an editor changed them: `git add --renormalize .` and look at `git status`. |
+| "No table is open" or "No currency is set up yet" | The demo data is missing: `npm run dev:seed` in a second window. |
+| the demo passwords are lost | They cannot be looked up. Stop the stack, `npm run dev:reset`, `npm run dev:up`. |
+| anything else | The logs are in `.dev\logs`. More detail with `LOG_LEVEL=info` in `.env.local`. |
+
+## What this is not
+
+A development stack. One person can approve their own requests, no second factor is asked for, the card is a dummy, and limits are placeholders. The services refuse to start with any of these settings in production. What is missing before real players may come is listed in the [README](../../README.md#before-production).

@@ -263,6 +263,6 @@ Keep `processed_events` longer than the topic retention and the outbox history t
 
 ## Known limits
 
-- The APIs and topics are not authenticated: internal networks only until the gateway plan.
+- The topics are not authenticated: whoever can write to the broker can invent events. Give each service credentials of its own and rights to its own topics in the broker.
 - Rows written to an outbox before the transport phase break the contract and would be dead-lettered as `invalid_payload`. **Ledger** rows lack fields of the payload. **Wallet** rows have no `partition_key`, so their key falls back to the bet id, which is not the partition key of the payload (the player). No deployment has such rows; if one ever does, mark them as published before the first start of the relay, and take the totals from the ledger and the states of bets from the wallet.
 - If a group's offset falls behind the retention of a topic, Kafka clients continue at the oldest message still there. The gap is reported only as a client log message ("Offset out of range", `onClientLog`). Reconciliation against the ledger finds it.

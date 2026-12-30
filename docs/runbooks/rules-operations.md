@@ -13,7 +13,7 @@ Code: `services/rules`, client `packages/rules-client`. Design and failure analy
 
 ## Running it
 
-There is no entry point yet. Whoever writes it composes:
+`services/rules/src/main.ts` starts it, with settings from the environment (`LEDGER_URL`, `MAX_EVENT_LAG_MS` and the [common ones](gateway-operations.md#settings-of-every-service)). What it composes:
 
 ```ts
 const pool = createTransportPool(url);                       // a pool without a query timeout is refused
@@ -32,7 +32,7 @@ await app.listen({ port });
 - The clocks of the **ledger instances** and of the **database server of this service** must be synchronised: a counted entry belongs to the period in which the ledger instance made it, a check goes by the database. The clock of a rules instance decides nothing: self-exclusion markers, cooling-off periods, authorizations, sessions and configurations go by the time of the database.
 - Deploy the rules service and the wallets with their `rules-client` together. Answers are strict: a client that does not know a field, or misses one, refuses. A mixture of versions therefore accepts nothing rather than too much.
 - The wallet starts only with the client of this service (`HttpRulesClient`). A stand-in needs `allowTestRules: true` and `NODE_ENV` exactly `test` or `development`; any other value, a misspelt one or none counts as production.
-- Internal networks only. The API is unauthenticated until the gateway plan: whoever reaches it can write configurations.
+- Internal networks only. Callers prove who they are with a signed service token, and may use only the routes that `packages/service-kit/src/access.ts` lists for them ([gateway runbook](gateway-operations.md#internal-authentication)). Only the identity `operator` can write configurations.
 - The database role should not own the tables, and should have neither `TRIGGER` nor `TRUNCATE`: an owner can switch the append-only triggers off.
 
 ### First start

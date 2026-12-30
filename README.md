@@ -1,5 +1,21 @@
 # gluejobs
 
+A gaming platform with European Roulette: accounts, wallet, ledger, limits, random numbers, game engine, cashier, back office and web pages. Under development; money in it is worth nothing.
+
+## Run it locally
+
+You need Node.js 22 and either Docker or PostgreSQL 16.
+
+```
+npm install
+npm run dev:up
+```
+
+Then open http://localhost:5173/ as a player and http://localhost:5173/admin/ as an operator. Passwords are random and in `dev-credentials.txt`. `npm run dev:smoke` in a second terminal checks that everything works, Ctrl+C stops it.
+
+- **[On Windows, step by step](docs/guides/local-windows.md)**: installation, test cards, creating an admin, adding money to a player, troubleshooting
+- [On Linux and macOS](docs/guides/local-linux-mac.md)
+
 ## Layout
 
 Monorepo of small services; see `docs/superpowers/specs/` for the design and `docs/superpowers/plans/` for implementation plans.
@@ -11,15 +27,32 @@ Services:
 - `player` (accounts, audited status changes, self-exclusion cool-off marker)
 - `rules` (permission for every bet and deposit: player status, self-exclusion, jurisdiction, KYC, limits, sessions; versioned configuration, append-only audit trail; internal HTTP API)
 - `rgs` (game engine: rounds, bets, draws, results, settlement, round history and verification; games are pure plug-ins of `packages/game-sdk`; internal HTTP API)
+- `cashier` (deposits by card as a state machine that survives crashes; only a sandbox provider with test cards)
+- `gateway` (the only API for players: accounts, sessions, live connection)
+- `backoffice` (operators, roles, manual credits and debits that take two people, audit trail)
 - `rng` (random number generation: HMAC-DRBG, unbiased draws, hash-chained draw log, provably-fair rounds; internal HTTP API)
 
 Shared packages for events: `contracts` (versioned event schemas), `outbox`, `outbox-relay`, `broker` (Kafka and in-memory), `consumer`; see [Event transport](#event-transport).
 
 Design: docs/superpowers/specs/2026-12-29-gaming-platform-design.md; plan: docs/superpowers/plans/2026-12-29-foundations-ledger-wallet-player.md
 
+`apps/web` holds the player site and the admin console, `tools/dev-stack` starts everything on one machine. Runbooks: [gateway](docs/runbooks/gateway-operations.md), [cashier](docs/runbooks/cashier-operations.md), [back office](docs/runbooks/backoffice-operations.md); plan: `docs/superpowers/plans/2026-12-29-gateway-cashier-backoffice-web.md`.
+
 ## Security status
 
-All service APIs (`ledger`, `wallet`, `player`, `rules`, `rng`, `rgs`) are unauthenticated. They are for internal networks only: do not expose them to players or the internet until the gateway and authentication plan is delivered.
+Players reach only `gateway`, operators only `backoffice`. All other services answer only to each other: every call carries a token signed by the calling service, and each service has a list of who may use which route. Nobody independent has reviewed any of this, and nothing is certified.
+
+## Before production
+
+- **Payments:** a real provider with its own form for cards, chargebacks, comparison of its lists with the ledger, withdrawals. Today production takes no deposits at all.
+- **Players:** checks of identity, age, address and sanctions; e-mail verification and password reset; location; a second factor.
+- **Licence:** jurisdictions, limits, RTP bounds, exclusion periods, tax and reports. Everything in the repository is a placeholder.
+- **Network:** TLS in front, TLS or a mesh between the services, a WAF and protection against denial of service. Rate limits hold per instance.
+- **Secrets:** a manager for them, and changing keys without interruption (today a service has one key at a time).
+- **Databases:** a restricted role per service, backups that have been restored once, an archive.
+- **Evidence:** the heads of the hash chains in a store that nobody here can change.
+- **Operation:** metrics and alarms, tracing, load tests, containers and deployment. The web pages need a server with a content security policy.
+- **Independent eyes:** a security review, a penetration test, the regulator's laboratory for games and random numbers.
 
 ## Changes to shared packages made with the RNG service
 
@@ -40,14 +73,13 @@ The body limit of 64 KiB and empty JSON bodies apply to `rng`, `rules` and `rgs`
 
 - Cancel path for `PENDING` bets (`refundRound` skips them).
 - Player id case normalisation, and a wallet check that the player exists.
-- Service entry points, and schedulers for the reaper, reconciliation (wallet and rules) and audit. The relay and consumers are libraries that these entry points start.
+- Schedulers for the reconciliation of the rules service and for the audits. The entry points run the relays, the consumers, and the reaper and reconciliation of the wallet.
 - Transport: a scheduler for pruning `outbox` and `processed_events` (statements in the runbook); publishing in batches if one event per round trip becomes the limit.
 - `settleRound`: detect duplicate and omitted bets.
 - Reaper: verify the contents of the reserve entry it finds, not only that it exists.
 - Restricted database role for each service.
 - Upgrade to zod 4.6.6 or later and to a current vitest: `npm audit` reports advisories for the versions in use. The one for zod (memory use when an oversized array is validated) is worked around for the weights of a draw only; other array schemas rely on the body limit.
 - Pagination for reconciliation and audit, and an external anchor for the ledger chain heads.
-- Authorisation of the `actor` on player status changes.
 - Self-exclusion limits per jurisdiction: `minSelfExclusionMs` (24 hours) and `maxSelfExclusionMs` (100 years) are one setting for all players.
 - RNG (next plan): a keyed MAC for every draw and reseed log entry, with a key held outside the database, checked on replay and in the audit; publication of round commitments and chain heads to an external append-only store.
 - RNG: rotation of the seal key, with a key id stored with each round.
@@ -71,6 +103,7 @@ npm run db:up        # PostgreSQL 16 in docker, or set TEST_DATABASE_ADMIN_URL t
 npm test             # all tests; each test file creates and drops its own database
 npm run test:slow    # statistical battery of the rng service, about 15 minutes; green for the default seeds, finds gross defects only (see its validation report)
 npm run typecheck
+npm run test:e2e     # both web sites in a browser; the first time: npx playwright install chromium
 KAFKA_BROKERS=localhost:9092 npm run test:kafka   # transport against a real broker, see infra/kafka/README.md
 ```
 
@@ -120,7 +153,7 @@ services/rng/scripts/external-validation.sh os             # seeded by the opera
 
 Known limits:
 
-- Internal networks only; the API is unauthenticated.
+- Internal networks only; only the game engine may draw.
 - No certification by a test laboratory.
 - The entropy source (the operating system) has not been assessed; a KMS or HSM source can be plugged in through `SeedSource`.
 - Commitments and chain heads are not published to an external store yet.

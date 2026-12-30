@@ -71,7 +71,7 @@ There is no rotation yet: a round does not record which key sealed it, so one in
 - Both calls are idempotent. The first release counts: `afterSeq` in its answer is the last entry of the draw log at that moment. Every draw of the round must have a larger `seq`.
 - A hold is refused for a round that has draws (`round_has_draws`) or was released (`round_already_released`).
 - `round_gates` keeps both, append-only and hash-chained, and the audit checks it. A hold without a release is normal: the round was voided, or its id was never used.
-- **The API has no authentication.** Whoever can reach it can also call `release`. The hold prevents mistakes and calls in the wrong order; against a caller who means harm it makes the act visible, because the engine finds the early draw, voids the round and raises an alarm. Preventing it takes the authentication of the gateway phase.
+- **Only the game engine can hold, release and draw**: its service token is required ([gateway runbook](gateway-operations.md#internal-authentication)). Whoever has the key of the engine, or runs the service with `INTERNAL_AUTH=off`, can also call `release`. The hold prevents mistakes and calls in the wrong order; against a caller who means harm it makes the act visible, because the engine finds the early draw, voids the round and raises an alarm. Preventing it takes the authentication of the gateway phase.
 
 ## Test seed sources and seeds in memory
 

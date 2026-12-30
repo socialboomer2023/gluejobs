@@ -8,11 +8,11 @@ gateway ──> rgs ──> wallet ──> rules     rgs ──> rng       rgs �
              │ outbox ──> relay ──> Kafka: rgs.round (key: round), rgs.bet (key: player)
 ```
 
-**Internal networks only.** The API has no authentication. The gateway must vouch for `playerId`, and keep players away from `/v1/audit`, `/v1/game-configs`, `/v1/platform`, `/v1/rtp`, and from every call that creates, changes or voids.
+**Internal networks only.** Callers prove who they are with a signed service token, and may use only the routes that `packages/service-kit/src/access.ts` lists for them ([gateway runbook](gateway-operations.md#internal-authentication)). The gateway vouches for `playerId`, and its list keeps players away from `/v1/audit`, `/v1/game-configs`, `/v1/platform`, `/v1/rtp`, and from every call that creates, changes or voids.
 
 ## Starting an instance
 
-An entry point composes the library; there is none in the repository yet.
+`services/rgs/src/main.ts` starts it, with settings from the environment (`RNG_URL`, `WALLET_URL`, `LEDGER_URL`, `POLL_MS` and the [common ones](gateway-operations.md#settings-of-every-service)). What it composes:
 
 ```ts
 const pool = createTransportPool(process.env.RGS_DATABASE_URL!);          // a pool without query timeout is refused
@@ -221,7 +221,7 @@ POST /v1/platform/rtp-bounds
 ```
 
 - `version` is one more than the last, so that of two writers one wins and a retry is recognised. `GET /v1/platform/rtp-bounds` lists all versions.
-- Less strict bounds, a lower floor or a higher ceiling, need `"loosen": true` and are marked `loosened`. Every change is in `operator_actions` with old and new values. There is no authentication yet: the gateway must keep this call to those who answer for the licence.
+- Less strict bounds, a lower floor or a higher ceiling, need `"loosen": true` and are marked `loosened`. Every change is in `operator_actions` with old and new values. There is no authentication of persons here yet: the gateway must keep this call to those who answer for the licence.
 - They hold at once. Running rounds are finished as they were opened. **A table whose paytable no longer fits opens no further round**, and `openRound` reports `platform_rtp_bounds`. The answer names these configurations in `outside`: create a version that fits for each of them, best before.
 
 ## Running RTP

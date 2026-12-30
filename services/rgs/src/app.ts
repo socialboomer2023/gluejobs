@@ -33,7 +33,7 @@ const param = (req: { params: unknown }, name: string): string => (req.params as
 /**
  * Internal API for the gateway, operators and auditors.
  *
- * - Unauthenticated: internal networks only until the gateway plan. The caller vouches for `playerId` and for operators' names, and
+ * - Pass `opts.auth`: it says which service may use which route. The caller vouches for `playerId` and for operators' names, and
  *   must keep players away from everything under /v1/audit, /v1/game-configs, /v1/platform, /v1/rtp, and from creating, changing and voiding.
  * - `/health` says that the process runs, `/ready` whether rounds are moving. Do not restart an instance because it is not ready.
  * - Pass `opts.logger`: causes of failures are only in the log, never in a response. Paths are logged, and hold player ids where

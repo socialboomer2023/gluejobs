@@ -25,7 +25,7 @@ export const RNG_BODY_LIMIT = 64 * 1024;
  * - The caller owns the service lifecycle: `app.close()` does NOT shut down the DrawService; call `service.shutdown()`.
  * - A provably-fair round: commit, show the commitment to the player, client-seed, fair draws, close, reveal.
  * - A round that is put on hold (before anybody knows it) is not drawn before it is released (when betting has ended).
- * - The API is unauthenticated and meant for internal networks only until the gateway/auth plan lands.
+ * - Pass `opts.auth`: only the game engine may draw. Meant for internal networks only.
  * - `GET /v1/audit` is a full scan of the draw log: the gateway must rate-limit and authenticate it.
  * - Bodies over RNG_BODY_LIMIT (64 KiB) are a typed 413; `opts.bodyLimit` overrides the limit.
  * - Pass `opts.logger`: the cause of a 5xx (why the generator or a round failed) is only in the log, never in the response.
