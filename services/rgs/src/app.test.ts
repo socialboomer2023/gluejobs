@@ -214,7 +214,8 @@ describe('requests', () => {
     await call('POST', `/v1/rounds/${roundId}/bets`, bet({ playerId: p, amount: '7777', betKey: 'key-secret-2' }));
     await call('POST', `/v1/rounds/${roundId}/play`, { playerId: p, clientSeed: 'seed-secret' });
     expect(logs.length).toBeGreaterThan(0);
-    for (const secret of [p, '7777', 'key-secret', 'seed-secret']) expect(logs.join('')).not.toContain(secret);
+    for (const secret of [p, 'key-secret', 'seed-secret']) expect(logs.join('')).not.toContain(secret);
+    expect(logs.join('')).not.toMatch(/(?<![\d.])7777(?![\d.])/); // the amount, not some digits of a time
   });
 });
 
