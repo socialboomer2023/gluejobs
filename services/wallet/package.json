@@ -9,6 +9,7 @@
     "@gp/contracts": "*",
     "@gp/db": "*",
     "@gp/http-kit": "*",
+    "@gp/money": "*",
     "@gp/outbox": "*",
     "zod": "^3.23.0"
   },

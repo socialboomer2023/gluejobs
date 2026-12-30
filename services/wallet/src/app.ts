@@ -44,6 +44,8 @@ export function buildWalletApp(wallet: Wallet, opts: CreateAppOptions = {}): Fas
 
   app.post('/v1/rounds/:roundId/refund', async (req) => ({ bets: (await wallet.refundRound((req.params as { roundId: string }).roundId)).map(view) }));
 
+  app.get('/v1/currencies', async () => ({ currencies: await wallet.currencies() }));
+
   app.get('/v1/players/:playerId/balances/:currency', async (req) => {
     const { playerId, currency } = req.params as { playerId: string; currency: string };
     const b = await wallet.balance(playerId, currency);

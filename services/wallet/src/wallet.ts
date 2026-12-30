@@ -5,6 +5,7 @@ import {
   ErrorCode, EXTERNAL_DEPOSITS, GAME_ID_RE, HOUSE_PAYOUTS, HOUSE_WAGERS, PLAYER_ID_RE, PlatformError, RULES_CLIENT, playerAccount,
   type CurrencyKind, type LedgerClient, type PostEntryRequest, type PostingInput,
 } from '@gp/contracts';
+import { listCurrencies, type Currency } from './currencies';
 import type { RulesClient, RulesVerdict } from './rules';
 
 export type ReservationState = 'PENDING' | 'RESERVED' | 'SETTLED' | 'REFUNDED' | 'EXPIRED' | 'REJECTED';
@@ -236,6 +237,8 @@ export class Wallet {
     const { replayed } = await this.ledger.post(entry);
     return { replayed };
   }
+
+  currencies(): Promise<Currency[]> { return listCurrencies(this.pool); }
 
   async balance(playerId: string, currency: string): Promise<{ cash: bigint; reserved: bigint }> {
     this.checkPlayer(playerId);
