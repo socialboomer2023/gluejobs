@@ -1,5 +1,5 @@
 import type { ZodType, ZodTypeDef } from 'zod';
-import type { DrawSpec, DrawValue } from '@gp/contracts';
+import type { DrawSpec, DrawValue, HandView } from '@gp/contracts';
 
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 export type JsonObject = { [key: string]: Json };
@@ -49,20 +49,18 @@ export interface RtpEntry {
 }
 
 /**
- * A game in which all bets of a round share one outcome. Pure functions: no I/O, no clock, no randomness, no state between calls.
- * The same arguments give the same result for ever, because old rounds are resolved again by auditors. Any change of behaviour is
- * a new `version`.
+ * What all games have. Pure functions: no I/O, no clock, no randomness, no state between calls. The same arguments give the same result
+ * for ever, because old rounds are resolved again by auditors. Any change of behaviour is a new `version`.
  *
  * `C` is the game's part of the configuration, `S` its selection.
  */
-export interface GameDefinition<C = unknown, S = unknown> {
+interface GameCommon<C, S> {
   /** GAME_ID_RE. Also the name that the rules service knows the game by. */
   readonly id: string;
   /** GAME_VERSION_RE. */
   readonly version: string;
   /** The version of the rules as published to players. */
   readonly rulesVersion: string;
-  readonly kind: 'shared-round';
   /** Never set for a real game: a registry refuses it outside tests. */
   readonly testOnly?: true | undefined;
   /** Strict. What it returns is stored, so it must be plain JSON, and parsing it again must change nothing. */
@@ -71,12 +69,77 @@ export interface GameDefinition<C = unknown, S = unknown> {
   validateBet(bet: { selection: unknown; amount: bigint }, config: C): BetCheck<S>;
   /** The draws that the round needs, in order. Called when the round is opened: there are no bets yet, and none may matter. */
   plan(round: { roundId: string }, config: C): DrawSpec[];
-  resolve(round: { roundId: string; config: C; bets: readonly PlacedBet<S>[] }, draws: readonly PlanDraw[]): Outcome;
-  /** The largest sum that these bets can pay together, over all outcomes. */
+  /** The largest sum that these bets can pay together, over all outcomes. Of a game with decisions, also for the stakes that came later. */
   maxExposure(bets: readonly PlacedBet<S>[], config: C): bigint;
   /** One entry for every bet type, exact. If selections of one type differ, the highest return. */
   rtpModel(config: C): RtpEntry[];
 }
 
+/** A game in which all bets of a round share one outcome. */
+export interface GameDefinition<C = unknown, S = unknown> extends GameCommon<C, S> {
+  readonly kind: 'shared-round';
+  resolve(round: { roundId: string; config: C; bets: readonly PlacedBet<S>[] }, draws: readonly PlanDraw[]): Outcome;
+}
+
+/** What a hand is played with. Everything in `draws` that the state does not show is hidden from players. */
+export interface PlayContext<C> {
+  roundId: string;
+  config: C;
+  draws: readonly PlanDraw[];
+  /** Where in the draws this round begins: a shoe can serve several rounds. */
+  start: number;
+}
+export interface LegalAction {
+  /** ACTION_RE. */
+  action: string;
+  /** The hand of the seat that it is about. */
+  hand: number;
+  /** What has to be staked in addition. */
+  stake: { betType: string; amount: bigint } | null;
+}
+/** What everybody may see. The engine adds what it knows: version, times, commitment. */
+export type PublicPlay = Pick<HandView, 'phase' | 'dealer'> & { seats: Omit<HandView['seats'][number], 'turn' | 'decideBy'>[] };
+export interface Resolution extends Outcome {
+  /** Where the next round on the same draws would begin. */
+  end: number;
+  /** The draws are used up: the next round needs new ones, and these can be published. */
+  finished: boolean;
+}
+
+/**
+ * A game with seats, in which players decide between the cards. `T` is the state: plain JSON, worked out from the draws, the bets and the
+ * actions so far, and never stored. It may hold only what the rules have dealt.
+ *
+ * What an action does may depend on the draws, the configuration and the actions of the same seat, not on when the others have acted: the
+ * seats decide at the same time.
+ */
+export interface InteractiveGame<C = unknown, S = unknown, T = unknown> extends GameCommon<C, S> {
+  readonly kind: 'interactive';
+  /** The most that a bet can cost together with every stake that may follow it. */
+  liability(bet: PlacedBet<S>, config: C): bigint;
+  /** One bet per seat. */
+  seatOf(bet: PlacedBet<S>): number;
+  /** How many seats one player may hold in a round. */
+  seatsPerPlayer(config: C): number;
+  /** Why a table for one player cannot use this configuration, or null. */
+  singlePlayer(config: C): string | null;
+  /** Binds to the draws without telling them. 64 hex digits. */
+  commitment(draws: readonly PlanDraw[]): string;
+  /** `bets`: one per occupied seat, at least one, in any order. */
+  begin(play: PlayContext<C>, bets: readonly PlacedBet<S>[]): T;
+  /** The seats that have to decide. None: the round can be resolved. */
+  waiting(play: PlayContext<C>, state: T): number[];
+  /** For a seat that has to decide, at least one without a stake. */
+  legalActions(play: PlayContext<C>, state: T, seat: number): LegalAction[];
+  /** `betId`: the stake that was taken for it. */
+  apply(play: PlayContext<C>, state: T, seat: number, action: string, betId: string | null): T;
+  /** What is done for a seat whose time is over. Needs no stake. */
+  autoAction(play: PlayContext<C>, state: T, seat: number): string;
+  publicView(play: PlayContext<C>, state: T): PublicPlay;
+  /** When nobody has to decide any more. Pays every stake. */
+  resolve(play: PlayContext<C>, state: T): Resolution;
+}
+
 /** For code that handles games without knowing which. */
-export type AnyGame = GameDefinition<any, any>;
+export type AnyInteractive = InteractiveGame<any, any, any>;
+export type AnyGame = GameDefinition<any, any> | AnyInteractive;

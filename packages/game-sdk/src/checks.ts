@@ -1,7 +1,7 @@
 import { fingerprint } from '@gp/idempotency';
 import { BET_TYPE_RE, DrawSpecSchema, validateDrawValue, type DrawSpec } from '@gp/contracts';
 import type { GameConfig } from './config';
-import type { AnyGame, Outcome, PlacedBet, PlanDraw } from './definition';
+import type { AnyGame, AnyInteractive, LegalAction, Outcome, PlacedBet, PlanDraw, PlayContext, Resolution } from './definition';
 
 /** A game, or the draws given to it, broke the contract. Nothing may be paid on the strength of it. */
 export class GameContractError extends Error {
@@ -67,9 +67,8 @@ const holdsBigint = (v: unknown): boolean => typeof v === 'bigint' || (typeof v 
  * GameContractError otherwise. The payouts come in the order of the bets.
  */
 export function resolveChecked(game: AnyGame, round: { roundId: string; config: GameConfig; bets: readonly PlacedBet<any>[] }, plan: readonly PlannedDraw[], draws: readonly PlanDraw[]): Outcome {
-  if (draws.length !== plan.length || !plan.every(({ spec, drawSeq }, i) => draws[i]!.purpose === spec.purpose && draws[i]!.drawSeq === drawSeq && validateDrawValue(spec, draws[i]!.value))) {
-    breach(game, 'the draws are not those of the plan');
-  }
+  if (game.kind !== 'shared-round') return breach(game, 'the players have to decide');
+  assertDraws(game, plan, draws);
   const { roundId, config, bets } = round;
   const evaluate = (): { outcome: Outcome; print: string } => {
     const outcome = game.resolve({ roundId, config: config.game, bets }, draws) as Outcome | undefined;
@@ -78,17 +77,121 @@ export function resolveChecked(game: AnyGame, round: { roundId: string; config: 
   };
   const { outcome, print } = evaluate();
   if (evaluate().print !== print) breach(game, 'the outcome differs when computed again');
+  return { results: outcome.results, display: outcome.display, payouts: payoutsFor(game, config, bets, outcome.payouts) };
+}
+
+function assertDraws(game: AnyGame, plan: readonly PlannedDraw[], draws: readonly PlanDraw[]): void {
+  if (draws.length !== plan.length || !plan.every(({ spec, drawSeq }, i) => draws[i]!.purpose === spec.purpose && draws[i]!.drawSeq === drawSeq && validateDrawValue(spec, draws[i]!.value))) {
+    breach(game, 'the draws are not those of the plan');
+  }
+}
+
+/** One payout per bet, within its worst case, in the order of the bets. */
+function payoutsFor(game: AnyGame, config: GameConfig, bets: readonly PlacedBet<any>[], claimed: Outcome['payouts']): Outcome['payouts'] {
   const paid = new Map<string, bigint>();
-  for (const { betId, payout } of outcome.payouts) {
+  for (const { betId, payout } of claimed) {
     if (paid.has(betId)) breach(game, 'a bet is paid twice');
     paid.set(betId, payout);
   }
   if (paid.size !== bets.length) breach(game, 'the payouts do not match the bets');
-  const payouts = bets.map((bet) => {
+  return bets.map((bet) => {
     const payout = paid.get(bet.betId);
     if (typeof payout !== 'bigint' || payout < 0n) return breach(game, 'a bet has no valid payout');
     if (payout > game.maxExposure([bet], config.game)) return breach(game, 'a payout exceeds the declared worst case');
     return { betId: bet.betId, payout };
   });
-  return { results: outcome.results, display: outcome.display, payouts };
+}
+
+// ---- games with decisions ----
+
+export interface LoggedAction {
+  seat: number;
+  action: string;
+  /** The stake that was taken for it. */
+  betId: string | null;
+}
+export interface PlayInput {
+  roundId: string;
+  config: GameConfig;
+  /** That of the round which the draws belong to. */
+  plan: readonly PlannedDraw[];
+  draws: readonly PlanDraw[];
+  start: number;
+  /** The bets with which the round began, one per seat. */
+  bets: readonly PlacedBet<any>[];
+  /** The stakes that came later. */
+  extras: readonly PlacedBet<any>[];
+  /** In the order in which they were recorded. */
+  actions: readonly LoggedAction[];
+}
+export interface Play {
+  context: PlayContext<any>;
+  state: any;
+  /** Of the state after each action, and `hash` of the state now. They cover hidden cards of which there are few: keep them inside. */
+  hashes: string[];
+  hash: string;
+  /** Seats that have to decide, ascending. */
+  waiting: number[];
+}
+
+const sameAmount = (stake: LegalAction['stake'], bet: PlacedBet<any> | undefined): boolean => stake !== null && bet !== undefined && bet.betType === stake.betType && bet.amount === stake.amount;
+
+/** Plays a round again from its log and refuses everything that the rules do not allow. Throws GameContractError. */
+export function foldPlay(game: AnyInteractive, i: PlayInput): Play {
+  assertDraws(game, i.plan, i.draws);
+  const seats = i.bets.map((b) => game.seatOf(b));
+  if (seats.length === 0 || new Set(seats).size !== seats.length) breach(game, 'a round needs one bet for each seat that plays');
+  const context: PlayContext<any> = { roundId: i.roundId, config: i.config.game, draws: i.draws, start: i.start };
+  const extras = new Map(i.extras.map((b) => [b.betId, b]));
+  const run = () => {
+    const used = new Set<string>();
+    const print = (state: unknown): string => {
+      if (holdsBigint(state)) breach(game, 'a state holds amounts as strings');
+      try { return fingerprint(state); } catch { return breach(game, 'a state is not plain data'); }
+    };
+    let state = game.begin(context, i.bets);
+    let hash = print(state);
+    const hashes: string[] = [];
+    for (const { seat, action, betId } of i.actions) {
+      if (!game.waiting(context, state).includes(seat)) breach(game, `seat ${seat} has nothing to decide`);
+      const legal = game.legalActions(context, state, seat).find((a) => a.action === action) ?? breach(game, `${action} is not legal for seat ${seat}`);
+      if (betId === null ? legal.stake !== null : !sameAmount(legal.stake, extras.get(betId)) || used.has(betId)) breach(game, `${action} of seat ${seat} without its stake`);
+      if (betId !== null) used.add(betId);
+      state = game.apply(context, state, seat, action, betId);
+      hashes.push((hash = print(state)));
+    }
+    const waiting = [...game.waiting(context, state)].sort((a, b) => a - b);
+    for (const seat of waiting) {
+      const auto = game.autoAction(context, state, seat);
+      if (!game.legalActions(context, state, seat).some((a) => a.action === auto && a.stake === null)) breach(game, 'the automatic action is not legal');
+    }
+    return { context, state, hashes, hash, waiting, used };
+  };
+  const { used: _u, ...play } = run();
+  if (run().hash !== play.hash) breach(game, 'the state differs when worked out again');
+  return play;
+}
+
+/** Resolves a round in which all have decided, and trusts the game as little as `resolveChecked`. Payouts: the bets, then the later stakes. */
+export function resolvePlay(game: AnyInteractive, i: PlayInput): Resolution {
+  const { context, state, waiting } = foldPlay(game, i);
+  if (waiting.length > 0) breach(game, 'not everybody has decided');
+  const used = new Set(i.actions.map((a) => a.betId));
+  if (!i.extras.every((b) => used.has(b.betId))) breach(game, 'a stake belongs to no action');
+  const evaluate = () => {
+    const r = game.resolve(context, state) as Resolution | undefined;
+    if (!r || !isPlainObject(r.results) || !isPlainObject(r.display) || !Array.isArray(r.payouts) || holdsBigint([r.results, r.display]) || typeof r.finished !== 'boolean') return breach(game, 'malformed outcome');
+    if (!Number.isSafeInteger(r.end) || r.end < i.start) return breach(game, 'a round cannot end before it began');
+    return r;
+  };
+  const r = evaluate();
+  if (fingerprint({ ...evaluate() }) !== fingerprint({ ...r })) breach(game, 'the outcome differs when computed again');
+  const payouts = payoutsFor(game, i.config, [...i.bets, ...i.extras], r.payouts);
+  const due = new Map(payouts.map((p) => [p.betId, p.payout]));
+  for (const bet of i.bets) {
+    const seat = game.seatOf(bet);
+    const stakes = [bet.betId, ...i.actions.filter((a) => a.seat === seat && a.betId !== null).map((a) => a.betId!)];
+    if (stakes.reduce((a, id) => a + due.get(id)!, 0n) > game.liability(bet, i.config.game)) breach(game, 'a seat costs more than declared');
+  }
+  return { results: r.results, display: r.display, payouts, end: r.end, finished: r.finished };
 }
