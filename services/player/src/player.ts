@@ -89,6 +89,20 @@ export class PlayerService {
     return toPlayer(r.rows[0]);
   }
 
+  /** By the reference that was given at registration, so that whoever lost the answer to `create` finds the player again. */
+  async findByExternalRef(externalRef: string): Promise<Player | null> {
+    const r = await this.pool.query('select * from players where external_ref = $1', [text(externalRef, 'externalRef', 100)]);
+    return r.rowCount ? toPlayer(r.rows[0]) : null;
+  }
+
+  /**
+   * At the player's own request. Unlike `setStatus` it cannot do anything else: it starts or extends an exclusion, and it does not
+   * touch a player whom an operator has blocked or suspended, who could otherwise come back when the exclusion ends.
+   */
+  async selfExclude(id: string, until: Date): Promise<Player> {
+    return this.setStatus(id, 'self_excluded', 'player request', `player:${id.toLowerCase()}`, { until, onlyFrom: ['active', 'self_excluded'] });
+  }
+
   /**
    * Change a player's status. Same-status calls are no-ops (no history row, no event, no marker change), except that
    * `self_excluded` with an `opts.until` later than the current marker extends the exclusion, with a history row and event.
@@ -101,7 +115,7 @@ export class PlayerService {
    * - to `active`: rejected while `self_excluded_until` is in the future, whatever the current status;
    *   once passed, the marker is cleared. Moves to blocked/suspended are always allowed and keep the marker.
    */
-  async setStatus(id: string, to: PlayerStatus, reason: string, actor: string, opts: { until?: Date } = {}): Promise<Player> {
+  async setStatus(id: string, to: PlayerStatus, reason: string, actor: string, opts: { until?: Date | undefined; /** Refused with INVALID_STATE from any other status. */ onlyFrom?: PlayerStatus[] } = {}): Promise<Player> {
     if (!PLAYER_STATUSES.includes(to)) throw bad(`invalid status ${to}`);
     const why = text(reason, 'reason', 300);
     const who = text(actor, 'actor', 100);
@@ -112,6 +126,7 @@ export class PlayerService {
       const cur = await c.query('select * from players where id = $1::uuid for update', [id]);
       if (!cur.rowCount) throw notFound();
       const from = cur.rows[0].status as PlayerStatus;
+      if (opts.onlyFrom && !opts.onlyFrom.includes(from)) throw new PlatformError(ErrorCode.INVALID_STATE, 'the account is not active', { state: from });
       const now = this.now();
       const marker: Date | null = markerOf(cur.rows[0]);
       const extendsMarker = to === 'self_excluded' && !!opts.until && (!marker || opts.until > marker);
