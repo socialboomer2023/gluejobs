@@ -45,7 +45,9 @@ async function register() {
   const r = await http('gateway', 'POST', '/v1/auth/register', undefined, { username, email: `${username}@example.com`, password, ageConfirmed: true });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   confidential.push(password, r.body.accessToken, /gp_refresh=([^;]+)/.exec(r.cookie)![1]!, `${username}@example.com`);
-  const get = async (path: string) => (await http('gateway', 'GET', path, r.body.accessToken)).body;
+  const get = async (path: string): Promise<any> => (await http('gateway', 'GET', path, r.body.accessToken)).body;
+  // The rules hear of a new player through an event. Until then they refuse with a 503 that can be repeated.
+  await until(async () => (await http('gateway', 'GET', '/v1/play-session', r.body.accessToken)).status === 200, 'the rules to know the player');
   return {
     username, password, token: r.body.accessToken as string, playerId: r.body.playerId as string, get,
     cash: async () => BigInt((await get('/v1/balances')).balances.find((b: any) => b.currency === 'DEMO').cash),
@@ -174,8 +176,9 @@ it('at the end: the books balance, nothing was lost on the way, and nothing conf
     expect(logs.includes(secret), `in the logs: ${secret.slice(0, 6)}...`).toBe(false);
     expect(dump.includes(secret), `in a database: ${secret.slice(0, 6)}...`).toBe(false);
   }
-  expect(logs).not.toMatch(/ticket=|"cvv"|739"/);
-  // A player who has just registered is not known to the rules for some milliseconds. The deposit waits for that, and says so.
-  const errors = log.filter((l) => JSON.parse(l).level >= 50 && !/player_unknown|"code":"RULES_UNAVAILABLE"/.test(l));
+  expect(logs).not.toMatch(/ticket=|"cvv"|"739"/);
+  // Two alarms belong to it. A player who has just registered is not known to the rules for some milliseconds, and requests wait for
+  // that. And the exclusion can arrive between the charge and the credit of a deposit, which is then refunded.
+  const errors = log.filter((l) => JSON.parse(l).level >= 50 && !/"code":"RULES_UNAVAILABLE"|"operation":"credit".*"code":"RULE_VIOLATION"/.test(l));
   expect(errors).toEqual([]);
 });
