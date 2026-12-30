@@ -3,8 +3,10 @@ import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastif
 import { ZodError } from 'zod';
 import { ErrorCode, PlatformError, UNSTORABLE_TEXT, holdsOnlyStorableText, httpStatusFor, validationDetail } from '@gp/contracts';
 import { checkAuthMode, type AuthMode } from './internal-auth';
+import type { Metrics } from './metrics';
 
 export * from './internal-auth';
+export * from './metrics';
 
 export interface CreateAppOptions {
   /** How callers are recognised: `internalAuth(...)` for a service that only other services call. Required outside tests. */
@@ -39,6 +41,8 @@ export interface CreateAppOptions {
    * DEFAULT_CLOSE_GRACE_MS; 0: no limit.
    */
   closeGraceMs?: number;
+  /** Counts requests, their duration, those in flight and unexpected errors, by route pattern. */
+  metrics?: Metrics;
 }
 
 /**
@@ -107,6 +111,34 @@ const causeMessageOf = (err: Error): string | undefined => {
   }
 };
 
+/** Labels are the pattern of a route and the class of a status: nothing that a caller can make up. */
+function measure(app: FastifyInstance, metrics: Metrics): () => void {
+  const requests = metrics.counter('gp_http_requests_total', 'Requests by route and class of status; aborted: the client went away first', ['route', 'status']);
+  const duration = metrics.histogram('gp_http_request_duration_seconds', 'Duration of requests', ['route']);
+  const inFlight = metrics.gauge('gp_http_requests_in_flight', 'Requests that are being answered');
+  const unhandled = metrics.counter('gp_http_unhandled_errors_total', 'Requests that ended in an unexpected error');
+  inFlight.add({}, 0);
+  unhandled.inc({}, 0);
+  app.addHook('onRequest', async (req, reply) => {
+    const began = performance.now();
+    let open = true;
+    inFlight.add({}, 1);
+    const end = (status: string) => {
+      if (!open) return;
+      open = false;
+      inFlight.add({}, -1);
+      const { url } = req.routeOptions;
+      const route = url === undefined ? 'unmatched' : `${req.method} ${url}`;
+      requests.inc({ route, status });
+      duration.observe({ route }, (performance.now() - began) / 1000);
+    };
+    // `finish`: the answer is handed over. `close` without it: nobody was there any more.
+    reply.raw.once('finish', () => end(`${Math.floor(reply.raw.statusCode / 100)}xx`));
+    reply.raw.once('close', () => end('aborted'));
+  });
+  return () => unhandled.inc();
+}
+
 /** A Fastify app whose errors always come back as { error: { code, message, detail } }. */
 export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
   const { closeGraceMs = DEFAULT_CLOSE_GRACE_MS } = opts;
@@ -131,6 +163,7 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
       return (reply as unknown as { status(n: number): { send(p: unknown): unknown } }).status(status).send(payload);
     },
   });
+  const countUnhandled = opts.metrics ? measure(app, opts.metrics) : () => undefined;
   if (opts.requestIds) app.addHook('onRequest', async (req, reply) => { reply.header('x-request-id', req.id); });
   // Before the body is read.
   if (auth) app.addHook('onRequest', async (req) => auth.check(req));
@@ -183,6 +216,7 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
       const fcode = (err as { code?: unknown }).code;
       return reply.status(status).send({ error: { code, message: (err as Error).message || 'bad request', detail: typeof fcode === 'string' ? { reason: fcode } : {} } });
     }
+    countUnhandled();
     app.log.error({ err: sanitizeError(err) }, 'unexpected error');
     return reply.status(500).send({ error: { code: ErrorCode.INTERNAL, message: 'internal error', detail: {} } });
   });

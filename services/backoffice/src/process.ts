@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { JwtIssuer, PasswordHasher, authMigrations } from '@gp/auth-kit';
 import { AmountString } from '@gp/contracts';
+import { createApp } from '@gp/http-kit';
 import { HttpLedgerClient } from '@gp/ledger-client';
 import { isCurrencyCode } from '@gp/money';
 import { outboxMigrations } from '@gp/outbox';
@@ -40,6 +41,8 @@ export const backofficeProcess = defineService({
     GATEWAY_INTERNAL_URL: httpUrl(),
     ALLOWED_ORIGINS: list(),
     TRUSTED_PROXIES: integer(0, 5).default('0'),
+    /** A listener for other services, which has the metrics. Without it there are none. */
+    INTERNAL_PORT: integer(0, 65_535).optional(),
     /** `{"EUR": {"autoApproveBelow": "5000", "dailyCapPerAdmin": "100000"}}`, in minor units. A currency that is not named cannot be adjusted. */
     ADJUSTMENT_CURRENCIES: json(z.record(z.object({ autoApproveBelow: amount, dailyCapPerAdmin: amount }).strict())).default('{}'),
     ADJUSTMENT_REASONS: json(z.array(z.object({ code: z.string().regex(/^[a-z0-9_]{1,40}$/), label: text(100) }).strict()).min(1)).default(JSON.stringify(DEFAULT_REASONS)),
@@ -57,16 +60,20 @@ export const backofficeProcess = defineService({
     if (!Object.keys(e.ADJUSTMENT_CURRENCIES).every(isCurrencyCode)) bad('ADJUSTMENT_CURRENCIES holds something that is not a currency code');
   },
   async start(ctx) {
-    const { env: e, pool, log, report, headersFor } = ctx;
+    const { env: e, pool, log, report, headersFor, metrics } = ctx;
     const to = (name: string, url: string) => new Upstream({ name, url, headers: headersFor(name), timeoutMs: 15_000, onFailure: (f) => log.warn({ ...f }, 'upstream failed') });
     const cashier = to('cashier', e.CASHIER_URL);
     const desk = new PlayerDesk({ player: to('player', e.PLAYER_URL), wallet: to('wallet', e.WALLET_URL), ledger: to('ledger', e.LEDGER_URL), rules: to('rules', e.RULES_URL), rgs: to('rgs', e.RGS_URL), cashier, gateway: to('gateway', e.GATEWAY_INTERNAL_URL) });
+    const logins = metrics.counter('gp_admin_logins_total', 'Logins of operators by outcome', ['outcome']);
+    const states = metrics.counter('gp_admin_requests_total', 'Requests that operators decide, by the state that they have reached', ['kind', 'state']);
     const admins = new Admins({
+      onLogin: (outcome) => logins.inc({ outcome }),
       pool, hasher: new PasswordHasher({ logN: e.SCRYPT_LOG_N }), sealKey: e.ADMIN_SEAL_KEY, twoFactor: e.ADMIN_2FA,
       jwt: new JwtIssuer({ privateKey: e.ADMIN_JWT_KEY, issuer: 'gp-backoffice', audience: 'gp-admin', ttlMs: 15 * 60_000 }),
     });
     const currencies = new Map<string, AdjustmentCurrency>(Object.entries(e.ADJUSTMENT_CURRENCIES).map(([code, c]) => [code, { autoApproveBelow: BigInt(c.autoApproveBelow), dailyCapPerAdmin: BigInt(c.dailyCapPerAdmin) }]));
     const requests = new Requests({
+      onState: (kind, state) => states.inc({ kind, state }),
       admins, currencies, reasons: e.ADJUSTMENT_REASONS, allowSelfApproval: e.ALLOW_SELF_APPROVAL, allowCreditOverride: e.ALLOW_CREDIT_OVERRIDE,
       ledger: new HttpLedgerClient(e.LEDGER_URL, 5_000, headersFor('ledger')),
       playerStatus: async (id) => (await desk.get(id)).status,
@@ -76,6 +83,7 @@ export const backofficeProcess = defineService({
     });
     const loops = [new Loop(1_000, () => requests.runDue(), (x) => report('requests', x)).start(), new Loop(3_600_000, () => admins.prune(), (x) => report('prune', x)).start()];
     const app = buildBackofficeApp({ admins, requests, desk }, { allowedOrigins: e.ALLOWED_ORIGINS, secure: !isDevelopment(e.NODE_ENV), currencies, reasons: e.ADJUSTMENT_REASONS, allowSelfApproval: e.ALLOW_SELF_APPROVAL, twoFactor: e.ADMIN_2FA }, { ...ctx.publicAppOptions, trustedProxies: e.TRUSTED_PROXIES });
-    return { app, stop: async () => { await Promise.all(loops.map((l) => l.stop())); await requests.idle(); } };
+    const internal = e.INTERNAL_PORT === undefined ? null : createApp(ctx.appOptions);
+    return { app, internal, others: internal ? [{ app: internal, port: e.INTERNAL_PORT! }] : [], stop: async () => { await Promise.all(loops.map((l) => l.stop())); await requests.idle(); } };
   },
 });

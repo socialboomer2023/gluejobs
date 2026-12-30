@@ -33,7 +33,7 @@ export const cashierProcess = defineService({
     if (e.PAYMENTS_MODE === 'sandbox' && !isDevelopment(e.NODE_ENV)) throw new ConfigError('invalid configuration: PAYMENTS_MODE: sandbox is refused outside development');
     for (const [code, c] of Object.entries(e.CASHIER_CURRENCIES)) if (!isCurrencyCode(code) || BigInt(c.min) > BigInt(c.max)) throw new ConfigError('invalid configuration: CASHIER_CURRENCIES holds an invalid currency or amounts in the wrong order');
   },
-  async start({ env, pool, log, report, headersFor, appOptions }) {
+  async start({ env, pool, log, report, headersFor, appOptions, metrics }) {
     const upstream = new Upstream({ name: 'wallet', url: env.WALLET_URL, headers: headersFor('wallet'), timeoutMs: 15_000 });
     const wallet: DepositWallet = {
       currencies: async () => (await upstream.call<{ currencies: WalletCurrency[] }>('GET', '/v1/currencies')).currencies,
@@ -41,7 +41,9 @@ export const cashierProcess = defineService({
     };
     const provider = env.PAYMENTS_MODE === 'sandbox' ? new SandboxProvider({ pool, paymentsMode: env.PAYMENTS_MODE, nodeEnv: env.NODE_ENV, processingMs: env.SANDBOX_PROCESSING_MS }) : null;
     const currencies = new Map<string, CashierCurrency>(Object.entries(env.CASHIER_CURRENCIES).map(([code, c]) => [code, { provider: c.provider, min: BigInt(c.min), max: BigInt(c.max) }]));
+    const states = metrics.counter('gp_deposits_total', 'Deposits by the state that they have reached', ['state']);
     const deposits = new Deposits({
+      onState: (state) => states.inc({ state }),
       pool, provider, wallet, currencies, rules: new HttpRulesClient(env.RULES_URL, 5_000, headersFor('rules')), ledger: new HttpLedgerClient(env.LEDGER_URL, 5_000, headersFor('ledger')),
       onFailure: (f) => log.error({ ...f }, 'failure'),
     });

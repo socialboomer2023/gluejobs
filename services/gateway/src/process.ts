@@ -70,19 +70,25 @@ export const gatewayProcess = defineService({
       pool, players: playerDirectory(up.player, e.REGISTRATION_KYC_LEVEL), hasher: new PasswordHasher({ logN: e.SCRYPT_LOG_N }), jurisdictions: e.JURISDICTIONS,
       jwt: new JwtIssuer({ privateKey: e.PLAYER_JWT_KEY, issuer: 'gp-gateway', audience: 'gp-player', ttlMs: 10 * 60_000 }),
     });
+    const logins = ctx.metrics.counter('gp_logins_total', 'Logins of players by outcome', ['outcome']);
     const store = new RealtimeStore(pool, accounts);
     const app = buildGatewayApp(accounts, up, {
-      realtime: store,
+      realtime: store, onLogin: (outcome) => logins.inc({ outcome }),
       allowedOrigins: e.ALLOWED_ORIGINS, secureCookies: e.COOKIE_SECURE, cookiePath: e.COOKIE_PATH, addressPepper: e.ADDRESS_PEPPER, jurisdictions: e.JURISDICTIONS, exclusionDays: e.EXCLUSION_DAYS.map(Number),
       limits: { address: { capacity: e.RATE_ADDRESS_PER_SECOND * 4, perSecond: e.RATE_ADDRESS_PER_SECOND } },
     }, { ...ctx.publicAppOptions, trustedProxies: e.TRUSTED_PROXIES });
     const sockets = new Sockets({ store, allowedOrigins: e.ALLOWED_ORIGINS, onError: (x) => report('realtime', x) });
     sockets.attach(app);
+    const live = ctx.metrics.gauge('gp_realtime_connections', 'Open live connections of players on this instance');
+    ctx.metrics.collect(() => live.set({}, sockets.size));
+    const lag = ctx.metrics.gauge('gp_consumer_lag', 'Events that a group has not processed', ['group']);
+    ctx.metrics.collect(async () => lag.set({ group: REALTIME_GROUP }, Number(await broker.lag(REALTIME_GROUP, REALTIME_TOPICS))));
     const consumer = await consume({
       pool, broker, group: REALTIME_GROUP, topics: REALTIME_TOPICS, ignore: REALTIME_IGNORED, handlers: realtimeHandlers(() => sockets.wake()),
       hooks: { onDeadLetter: ({ id, eventId, reason }) => log.error({ operation: 'consume', deadLetter: id, eventId, reason }, 'event dead-lettered') },
     });
     const janitor = new Loop(3_600_000, () => accounts.prune(), (x) => report('prune', x)).start();
-    return { app, others: [{ app: buildGatewayInternalApp(accounts, ctx.appOptions), port: e.INTERNAL_PORT }], stop: () => Promise.all([janitor.stop(), consumer.stop()]) };
+    const internal = buildGatewayInternalApp(accounts, ctx.appOptions);
+    return { app, internal, others: [{ app: internal, port: e.INTERNAL_PORT }], stop: () => Promise.all([janitor.stop(), consumer.stop()]) };
   },
 });

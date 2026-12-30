@@ -16,6 +16,8 @@ declare module 'fastify' {
 export interface Upstreams { player: Upstream; wallet: Upstream; ledger: Upstream; rules: Upstream; rgs: Upstream; cashier: Upstream }
 
 export interface GatewayAppOptions {
+  /** For counters. */
+  onLogin?: (outcome: LoginOutcome) => unknown;
   /** Web origins that may use the API from a browser, such as `https://play.example.com`. */
   allowedOrigins: readonly string[];
   /** False only for development over plain HTTP. */
@@ -34,6 +36,8 @@ export interface GatewayAppOptions {
 interface Rate { capacity: number; perSecond: number }
 /** Per instance. Several instances behind a balancer allow as many times more. */
 export const DEFAULT_RATES = { address: { capacity: 200, perSecond: 50 }, login: { capacity: 10, perSecond: 0.5 }, money: { capacity: 40, perSecond: 10 } } satisfies Record<string, Rate>;
+/** `closed`: the account is blocked. */
+export type LoginOutcome = 'ok' | 'wrong' | 'throttled' | 'closed' | 'error';
 export const GATEWAY_BODY_LIMIT = 64 * 1024;
 
 const text = (max: number) => z.string().min(1).max(max);
@@ -138,7 +142,15 @@ export function buildGatewayApp(accounts: Accounts, up: Upstreams, o: GatewayApp
   app.post('/v1/auth/login', open, async (req, reply) => {
     loginLimit(req);
     const q = LoginBody.parse(req.body);
-    return answer(reply, await accounts.login(q.identifier, q.password, from(req)));
+    let outcome: LoginOutcome = 'error';
+    try {
+      const t = await accounts.login(q.identifier, q.password, from(req));
+      outcome = 'ok';
+      return answer(reply, t);
+    } catch (e) {
+      if (e instanceof PlatformError) outcome = ({ UNAUTHENTICATED: 'wrong', RATE_LIMITED: 'throttled', FORBIDDEN: 'closed' } as const)[e.code as string as 'FORBIDDEN'] ?? 'error';
+      throw e;
+    } finally { o.onLogin?.(outcome); }
   });
   app.post('/v1/auth/refresh', open, async (req, reply) => {
     NoBody.parse(req.body);

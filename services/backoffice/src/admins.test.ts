@@ -77,6 +77,15 @@ describe('login', () => {
     expect((await verifyAudit(own.db.pool)).ok).toBe(true);
     await own.db.drop();
   });
+  it('outcomes are told for the counters, and nothing else about them', async () => {
+    const seen: unknown[][] = [];
+    const admins = k.newAdmins({ onLogin: (...x) => seen.push(x) });
+    const a = await k.admin(['viewer']);
+    const go = (password: string) => admins.login({ username: a.username, password }, { address: '10.8.0.1' }).catch(() => undefined);
+    await go(PASSWORD);
+    for (let i = 0; i < 6; i++) await go('wrong password!');
+    expect(seen).toEqual([['ok'], ...Array(5).fill(['failed']), ['throttled']]);
+  });
   it('a hundred guesses at once are five', async () => {
     const a = await k.admin(['viewer']);
     const all = await Promise.allSettled(Array.from({ length: 100 }, (_, i) => k.admins.login({ username: a.username, password: `guess number ${i}` }, { address: `10.1.0.${i}` })));

@@ -61,6 +61,27 @@ describe('logs', () => {
   });
 });
 
+describe('metrics', () => {
+  it('are for those who may read them, also when the app does not know its callers; and a service may have none', async () => {
+    const definition = (internal?: null) => defineService({ name: 'player', env: {}, migrations: [outboxMigrations], start: async (ctx) => { ctx.report('a_job', new Error('x')); return { app: createApp(ctx.publicAppOptions), ...(internal === null ? { internal } : {}) }; } });
+    const monitor = generateServiceKey();
+    const over = { SERVICE_PUBLIC_KEYS: JSON.stringify({ ...JSON.parse(publicKeys), monitor: monitor.publicKey }) };
+    const s = await startService(definition(), { ...env, ...over }, { broker: new InMemoryBroker(), logStream });
+    const headers = (name: string, key: string) => createServiceIdentity(name, key).headersFor('player')();
+    expect((await fetch(`${s.url}/metrics`)).status).toBe(401);
+    expect((await fetch(`${s.url}/metrics`, { headers: headers('wallet', KEYS.wallet!.privateKey) })).status).toBe(403);
+    const r = await fetch(`${s.url}/metrics`, { headers: headers('monitor', monitor.privateKey) });
+    expect(r.status).toBe(200);
+    const text = await r.text();
+    expect(text).toContain('gp_failures_total{operation="a_job"} 1');
+    expect(text).toMatch(/gp_http_requests_total\{route="GET \/metrics",status="4xx"\} 2/);
+    await s.stop();
+    const none = await startService(definition(null), { ...env, ...over }, { broker: new InMemoryBroker(), logStream });
+    expect((await fetch(`${none.url}/metrics`, { headers: headers('monitor', monitor.privateKey) })).status).toBe(404);
+    await none.stop();
+  });
+});
+
 describe('path', () => {
   it('encodes ids, so that they stay ids', () => {
     expect(path`/v1/players/${'a/../b?x=1#y'}/limits`).toBe('/v1/players/a%2F..%2Fb%3Fx%3D1%23y/limits');

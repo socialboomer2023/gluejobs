@@ -183,6 +183,32 @@ describe('a large amount in small parts', () => {
   });
 });
 
+it('every state that a request reaches is told once, for the counters', async () => {
+  await people();
+  const seen: string[] = [];
+  const own = k.newRequests({ onState: (kind, state) => seen.push(`${kind} ${state}`) });
+  const told = () => seen.splice(0);
+  await adjust({}, own);
+  expect(told()).toEqual(['adjustment PENDING', 'adjustment APPROVED', 'adjustment EXECUTED']);
+  const q = k.adjustment(k.player(), { amount: 5_000n });
+  const r = await own.adjust(maker.me, maker.actor, q);
+  await own.adjust(maker.me, maker.actor, q); // the same again
+  expect(told()).toEqual(['adjustment PENDING']);
+  await own.approve(checker.me, checker.actor, r.requestId, null);
+  expect(told()).toEqual(['adjustment APPROVED', 'adjustment EXECUTED']);
+  await own.reject(checker.me, checker.actor, (await adjust({ amount: 2_000n }, own)).requestId, 'no, that is wrong');
+  await adjust({ amount: 1n, direction: 'debit' }, own, checker);
+  expect(told()).toEqual(['adjustment PENDING', 'adjustment REJECTED', 'adjustment PENDING', 'adjustment APPROVED', 'adjustment FAILED']);
+  const boss = await k.me('superadmin');
+  await own.changeAdmin(boss.me, boss.actor, { type: 'create', username: 'for.the.counter', roles: ['viewer'] }, 'a reason that is long enough', k.key());
+  expect(told()).toEqual(['admin_change PENDING', 'admin_change APPROVED', 'admin_change EXECUTED']);
+  await adjust({ amount: 3_000n }, own);
+  k.skewMs += 8 * 24 * 3_600_000;
+  told();
+  await own.runDue(100);
+  expect(told()).toContain('adjustment EXPIRED');
+});
+
 describe('a maker who is not allowed any more', () => {
   it.each([
     ['is disabled', `update admins set status = 'disabled' where admin_id = $1`], ['has lost the role', `delete from admin_roles where admin_id = $1`], ['has to set up their login again', `update admins set password_hash = null, activation_hash = 'x', activation_expires_at = now() where admin_id = $1`],

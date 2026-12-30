@@ -4,7 +4,7 @@ import type { DestinationStream } from 'pino';
 import { InMemoryBroker, KafkaBroker, errorText, kafkaConfigFromEnv, withTimeout, type Broker } from '@gp/broker';
 import { EVENTS, EVENT_NAMES, type EventName } from '@gp/contracts';
 import { createTransportPool, migrate, type MigrationSource, type Pool } from '@gp/db';
-import { createServiceIdentity, internalAuth, type CreateAppOptions, type FastifyInstance, type HeaderSource } from '@gp/http-kit';
+import { METRICS_CONTENT_TYPE, Metrics, createServiceIdentity, internalAuth, type CreateAppOptions, type FastifyInstance, type HeaderSource } from '@gp/http-kit';
 import { OutboxRelay } from '@gp/outbox-relay';
 import { ACCESS } from './access';
 import { COMMON_ENV, ConfigError, checkCommon, isDevelopment, readEnv, type CommonEnv, type EnvSource } from './config';
@@ -25,6 +25,8 @@ export interface ServiceContext<S extends ZodRawShape> {
   appOptions: CreateAppOptions;
   /** For a listener that is not internal: the same without the service tokens. */
   publicAppOptions: CreateAppOptions;
+  /** For what the service counts itself. Labels are for outcomes and states, never for ids, names or amounts. */
+  metrics: Metrics;
   /** Reports a failure that no caller is told about. */
   report(operation: string, e: unknown, fields?: Record<string, unknown>): void;
 }
@@ -32,6 +34,8 @@ export interface ServiceContext<S extends ZodRawShape> {
 export interface Listener { app: FastifyInstance; port: number; host?: string }
 export interface Started {
   app: FastifyInstance;
+  /** Which app shows `/metrics`: one that only other services reach. Default: `app`. Null: none does. */
+  internal?: FastifyInstance | null;
   /** Further ports of the service. */
   others?: Listener[];
   ready?: () => Promise<{ ready: boolean; reasons: string[] }>;
@@ -101,7 +105,10 @@ export async function startService<S extends ZodRawShape>(def: ServiceDefinition
   const development = isDevelopment(env.NODE_ENV);
   if (o.migrate && !development) throw new ConfigError('--migrate is refused outside development: run `migrate` as a step of its own');
   const log = createLogger(def.name, env.LOG_LEVEL, o.logStream);
-  const report = (operation: string, e: unknown, fields: Record<string, unknown> = {}) => log.error({ operation, reason: errorText(e), ...fields }, 'failure');
+  const metrics = new Metrics();
+  metrics.gauge('gp_process_start_time_seconds', 'When the service started, as Unix time').set({}, Date.now() / 1000);
+  const failures = metrics.counter('gp_failures_total', 'Failures that no caller is told about', ['operation']);
+  const report = (operation: string, e: unknown, fields: Record<string, unknown> = {}) => { failures.inc({ operation }); log.error({ operation, reason: errorText(e), ...fields }, 'failure'); };
 
   /** What to undo, last first. */
   const undo: [string, () => Promise<unknown>][] = [];
@@ -114,9 +121,13 @@ export async function startService<S extends ZodRawShape>(def: ServiceDefinition
   })());
 
   try {
+    const pools: Pool[] = [];
+    const connections = metrics.gauge('gp_db_pool_connections', 'Connections to the database; waiting: requests that wait for one', ['state']);
+    metrics.collect(() => { for (const [state, of] of [['total', 'totalCount'], ['idle', 'idleCount'], ['waiting', 'waitingCount']] as const) connections.set({ state }, pools.reduce((a, p) => a + p[of], 0)); });
     const newPool = (max: number): Pool => {
       const p = createTransportPool(env.DATABASE_URL, { max, onError: (e) => report('pool', e) });
       undo.push(['pool', () => p.end()]);
+      pools.push(p);
       return p;
     };
     const pool = newPool(env.DB_POOL_MAX);
@@ -136,13 +147,15 @@ export async function startService<S extends ZodRawShape>(def: ServiceDefinition
       const relay = new OutboxRelay({ pool, broker: broker!, producer: def.name, pollIntervalMs: 50, hooks: { onError: (e) => log.error({ operation: 'relay', stage: e.stage, reason: e.message, failures: e.consecutiveFailures }, 'failure') } });
       relay.start();
       undo.push(['relay', () => relay.stop()]);
+      const [backlog, age] = [metrics.gauge('gp_outbox_unpublished', 'Events that wait to be published'), metrics.gauge('gp_outbox_oldest_age_seconds', 'Age of the oldest of them')];
+      metrics.collect(async () => { const l = await relay.lag(); backlog.set({}, l.unpublished); age.set({}, (l.oldestAgeMs ?? 0) / 1000); });
     }
 
     const identity = env.INTERNAL_AUTH === 'required' ? createServiceIdentity(def.name, env.SERVICE_PRIVATE_KEY!) : undefined;
-    const base: CreateAppOptions = { logger: loggerOptions(def.name, env.LOG_LEVEL, o.logStream) as unknown as NonNullable<CreateAppOptions['logger']>, closeGraceMs: env.CLOSE_GRACE_MS };
-    const auth = env.INTERNAL_AUTH === 'required' ? internalAuth({ audience: def.name, publicKeys: env.SERVICE_PUBLIC_KEYS!, allow: ACCESS[def.name as keyof typeof ACCESS] ?? {} }) : 'off';
+    const base: CreateAppOptions = { logger: loggerOptions(def.name, env.LOG_LEVEL, o.logStream) as unknown as NonNullable<CreateAppOptions['logger']>, closeGraceMs: env.CLOSE_GRACE_MS, metrics };
+    const auth = env.INTERNAL_AUTH === 'required' ? internalAuth({ audience: def.name, publicKeys: env.SERVICE_PUBLIC_KEYS!, allow: ACCESS[def.name as keyof typeof ACCESS] ?? { monitor: ['GET /metrics'] } }) : 'off';
     const started = await def.start({
-      env, pool, extraPool: newPool, broker: broker!, log, development, report,
+      env, pool, extraPool: newPool, broker: broker!, log, development, report, metrics,
       headersFor: (audience) => identity?.headersFor(audience) ?? (() => ({})),
       appOptions: { ...base, requestIds: 'accept', auth },
       publicAppOptions: { ...base, requestIds: 'own', auth: 'public' },
@@ -156,6 +169,9 @@ export async function startService<S extends ZodRawShape>(def: ServiceDefinition
       if (own && !own.ready) reasons.push(...own.reasons);
       return { ready: reasons.length === 0, reasons };
     };
+    const internal = started.internal === undefined ? started.app : started.internal;
+    // Asked here as well, in case this app is one that does not know its callers.
+    internal?.get('/metrics', { ...OPEN, onRequest: async (req) => { if (typeof auth === 'object') auth.check(req); } }, async (_req, reply) => reply.type(METRICS_CONTENT_TYPE).send(await metrics.render()));
     const listeners: Listener[] = [{ app: started.app, port: env.PORT }, ...(started.others ?? [])];
     const urls: string[] = [];
     for (const { app, port, host } of listeners) {

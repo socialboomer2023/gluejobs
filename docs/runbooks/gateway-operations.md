@@ -84,6 +84,29 @@ Events are kept for an hour. A client that was away longer gets `resync` and loa
 
 Limits per instance, not per platform: requests per address, per login and per player, sockets (5 000). With n instances they are n times as high. There is no limit yet for attempts to open sockets with wrong tickets beyond the limits of the proxy in front.
 
+## Metrics
+
+Every service has `GET /metrics` in the text format of Prometheus, **only on its internal listener**: for the gateway that of `INTERNAL_PORT`, for the back office that of its own `INTERNAL_PORT` (without the variable it has none). The addresses for players and operators answer 404. Reading takes a service token of the identity `monitor`, which may do nothing else: make a key with `generateServiceKey()` and add its public key to `SERVICE_PUBLIC_KEYS` of all services.
+
+Prometheus cannot sign such tokens by itself. They live for a minute, so a small process next to it must write a new one into the file that its `http_headers` setting reads, or fetch and pass on. That process is not part of this repository. On the development stack: `npm run dev:metrics`.
+
+| Metric | Labels | |
+|---|---|---|
+| `gp_http_requests_total`, `gp_http_request_duration_seconds` | `route` (the pattern, or `unmatched`), `status` (`2xx` ... `5xx`, `aborted`) | Every service |
+| `gp_http_requests_in_flight`, `gp_http_unhandled_errors_total` | | The second should stay 0 |
+| `gp_failures_total` | `operation` | Background work that failed; the log has the reason |
+| `gp_process_start_time_seconds`, `gp_db_pool_connections` | `state` | `waiting` above 0 for long: the pool is too small or the database too slow |
+| `gp_outbox_unpublished`, `gp_outbox_oldest_age_seconds` | | Growing: the relay does not publish |
+| `gp_consumer_lag` | `group` | Gateway, rules, game engine |
+| `gp_logins_total` | `outcome`: `ok`, `wrong`, `throttled`, `closed`, `error` | Gateway |
+| `gp_realtime_connections` | | Gateway |
+| `gp_deposits_total` | `state` that was reached | Cashier |
+| `gp_admin_logins_total` | `outcome`: `ok`, `failed`, `throttled` | Back office |
+| `gp_admin_requests_total` | `kind`, `state` that was reached | Back office: adjustments, refunds, changes to operators |
+| `gp_metrics_collect_failures` | | Values that could not be asked for; the last ones are shown |
+
+Counters are per instance and begin at 0 with each start: use `rate()` and `sum()`. The databases are what counts, not these numbers. **Labels are for things of which there are few.** Never an id, a name, an address, an amount or a path as it was called; beyond 500 combinations a metric counts everything new as `other`.
+
 ## The web pages
 
 `npm run build -w @gp/web` makes the pages for players and the console in `apps/web/dist`. Serve them over HTTPS from two origins of their own, each with its API below the same origin (`/api`, `/admin-api`): the pages call nothing else. There is no production web server in this repository.
@@ -92,7 +115,7 @@ Limits per instance, not per platform: requests per address, per login and per p
 
 ## Alarms
 
-There are no metrics yet beyond what the services had; alarms rest on the log.
+No alarms are set up. Build them on the log below and on the [metrics](#metrics).
 
 | In the log | What to do |
 |---|---|

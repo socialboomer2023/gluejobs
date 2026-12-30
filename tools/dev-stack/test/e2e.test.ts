@@ -148,6 +148,25 @@ describe('from outside', () => {
   });
 });
 
+it('the metrics tell what has happened, and nothing about anybody', async () => {
+  const all = new Map<string, string>();
+  for (const [s, port] of [['ledger', 'ledger'], ['wallet', 'wallet'], ['player', 'player'], ['rng', 'rng'], ['rules', 'rules'], ['rgs', 'rgs'], ['cashier', 'cashier'], ['gateway', 'gatewayInternal'], ['backoffice', 'backofficeInternal']] as const) {
+    const r = await fetch(`http://127.0.0.1:${ports[port]}/metrics`, { headers: createServiceIdentity('monitor', serviceKey(secrets, 'monitor')).headersFor(s)() });
+    expect(r.status, s).toBe(200);
+    all.set(s, await r.text());
+  }
+  expect(all.get('gateway')).toMatch(/gp_logins_total\{outcome="ok"\} [1-9]/);
+  expect(all.get('gateway')).toMatch(/gp_realtime_connections \d/);
+  expect(all.get('cashier')).toMatch(/gp_deposits_total\{state="CREDITED"\} [1-9][\s\S]*|gp_deposits_total\{state="DECLINED"\} [1-9]/);
+  expect(all.get('backoffice')).toMatch(/gp_admin_logins_total\{outcome="ok"\} [1-9]/);
+  for (const state of ['PENDING', 'APPROVED', 'EXECUTED', 'FAILED']) expect(all.get('backoffice')).toMatch(new RegExp(`gp_admin_requests_total\\{kind="adjustment",state="${state}"\\} [1-9]`));
+  for (const [s, text] of all) {
+    // Ids, names and addresses would give each player a line of their own.
+    expect(text, s).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-|@|e2e\.player|demo\.|smoke\.|127\.0\.0\.1/);
+    for (const m of new Set([...text.matchAll(/^(gp_\w+?)(?:_bucket|_sum|_count)?(?=\{| )/gm)].map((x) => x[1]!))) expect(text.split('\n').filter((l) => new RegExp(`^${m}(\\{| )`).test(l)).length, `${s} ${m}`).toBeLessThan(120);
+  }
+});
+
 it('at the end: the books balance, nothing was lost on the way, and nothing confidential is in a database or a log', async () => {
   for (const currency of ['DEMO', 'FUN']) expect(await operatorCall('ledger', `/v1/audit/${currency}`)).toMatchObject({ chainOk: true, headMatches: true, currencyNetZero: true, balanceMismatches: [] });
   const dead: string[] = [];

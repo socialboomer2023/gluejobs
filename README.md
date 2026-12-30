@@ -51,7 +51,7 @@ Players reach only `gateway`, operators only `backoffice`. All other services an
 - **Secrets:** a manager for them, and changing keys without interruption (today a service has one key at a time).
 - **Databases:** a restricted role per service, backups that have been restored once, an archive.
 - **Evidence:** the heads of the hash chains in a store that nobody here can change.
-- **Operation:** metrics and alarms, tracing, load tests, containers and deployment. The web pages need a server with a content security policy.
+- **Operation:** a collector for the metrics that every service has, alarms, tracing, load tests, containers and deployment. The web pages need a server that sends the security headers of the build.
 - **Independent eyes:** a security review, a penetration test, the regulator's laboratory for games and random numbers.
 
 ## Changes to shared packages made with the RNG service

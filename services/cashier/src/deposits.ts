@@ -56,6 +56,8 @@ export interface CashierDeps {
   maxOpen?: number;
   /** For logs and alarms: ids and codes. */
   onFailure?: (f: FailureInfo) => unknown;
+  /** For counters: a deposit has reached this state. */
+  onState?: (state: DepositState) => unknown;
 }
 
 interface Row {
@@ -151,6 +153,7 @@ export class Deposits {
       return !!rowCount;
     });
     if (!created) return this.replay((await this.byKey(q.playerId, q.depositKey))!, hash);
+    notify(this.o.onState, 'CREATED');
     // The deposit is stored. Whatever happens from here on, the worker finishes it.
     const work = this.run(depositId);
     try { await withTimeout(work, this.o.inlineWaitMs ?? 8_000, () => new Error('slow')); } catch { /* the view says how far it is */ }
@@ -265,9 +268,12 @@ export class Deposits {
   private async move(r: Row, to: DepositState, now: Date, change: Change = {}): Promise<'next'> {
     const reason = change.reason ?? null;
     const from = r.state;
-    await withTx(this.o.pool, async (c) => {
-      if (await this.save(r, { ...change, reason, state: to, attempts: 0, updated_at: now }, c)) await this.emit(c, r, from, to, reason, now);
+    const moved = await withTx(this.o.pool, async (c) => {
+      if (!(await this.save(r, { ...change, reason, state: to, attempts: 0, updated_at: now }, c))) return false;
+      await this.emit(c, r, from, to, reason, now);
+      return true;
     });
+    if (moved) notify(this.o.onState, to);
     return 'next';
   }
 

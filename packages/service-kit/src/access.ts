@@ -1,11 +1,13 @@
 /**
  * Which service may call what, by route pattern. Whoever is not listed is refused, and so is a new route until it is added here.
- * `operator` is not a service: it is the identity of scripts that configure games and rules, and of audits.
+ * `operator` is not a service: it is the identity of scripts that configure games and rules, and of audits. Nor is `monitor`, which
+ * reads the metrics of all and can do nothing else.
  */
-export const SERVICES = ['ledger', 'wallet', 'player', 'rng', 'rules', 'rgs', 'cashier', 'gateway', 'backoffice', 'operator'] as const;
+export const SERVICES = ['ledger', 'wallet', 'player', 'rng', 'rules', 'rgs', 'cashier', 'gateway', 'backoffice', 'operator', 'monitor'] as const;
 export type ServiceName = (typeof SERVICES)[number];
 
-export const ACCESS: Record<Exclude<ServiceName, 'operator' | 'backoffice'>, Partial<Record<ServiceName, readonly string[]>>> = {
+type Access = Partial<Record<ServiceName, readonly string[]>>;
+const BUSINESS: Record<Exclude<ServiceName, 'operator' | 'monitor' | 'backoffice'>, Access> = {
   ledger: {
     wallet: ['POST /v1/entries', 'GET /v1/entries/lookup', 'GET /v1/balances/:currency/:accountId', 'GET /v1/balances/:currency'],
     rules: ['GET /v1/entries/lookup', 'GET /v1/balances/:currency', 'GET /v1/players/:playerId/activity'],
@@ -61,3 +63,7 @@ export const ACCESS: Record<Exclude<ServiceName, 'operator' | 'backoffice'>, Par
   /** Its second listener, which is not public. */
   gateway: { backoffice: ['GET /v1/accounts', 'GET /v1/accounts/:playerId'] },
 };
+
+const METRICS = ['GET /metrics'] as const;
+/** The back office knows operators; for services there are only its metrics. */
+export const ACCESS = { ...Object.fromEntries(Object.entries(BUSINESS).map(([s, a]) => [s, { ...a, monitor: METRICS }])), backoffice: { monitor: METRICS } } as unknown as Record<Exclude<ServiceName, 'operator' | 'monitor'>, Access>;

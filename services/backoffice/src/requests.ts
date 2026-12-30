@@ -41,6 +41,8 @@ export interface RequestsOptions {
   timings?: Partial<RequestTimings>;
   inlineWaitMs?: number;
   onFailure?: (f: { operation: string; requestId: string; code: string; reason: string; attempts: number }) => unknown;
+  /** For counters: a request has reached this state. */
+  onState?: (kind: RequestKind, state: RequestState) => unknown;
 }
 
 export type RequestState = 'PENDING' | 'APPROVED' | 'EXECUTED' | 'FAILED' | 'REJECTED' | 'EXPIRED';
@@ -156,6 +158,7 @@ export class Requests {
       await c.query(`update requests set state = 'EXECUTED', updated_at = $2 where request_id = $1`, [id, now]);
       return { waiting: null, credentials: await this.o.admins.apply(c, now, actor, change, x, { alone: x.givesPower }) };
     });
+    if (result) for (const s of result.waiting === null ? ['PENDING', 'APPROVED', 'EXECUTED'] as const : ['PENDING'] as const) this.o.onState?.('admin_change', s);
     if (!result) return { request: await this.replay(me, key, hash), credentials: null };
     return { request: result.waiting === null ? null : await this.get(result.waiting), credentials: result.credentials };
   }
@@ -193,6 +196,8 @@ export class Requests {
       return { id, atOnce };
     });
     if (!outcome) return (await this.replay(me, q.key, q.hash))!;
+    this.o.onState?.(q.kind, 'PENDING');
+    if (outcome.atOnce) this.o.onState?.(q.kind, 'APPROVED');
     if (outcome.atOnce) await this.inline(outcome.id);
     return { ...(await this.get(outcome.id)), replayed: false };
   }
@@ -226,7 +231,9 @@ export class Requests {
       await audit(c, now, actor, { action: 'request_approved', target: { type: 'request', id: requestId }, before: { state: 'PENDING' }, after: { state: 'APPROVED' }, detail: { kind: r.kind, selfApproved: own, maker: r.created_by, note } });
       return created;
     });
-    if (seen.kind !== 'admin_change') await this.inline(requestId);
+    this.o.onState?.(seen.kind, 'APPROVED');
+    if (seen.kind === 'admin_change') this.o.onState?.(seen.kind, 'EXECUTED');
+    else await this.inline(requestId);
     return { request: await this.get(requestId), credentials };
   }
 
@@ -240,6 +247,7 @@ export class Requests {
       await c.query(`update requests set state = 'REJECTED', decided_by = $2, decided_at = $3, decision_note = $4, updated_at = $3 where request_id = $1`, [requestId, me.adminId, now, note]);
       await audit(c, now, actor, { action: 'request_rejected', target: { type: 'request', id: requestId }, before: { state: 'PENDING' }, after: { state: 'REJECTED' }, detail: { kind: r.kind, note } });
     });
+    this.o.onState?.(seen.kind, 'REJECTED');
     return this.get(requestId);
   }
 
@@ -266,12 +274,14 @@ export class Requests {
   /** Expires what nobody has decided and goes on with what is approved. Any number of instances may run it. */
   async runDue(limit = 20): Promise<number> {
     const now = await this.clock.now(this.pool);
-    const { rows: old } = await this.pool.query(`select request_id from requests where state = 'PENDING' and expires_at <= $1 limit $2`, [now, limit]);
-    for (const { request_id: id } of old) {
-      await withTx(this.pool, async (c) => {
+    const { rows: old } = await this.pool.query(`select request_id, kind from requests where state = 'PENDING' and expires_at <= $1 limit $2`, [now, limit]);
+    for (const { request_id: id, kind } of old) {
+      const expired = await withTx(this.pool, async (c) => {
         const { rowCount } = await c.query(`update requests set state = 'EXPIRED', updated_at = $2 where request_id = $1 and state = 'PENDING'`, [id, now]);
         if (rowCount) await audit(c, now, SYSTEM, { action: 'request_expired', target: { type: 'request', id } });
+        return !!rowCount;
       });
+      if (expired) this.o.onState?.(kind, 'EXPIRED');
     }
     const { rows } = await this.pool.query('update requests set due_at = $2 where request_id in (select request_id from requests where due_at <= $1 order by due_at limit $3 for update skip locked) returning request_id', [now, new Date(now.getTime() + this.t.leaseMs), limit]);
     await Promise.all(rows.map((r) => this.run(r.request_id)));
@@ -324,11 +334,11 @@ export class Requests {
   }
 
   private async finish(r: Row, to: 'EXECUTED' | 'FAILED', x: { failure?: string; before?: object; after?: object | null }): Promise<void> {
-    await withTx(this.pool, async (c) => {
+    const done = await withTx(this.pool, async (c) => {
       const now = await this.clock.now(c);
       // A failure is only one if nobody has made another attempt since: that one could succeed.
       const { rowCount } = await c.query(`update requests set state = $2, failure = $3, due_at = null, updated_at = $4 where request_id = $1 and state = 'APPROVED' and ($2 = 'EXECUTED' or attempts = $5)`, [r.request_id, to, x.failure ?? null, now, r.attempts + 1]);
-      if (!rowCount) return;
+      if (!rowCount) return false;
       if (to === 'EXECUTED' && r.kind === 'adjustment') {
         await enqueueEvent(c, {
           type: 'backoffice.adjustment.executed', version: 1, key: r.request_id, producer: 'backoffice',
@@ -336,7 +346,9 @@ export class Requests {
         });
       }
       await audit(c, now, SYSTEM, { action: to === 'EXECUTED' ? 'request_executed' : 'request_failed', target: { type: 'request', id: r.request_id }, before: x.before ?? null, after: x.after ?? null, detail: { kind: r.kind, playerId: r.player_id, currency: r.currency, amount: r.amount, direction: r.direction, failure: x.failure } });
+      return true;
     });
+    if (done) this.o.onState?.(r.kind, to);
   }
 
   // ---- reading ----

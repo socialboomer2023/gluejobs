@@ -22,11 +22,11 @@ export const publicKeyOf = (privateKey: string): string =>
 
 export const serviceKey = (secrets: Secrets, service: ServiceName): string => secrets[`SERVICE_KEY_${service.toUpperCase()}`]!;
 
-/** Local ports. `gatewayInternal` is the second listener of the gateway. */
-export const DEFAULT_PORTS = { ledger: 7001, wallet: 7002, player: 7003, rng: 7004, rules: 7005, rgs: 7006, cashier: 7007, gateway: 8080, gatewayInternal: 8081, backoffice: 8090, web: 5173 };
+/** Local ports. `gatewayInternal` and `backofficeInternal` are second listeners, for other services. */
+export const DEFAULT_PORTS = { ledger: 7001, wallet: 7002, player: 7003, rng: 7004, rules: 7005, rgs: 7006, cashier: 7007, gateway: 8080, gatewayInternal: 8081, backoffice: 8090, backofficeInternal: 8091, web: 5173 };
 export type Ports = typeof DEFAULT_PORTS;
-export type AppService = Exclude<ServiceName, 'operator'>;
-export const APP_SERVICES = SERVICES.filter((s): s is AppService => s !== 'operator');
+export type AppService = Exclude<ServiceName, 'operator' | 'monitor'>;
+export const APP_SERVICES = SERVICES.filter((s): s is AppService => s !== 'operator' && s !== 'monitor');
 
 /** Demo currencies. FUN is play money; DEMO behaves like real money for limits and rules, but is worth nothing. */
 export const DEMO_CURRENCIES = [
@@ -72,7 +72,7 @@ export function environments({ secrets, ports, databaseUrl, broker, common = {},
       COOKIE_SECURE: 'false', COOKIE_PATH: '/api/v1/auth', TRUSTED_PROXIES: '1', ...(nodeEnv === 'test' ? { SCRYPT_LOG_N: '10' } : {}),
     },
     backoffice: {
-      PLAYER_URL: at(ports.player), WALLET_URL: at(ports.wallet), LEDGER_URL: at(ports.ledger), RULES_URL: at(ports.rules), RGS_URL: at(ports.rgs), CASHIER_URL: at(ports.cashier), GATEWAY_INTERNAL_URL: at(ports.gatewayInternal),
+      INTERNAL_PORT: String(ports.backofficeInternal), PLAYER_URL: at(ports.player), WALLET_URL: at(ports.wallet), LEDGER_URL: at(ports.ledger), RULES_URL: at(ports.rules), RGS_URL: at(ports.rgs), CASHIER_URL: at(ports.cashier), GATEWAY_INTERNAL_URL: at(ports.gatewayInternal),
       ADMIN_JWT_KEY: secrets.ADMIN_JWT_KEY, ADMIN_SEAL_KEY: secrets.ADMIN_SEAL_KEY, ALLOWED_ORIGINS: webOrigins(ports).join(','), TRUSTED_PROXIES: '1',
       // Placeholders: 100.00 without a second person, 10 000.00 per person and day.
       ADJUSTMENT_CURRENCIES: JSON.stringify(Object.fromEntries(DEMO_CURRENCIES.map((c) => [c.code, { autoApproveBelow: '10000', dailyCapPerAdmin: '1000000' }]))),

@@ -28,6 +28,16 @@ describe('the ordinary way', () => {
     const events = await k.query(`select payload->>'from' as f, payload->>'to' as t from outbox where msg_key = $1 order by id`, [d.depositId]);
     expect(events).toEqual([{ f: null, t: 'CREATED' }, { f: 'CREATED', t: 'AUTHORIZING' }, { f: 'AUTHORIZING', t: 'AUTHORIZED' }, { f: 'AUTHORIZED', t: 'CREDITED' }]);
   });
+  it('every state is told once, for the counters', async () => {
+    const seen: string[] = [];
+    const own = k.cashier({ onState: (s) => seen.push(s) });
+    const q = await k.request();
+    await Promise.all([own.create(q), own.create(q), own.create(q)]);
+    await k.settle(own);
+    expect(seen).toEqual(['CREATED', 'AUTHORIZING', 'AUTHORIZED', 'CREDITED']);
+    await own.create(await k.request(CARD.declined));
+    expect(seen.slice(4)).toEqual(['CREATED', 'AUTHORIZING', 'DECLINED']);
+  });
   it('the same key is the same deposit; with other content it is refused', async () => {
     const q = await k.request();
     const all = await Promise.all(Array.from({ length: 10 }, () => k.deposits.create(q)));

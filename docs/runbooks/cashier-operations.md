@@ -43,6 +43,8 @@ Number and security code pass through gateway and cashier in memory, are exchang
 
 ## Alarms
 
+`gp_deposits_total{state}` counts the states that deposits reach ([metrics](gateway-operations.md#metrics)). Look at the share of `DECLINED`, `FAILED` and `EXPIRED`, and at `AUTHORIZED` without as many `CREDITED`.
+
 | In the log | Meaning | What to do |
 |---|---|---|
 | `credit` / `the card has been charged, but the credit was refused` | Usually an exclusion that came in between | Nothing: the refund follows. Check that it did: `refund_state = 'DONE'` |

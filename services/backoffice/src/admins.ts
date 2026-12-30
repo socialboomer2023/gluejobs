@@ -29,6 +29,8 @@ export interface AdminsOptions {
   issuer?: string;
   idleMs?: number;
   sessionMs?: number;
+  /** For counters. */
+  onLogin?: (outcome: 'ok' | 'failed' | 'throttled') => unknown;
 }
 
 const MINUTE = 60_000;
@@ -130,11 +132,13 @@ export class Admins {
     const name: ThrottleKey = { scope: 'admin', key: keyOf(q.username), free: 5, baseMs: MINUTE, maxMs: 60 * MINUTE, forgetMs: 24 * 60 * MINUTE };
     const address = this.addressLimit(from.address);
     try { await this.throttle.attempt([address, name]); } catch (e) {
+      this.o.onLogin?.('throttled');
       const input = { action: 'login_failed', ...(a ? { target: { type: 'admin', id: a.admin_id } } : {}), detail: { reason: 'too_many_attempts' } };
       await this.noteSome(a?.admin_id ?? 'unknown', a ? WAITING_ENTRIES : UNKNOWN_ENTRIES, who, input);
       throw e;
     }
     const failed = async (reason: string, answer: PlatformError): Promise<never> => {
+      this.o.onLogin?.('failed');
       // For a name that exists, the wait after five attempts limits how many there can be.
       const write = a ? (i: AuditInput) => this.note(who, i) : (i: AuditInput) => this.noteSome('unknown', UNKNOWN_ENTRIES, who, i);
       await write({ action: 'login_failed', ...(a ? { target: { type: 'admin', id: a.admin_id } } : {}), detail: { reason } });
@@ -165,6 +169,7 @@ export class Admins {
     if (result === 'code_required') return failed('code_missing', new PlatformError(ErrorCode.UNAUTHENTICATED, 'enter the code of your app', { reason: 'code_required' }));
     if (result !== 'ok') return failed(result === 'code' ? 'code' : 'changed', wrong());
     await this.throttle.succeeded([name], [address]);
+    this.o.onLogin?.('ok');
     return this.token(a.admin_id, sessionId, tokenId);
   }
 

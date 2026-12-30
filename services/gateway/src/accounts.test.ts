@@ -67,6 +67,24 @@ describe('guessing passwords', () => {
     await expect(accounts.login('nobody.at.all.either', 'x', { addressKey: 'a', device: 'd' })).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
     expect(work).toBe(1);
   });
+  it('the outcome of each login is told for the counters', async () => {
+    const seen: unknown[][] = [];
+    const app = k.newApp({ onLogin: (...x) => seen.push(x) });
+    const { username, playerId } = await k.register();
+    const go = (password: string) => k.request('POST', '/v1/auth/login', { app, body: { identifier: username, password } });
+    await go(PASSWORD);
+    for (let i = 0; i < 6; i++) await go('wrong password here');
+    k.skewMs += 3_600_000;
+    const [ref, player] = [...k.players.byRef].find(([, p]) => p.id === playerId)!;
+    k.players.byRef.delete(ref); // the player service does not know them
+    await go(PASSWORD);
+    k.players.byRef.set(ref, { ...player, status: 'blocked' });
+    await go(PASSWORD);
+    await k.request('POST', '/v1/auth/login', { app, body: {} }); // not a login at all
+    expect(seen.map((x) => x[0])).toEqual(['ok', ...Array(5).fill('wrong'), 'throttled', 'error', 'closed']);
+    expect(seen.every((x) => x.length === 1)).toBe(true);
+    await app.close();
+  });
   it('user name and e-mail address have one count of attempts together', async () => {
     const { username } = await k.register();
     const row = async () => (await k.login(username)).status;

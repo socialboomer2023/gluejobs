@@ -104,6 +104,7 @@ Besides the [common ones](gateway-operations.md#settings-of-every-service):
 | `ADJUSTMENT_REASONS` | a short list | `[{"code":"goodwill","label":"Goodwill"}]` |
 | `ALLOWED_ORIGINS`, `TRUSTED_PROXIES` | required, 0 | A wrong number of proxies puts wrong addresses into the audit trail |
 | `PLAYER_URL` ... `CASHIER_URL`, `GATEWAY_INTERNAL_URL` | required | |
+| `INTERNAL_PORT` | none | A second listener with the [metrics](gateway-operations.md#metrics), for services only. **Never publish it.** Without it there are none |
 
 ## Audit trail
 
