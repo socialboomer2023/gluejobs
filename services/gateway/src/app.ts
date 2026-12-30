@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH, RateLimiter, addressKey, unauthenticated } from '@gp/auth-kit';
-import { AmountString, ErrorCode, LIMIT_KINDS, PERIOD_KINDS, PlatformError } from '@gp/contracts';
+import { ACTION_RE, AmountString, ErrorCode, LIMIT_KINDS, PERIOD_KINDS, PlatformError } from '@gp/contracts';
 import { createApp, type CreateAppOptions, type FastifyInstance } from '@gp/http-kit';
 import { isCurrencyCode } from '@gp/money';
 import { Upstream, mapDbErrors, path } from '@gp/service-kit';
@@ -54,6 +54,8 @@ const DepositBody = z.object({ depositKey: id, currency, amount, cardToken: text
 const BetBody = z.object({ betKey: id, currency, amount, selection: z.record(z.unknown()) }).strict();
 const InstantBody = z.object({ roundKey: id, tableId: id }).strict();
 const PlayBody = z.object({ clientSeed: text(200) }).strict();
+/** `turn`: how many actions of the seat the player has seen. */
+const ActionBody = z.object({ seat: z.number().int().min(0).max(100), turn: z.number().int().min(0).max(1_000), action: z.string().regex(ACTION_RE), actionId: id }).strict();
 const limitRef = { currency, kind: z.enum(LIMIT_KINDS), period: z.enum(PERIOD_KINDS) };
 const LimitBody = z.object({ ...limitRef, amount: AmountString.refine((s) => !s.startsWith('-'), 'must not be negative').nullable() }).strict();
 const LimitQuery = z.object(limitRef).strict();
@@ -234,6 +236,8 @@ export function buildGatewayApp(accounts: Accounts, up: Upstreams, o: GatewayApp
   });
   app.post('/v1/instant-rounds', async (req) => up.rgs.call('POST', '/v1/instant-rounds', { body: { ...InstantBody.parse(req.body), playerId: player(req) }, requestId: req.id }));
   app.post('/v1/rounds/:roundId/play', async (req) => up.rgs.call('POST', path`/v1/rounds/${param(req, 'roundId')}/play`, { body: { ...PlayBody.parse(req.body), playerId: player(req) }, requestId: req.id }));
+  app.post('/v1/rounds/:roundId/actions', async (req) => up.rgs.call('POST', path`/v1/rounds/${param(req, 'roundId')}/actions`, { body: { ...ActionBody.parse(req.body), playerId: player(req) }, requestId: req.id }));
+  app.get('/v1/rounds/:roundId/hand', async (req) => up.rgs.call('GET', path`/v1/players/${player(req)}/rounds/${param(req, 'roundId')}/hand`, { requestId: req.id }));
   app.get('/v1/bets/:betId', async (req) => up.rgs.call('GET', path`/v1/players/${player(req)}/bets/${param(req, 'betId')}`, { requestId: req.id }));
   app.get('/v1/history', async (req) => up.rgs.call('GET', path`/v1/players/${player(req)}/history`, { query: HistoryQuery.parse(req.query), requestId: req.id }));
 

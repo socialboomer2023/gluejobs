@@ -14,6 +14,7 @@ const digits = z.string().regex(/^\d{1,9}$/).transform(Number);
 
 const BetBody = z.object({ playerId: text, betKey: text, currency: text, amount, selection: z.unknown().refine((v) => v !== undefined, 'required') }).strict();
 const PlayBody = z.object({ playerId: text, clientSeed: text }).strict();
+const ActionBody = z.object({ playerId: text, seat: z.number(), turn: z.number(), action: text, actionId: text }).strict();
 const InstantBody = z.object({ playerId: text, roundKey: text, tableId: text }).strict();
 const VoidBody = z.object({ actor: text, reason: text }).strict();
 const ConfigBody = z.object({ configKey: text, version: z.number(), gameId: text, gameVersion: text, config: z.record(z.unknown()), effectiveFrom: instant.optional(), createdBy: text }).strict();
@@ -54,6 +55,8 @@ export function buildRgsApp(service: RgsService, opts: CreateAppOptions = {}): F
   });
   app.post('/v1/instant-rounds', async (req) => service.openInstant(InstantBody.parse(req.body)));
   app.post('/v1/rounds/:roundId/play', async (req) => service.play({ roundId: param(req, 'roundId'), ...PlayBody.parse(req.body) }));
+  app.post('/v1/rounds/:roundId/actions', async (req) => wire(await service.act({ roundId: param(req, 'roundId'), ...ActionBody.parse(req.body) })));
+  app.get('/v1/players/:playerId/rounds/:roundId/hand', async (req) => wire(await service.ownHand(param(req, 'roundId'), param(req, 'playerId'))));
   app.get('/v1/players/:playerId/bets/:betId', async (req) => wire(await guard.run('getBet', () => bets.get(param(req, 'betId'), param(req, 'playerId')))));
   app.get('/v1/players/:playerId/history', async (req) => {
     const { limit, cursor } = HistoryQuery.parse(req.query);

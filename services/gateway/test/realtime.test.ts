@@ -133,6 +133,24 @@ describe('who gets what', () => {
     expect(JSON.stringify(b.messages)).not.toContain(p.playerId);
     expect(JSON.stringify(b.messages)).not.toContain('b1');
   });
+  it('the cards of a table are for everybody, those of a round for one player only for that player', async () => {
+    const i = await instance();
+    const [p, q] = [await k.register(), await k.register()];
+    const [a, b] = [await i.connect(p.token), await i.connect(q.token)];
+    for (const c of [a, b]) for (const t of ['table:cards', 'table:alone', 'me']) await c.subscribe(t);
+    const view = { version: 0, phase: 'playing', commitment: 'c'.repeat(64), dealer: { cards: ['9D'], hidden: 1, total: 9, soft: false, blackjack: false }, seats: [{ seat: 0, turn: 0, active: 0, insured: null, decideBy: at, hands: [{ cards: ['TH', '6S'], total: 16, soft: false, state: 'playing', doubled: false, result: null }] }] };
+    await publish('rgs.hand.dealt@1', { ...ref('cards'), playerId: null, view, dealtAt: at });
+    await publish('rgs.hand.action@1', { ...ref('cards'), playerId: null, seat: 0, hand: 0, action: 'stand', automatic: true, view: { ...view, version: 1 }, actedAt: at });
+    await publish('rgs.hand.dealt@1', { ...ref('alone'), playerId: p.playerId, view, dealtAt: at });
+    await publish('rgs.hand.action@1', { ...ref('alone'), playerId: p.playerId, seat: 0, hand: 0, action: 'hit', automatic: false, view: { ...view, version: 1 }, actedAt: at });
+    await vi.waitFor(() => expect(a.events()).toHaveLength(4));
+    await vi.waitFor(() => expect(b.events()).toHaveLength(2));
+    expect(b.events().map((m) => [m.channel, m.event, m.payload])).toEqual([
+      ['table:cards', 'hand.dealt', { roundId: 'r1', hand: view }], ['table:cards', 'hand.action', { roundId: 'r1', seat: 0, action: 'stand', automatic: true, hand: { ...view, version: 1 } }],
+    ]);
+    expect(a.events('me').map((m) => [m.event, m.payload.roundId, m.payload.tableId])).toEqual([['hand.dealt', 'r1', 'alone'], ['hand.action', 'r1', 'alone']]);
+    expect(a.events('table:alone')).toEqual([]);
+  });
   it('the channel of somebody else cannot be named', async () => {
     const i = await instance();
     const [p, q] = [await k.register(), await k.register()];

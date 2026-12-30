@@ -226,3 +226,33 @@ describe('health', () => {
     expect([r.statusCode, r.json()]).toEqual([503, { ready: false, reasons: ['not_running'] }]);
   });
 });
+
+describe('a hand over HTTP', () => {
+  it('is played by its player, once per action, and shows amounts as text', async () => {
+    const { roundId } = await k.handRound(await k.blackjack());
+    const p = k.player(1_000n);
+    expect((await call('POST', `/v1/rounds/${roundId}/bets`, bet({ playerId: p, selection: { seat: 1 } }))).json()).toMatchObject({ state: 'ACCEPTED', betType: 'main', seat: 1 });
+    expect((await call('GET', `/v1/players/${p}/rounds/${roundId}/hand`)).json()).toMatchObject({ round: { state: 'OPEN', play: { hand: null, taken: [1] } }, seats: [{ seat: 1, legal: [], stakes: [{ amount: '100', payout: null }] }] });
+    k.skewMs = 20_000;
+    k.shoe(['', '5 6 9', '', '7 T']);
+    await k.service.advancer.advance(roundId);
+    const hand = (await call('GET', `/v1/players/${p}/rounds/${roundId}/hand`)).json();
+    expect(hand.seats[0].legal).toContainEqual({ action: 'double', hand: 0, stake: '100' });
+    const act = (o: object = {}) => call('POST', `/v1/rounds/${roundId}/actions`, { playerId: p, seat: 1, turn: 0, action: 'double', actionId: 'd', ...o });
+    for (const o of [{ turn: '0' }, { seat: undefined }, { extra: 1 }, { action: 5 }, { action: 'a\u0000b' }]) expect((await act(o)).statusCode, JSON.stringify(o)).toBe(400);
+    expect((await act({ playerId: 'other' })).statusCode).toBe(404);
+    const refused = await act({ action: 'split' });
+    expect([refused.statusCode, refused.json().error.detail]).toEqual([409, { reason: 'illegal_action', legal: ['stand', 'hit', 'double'] }]);
+    const done = await act();
+    expect([done.statusCode, done.json()]).toMatchObject([200, { round: { state: 'SETTLED', results: { dealer: { total: 17 } } }, seats: [{ stakes: [{ payout: '200' }, { betType: 'double', payout: '200' }] }] }]);
+    expect((await act()).statusCode).toBe(200);
+    expect((await call('GET', `/v1/players/${k.player()}/rounds/${roundId}/hand`)).statusCode).toBe(404);
+    expect((await call('GET', `/v1/audit/rounds/${roundId}`)).json()).toMatchObject({ shoeWithheld: false, actions: [{ action: 'double', automatic: false }], verification: { ok: true } });
+    k.skewMs = 0;
+  });
+  it('writes no cards, seeds or states to the log', async () => {
+    const text = logs.join('');
+    expect(text).toContain('/actions');
+    expect(text).not.toMatch(/"[A2-9TJQK][SHDC]"|5a5a5a|state_?hash|"salt"/i);
+  });
+});

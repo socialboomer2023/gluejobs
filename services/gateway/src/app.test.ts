@@ -13,6 +13,7 @@ afterAll(async () => { await k.app.close(); await k.db.drop(); });
 const last = (): Call => k.behind.calls.at(-1)!;
 
 const BET = { betKey: 'b1', currency: 'DEMO', amount: '100', selection: { type: 'red' } };
+const ACTION = { seat: 0, turn: 0, action: 'hit', actionId: 'a1' };
 const DEPOSIT = { depositKey: 'd1', currency: 'DEMO', amount: '500', cardToken: 'tok_x' };
 const CARD = { number: '4242424242424242', expMonth: 1, expYear: 2090, cvv: '123' };
 const LIMIT = { currency: 'DEMO', kind: 'loss', period: 'day', amount: '1000' };
@@ -21,7 +22,7 @@ const ROUTES: ['GET' | 'POST' | 'PUT' | 'DELETE', string, object?][] = [
   ['POST', '/v1/auth/logout'], ['GET', '/v1/auth/sessions'], ['DELETE', '/v1/auth/sessions/x'], ['POST', '/v1/auth/password', { currentPassword: 'a', newPassword: 'b' }],
   ['GET', '/v1/me'], ['GET', '/v1/balances'], ['GET', '/v1/statement'], ['GET', '/v1/cashier'], ['POST', '/v1/cashier/card-tokens', CARD], ['POST', '/v1/deposits', DEPOSIT], ['GET', '/v1/deposits'], ['GET', '/v1/deposits/x'],
   ['GET', '/v1/tables'], ['GET', '/v1/tables/t/round'], ['GET', '/v1/rounds/r'], ['POST', '/v1/rounds/r/bets', BET], ['POST', '/v1/instant-rounds', { roundKey: 'k', tableId: 't' }], ['POST', '/v1/rounds/r/play', { clientSeed: 'seed' }],
-  ['GET', '/v1/bets/b'], ['GET', '/v1/history'], ['GET', '/v1/limits'], ['PUT', '/v1/limits', LIMIT], ['DELETE', '/v1/limits/pending?currency=DEMO&kind=loss&period=day'], ['POST', '/v1/self-exclusion', { days: 7, confirm: true }],
+  ['POST', '/v1/rounds/r/actions', ACTION], ['GET', '/v1/rounds/r/hand'], ['GET', '/v1/bets/b'], ['GET', '/v1/history'], ['GET', '/v1/limits'], ['PUT', '/v1/limits', LIMIT], ['DELETE', '/v1/limits/pending?currency=DEMO&kind=loss&period=day'], ['POST', '/v1/self-exclusion', { days: 7, confirm: true }],
   ['GET', '/v1/play-session'], ['POST', '/v1/play-session'], ['POST', '/v1/play-session/s/reality-check'], ['POST', '/v1/play-session/s/end'],
 ];
 const PUBLIC = ['GET /v1/config', 'POST /v1/auth/register', 'POST /v1/auth/login', 'POST /v1/auth/refresh', 'POST /v1/psp/webhooks'];
@@ -70,7 +71,7 @@ describe('a player acts only for themselves', () => {
       for (const id of named) expect(id, JSON.stringify(c)).toBe(me.playerId);
     }
   });
-  it.each([['POST', '/v1/deposits', DEPOSIT], ['POST', '/v1/rounds/r/bets', BET], ['PUT', '/v1/limits', LIMIT], ['POST', '/v1/self-exclusion', { days: 7, confirm: true }], ['POST', '/v1/cashier/card-tokens', CARD], ['POST', '/v1/instant-rounds', { roundKey: 'k', tableId: 't' }], ['POST', '/v1/rounds/r/play', { clientSeed: 's' }], ['POST', '/v1/play-session', {}]] as const)('%s %s with the id of somebody else is refused', async (method, url, body) => {
+  it.each([['POST', '/v1/deposits', DEPOSIT], ['POST', '/v1/rounds/r/bets', BET], ['PUT', '/v1/limits', LIMIT], ['POST', '/v1/self-exclusion', { days: 7, confirm: true }], ['POST', '/v1/cashier/card-tokens', CARD], ['POST', '/v1/instant-rounds', { roundKey: 'k', tableId: 't' }], ['POST', '/v1/rounds/r/play', { clientSeed: 's' }], ['POST', '/v1/rounds/r/actions', ACTION], ['POST', '/v1/play-session', {}]] as const)('%s %s with the id of somebody else is refused', async (method, url, body) => {
     const n = k.behind.calls.length;
     for (const extra of [{ playerId: other.playerId }, { actor: 'ops' }]) expect((await k.request(method, url, { token: me.token, body: { ...body, ...extra } })).status).toBe(400);
     expect(k.behind.calls).toHaveLength(n);
@@ -100,7 +101,7 @@ describe('requests', () => {
   it('money is text in minor units, bodies are strict and small', async () => {
     const bad: [string, object][] = [
       ['/v1/deposits', { ...DEPOSIT, amount: 500 }], ['/v1/deposits', { ...DEPOSIT, amount: '0' }], ['/v1/deposits', { ...DEPOSIT, amount: '-5' }], ['/v1/deposits', { ...DEPOSIT, amount: '5.5' }], ['/v1/deposits', { ...DEPOSIT, currency: 'demo' }],
-      ['/v1/rounds/r/bets', { ...BET, amount: '1e3' }], ['/v1/rounds/r/bets', { ...BET, payout: '9' }], ['/v1/self-exclusion', { days: 3, confirm: true }], ['/v1/self-exclusion', { days: 7 }],
+      ['/v1/rounds/r/bets', { ...BET, amount: '1e3' }], ['/v1/rounds/r/bets', { ...BET, payout: '9' }], ...[{ seat: -1 }, { seat: '0' }, { turn: 0.5 }, { action: 'Hit!' }, { actionId: '#1' }, { stake: '100' }].map((o): [string, object] => ['/v1/rounds/r/actions', { ...ACTION, ...o }]), ['/v1/self-exclusion', { days: 3, confirm: true }], ['/v1/self-exclusion', { days: 7 }],
     ];
     for (const [url, body] of bad) expect((await k.request('POST', url, { token: me.token, body })).status, JSON.stringify(body)).toBe(400);
     expect((await k.request('POST', '/v1/deposits', { token: me.token, body: { ...DEPOSIT, depositKey: 'x'.repeat(70_000) } })).status).toBe(413);

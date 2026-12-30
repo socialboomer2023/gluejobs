@@ -48,7 +48,7 @@ const BUSINESS: Record<Exclude<ServiceName, 'operator' | 'monitor' | 'backoffice
   rgs: {
     gateway: [
       'GET /v1/tables', 'GET /v1/tables/:tableId/round', 'GET /v1/rounds/:roundId', 'POST /v1/rounds/:roundId/bets', 'POST /v1/instant-rounds', 'POST /v1/rounds/:roundId/play',
-      'GET /v1/players/:playerId/bets/:betId', 'GET /v1/players/:playerId/history',
+      'POST /v1/rounds/:roundId/actions', 'GET /v1/players/:playerId/rounds/:roundId/hand', 'GET /v1/players/:playerId/bets/:betId', 'GET /v1/players/:playerId/history',
     ],
     backoffice: ['GET /v1/players/:playerId/history', 'GET /v1/rounds/:roundId'],
     operator: [

@@ -1,5 +1,5 @@
 import type { Handlers, Tx } from '@gp/consumer';
-import { playerIdsOf, type EventEnvelope, type EventName } from '@gp/contracts';
+import { playerIdsOf, type EventEnvelope, type EventName, type HandView } from '@gp/contracts';
 import type { Pool } from '@gp/db';
 import { hashToken, randomToken } from '@gp/auth-kit';
 import { Accounts, type Identity } from './accounts';
@@ -7,7 +7,7 @@ import { Accounts, type Identity } from './accounts';
 /** Never change it: under this name the events are remembered that have been processed. */
 export const REALTIME_GROUP = 'gateway-realtime';
 export const REALTIME_TOPICS = ['rgs.round', 'rgs.bet', 'cashier.deposit', 'ledger.entry', 'player'];
-export const REALTIME_IGNORED: EventName[] = ['player.created@1', 'player.kyc_level_set@1', 'rgs.hand.dealt@1', 'rgs.hand.action@1'];
+export const REALTIME_IGNORED: EventName[] = ['player.created@1', 'player.kyc_level_set@1'];
 
 /** After this, an event is removed, and one that arrives that late is not shown any more. A client that was away longer starts anew. */
 export const RETENTION_MS = 60 * 60_000;
@@ -35,6 +35,8 @@ export function realtimeHandlers(appended: () => void): Handlers {
     'rgs.round.resolved@1': (e, tx) => tell(e, tx, tableChannel(e.payload.tableId), 'round.resolved', { roundId: e.payload.roundId, results: e.payload.results, resolvedAt: e.payload.resolvedAt }),
     'rgs.round.settled@1': (e, tx) => tell(e, tx, tableChannel(e.payload.tableId), 'round.settled', { roundId: e.payload.roundId, settledAt: e.payload.settledAt }),
     'rgs.round.voided@1': (e, tx) => tell(e, tx, tableChannel(e.payload.tableId), 'round.voided', { roundId: e.payload.roundId, reason: e.payload.reason }),
+    'rgs.hand.dealt@1': (e, tx) => hand(e, tx, 'hand.dealt', {}),
+    'rgs.hand.action@1': (e, tx) => hand(e, tx, 'hand.action', { seat: e.payload.seat, action: e.payload.action, automatic: e.payload.automatic }),
     'rgs.bet.placed@1': (e, tx) => bet(e, tx, 'bet.placed', {}),
     'rgs.bet.settled@1': (e, tx) => bet(e, tx, 'bet.settled', { payout: e.payload.payout }),
     'rgs.bet.voided@1': (e, tx) => bet(e, tx, 'bet.voided', {}),
@@ -53,6 +55,11 @@ export function realtimeHandlers(appended: () => void): Handlers {
     },
   };
 
+  /** At a table everybody watches. A round for one player is that player's business: its cards go only to them. */
+  function hand(e: EventEnvelope<{ playerId: string | null; roundId: string; tableId: string; view: HandView }>, tx: Tx, type: string, more: object) {
+    const { playerId, roundId, tableId, view } = e.payload;
+    return playerId === null ? tell(e, tx, tableChannel(tableId), type, { roundId, ...more, hand: view }) : tell(e, tx, playerChannel(playerId), type, { roundId, tableId, ...more, hand: view });
+  }
   function bet(e: EventEnvelope<{ playerId: string; betId: string; roundId: string; tableId: string; currency: string; betType: string; amount: string }>, tx: Tx, type: string, more: object) {
     const { playerId, betId, roundId, tableId, currency, betType, amount } = e.payload;
     return tell(e, tx, playerChannel(playerId), type, { betId, roundId, tableId, currency, betType, amount, ...more });
