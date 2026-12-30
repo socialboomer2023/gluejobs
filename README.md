@@ -78,7 +78,7 @@ The body limit of 64 KiB and empty JSON bodies apply to `rng`, `rules` and `rgs`
 - `settleRound`: detect duplicate and omitted bets.
 - Reaper: verify the contents of the reserve entry it finds, not only that it exists.
 - Restricted database role for each service.
-- Upgrade to zod 4.6.6 or later and to a current vitest: `npm audit` reports advisories for the versions in use. The one for zod (memory use when an oversized array is validated) is worked around for the weights of a draw only; other array schemas rely on the body limit.
+- **Upgrade to zod 4.6.6 or later** ([GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5), the one advisory that `npm audit` still reports): validating an array far above its limit costs memory and time. It is a runtime dependency and the upgrade is a major one for every service, so it is a task of its own. Until then: the services that people outside can reach (gateway, back office), and rules, game engine, cashier and RNG, take bodies of at most 64 KiB, with which the independent review measured 62 ms for the worst request; the known places have a length check of their own before the validation. Ledger, wallet and player service take up to 1 MiB, from our own services only.
 - Pagination for reconciliation and audit, and an external anchor for the ledger chain heads.
 - Self-exclusion limits per jurisdiction: `minSelfExclusionMs` (24 hours) and `maxSelfExclusionMs` (100 years) are one setting for all players.
 - RNG (next plan): a keyed MAC for every draw and reseed log entry, with a key held outside the database, checked on replay and in the audit; publication of round commitments and chain heads to an external append-only store.
@@ -94,6 +94,8 @@ The body limit of 64 KiB and empty JSON bodies apply to `rng`, `rules` and `rgs`
 - Rules: archiving of `authorizations`, `decisions` and `applied_entries`; a hash chain over the audit trail.
 - Player: an operation to change the KYC level after registration, which must emit `player.kyc_level_set`.
 - Wallet `deposit`/`reserve`: a `CURRENCY_INACTIVE` answer to a retry after an earlier ambiguous `LEDGER_UNAVAILABLE` is not final (the first attempt may still land); retry with the same key/ids once the currency is active, or query the ledger entry.
+
+Licences: `qrcode-terminal` 0.12.0, the only package that the back office brings for its command line, is under the Apache License 2.0 according to its own `package.json` and `LICENSE`; the QR code generator in it names the MIT licence.
 
 ## Running the tests
 

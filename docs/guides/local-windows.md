@@ -36,7 +36,7 @@ git checkout claude/exciting-albattani-ifc6py
 npm install
 ```
 
-`npm install` may end with a line such as "3 vulnerabilities". That is a list of known weaknesses in packages that we use, not a sign that something is wrong on your laptop, and everything works all the same. What we know of is in the [README](../../README.md#known-follow-ups). Do not run `npm audit fix --force`: it installs versions that nobody has tried here.
+`npm install` may end with a line such as "1 high severity vulnerability". That is a list of known weaknesses in packages that we use, not a sign that something is wrong on your laptop, and everything works all the same. What we know of is in the [README](../../README.md#known-follow-ups). Do not run `npm audit fix --force`: it installs versions that nobody has tried here.
 
 Only for b), PostgreSQL without Docker: tell the stack where it is. Replace `YOUR-PASSWORD`; characters such as `@ : / #` in it must be written as `%40 %3A %2F %23`.
 
