@@ -177,6 +177,24 @@ describe('coming back', () => {
     expect(b.events().map((m) => m.seq)).toEqual(Array.from({ length: 451 }, (_, n) => n + 2));
     expect(b.messages.some((m) => m.type === 'resync')).toBe(false);
   });
+  it('and those who are further on are told nothing twice', async () => {
+    const i = await instance({ pollMs: 3_600_000 }, false); // looks only when it is told to
+    const { token } = await k.register();
+    const written = (n: number) => vi.waitFor(async () => expect((await k.db.pool.query(`select 1 from realtime_events where channel = 'table:calm'`)).rowCount).toBe(n));
+    const a = await i.connect(token);
+    await a.subscribe('table:calm');
+    for (let n = 1; n <= 20; n++) await lock('calm', `r${n}`);
+    await written(20);
+    i.sockets.wake();
+    await vi.waitFor(() => expect(a.events()).toHaveLength(20));
+    await lock('calm', 'r21');
+    await written(21);
+    const b = await i.connect(token);
+    await b.subscribe('table:calm', 3); // now both are behind, by one event and by eighteen
+    await vi.waitFor(() => expect([a.events('table:calm').at(-1).seq, b.events('table:calm').at(-1)?.seq]).toEqual([21, 21]));
+    expect(a.events().map((m) => m.seq)).toEqual(Array.from({ length: 21 }, (_, n) => n + 1));
+    expect(b.events().map((m) => m.seq)).toEqual(Array.from({ length: 18 }, (_, n) => n + 4));
+  });
   it('is told to load everything anew when that is gone, or its number is not one of ours', async () => {
     const i = await instance();
     const { token } = await k.register();

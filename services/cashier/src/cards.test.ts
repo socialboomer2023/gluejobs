@@ -139,6 +139,16 @@ describe('notifications of the provider', () => {
     expect((await k.deposits.get(q.playerId, d.depositId)).state).toBe('CREDITED');
     expect((await send(p)).body).toEqual({ received: true, duplicate: true });
   });
+  it('makes no work a second time', async () => {
+    const slow = k.cashierWith({ pendingPollMs: 3_600_000, expireMs: 86_400_000 });
+    const d = await slow.create(await k.request(CARD.processing));
+    const p = event(`charge:${d.depositId}`);
+    await send(p);
+    expect(await slow.runDue(100)).toBe(1); // still not decided
+    expect((await send(p)).body.duplicate).toBe(true);
+    expect(await slow.runDue(100)).toBe(0);
+    await k.settle(slow);
+  });
   it('is not believed: a lie about success credits nobody', async () => {
     const d = await k.deposits.create(await k.request(CARD.declined));
     expect((await send(event(`charge:${d.depositId}`))).status).toBe(200);

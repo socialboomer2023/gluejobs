@@ -238,6 +238,55 @@ describe('two workers on one deposit', () => {
   });
 });
 
+describe('decisions that rest on something that has changed', () => {
+  /** A pool that holds the statements that match until `n` of them have come, so that all have read the same row before. */
+  const together = (pattern: RegExp, n: number) => {
+    let waiting: (() => void)[] = [];
+    return new Proxy(k.db.pool, { get: (pool, name) => {
+      if (name !== 'query') { const v = Reflect.get(pool, name, pool) as unknown; return typeof v === 'function' ? v.bind(pool) : v; }
+      return async (text: string, params?: unknown[]) => {
+        if (pattern.test(text)) await new Promise<void>((go) => { waiting.push(go); if (waiting.length >= n) { for (const w of waiting) w(); waiting = []; } setTimeout(go, 500); });
+        return pool.query(text, params);
+      };
+    } });
+  };
+  it('two workers that both take their attempt for the first: one of them learns of the other', async () => {
+    const q = await k.request();
+    let calls = 0;
+    const wallet = { ...k.books.wallet, deposit: async (d: Parameters<typeof k.books.wallet.deposit>[0]) => {
+      if (++calls === 1) throw Object.assign(down(), { code: 'RULE_VIOLATION', detail: { rule: 'loss_limit' } });
+      await new Promise((ok) => setTimeout(ok, 100));
+      return k.books.wallet.deposit(d);
+    } };
+    const c = k.cashier({ pool: together(/set credit_attempts/, 2), wallet, timings: { leaseMs: 1, retry: { baseMs: 1, maxMs: 1 }, pendingPollMs: 1 } });
+    const creating = c.create(q);
+    for (let i = 0; i < 200 && (await k.query('select 1 from deposits where player_id = $1 and state = $2', [q.playerId, 'AUTHORIZED'])).length === 0; i++) await new Promise((ok) => setTimeout(ok, 1));
+    k.skewMs += 100;
+    await c.runDue(100);
+    const d = await creating;
+    k.skewMs += 11 * 60_000;
+    await c.runDue(100);
+    const [r] = await k.query('select state, refund_state from deposits where deposit_id = $1', [d.depositId]);
+    // Credited and refunded would be a gift; so would be neither.
+    expect(k.books.balance(q.playerId)).toBe(r.state === 'CREDITED' ? 500n : 0n);
+    expect(r.refund_state === null).toBe(r.state === 'CREDITED');
+  });
+  it('a charge without an answer is not taken for none while it can still arrive', async () => {
+    const q = await k.request();
+    k.books.faults.next('charge', 'late');
+    const c = k.cashierWith({ retry: { baseMs: 1, maxMs: 1 } });
+    k.books.faults.next('status', 'before');
+    const d = await c.create(q);
+    k.books.rule = 'self_exclusion';
+    for (let i = 0; i < 10; i++) { k.skewMs += 5; await c.runDue(100); }
+    expect((await k.deposits.get(q.playerId, d.depositId)).state).toBe('AUTHORIZING');
+    await k.books.faults.land();
+    await k.settle();
+    expect(await k.deposits.get(q.playerId, d.depositId)).toMatchObject({ state: 'FAILED', refund: { state: 'done' } });
+    expect(k.books.balance(q.playerId)).toBe(0n);
+  });
+});
+
 describe('refund by an operator', () => {
   const credited = async () => { const q = await k.request(); const d = await k.deposits.create(q); expect(d.state).toBe('CREDITED'); return { q, d }; };
   const A = '11111111-1111-4111-8111-111111111111';
@@ -265,6 +314,21 @@ describe('refund by an operator', () => {
     const { q, d } = await credited();
     k.books.faults.next('debit', 'late', 'before');
     await k.deposits.requestRefund(q.playerId, d.depositId, request(2));
+    await k.settle();
+    expect(await k.deposits.get(q.playerId, d.depositId)).toMatchObject({ state: 'REFUNDED' });
+    expect(k.books.balance(q.playerId)).toBe(0n);
+  });
+  it('nor for one that failed, when the player has spent the money meanwhile', async () => {
+    const { q, d } = await credited();
+    k.books.faults.next('debit', 'late');
+    const c = k.cashierWith({ retry: { baseMs: 1, maxMs: 1 } });
+    await c.requestRefund(q.playerId, d.depositId, request(6));
+    const spent = `wallet:spent:${d.depositId}`;
+    k.books.entries.set(spent, { kind: 'reserve', postings: [{ accountId: `player:${q.playerId}:cash`, amount: -1n }, { accountId: 'house:wagers', amount: 1n }] });
+    for (let i = 0; i < 10; i++) { k.skewMs += 5; await c.runDue(100); }
+    expect((await k.deposits.get(q.playerId, d.depositId)).refund).toMatchObject({ state: 'pending' });
+    k.books.entries.delete(spent); // the stake came back, and now the first request arrives
+    await k.books.faults.land();
     await k.settle();
     expect(await k.deposits.get(q.playerId, d.depositId)).toMatchObject({ state: 'REFUNDED' });
     expect(k.books.balance(q.playerId)).toBe(0n);

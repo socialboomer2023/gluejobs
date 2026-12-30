@@ -190,6 +190,29 @@ describe('when the ledger does not answer', () => {
     expect((await k.requests.get(debit.requestId)).state).toBe('EXECUTED');
     expect(cash(player)).toBe(0n);
   });
+  it('a refusal does not end a request while another worker is posting it', async () => {
+    await people();
+    const player = k.player();
+    let second!: () => void;
+    const begun = new Promise<void>((ok) => { second = ok; });
+    let calls = 0;
+    const ledger = { ...k.books.ledger, post: async (q: Parameters<typeof k.books.ledger.post>[0]) => {
+      if (++calls === 1) { await begun; return k.books.ledger.post(q); } // refused: there is no money yet
+      second();
+      await new Promise((ok) => setTimeout(ok, 100));
+      k.books.entries.set(`gift:${player}`, { client: 'wallet', idempotencyKey: 'gift', kind: 'deposit', currency: 'DEMO', postings: [{ accountId: `player:${player}:cash`, amount: 700n }] });
+      return k.books.ledger.post(q);
+    } };
+    const r = k.newRequests({ ledger, timings: { leaseMs: 1, retry: { baseMs: 1, maxMs: 1 } } });
+    const asking = r.adjust(maker.me, maker.actor, k.adjustment(player, { direction: 'debit' }));
+    for (let i = 0; i < 200 && calls < 1; i++) await new Promise((ok) => setTimeout(ok, 1));
+    k.skewMs += 100;
+    await r.runDue();
+    const { requestId } = await asking;
+    await settle();
+    expect((await k.requests.get(requestId)).state).toBe('EXECUTED');
+    expect(cash(player)).toBe(200n);
+  });
   it('a service that dies at any boundary: another one finishes, once', async () => {
     let n = 0;
     for (; n < 60; n++) {
