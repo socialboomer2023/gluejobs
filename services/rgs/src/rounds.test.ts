@@ -18,7 +18,7 @@ describe('rounds of a live table', () => {
     expect(r.bettingMsLeft).toBeGreaterThan(0);
     expect(r.bettingMsLeft).toBeLessThanOrEqual(20_000);
     expect(new Date(r.closesAt).getTime() - new Date(r.serverTime).getTime()).toBe(r.bettingMsLeft);
-    expect(await k.outbox(roundId)).toMatchObject([{ topic: 'rgs.round.opened', partition_key: roundId, payload: { sequence: 1, mode: 'live' } }]);
+    expect(await k.outbox(roundId)).toMatchObject([{ topic: 'rgs.round.opened', partition_key: roundId, payload: { sequence: 1, mode: 'live', playerId: null } }]);
     const [opened] = await k.query('select data from round_events where round_id = $1', [roundId]);
     expect(opened.data).toMatchObject({ configHash: expect.stringMatching(/^[0-9a-f]{64}$/), drawPlan: r.drawPlan, configVersion: 1 });
   });

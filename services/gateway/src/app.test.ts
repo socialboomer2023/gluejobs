@@ -85,6 +85,10 @@ describe('a player acts only for themselves', () => {
     expect(last().path).toBe(`/v1/players/${me.playerId}/deposits/${evil}`);
     expect((await k.request('GET', '/v1/deposits/%2e%2e', { token: me.token })).status).toBeGreaterThanOrEqual(400);
   });
+  it('a round is asked for with the player who wants to see it', async () => {
+    await k.request('GET', '/v1/rounds/r1', { token: me.token });
+    expect(last()).toMatchObject({ service: 'rgs', method: 'GET', path: `/v1/players/${me.playerId}/rounds/r1` });
+  });
   it('the play session of another player cannot be confirmed or ended', async () => {
     k.behind.answers.set('rules GET', () => ({ session: { id: 'mine' } }));
     const n = () => k.behind.calls.filter((c) => c.method === 'POST' && c.path.startsWith('/v1/sessions/')).length;

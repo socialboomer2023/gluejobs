@@ -66,7 +66,7 @@ async function publish(name: EventName, payload: object, occurredAt = new Date()
   const def = EVENTS[name];
   const key = def.key(payload as never);
   const id = `${def.producer}:${++outbox}`;
-  await broker.publish(def.topic, key, { id, type: name.split('@')[0]!, version: 1, key, occurredAt: occurredAt.toISOString(), producer: def.producer, payload });
+  await broker.publish(def.topic, key, { id, type: name.split('@')[0]!, version: Number(name.split('@')[1]), key, occurredAt: occurredAt.toISOString(), producer: def.producer, payload });
   return id;
 }
 const at = '2026-01-01T00:00:00.000Z';
@@ -150,6 +150,37 @@ describe('who gets what', () => {
     ]);
     expect(a.events('me').map((m) => [m.event, m.payload.roundId, m.payload.tableId])).toEqual([['hand.dealt', 'r1', 'alone'], ['hand.action', 'r1', 'alone']]);
     expect(a.events('table:alone')).toEqual([]);
+  });
+  it('a round for one player is that player\'s business from beginning to end', async () => {
+    const i = await instance();
+    const [p, q] = [await k.register(), await k.register()];
+    const [a, b] = [await i.connect(p.token), await i.connect(q.token)];
+    for (const c of [a, b]) for (const t of ['table:own', 'table:shared', 'me']) await c.subscribe(t);
+    const story = async (tableId: string, playerId: string | null, o: { mode: string; drawMode: string }) => {
+      const r = { ...ref(tableId, `${tableId}-1`), playerId };
+      await publish('rgs.round.opened@2', { ...r, ...pinned, sequence: 1, ...o, openedAt: at, closesAt: at });
+      await publish('rgs.round.locked@2', { ...r, lockedAt: at });
+      await publish('rgs.round.resolved@2', { ...r, ...pinned, results: { dealer: { cards: ['9D', 'TS'] } }, outcomeHash: 'a'.repeat(64), resolvedAt: at });
+      await publish('rgs.round.settled@2', { ...r, settledAt: at, totals: [] });
+      await publish('rgs.round.voided@2', { ...r, reason: 'operator', voidedAt: at });
+    };
+    await story('own', p.playerId, { mode: 'instant', drawMode: 'fair' });
+    await story('shared', null, { mode: 'live', drawMode: 'standard' });
+    // From an engine that does not say yet whose round it is: that it is somebody's own can be seen, so nobody is told.
+    await publish('rgs.round.opened@1', { ...ref('own', 'own-old'), ...pinned, sequence: 2, mode: 'instant', drawMode: 'fair', openedAt: at, closesAt: at });
+    await publish('rgs.round.opened@1', { ...ref('shared', 'shared-last'), ...pinned, sequence: 2, mode: 'live', drawMode: 'standard', openedAt: at, closesAt: at });
+    for (const c of [a, b]) await c.next((m) => m.payload?.roundId === 'shared-last');
+    await vi.waitFor(() => expect(a.events('me')).toHaveLength(5));
+    await new Promise((ok) => setTimeout(ok, 200)); // for what must not come
+    const all = ['round.opened', 'round.locked', 'round.resolved', 'round.settled', 'round.voided'];
+    expect(a.events('me').map((m) => m.event)).toEqual(all);
+    for (const m of a.events('me')) expect(m.payload).toMatchObject({ roundId: 'own-1', tableId: 'own' });
+    for (const c of [a, b]) {
+      expect(c.events('table:own')).toEqual([]);
+      expect(c.events('table:shared').map((m) => m.event)).toEqual([...all, 'round.opened']);
+    }
+    expect(b.events('me')).toEqual([]);
+    expect(JSON.stringify([...b.messages, ...a.events('table:shared')])).not.toMatch(new RegExp(`own-|${p.playerId}`));
   });
   it('the channel of somebody else cannot be named', async () => {
     const i = await instance();

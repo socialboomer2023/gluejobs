@@ -1,5 +1,5 @@
 import type { Handlers, Tx } from '@gp/consumer';
-import { playerIdsOf, type EventEnvelope, type EventName, type HandView } from '@gp/contracts';
+import { playerIdsOf, type EventEnvelope, type EventName } from '@gp/contracts';
 import type { Pool } from '@gp/db';
 import { hashToken, randomToken } from '@gp/auth-kit';
 import { Accounts, type Identity } from './accounts';
@@ -22,6 +22,8 @@ export async function append(tx: Tx, channel: string, type: string, payload: obj
   await tx.query('insert into realtime_events (channel, seq, type, payload) values ($1,$2,$3,$4::jsonb)', [channel, c.last_seq, type, JSON.stringify(payload)]);
 }
 
+const opened = (p: { sequence: number; openedAt: string; closesAt: string }) => ({ sequence: p.sequence, openedAt: p.openedAt, closesAt: p.closesAt });
+
 /** `appended`: tells the sockets of this instance to look at once. Others find it at their next look. */
 export function realtimeHandlers(appended: () => void): Handlers {
   const tell = async (event: EventEnvelope, tx: Tx, channel: string, type: string, payload: object) => {
@@ -30,13 +32,19 @@ export function realtimeHandlers(appended: () => void): Handlers {
     appended(); // a little before the commit; the regular look comes right after it
   };
   return {
-    'rgs.round.opened@1': (e, tx) => tell(e, tx, tableChannel(e.payload.tableId), 'round.opened', { roundId: e.payload.roundId, sequence: e.payload.sequence, openedAt: e.payload.openedAt, closesAt: e.payload.closesAt }),
+    'rgs.round.opened@2': (e, tx) => round(e, tx, 'round.opened', opened(e.payload)),
+    'rgs.round.locked@2': (e, tx) => round(e, tx, 'round.locked', { lockedAt: e.payload.lockedAt }),
+    'rgs.round.resolved@2': (e, tx) => round(e, tx, 'round.resolved', { results: e.payload.results, resolvedAt: e.payload.resolvedAt }),
+    'rgs.round.settled@2': (e, tx) => round(e, tx, 'round.settled', { settledAt: e.payload.settledAt }),
+    'rgs.round.voided@2': (e, tx) => round(e, tx, 'round.voided', { reason: e.payload.reason }),
+    // From engines of before version 2, which did not say whose round it is. Remove them when no topic holds such events any more.
+    'rgs.round.opened@1': async (e, tx) => { if (e.payload.mode === 'live') await tell(e, tx, tableChannel(e.payload.tableId), 'round.opened', { roundId: e.payload.roundId, ...opened(e.payload) }); },
     'rgs.round.locked@1': (e, tx) => tell(e, tx, tableChannel(e.payload.tableId), 'round.locked', { roundId: e.payload.roundId, lockedAt: e.payload.lockedAt }),
     'rgs.round.resolved@1': (e, tx) => tell(e, tx, tableChannel(e.payload.tableId), 'round.resolved', { roundId: e.payload.roundId, results: e.payload.results, resolvedAt: e.payload.resolvedAt }),
     'rgs.round.settled@1': (e, tx) => tell(e, tx, tableChannel(e.payload.tableId), 'round.settled', { roundId: e.payload.roundId, settledAt: e.payload.settledAt }),
     'rgs.round.voided@1': (e, tx) => tell(e, tx, tableChannel(e.payload.tableId), 'round.voided', { roundId: e.payload.roundId, reason: e.payload.reason }),
-    'rgs.hand.dealt@1': (e, tx) => hand(e, tx, 'hand.dealt', {}),
-    'rgs.hand.action@1': (e, tx) => hand(e, tx, 'hand.action', { seat: e.payload.seat, action: e.payload.action, automatic: e.payload.automatic }),
+    'rgs.hand.dealt@1': (e, tx) => round(e, tx, 'hand.dealt', { hand: e.payload.view }),
+    'rgs.hand.action@1': (e, tx) => round(e, tx, 'hand.action', { seat: e.payload.seat, action: e.payload.action, automatic: e.payload.automatic, hand: e.payload.view }),
     'rgs.bet.placed@1': (e, tx) => bet(e, tx, 'bet.placed', {}),
     'rgs.bet.settled@1': (e, tx) => bet(e, tx, 'bet.settled', { payout: e.payload.payout }),
     'rgs.bet.voided@1': (e, tx) => bet(e, tx, 'bet.voided', {}),
@@ -55,10 +63,10 @@ export function realtimeHandlers(appended: () => void): Handlers {
     },
   };
 
-  /** At a table everybody watches. A round for one player is that player's business: its cards go only to them. */
-  function hand(e: EventEnvelope<{ playerId: string | null; roundId: string; tableId: string; view: HandView }>, tx: Tx, type: string, more: object) {
-    const { playerId, roundId, tableId, view } = e.payload;
-    return playerId === null ? tell(e, tx, tableChannel(tableId), type, { roundId, ...more, hand: view }) : tell(e, tx, playerChannel(playerId), type, { roundId, tableId, ...more, hand: view });
+  /** At a table everybody watches. A round for one player is that player's business: that there is one, its cards and its result go only to them. */
+  function round(e: EventEnvelope<{ playerId: string | null; roundId: string; tableId: string }>, tx: Tx, type: string, more: object) {
+    const { playerId, roundId, tableId } = e.payload;
+    return playerId === null ? tell(e, tx, tableChannel(tableId), type, { roundId, ...more }) : tell(e, tx, playerChannel(playerId), type, { roundId, tableId, ...more });
   }
   function bet(e: EventEnvelope<{ playerId: string; betId: string; roundId: string; tableId: string; currency: string; betType: string; amount: string }>, tx: Tx, type: string, more: object) {
     const { playerId, betId, roundId, tableId, currency, betType, amount } = e.payload;

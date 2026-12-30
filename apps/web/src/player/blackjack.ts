@@ -38,6 +38,8 @@ export function newer(old: Round | null, fresh: Round): Round {
 
 /** The round after an event of the live connection. Events can come late, twice, or after a newer answer. */
 export function applyEvent(round: Round | null, event: string, p: any): Round | null {
+  // One that names its table is an own round for one player: this page has opened it itself and knows more, or it is at another table.
+  if (event === 'round.opened' && p.tableId !== undefined) return round;
   if (event === 'round.opened') return newer(round, { roundId: p.roundId, sequence: p.sequence, state: 'OPEN', closesAt: p.closesAt, seats: round?.seats ?? null, taken: [], hand: null, commitment: null, serverSeed: null });
   if (!round || round.roundId !== p.roundId) return round;
   const to = ({ 'round.locked': 'LOCKED', 'hand.dealt': 'PLAYING', 'hand.action': 'PLAYING', 'round.resolved': 'RESOLVED', 'round.settled': 'SETTLED', 'round.voided': 'VOIDED' } as Record<string, RoundState>)[event];

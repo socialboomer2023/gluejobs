@@ -31,6 +31,7 @@ describe('a round', () => {
     expect(r).toMatchObject({ state: 'RESOLVED', hand: { version: 2 } });
     expect(applyEvent(r, 'hand.action', { roundId: 'r2', hand: hand(3) }), 'cards that come after the result are shown, the state stays').toMatchObject({ state: 'RESOLVED', hand: { version: 3 } });
     expect(applyEvent(r, 'round.voided', { roundId: 'other' })).toBe(r);
+    expect(applyEvent(r, 'round.opened', { roundId: 'r9', tableId: 'alone', sequence: 9, closesAt: 'x' }), 'an own round at another table, or one that this page has opened itself').toBe(r);
     expect(applyEvent(r, 'bet.settled', { roundId: 'r2' })).toBe(r);
     expect(applyEvent(null, 'hand.dealt', { roundId: 'r2', hand: hand(0) })).toBeNull();
   });

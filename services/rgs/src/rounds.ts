@@ -123,7 +123,9 @@ export const isOpen = (round: Pick<RoundRow, 'state' | 'closes_at'>, now: Date):
 export const lockRow = async (c: PoolClient, roundId: string): Promise<RoundRow | undefined> => (await c.query('select * from rounds where round_id = $1 for update', [roundId])).rows[0];
 export const roundRef = (r: Pick<RoundRow, 'round_id' | 'table_id' | 'game_id'>) => ({ roundId: r.round_id, tableId: r.table_id, gameId: r.game_id });
 export const pinned = (r: Pick<RoundRow, 'game_version' | 'config_key' | 'config_version'>) => ({ gameVersion: r.game_version, configKey: r.config_key, configVersion: r.config_version });
-export const emitRound = (c: PoolClient, type: string, roundId: string, payload: object) => enqueueEvent(c, { type: `rgs.round.${type}`, version: 1, key: roundId, payload, producer: 'rgs' });
+/** Says whose round it is, so that the round of one player is told to nobody else. */
+export const emitRound = (c: PoolClient, type: string, round: Pick<RoundRow, 'round_id' | 'table_id' | 'game_id' | 'player_id'>, payload: object) =>
+  enqueueEvent(c, { type: `rgs.round.${type}`, version: 2, key: round.round_id, payload: { ...roundRef(round), playerId: round.player_id, ...payload }, producer: 'rgs' });
 
 /** Bets that were not accepted yet are not accepted any more. */
 async function cancelPending(c: PoolClient, round: RoundRow, now: Date): Promise<number> {
@@ -136,7 +138,7 @@ export async function lockRound(c: PoolClient, round: RoundRow, now: Date, clien
   await c.query(`update rounds set state = 'LOCKED', locked_at = $2::timestamptz, draw_deadline_at = $2::timestamptz + draw_deadline_ms * interval '1 ms', client_seed = $3, due_at = $2::timestamptz, attempts = 0 where round_id = $1`, [round.round_id, now, clientSeed]);
   const cancelled = await cancelPending(c, round, now);
   await appendRoundEvent(c, round.round_id, 'locked', { cancelledBets: cancelled, clientSeed }, now);
-  await emitRound(c, 'locked', round.round_id, { ...roundRef(round), lockedAt: now.toISOString() });
+  await emitRound(c, 'locked', round, { lockedAt: now.toISOString() });
 }
 
 /** Ends a round without a result. In the caller's transaction, which holds the lock. The database refuses it for a drawn round. */
@@ -144,7 +146,7 @@ export async function voidRound(c: PoolClient, round: RoundRow, now: Date, reaso
   await c.query(`update rounds set state = 'VOIDED', void_reason = $2, due_at = $3, attempts = 0 where round_id = $1`, [round.round_id, reason, now]);
   const cancelled = await cancelPending(c, round, now);
   await appendRoundEvent(c, round.round_id, 'voided', { reason, cancelledBets: cancelled }, now);
-  await emitRound(c, 'voided', round.round_id, { ...roundRef(round), reason, voidedAt: now.toISOString() });
+  await emitRound(c, 'voided', round, { reason, voidedAt: now.toISOString() });
 }
 
 /** No further round uses the shoe: from now on its order may be told. In a transaction that keeps others from opening a round with it. */
@@ -228,7 +230,7 @@ export class Rounds {
     await appendRoundEvent(c, r.roundId, 'opened', {
       ...roundRef(round), ...pinned(round), ...facts, rulesVersion: game.rulesVersion, configHash: conf.configHash, drawPlan: plan as unknown as JsonObject[], commitment: r.commitment ?? null, rtpBounds: { ...rtpBounds }, ...(play ? { play } : {}),
     }, now);
-    await emitRound(c, 'opened', r.roundId, { ...roundRef(round), ...pinned(round), ...facts, openedAt: now.toISOString() });
+    await emitRound(c, 'opened', round, { ...pinned(round), ...facts, openedAt: now.toISOString() });
   }
 
   /** Opens the next round of every live table whose time has come. Returns how many. A table that fails does not stop the others. */
@@ -376,9 +378,11 @@ export class Rounds {
     };
   }
 
-  async get(roundId: string): Promise<RoundView> {
+  /** `forPlayer`: a round of somebody else is as unknown as one that does not exist. Only the back office and the engine leave it out. */
+  async get(roundId: string, forPlayer?: string): Promise<RoundView> {
+    if (forPlayer !== undefined) parseInput(playerId, forPlayer);
     const { rows: [r] } = await this.o.pool.query('select * from rounds where round_id = $1', [parseInput(id, roundId)]);
-    return r ? this.view(this.o.pool, r) : refuse(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
+    return r && (forPlayer === undefined || r.player_id === null || r.player_id === forPlayer) ? this.view(this.o.pool, r) : refuse(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
   }
 
   /** The newest round of a table, or null when it never had one. */

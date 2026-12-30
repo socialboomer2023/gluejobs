@@ -155,16 +155,21 @@ const RoundLockedV1 = z.object({ ...roundRef, lockedAt: isoInstant }).strict();
 const RoundResolvedV1 = z
   .object({ ...roundRef, ...pinned, /** As defined by the game and its version. */ results: z.record(z.unknown()), outcomeHash: z.string().regex(/^[0-9a-f]{64}$/), resolvedAt: isoInstant })
   .strict();
-const RoundSettledV1 = z
-  .object({ ...roundRef, settledAt: isoInstant, /** Accepted bets, per currency. */ totals: z.array(z.object({ currency, bets: count, wagered: sum, paid: sum }).strict()) })
-  .strict()
-  .superRefine((r, ctx) => {
-    if (new Set(r.totals.map((t) => t.currency)).size !== r.totals.length) ctx.addIssue({ code: 'custom', path: ['totals'], message: 'duplicate currency' });
-  });
+const RoundSettled = z.object({ ...roundRef, settledAt: isoInstant, /** Accepted bets, per currency. */ totals: z.array(z.object({ currency, bets: count, wagered: sum, paid: sum }).strict()) }).strict();
+const oneTotalPerCurrency = (r: { totals: { currency: string }[] }, ctx: z.RefinementCtx): void => {
+  if (new Set(r.totals.map((t) => t.currency)).size !== r.totals.length) ctx.addIssue({ code: 'custom', path: ['totals'], message: 'duplicate currency' });
+};
+const RoundSettledV1 = RoundSettled.superRefine(oneTotalPerCurrency);
 const RoundVoidedV1 = z.object({ ...roundRef, reason: z.enum(ROUND_VOID_REASONS), voidedAt: isoInstant }).strict();
 
 /** Of a round for one player, the player: nobody else has to see it. Null for a table that everybody can watch. */
 const onlyFor = playerId.nullable();
+/** Version 2 says whose round it is. Without that a consumer cannot keep the round of one player from the others. */
+const RoundOpenedV2 = RoundOpenedV1.extend({ playerId: onlyFor }).refine((r) => (r.mode === 'instant') === (r.playerId !== null), { path: ['playerId'], message: 'a round on demand has a player, a live one has none' });
+const RoundLockedV2 = RoundLockedV1.extend({ playerId: onlyFor });
+const RoundResolvedV2 = RoundResolvedV1.extend({ playerId: onlyFor });
+const RoundSettledV2 = RoundSettled.extend({ playerId: onlyFor }).superRefine(oneTotalPerCurrency);
+const RoundVoidedV2 = RoundVoidedV1.extend({ playerId: onlyFor });
 const HandDealtV1 = z.object({ ...roundRef, playerId: onlyFor, view: HandViewSchema, dealtAt: isoInstant }).strict();
 /** `automatic`: made for a seat whose time was over. `view` is complete, so that whoever has missed an event needs only the next one. */
 const HandActionV1 = z
@@ -241,11 +246,17 @@ export const EVENTS = {
   'rules.limit_changed@1': define({ topic: 'rules.limit', producer: 'rules', payload: LimitChangedV1, key: (p) => p.playerId }),
   'cashier.deposit.state_changed@1': define({ topic: 'cashier.deposit', producer: 'cashier', payload: DepositStateChangedV1, key: (p) => p.playerId }),
   'backoffice.adjustment.executed@1': define({ topic: 'backoffice.adjustment', producer: 'backoffice', payload: AdjustmentExecutedV1, key: (p) => p.playerId }),
+  /** Version 1 of these five is not emitted any more. */
   'rgs.round.opened@1': roundEvent(RoundOpenedV1),
   'rgs.round.locked@1': roundEvent(RoundLockedV1),
   'rgs.round.resolved@1': roundEvent(RoundResolvedV1),
   'rgs.round.settled@1': roundEvent(RoundSettledV1),
   'rgs.round.voided@1': roundEvent(RoundVoidedV1),
+  'rgs.round.opened@2': roundEvent(RoundOpenedV2),
+  'rgs.round.locked@2': roundEvent(RoundLockedV2),
+  'rgs.round.resolved@2': roundEvent(RoundResolvedV2),
+  'rgs.round.settled@2': roundEvent(RoundSettledV2),
+  'rgs.round.voided@2': roundEvent(RoundVoidedV2),
   'rgs.hand.dealt@1': roundEvent(HandDealtV1),
   'rgs.hand.action@1': roundEvent(HandActionV1),
   'rgs.bet.placed@1': betEvent(BetPlacedV1),

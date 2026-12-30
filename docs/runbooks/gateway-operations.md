@@ -80,6 +80,10 @@ The browser gets a ticket (30 seconds, one use) and opens `/v1/realtime?ticket=.
 | 4429 | More than 30 messages at once, or 5 per second |
 | 1006 | Cut off: no answer to a ping, or more than 256 KiB waiting and nothing of it taken for 10 seconds. A slow client that goes on reading is not cut off; its events wait in the database |
 
+Who gets what: `table:<id>` has the rounds and hands of a live table, for everybody. A round for one player goes from beginning to end only to `me` of that player, with its `tableId`; the channel of such a table stays empty. `GET /v1/rounds/:id` answers the same way: a live round to everybody, a round for one player to that player, and 404 to all others, as if it did not exist.
+
+**Upgrading from a version without this:** the gateway first, for it must know version 2 of the `rgs.round.*` events, then the engine without delay. In between `GET /v1/rounds/:id` answers 403 or 404, which the web pages do not use, and events of version 1 (result included, player not) of single-player rounds still reach the channel of the table, because they do not say whose round it is.
+
 Events are kept for an hour. A client that was away longer gets `resync` and loads the state anew. Two rounds of a table can overtake each other on their way: clients go by round id and sequence.
 
 Limits per instance, not per platform: requests per address, per login and per player, sockets (5 000). With n instances they are n times as high. There is no limit yet for attempts to open sockets with wrong tickets beyond the limits of the proxy in front.

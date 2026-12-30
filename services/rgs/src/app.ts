@@ -48,6 +48,7 @@ export function buildRgsApp(service: RgsService, opts: CreateAppOptions = {}): F
   // ---- play ----
   app.get('/v1/tables', async () => ({ tables: await guard.run('listTables', () => tables.list()) }));
   app.get('/v1/tables/:tableId/round', async (req) => ({ round: await guard.run('currentRound', () => rounds.current(param(req, 'tableId'))) }));
+  /** For the back office: the round of any player. */
   app.get('/v1/rounds/:roundId', async (req) => guard.run('getRound', () => rounds.get(param(req, 'roundId'))));
   app.post('/v1/rounds/:roundId/bets', async (req, reply) => {
     const placed = await service.placeBet({ roundId: param(req, 'roundId'), ...BetBody.parse(req.body) } as Parameters<RgsService['placeBet']>[0]);
@@ -56,6 +57,8 @@ export function buildRgsApp(service: RgsService, opts: CreateAppOptions = {}): F
   app.post('/v1/instant-rounds', async (req) => service.openInstant(InstantBody.parse(req.body)));
   app.post('/v1/rounds/:roundId/play', async (req) => service.play({ roundId: param(req, 'roundId'), ...PlayBody.parse(req.body) }));
   app.post('/v1/rounds/:roundId/actions', async (req) => wire(await service.act({ roundId: param(req, 'roundId'), ...ActionBody.parse(req.body) })));
+  /** For the gateway: a round at a table that everybody watches, or the player's own. */
+  app.get('/v1/players/:playerId/rounds/:roundId', async (req) => guard.run('getRound', () => rounds.get(param(req, 'roundId'), param(req, 'playerId'))));
   app.get('/v1/players/:playerId/rounds/:roundId/hand', async (req) => wire(await service.ownHand(param(req, 'roundId'), param(req, 'playerId'))));
   app.get('/v1/players/:playerId/bets/:betId', async (req) => wire(await guard.run('getBet', () => bets.get(param(req, 'betId'), param(req, 'playerId')))));
   app.get('/v1/players/:playerId/history', async (req) => {

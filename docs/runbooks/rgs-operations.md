@@ -60,7 +60,7 @@ A bet is `PENDING` until the wallet has reserved the stake **and** the round was
 
 **Retries.** Every call can be repeated: a bet with the same `betKey`, `play` with the same client seed, `instant-rounds` with the same `roundKey`. After a 503 the caller does not know whether the bet was accepted, and must repeat the request with the same key. A refusal by wallet or rules is final for its key; a refusal by the table's own limits is not stored.
 
-**Single-player rounds.** The order is the [provably-fair protocol](../fairness/provably-fair-v1.md): `POST /v1/instant-rounds` returns the commitment and the draw plan. **The front end must show both before it asks for the client seed.** Then bets, then `POST /v1/rounds/:id/play`. The reveal is in the answer, or in `GET /v1/rounds/:id` a little later.
+**Single-player rounds.** The order is the [provably-fair protocol](../fairness/provably-fair-v1.md): `POST /v1/instant-rounds` returns the commitment and the draw plan. **The front end must show both before it asks for the client seed.** Then bets, then `POST /v1/rounds/:id/play`. The reveal is in the answer, or in `GET /v1/players/:playerId/rounds/:id` a little later. That is the route for the gateway: a round for one player is unknown (404) to every other player. `GET /v1/rounds/:id` shows any round and is for the back office only.
 
 ## Alerts
 

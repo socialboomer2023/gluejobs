@@ -506,6 +506,8 @@ describe('a fair round', () => {
     expect(k.wallet.balance(`player:${p}:cash`)).toBe(900n + won);
     expect(k.rng.calls.filter((c) => c !== 'listDraws').slice(-4)).toEqual(['setClientSeed', 'draw', 'close', 'reveal']);
     expect(await k.events(roundId)).toContain('revealed');
+    const told = await k.query(`select topic, version, payload->>'playerId' as player from outbox where payload->>'roundId' = $1 and topic like 'rgs.round.%' order by id`, [roundId]);
+    expect(told, 'whose round it is, so that nobody else is told').toEqual(['opened', 'locked', 'resolved', 'settled'].map((t) => ({ topic: `rgs.round.${t}`, version: 2, player: p })));
   });
 
   it('is paid although the seed cannot be revealed yet, and revealed later', async () => {

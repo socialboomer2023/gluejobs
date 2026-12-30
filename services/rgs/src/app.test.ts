@@ -44,6 +44,21 @@ describe('a live table over HTTP', () => {
     expect((await call('GET', '/v1/rtp')).json()).toEqual({ totals: [] });
   });
 
+  it('a round for one player is shown to that player, one at a table to everybody', async () => {
+    const [a, b] = [k.player(), k.player()];
+    const { roundId } = (await call('POST', '/v1/instant-rounds', { playerId: a, roundKey: 'view', tableId: 'solo' })).json();
+    const see = (player: string, id = roundId) => call('GET', `/v1/players/${player}/rounds/${id}`);
+    const theirs = await see(b);
+    expect([theirs.statusCode, theirs.json()]).toMatchObject([404, { error: { code: 'NOT_FOUND', message: 'unknown round', detail: { roundId } } }]);
+    const { error } = (await see(b, 'nope')).json();
+    expect({ ...theirs.json().error, detail: {}, requestId: '' }, 'as if it did not exist').toEqual({ ...error, detail: {}, requestId: '' });
+    expect((await see(a)).json()).toMatchObject({ roundId, state: 'OPEN' });
+    expect((await call('GET', `/v1/rounds/${roundId}`)).json(), 'for the back office').toMatchObject({ roundId });
+    const live = await k.liveRound();
+    for (const p of [a, b]) expect((await see(p, live.roundId)).json()).toMatchObject({ roundId: live.roundId, state: 'OPEN' });
+    for (const bad of ['a%20b', 'a%00']) expect((await call('GET', `/v1/players/${bad}/rounds/${roundId}`)).statusCode).toBe(400);
+  });
+
   it('answers refusals with their type and status', async () => {
     const { roundId } = await k.liveRound();
     const p = k.player(50n);

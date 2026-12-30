@@ -13,7 +13,7 @@ import type { Configs } from './configs';
 import { toRgsError, unavailable, type Guard } from './errors';
 import type { Hands } from './hands';
 import { loadPlay, placedBetOf, storedDraws, type StoredDraw } from './play';
-import { ROUND_STATES, emitRound, finishShoe, goesOnWithShoe, isOpen, lockRound, lockRow, pinned, roundRef, voidRound, type RngPort, type RoundRow, type RoundState } from './rounds';
+import { ROUND_STATES, emitRound, finishShoe, goesOnWithShoe, isOpen, lockRound, lockRow, pinned, voidRound, type RngPort, type RoundRow, type RoundState } from './rounds';
 import { readTime, transaction, type Clock } from './store';
 
 /** For metrics. Names and labels never hold player data. */
@@ -269,7 +269,7 @@ export class Advancer {
     const outcomeHash = outcomeHashOf({ results, display });
     await c.query(`update rounds set state = 'RESOLVED', outcome = $2::jsonb, outcome_hash = $3, resolved_at = $4, shoe_end = $5, attempts = 0 where round_id = $1`, [round.round_id, JSON.stringify({ results, display }), outcomeHash, now, shoe?.shoeEnd ?? null]);
     await appendRoundEvent(c, round.round_id, 'resolved', { results, outcomeHash, bets: payouts.length, payoutsHash: payoutsHashOf(payouts), ...shoe }, now);
-    await emitRound(c, 'resolved', round.round_id, { ...roundRef(round), ...pinned(round), results, outcomeHash, resolvedAt: now.toISOString() });
+    await emitRound(c, 'resolved', round, { ...pinned(round), results, outcomeHash, resolvedAt: now.toISOString() });
   }
 
   private async drawAndResolve(round: RoundRow): Promise<boolean> {
@@ -408,7 +408,7 @@ export class Advancer {
         const settled = locked.state === 'SETTLING';
         await c.query('update rounds set state = $2, finished_at = $3, attempts = 0 where round_id = $1', [round.round_id, settled ? 'SETTLED' : 'VOIDED', now]);
         await appendRoundEvent(c, round.round_id, settled ? 'settled' : 'refunded', { totals }, now);
-        if (settled) await emitRound(c, 'settled', round.round_id, { ...roundRef(round), settledAt: now.toISOString(), totals });
+        if (settled) await emitRound(c, 'settled', round, { settledAt: now.toISOString(), totals });
         lag = settled ? now.getTime() - locked.resolved_at!.getTime() : undefined;
       });
       if (lag !== undefined) { this.metric('settlement_lag_ms', lag, round); this.metric('round_state', 1, round, 'SETTLED'); }

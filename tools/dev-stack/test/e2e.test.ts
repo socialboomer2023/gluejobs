@@ -201,6 +201,54 @@ describe('blackjack', () => {
     }
   }, 60_000);
 
+  it('nobody but the player can see a round for one player, while it is played and afterwards', async () => {
+    await platform.scriptedTable('bj-spy', '5S 9D 6H 8D 4S TC');
+    const [a, b] = [await register(), await register()];
+    expect((await a.deposit('10000')).state).toBe('CREDITED');
+    const { ticket } = (await http('gateway', 'POST', '/v1/realtime/ticket', b.token, {})).body;
+    const heard: any[] = [];
+    const socket = new WebSocket(`ws://127.0.0.1:${ports.gateway}/v1/realtime?ticket=${ticket}`, { headers: { origin } } as never);
+    socket.addEventListener('message', (m) => heard.push(JSON.parse(String(m.data))));
+    try {
+      await until(async () => heard.some((m) => m.type === 'hello'), 'the live connection');
+      for (const channel of ['table:bj-spy', 'table:blackjack-live']) socket.send(JSON.stringify({ type: 'subscribe', channel }));
+      await until(async () => heard.filter((m) => m.type === 'subscribed' && m.channel.startsWith('table:')).length === 2, 'the subscriptions');
+
+      /** What B gets for everything that can be asked about the round, and A for the round itself. */
+      const look = async (roundId: string, betId: string | undefined, state: RegExp) => {
+        for (const path of [`/v1/rounds/${roundId}`, `/v1/rounds/${roundId}/hand`, ...(betId ? [`/v1/bets/${betId}`] : [])]) {
+          const r = await http('gateway', 'GET', path, b.token);
+          expect([path, r.status, r.body.error?.code]).toEqual([path, 404, 'NOT_FOUND']);
+        }
+        expect(await http('gateway', 'GET', `/v1/rounds/${roundId}`, a.token)).toMatchObject({ status: 200, body: { roundId, state: expect.stringMatching(state) } });
+      };
+      const { roundId } = (await http('gateway', 'POST', '/v1/instant-rounds', a.token, { roundKey: randomUUID(), tableId: 'bj-spy' })).body;
+      await look(roundId, undefined, /^OPEN$/);
+      const bet = { betKey: randomUUID(), currency: 'DEMO', amount: '1000', selection: { seat: 0 } };
+      expect((await http('gateway', 'POST', `/v1/rounds/${roundId}/bets`, b.token, bet)).status).toBe(404);
+      const placed = await http('gateway', 'POST', `/v1/rounds/${roundId}/bets`, a.token, bet);
+      expect(placed.status).toBe(201);
+      expect((await http('gateway', 'POST', `/v1/rounds/${roundId}/play`, b.token, { clientSeed: 'theirs' })).status).toBe(404);
+      expect((await http('gateway', 'POST', `/v1/rounds/${roundId}/play`, a.token, { clientSeed: 'mine' })).body.state).toBe('PLAYING');
+      await look(roundId, placed.body.betId, /^PLAYING$/);
+      expect((await act(b.token, roundId, 0, 'stand')).status).toBe(404);
+      expect((await act(a.token, roundId, 0, 'stand')).status).toBe(200);
+      await verified(roundId);
+      await look(roundId, placed.body.betId, /^SETTLED$/);
+      expect((await http('gateway', 'GET', '/v1/tables/bj-spy/round', b.token)).status).toBe(404);
+      expect((await b.get('/v1/history')).items).toEqual([]);
+
+      // Events of rounds are on one topic. When a later round at the live table has ended, those of A's round have long been told.
+      const after = heard.length;
+      await until(async () => heard.slice(after).filter((m) => m.event === 'round.opened').length >= 2, 'rounds at the live table', 60_000);
+      expect(heard.filter((m) => m.type === 'event' && m.channel === 'table:bj-spy')).toEqual([]);
+      expect(JSON.stringify(heard)).not.toContain(roundId);
+      const live = heard.filter((m) => m.event === 'round.opened').at(-1).payload.roundId;
+      const seen = await Promise.all([a, b].map((p) => http('gateway', 'GET', `/v1/rounds/${live}`, p.token)));
+      for (const r of seen) { expect(r).toMatchObject({ status: 200, body: { roundId: live, mode: 'live' } }); expect(JSON.stringify(r.body)).not.toMatch(new RegExp(`${a.playerId}|${b.playerId}|playerId`)); }
+    } finally { socket.close(); }
+  }, 90_000);
+
   it('at a live table two players sit next to each other, and neither can play for the other', async () => {
     const [a, b] = [await register(), await register()];
     for (const p of [a, b]) expect((await p.deposit('10000')).state).toBe('CREDITED');
@@ -227,6 +275,10 @@ describe('blackjack', () => {
     }
     await verified(round.roundId);
     const { results } = (await a.get(`/v1/rounds/${round.roundId}`));
+    // Whoever watches sees the whole table, but not who sits there or for how much.
+    const watched = await (await register()).get(`/v1/rounds/${round.roundId}`);
+    expect(watched).toMatchObject({ results, play: { taken: [1, 3], hand: { seats: [{ seat: 1 }, { seat: 3 }] } } });
+    expect(JSON.stringify(watched)).not.toMatch(new RegExp(`${a.playerId}|${b.playerId}|"(playerId|stakes?|amount|payout)"`));
     expect(results.seats.map((s: any) => s.seat)).toEqual([1, 3]);
   }, 90_000);
 });
