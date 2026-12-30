@@ -6,6 +6,7 @@ import { withTimeout, type Broker } from '@gp/broker';
 import { until } from '@gp/broker/testing';
 import { CAN_KILL_KAFKA, HAS_KAFKA, testKafka, withTopicPrefix } from '@gp/broker/testing/kafka-env';
 import { compareRtp, runVerifyCli, type RuntimeOptions } from '../src/index';
+import { playSeat } from './hands.play';
 import { RED, straight } from './kit';
 import { Platform, call, type RgsInstance } from './world';
 
@@ -28,12 +29,12 @@ describe.skipIf(!HAS_KAFKA)('the whole platform over real Kafka', () => {
   }, 120_000);
 
   /** Resolves with the signal that ended the process. */
-  const child = (role: 'consumer' | 'engine', dieAfter: number): Promise<string | null> => new Promise((resolve, reject) => {
+  const child = (role: 'consumer' | 'engine' | 'dealer', dieAfter: number): Promise<string | null> => new Promise((resolve, reject) => {
     const p = spawn(process.execPath, ['--import', 'tsx', fileURLToPath(new URL('./crash-child.ts', import.meta.url))], {
       env: { ...process.env, CHILD_ROLE: role, CHILD_DB: w.rgsDb.url, CHILD_PREFIX: prefix, CHILD_DIE_AFTER: String(dieAfter), CHILD_SKEW: String(w.skewMs), CHILD_WALLET: w.wallet.url, CHILD_RNG: w.rng.url, CHILD_LEDGER: w.base.ledgerUrl },
       stdio: ['ignore', 'ignore', 'inherit'],
     });
-    const timer = setTimeout(() => p.kill('SIGTERM'), 90_000);
+    const timer = setTimeout(() => p.kill('SIGTERM'), 150_000);
     p.on('error', reject);
     p.on('exit', (_code, signal) => { clearTimeout(timer); resolve(signal); });
   });
@@ -93,6 +94,40 @@ describe.skipIf(!HAS_KAFKA)('the whole platform over real Kafka', () => {
       });
     }
     await expectAgreement(60);
+  });
+
+  it('blackjack: engines killed with SIGKILL between drawing and dealing, and between payments, lose no card and no stake; so do consumers', async () => {
+    // The surviving engine answers the players, but its workers sleep, so that the children do the work and die of it.
+    await start({ pollMs: 3_600_000 });
+    await w.setUpHands(rgs!);
+    const { rounds, advancer } = rgs!.runtime.service;
+    const consumers = Promise.all([child('consumer', 2), child('consumer', 4)]);
+    const state = async (roundId: string) => (await call(rgs!, 'GET', `/v1/rounds/${roundId}`)).body;
+    const work = (roundId: string, wanted: string[]) => until(async () => { await advancer.runDue(); return wanted.includes((await state(roundId)).state); }, wanted.join(), 60_000);
+    let dead = false;
+    void consumers.then(() => { dead = true; });
+    let bets = 0;
+    for (let n = 0; n < 3 || !dead; n++) {
+      const dieAfter = [2, 4, 1][n % 3]!;
+      const ids = await players(5); // others each time, so that every partition gets something
+      await rounds.openDue();
+      const { roundId } = (await rounds.current('hands'))!;
+      for (const [seat, playerId] of ids.entries()) expect((await call(rgs!, 'POST', `/v1/rounds/${roundId}/bets`, { playerId, betKey: 'b', currency: 'USD', amount: '100', selection: { seat } })).status).toBe(201);
+      w.skewMs += 61_000;
+      if ((await state(roundId)).play.shoe.roundId === roundId) expect(await child('dealer', 1)).toBe('SIGKILL');
+      expect((await state(roundId)).play.hand).toBeNull();
+      await work(roundId, ['PLAYING', 'SETTLED']);
+      // One of them walks away in the middle of the hand.
+      if ((await state(roundId)).play.hand.phase !== 'insurance') await Promise.all(ids.slice(1).map((p, i) => playSeat(rgs!, roundId, p, i + 1)));
+      if ((await state(roundId)).state === 'PLAYING') { w.skewMs += 61_000; expect(await child('engine', dieAfter)).toBe('SIGKILL'); }
+      w.skewMs += 1_000;
+      await until(async () => { await advancer.runDue(); return (await state(roundId)).finishedAt !== null; }, 'the survivor to finish the round', 90_000);
+      bets += Number((await w.rgsDb.pool.query(`select count(*) as n from bets where round_id = $1 and state = 'SETTLED'`, [roundId])).rows[0].n);
+    }
+    expect(await consumers).toEqual(['SIGKILL', 'SIGKILL']);
+    await expectAgreement(bets);
+    const { rows } = await w.rgsDb.pool.query('select action, automatic, count(*)::int as n from round_actions group by 1, 2 order by 1, 2');
+    console.log(`blackjack under SIGKILL: ${bets} stakes, ${(await rgs!.runtime.status()).rtpConsumer.duplicates} duplicates recognised, ${JSON.stringify(rows)}`);
   });
 
   it.skipIf(!CAN_KILL_KAFKA)('Kafka killed under load: rounds go on, and the totals catch up', async () => {

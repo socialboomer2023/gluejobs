@@ -2,10 +2,12 @@
  * A process that kills itself with SIGKILL, started by rgs.kafka.test.ts.
  * CHILD_ROLE=consumer: a member of the RTP group that dies after the commit of an effect and before that of the offset.
  * CHILD_ROLE=engine: a whole engine that dies when the wallet has paid a bet and before the engine has recorded it.
+ * CHILD_ROLE=dealer: the same, which dies when a shoe has been drawn and before the engine has stored it.
  */
 import type { Broker } from '@gp/broker';
 import { testKafka, withTopicPrefix } from '@gp/broker/testing/kafka-env';
 import { consume } from '@gp/consumer';
+import type { DrawRequest, DrawResult } from '@gp/contracts';
 import { createTransportPool } from '@gp/db';
 import { HttpLedgerClient } from '@gp/ledger-client';
 import { HttpRngClient } from '@gp/rng-client';
@@ -25,8 +27,11 @@ if (CHILD_ROLE === 'consumer') {
   class DeadlyWallet extends HttpWalletClient {
     override async settle(betId: string, payout: bigint): Promise<WalletBet> { const r = await super.settle(betId, payout); countdown(); return r; }
   }
+  class DeadlyRng extends HttpRngClient {
+    override async draw(r: DrawRequest): Promise<DrawResult> { const d = await super.draw(r); if (r.spec.kind === 'shuffle') countdown(); return d; }
+  }
   void new RgsRuntime({
-    pool, broker, games: productionGames(), wallet: new DeadlyWallet(CHILD_WALLET!), rng: new HttpRngClient(CHILD_RNG!), ledger: new HttpLedgerClient(CHILD_LEDGER!), pollMs: 5, leaseMs: 500,
+    pool, broker, games: productionGames(), wallet: new (CHILD_ROLE === 'dealer' ? HttpWalletClient : DeadlyWallet)(CHILD_WALLET!), rng: new (CHILD_ROLE === 'dealer' ? DeadlyRng : HttpRngClient)(CHILD_RNG!), ledger: new HttpLedgerClient(CHILD_LEDGER!), pollMs: 5, leaseMs: 500,
     now: (t) => new Date(t.getTime() + Number(CHILD_SKEW)),
   }).start();
 }
