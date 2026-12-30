@@ -1,0 +1,13 @@
+{
+  "name": "@gp/game-sdk",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./testing": "./src/coin-flip.ts"
+  },
+  "dependencies": { "@gp/contracts": "*", "@gp/idempotency": "*", "@gp/money": "*", "zod": "^3.23.0" }
+}
