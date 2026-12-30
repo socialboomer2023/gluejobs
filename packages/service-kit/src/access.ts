@@ -11,7 +11,7 @@ export const ACCESS: Record<Exclude<ServiceName, 'operator' | 'backoffice'>, Par
     rules: ['GET /v1/entries/lookup', 'GET /v1/balances/:currency', 'GET /v1/players/:playerId/activity'],
     rgs: ['GET /v1/entries/lookup'],
     cashier: ['POST /v1/entries', 'GET /v1/entries/lookup'],
-    backoffice: ['POST /v1/entries', 'GET /v1/entries/lookup', 'GET /v1/players/:playerId/entries', 'GET /v1/audit/:currency'],
+    backoffice: ['POST /v1/entries', 'GET /v1/entries/lookup', 'GET /v1/balances/:currency/:accountId', 'GET /v1/players/:playerId/entries'],
     gateway: ['GET /v1/players/:playerId/entries'],
     operator: ['GET /v1/audit/:currency', 'GET /v1/balances/:currency', 'GET /v1/balances/:currency/:accountId', 'GET /v1/entries/lookup', 'GET /v1/players/:playerId/activity'],
   },

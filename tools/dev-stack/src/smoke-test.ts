@@ -1,0 +1,121 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { until } from './wait';
+
+export interface SmokeOptions {
+  /** Base addresses without a slash at the end. */
+  gateway: string;
+  backoffice: string;
+  /** An origin that both accept. */
+  origin: string;
+  /** Asks and approves. */
+  admin: { username: string; password: string };
+  /** Another operator, for the rule of two. */
+  approver?: { username: string; password: string } | undefined;
+  /** An operator's view of the books: does the audit of the ledger agree? */
+  ledgerAudit?: ((currency: string) => Promise<{ chainOk: boolean; currencyNetZero: boolean; balanceMismatches: unknown[] }>) | undefined;
+  say?: (line: string) => void;
+}
+
+function check(ok: unknown, what: string): asserts ok { if (!ok) throw new Error(`smoke test: ${what}`); }
+
+/** One evening on the platform, through the same doors that people use: the API for players, its live connection, and the back office. */
+export async function smoke(o: SmokeOptions): Promise<{ playerId: string; balance: bigint }> {
+  const say = o.say ?? (() => undefined);
+  const call = async (base: string, method: string, path: string, token?: string, body?: object, headers: Record<string, string> = {}) => {
+    const r = await fetch(base + path, { method, headers: { origin: o.origin, ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}), ...headers }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    return { status: r.status, body: (await r.json().catch(() => ({}))) as any, cookie: r.headers.get('set-cookie') };
+  };
+  const ok = async (...a: Parameters<typeof call>) => { const r = await call(...a); check(r.status < 300, `${a[1]} ${a[2]}: ${r.status} ${JSON.stringify(r.body)}`); return r.body; };
+  const CURRENCY = 'DEMO';
+
+  const username = `smoke.${randomBytes(6).toString('hex')}`;
+  const password = randomBytes(15).toString('base64url');
+  await ok(o.gateway, 'POST', '/v1/auth/register', undefined, { username, email: `${username}@example.com`, password, ageConfirmed: true });
+  const login = await call(o.gateway, 'POST', '/v1/auth/login', undefined, { identifier: username, password });
+  check(login.status === 200 && login.cookie?.includes('HttpOnly'), 'the login gives a token, and a cookie that scripts cannot read');
+  const token: string = login.body.accessToken;
+  const me = await ok(o.gateway, 'GET', '/v1/me', token);
+  const playerId: string = me.playerId;
+  say(`registered and logged in: ${username}, player ${playerId}`);
+  const cash = async () => { const { balances } = await ok(o.gateway, 'GET', '/v1/balances', token); const b = balances.find((x: any) => x.currency === CURRENCY); return { cash: BigInt(b.cash), reserved: BigInt(b.reserved) }; };
+
+  // ---- live connection ----
+  const { ticket } = await ok(o.gateway, 'POST', '/v1/realtime/ticket', token, {});
+  const events: any[] = [];
+  const socket = new WebSocket(`${o.gateway.replace(/^http/, 'ws')}/v1/realtime?ticket=${ticket}`);
+  socket.addEventListener('message', (m) => events.push(JSON.parse(String(m.data))));
+  await new Promise<void>((go, no) => { socket.addEventListener('open', () => go()); socket.addEventListener('error', () => no(new Error('smoke test: the live connection does not open'))); });
+  try {
+    // ---- deposit ----
+    const { testCards } = await ok(o.gateway, 'GET', '/v1/cashier', token);
+    const deposit = async (number: string, amount: string) => {
+      const { token: card } = await ok(o.gateway, 'POST', '/v1/cashier/card-tokens', token, { number, expMonth: 12, expYear: new Date().getUTCFullYear() + 2, cvv: '123' });
+      let d = await ok(o.gateway, 'POST', '/v1/deposits', token, { depositKey: randomUUID(), currency: CURRENCY, amount, cardToken: card });
+      await until(async () => { d = await ok(o.gateway, 'GET', `/v1/deposits/${d.depositId}`, token); return !['CREATED', 'AUTHORIZING', 'AUTHORIZED'].includes(d.state); }, 'the deposit to be decided');
+      return d;
+    };
+    check(testCards.length > 0, 'the cashier offers test cards');
+    const real = await call(o.gateway, 'POST', '/v1/cashier/card-tokens', token, { number: '4111111111111111', expMonth: 12, expYear: 2090, cvv: '123' });
+    check(real.status === 400 && real.body.error.detail.reason === 'not_a_test_card', 'a card that could be real is refused');
+    const good = await deposit('4242424242424242', '5000');
+    check(good.state === 'CREDITED', `the deposit is credited, not ${good.state} (${good.reason})`);
+    check((await deposit('4000000000000002', '5000')).state === 'DECLINED', 'the card for declines is declined');
+    check((await cash()).cash === 5_000n, 'one deposit arrived, the other did not');
+    say('deposited 50.00 with the test card; the declined card gave nothing; a real-looking card was refused');
+
+    // ---- a round of roulette ----
+    socket.send(JSON.stringify({ type: 'subscribe', channel: 'table:roulette-live' }));
+    let round: any;
+    await until(async () => { round = (await ok(o.gateway, 'GET', '/v1/tables/roulette-live/round', token)).round; return round?.state === 'OPEN' && round.bettingMsLeft > 2_000; }, 'a round that takes bets', 90_000);
+    const bets = [{ type: 'red' }, { type: 'straight', numbers: [17] }];
+    for (const selection of bets) await ok(o.gateway, 'POST', `/v1/rounds/${round.roundId}/bets`, token, { betKey: randomUUID(), currency: CURRENCY, amount: '100', selection });
+    check((await cash()).cash === 4_800n, 'the stakes have left the balance');
+    let mine: any[] = [];
+    await until(async () => { mine = (await ok(o.gateway, 'GET', '/v1/history', token)).items; return mine.length === 2 && mine.every((b) => b.state === 'SETTLED'); }, 'the round to be settled', 120_000);
+    const number: number = mine[0].results.number;
+    const RED = [1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36];
+    const won = (RED.includes(number) ? 200n : 0n) + (number === 17 ? 3_600n : 0n);
+    check(mine.reduce((a, b) => a + BigInt(b.payout), 0n) === won, `the payout for ${number} is ${won}`);
+    let balance = 4_800n + won;
+    await until(async () => { const b = await cash(); return b.cash === balance && b.reserved === 0n; }, 'the balance after the round');
+    await until(async () => ['round.locked', 'round.resolved', 'bet.settled', 'balance.changed'].every((e) => events.some((m) => m.event === e)), 'the live events of the round');
+    check(events.every((m) => m.channel === undefined || m.channel === 'me' || m.channel === 'table:roulette-live'), 'only own channels');
+    say(`bet on red and on 17; the ball fell on ${number}; the balance is ${balance}, and the live connection said so`);
+
+    // ---- back office ----
+    const enter = async (who: { username: string; password: string }) => (await ok(o.backoffice, 'POST', '/v1/auth/login', undefined, who)).token as string;
+    const admin = await enter(o.admin);
+    check((await ok(o.backoffice, 'GET', `/v1/players?q=${playerId}`, admin)).players[0]?.username === username, 'the operator finds the player by id');
+    check((await ok(o.backoffice, 'GET', `/v1/players?q=${username}`, admin)).players[0]?.playerId === playerId, 'and by user name');
+    const adjust = (amount: string, direction = 'credit') => ok(o.backoffice, 'POST', `/v1/players/${playerId}/adjustments`, admin, { currency: CURRENCY, amount, direction, reasonCode: 'test', note: 'smoke test of the platform', idempotencyKey: randomUUID() });
+    const small = await adjust('1234');
+    check(small.state === 'EXECUTED' && small.autoApproved, `a small credit is executed at once, not ${small.state}`);
+    balance += 1_234n;
+    check((await cash()).cash === balance, 'the credit has arrived');
+    const large = await adjust('20000');
+    check(large.state === 'PENDING', 'a large credit waits for approval');
+    check((await cash()).cash === balance, 'and moves nothing before');
+    const second = o.approver ? await enter(o.approver) : admin;
+    const { request } = await ok(o.backoffice, 'POST', `/v1/requests/${large.requestId}/approve`, second, { note: 'smoke test' });
+    check(request.state === 'EXECUTED' && request.selfApproved === !o.approver, 'the approval executes it');
+    balance += 20_000n;
+    check((await cash()).cash === balance, 'the large credit has arrived');
+    check((await call(o.gateway, 'GET', '/v1/me', admin)).status === 401, 'a token of the back office is worth nothing to players\' API');
+    check((await call(o.backoffice, 'GET', '/v1/me', token)).status === 401, 'nor the other way round');
+    check((await ok(o.backoffice, 'GET', '/v1/audit/verify', admin)).ok, 'the audit trail is unbroken');
+    say(`an operator added 12.34 alone and 200.00 with ${o.approver ? 'a second person' : 'self-approval, which only development allows'}`);
+
+    // ---- the books ----
+    const { entries } = await ok(o.gateway, 'GET', '/v1/statement?currency=DEMO&limit=100', token);
+    check(entries.reduce((a: bigint, e: any) => a + BigInt(e.cash), 0n) === balance, 'the statement adds up to the balance');
+    check(entries.filter((e: any) => e.kind === 'adjustment').length === 2, 'the statement shows the adjustments as such');
+    if (o.ledgerAudit) {
+      const a = await o.ledgerAudit(CURRENCY);
+      check(a.chainOk && a.currencyNetZero && a.balanceMismatches.length === 0, 'the audit of the ledger agrees');
+    }
+    await ok(o.gateway, 'POST', '/v1/auth/logout', token, {});
+    check((await call(o.gateway, 'GET', '/v1/me', token)).status === 401, 'after the logout the token is worth nothing');
+    say('the statement and the ledger agree');
+    return { playerId, balance };
+  } finally { socket.close(); }
+}

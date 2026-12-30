@@ -1,0 +1,64 @@
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { APP_SERVICES, DEFAULT_PORTS, SECRET_NAMES, databaseUrl, environments, fromNpm, loadLocalEnv, parseEnvFile, portsFrom, completeSecrets, ROOT } from '../src/index';
+
+let dir: string;
+beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'gp-env-')); });
+afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+describe('.env.local', () => {
+  it('is made once, with secrets that nobody else has', () => {
+    const a = loadLocalEnv(dir, {});
+    expect(a.created).toBe(true);
+    expect(Object.keys(a.secrets).sort()).toEqual([...SECRET_NAMES].sort());
+    const b = loadLocalEnv(dir, {});
+    expect(b.created).toBe(false);
+    expect(b.secrets).toEqual(a.secrets);
+    rmSync(join(dir, '.env.local'));
+    const c = loadLocalEnv(dir, {});
+    for (const n of SECRET_NAMES) expect(c.secrets[n], n).not.toBe(a.secrets[n]);
+    if (process.platform !== 'win32') expect(statSync(join(dir, '.env.local')).mode & 0o077).toBe(0);
+  });
+  it('keeps what somebody has added, also with the line endings of Windows, and completes what is missing', () => {
+    writeFileSync(join(dir, '.env.local'), '\uFEFF# mine\r\nDATABASE_ADMIN_URL="postgres://me:p=w@localhost:5432/postgres"\r\nGP_PORT_WEB=6000');
+    const { env, secrets } = loadLocalEnv(dir, { GP_PORT_WEB: '7000', EMPTY: '' });
+    expect(env).toMatchObject({ DATABASE_ADMIN_URL: 'postgres://me:p=w@localhost:5432/postgres', GP_PORT_WEB: '7000' });
+    const file = parseEnvFile(readFileSync(join(dir, '.env.local'), 'utf8'));
+    expect(file).toMatchObject({ GP_PORT_WEB: '6000', ...secrets });
+  });
+  it('is refused in production', () => { for (const NODE_ENV of ['production', 'staging']) expect(() => loadLocalEnv(dir, { NODE_ENV })).toThrow('NODE_ENV'); });
+  it('and the files with passwords are not for the repository', () => {
+    const ignored = readFileSync(join(ROOT, '.gitignore'), 'utf8').split('\n');
+    expect(ignored).toEqual(expect.arrayContaining(['.env.local', 'dev-credentials.txt', '.dev/']));
+  });
+});
+
+describe('settings', () => {
+  it('ports can be chosen, but not twice', () => {
+    expect(portsFrom({})).toEqual(DEFAULT_PORTS);
+    expect(portsFrom({ GP_PORT_GATEWAY_INTERNAL: '9001', GP_PORT_WEB: '80' })).toMatchObject({ gatewayInternal: 9001, web: 80 });
+    expect(() => portsFrom({ GP_PORT_WEB: '7001' })).toThrow('same port');
+    for (const v of ['0', '70000', 'x']) expect(() => portsFrom({ GP_PORT_WEB: v })).toThrow('GP_PORT_WEB');
+  });
+  it('each service gets a database of its own and only its own secrets', () => {
+    const secrets = completeSecrets({});
+    const envs = environments({ secrets, ports: DEFAULT_PORTS, broker: 'memory', databaseUrl: (s) => databaseUrl('postgres://u:p@h:1/postgres?sslmode=x', s) });
+    expect(new Set(APP_SERVICES.map((s) => envs[s].DATABASE_URL)).size).toBe(APP_SERVICES.length);
+    expect(envs.rng.DATABASE_URL).toBe('postgres://u:p@h:1/gp_dev_rng?sslmode=x');
+    const holders = (name: string) => APP_SERVICES.filter((s) => JSON.stringify(envs[s]).includes(secrets[name]!));
+    expect(holders('RNG_SEAL_KEY')).toEqual(['rng']);
+    expect(holders('PLAYER_JWT_KEY')).toEqual(['gateway']);
+    expect(holders('ADMIN_JWT_KEY')).toEqual(['backoffice']);
+    expect(holders('PSP_WEBHOOK_SECRET')).toEqual(['cashier']);
+    expect(holders('SERVICE_KEY_OPERATOR')).toEqual([]);
+    for (const s of APP_SERVICES) expect(holders(`SERVICE_KEY_${s.toUpperCase()}`)).toEqual([s]);
+  });
+});
+
+it('options that PowerShell has given to npm are put together again', () => {
+  expect(fromNpm(['create', 'bob', 'superadmin', 'finance'], { npm_config_username: 'true', npm_config_role: 'true\n\ntrue', npm_config_totp: 'true' })).toEqual(['create', '--username', 'bob', '--role', 'superadmin', '--role', 'finance', '--totp']);
+  expect(fromNpm(['create', '--username', 'bob', '--role', 'viewer'], { npm_config_username: 'x' })).toEqual(['create', '--username', 'bob', '--role', 'viewer']);
+  expect(fromNpm(['create'], {})).toEqual(['create']);
+});

@@ -1,0 +1,42 @@
+# Database and broker of the development stack (`npm run dev:stack`), next to and apart from those of the tests in docker-compose.yml.
+# Reachable from this machine only. The password is made at random and kept in .env.local.
+name: gp-dev
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: ${GP_POSTGRES_PASSWORD:?run it through npm run dev:stack}
+    ports:
+      - "127.0.0.1:${GP_POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+  # Only with BROKER=kafka. Single node, no replication: not a model for production, see infra/kafka/README.md.
+  kafka:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=512M
+      - --kafka-addr=internal://0.0.0.0:29092,external://0.0.0.0:9092
+      - --advertise-kafka-addr=internal://kafka:29092,external://localhost:${GP_KAFKA_PORT:-19092}
+      - --set=redpanda.auto_create_topics_enabled=false
+    ports:
+      - "127.0.0.1:${GP_KAFKA_PORT:-19092}:9092"
+    volumes:
+      - kafka:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health --exit-when-healthy"]
+      interval: 3s
+      timeout: 10s
+      retries: 40
+volumes:
+  postgres:
+  kafka:

@@ -14,7 +14,14 @@
     "test:kafka": "vitest run --config vitest.kafka.config.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "db:up": "docker compose up -d --wait postgres",
-    "broker:up": "docker compose up -d --wait kafka"
+    "broker:up": "docker compose up -d --wait kafka",
+    "dev:stack": "node --import tsx tools/dev-stack/src/stack.ts",
+    "dev:up": "node --import tsx tools/dev-stack/src/stack.ts seed",
+    "dev:seed": "node --import tsx tools/dev-stack/src/seed.ts",
+    "dev:smoke": "node --import tsx tools/dev-stack/src/smoke.ts",
+    "dev:reset": "node --import tsx tools/dev-stack/src/reset.ts",
+    "admin:create": "node --import tsx tools/dev-stack/src/admin.ts create",
+    "admin:verify-audit": "node --import tsx tools/dev-stack/src/admin.ts verify-audit"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

@@ -1,0 +1,6 @@
+# The same bytes on every system. With CRLF, migrations would have other checksums and scripts would not run in containers.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff2 binary

@@ -4,3 +4,7 @@ dist/
 .env
 __pycache__/
 *.pyc
+# The development stack: secrets, passwords and logs of one machine.
+.env.local
+dev-credentials.txt
+.dev/
