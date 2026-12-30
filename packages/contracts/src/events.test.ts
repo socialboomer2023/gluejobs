@@ -26,6 +26,8 @@ const payloads: Record<EventName, Record<string, any>> = {
   'player.kyc_level_set@1': { playerId: PLAYER, level: 2 },
   'rules.limit_changed@1': { playerId: 'p1', currency: 'USD', limit: 'loss', period: 'day', change: 'raise_requested', from: '500', to: null, effectiveAt: at, configVersion: 'global@1' },
   'player.status_changed@1': { playerId: PLAYER, from: 'active', to: 'self_excluded', reason: 'asked', actor: 'player', selfExcludedUntil: at },
+  'cashier.deposit.state_changed@1': { depositId: '1b4e28ba-2fa1-41d2-883f-0016d3cca427', playerId: PLAYER, currency: 'USD', amount: '500', from: 'AUTHORIZED', to: 'CREDITED', reason: null, changedAt: at },
+  'backoffice.adjustment.executed@1': { requestId: '1b4e28ba-2fa1-41d2-883f-0016d3cca427', playerId: PLAYER, currency: 'USD', amount: '500', direction: 'credit', reasonCode: 'goodwill', selfApproved: false, autoApproved: true, executedAt: at },
   'rgs.round.opened@1': { ...round, gameVersion: '1.0.0', configKey: 'roulette-std', configVersion: 3, sequence: 12, mode: 'live', drawMode: 'standard', openedAt: at, closesAt: at },
   'rgs.round.locked@1': { ...round, lockedAt: at },
   'rgs.round.resolved@1': { ...round, gameVersion: '1.0.0', configKey: 'roulette-std', configVersion: 3, results: { number: 17 }, outcomeHash: 'a'.repeat(64), resolvedAt: at },
@@ -52,7 +54,7 @@ describe('isIsoInstant', () => {
 
 describe('event registry', () => {
   it('has one topic per aggregate, so that the events of one bet or player share a partition', () => {
-    expect(EVENT_TOPICS.sort()).toEqual(['ledger.entry', 'player', 'rgs.bet', 'rgs.round', 'rules.limit', 'wallet.reservation']);
+    expect(EVENT_TOPICS.sort()).toEqual(['backoffice.adjustment', 'cashier.deposit', 'ledger.entry', 'player', 'rgs.bet', 'rgs.round', 'rules.limit', 'wallet.reservation']);
     expect(eventsOnTopic('player')).toEqual(['player.created@1', 'player.kyc_level_set@1', 'player.status_changed@1']);
     expect(eventDefinition('player.created', 1)?.producer).toBe('player');
     expect(eventDefinition('player.created', 2)).toBeUndefined();

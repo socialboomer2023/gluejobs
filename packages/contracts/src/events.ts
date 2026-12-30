@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { isCurrencyCode } from '@gp/money';
 import { PLAYER_ID_RE, isValidAccountId } from './accounts';
 import { AmountString, isLedgerText } from './ledger';
+import { DEPOSIT_STATES } from './cashier';
 import { PLAYER_STATUSES } from './player';
 import { BET_TYPE_RE, CONFIG_KEY_RE, GAME_VERSION_RE, ROUND_MODES, ROUND_VOID_REASONS, TABLE_ID_RE } from './rgs';
 import { GAME_ID_RE, LIMIT_CHANGES, LIMIT_KINDS, MAX_CONFIG_VERSION_LENGTH, PERIOD_KINDS } from './rules';
@@ -168,6 +169,31 @@ const BetSettledV1 = z.object({ ...engineBet, payout: nonNegativeAmount, settled
 /** An accepted bet of a voided round. Its stake has been returned. */
 const BetVoidedV1 = z.object({ ...engineBet, voidedAt: isoInstant }).strict();
 
+// ---- payloads of cashier and back office ----
+
+const DepositStateChangedV1 = z
+  .object({
+    depositId: playerUuid, playerId, currency, amount: positiveAmount,
+    /** Null: just created. */
+    from: z.enum(DEPOSIT_STATES).nullable(),
+    to: z.enum(DEPOSIT_STATES),
+    /** A code such as `card_declined` or `rules:deposit_limit`, or null. */
+    reason: z.string().regex(/^[a-z0-9_:]{1,80}$/).nullable(),
+    changedAt: isoInstant,
+  })
+  .strict();
+/** Without the operators and their note: whoever needs them reads the audit trail of the back office. */
+const AdjustmentExecutedV1 = z
+  .object({
+    requestId: playerUuid, playerId, currency, amount: positiveAmount, direction: z.enum(['credit', 'debit']), reasonCode: z.string().regex(/^[a-z0-9_]{1,40}$/),
+    /** The requester has also approved it, which only development environments allow. */
+    selfApproved: z.boolean(),
+    /** Below the amount from which a second person is needed. */
+    autoApproved: z.boolean(),
+    executedAt: isoInstant,
+  })
+  .strict();
+
 // ---- registry ----
 
 interface EventDefinition<S extends z.ZodTypeAny = z.ZodTypeAny> {
@@ -204,6 +230,8 @@ export const EVENTS = {
   'player.kyc_level_set@1': define({ topic: 'player', producer: 'player', payload: PlayerKycLevelSetV1, key: (p) => p.playerId }),
   'player.status_changed@1': define({ topic: 'player', producer: 'player', payload: PlayerStatusChangedV1, key: (p) => p.playerId }),
   'rules.limit_changed@1': define({ topic: 'rules.limit', producer: 'rules', payload: LimitChangedV1, key: (p) => p.playerId }),
+  'cashier.deposit.state_changed@1': define({ topic: 'cashier.deposit', producer: 'cashier', payload: DepositStateChangedV1, key: (p) => p.playerId }),
+  'backoffice.adjustment.executed@1': define({ topic: 'backoffice.adjustment', producer: 'backoffice', payload: AdjustmentExecutedV1, key: (p) => p.playerId }),
   'rgs.round.opened@1': roundEvent(RoundOpenedV1),
   'rgs.round.locked@1': roundEvent(RoundLockedV1),
   'rgs.round.resolved@1': roundEvent(RoundResolvedV1),
