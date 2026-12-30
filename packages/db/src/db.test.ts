@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -10,7 +10,12 @@ import { freezableProxy } from './testing';
 
 const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? 'postgres://postgres:postgres@localhost:5432/postgres';
 
-const migrationDir = mkdtempSync(join(tmpdir(), 'gp-mig-'));
+const tempDirs: string[] = [];
+/** A directory that is gone when the tests of this file have ended. */
+const tempDir = (prefix: string): string => { const dir = mkdtempSync(join(tmpdir(), prefix)); tempDirs.push(dir); return dir; };
+afterAll(() => { for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true }); });
+
+const migrationDir = tempDir('gp-mig-');
 writeFileSync(join(migrationDir, '001_a.sql'), 'create table a (id int primary key);');
 writeFileSync(join(migrationDir, '002_b.sql'), 'create table b (id int primary key);');
 writeFileSync(join(migrationDir, '003_c.sql'), 'create table c (id int primary key);');
@@ -95,7 +100,7 @@ describe('createPool timeouts', () => {
 
   it('does not apply the service timeouts to migrations, and restores them afterwards', async () => {
     await withFreshDb(async (pool) => {
-      const dir = mkdtempSync(join(tmpdir(), 'gp-slow-'));
+      const dir = tempDir('gp-slow-');
       writeFileSync(join(dir, '001.sql'), 'select pg_sleep(0.5);');
       const short = createPool(pool.options.connectionString!, { onError: () => undefined, statementTimeoutMs: 200, lockTimeoutMs: 100 });
       try {
@@ -150,7 +155,7 @@ describe('createTransportPool', () => {
 
   it('does not cut migrations short', async () => {
     await withFreshDb(async (pool) => {
-      const dir = mkdtempSync(join(tmpdir(), 'gp-slow-'));
+      const dir = tempDir('gp-slow-');
       writeFileSync(join(dir, '001.sql'), 'select pg_sleep(0.4);');
       const short = createTransportPool(pool.options.connectionString!, { onError: () => undefined, queryTimeoutMs: 200 });
       try {
@@ -347,7 +352,7 @@ describe('createTestDatabase', () => {
   });
 
   it('drops the database when migration fails', async () => {
-    const badDir = mkdtempSync(join(tmpdir(), 'gp-bad-'));
+    const badDir = tempDir('gp-bad-');
     writeFileSync(join(badDir, '001.sql'), 'this is not sql');
     await expect(createTestDatabase('leakcheck', [{ name: 'bad', dir: badDir }])).rejects.toThrow();
     const admin = new pg.Client({ connectionString: adminUrl });
