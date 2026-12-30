@@ -1,0 +1,32 @@
+/**
+ * A process that kills itself with SIGKILL, started by rgs.kafka.test.ts.
+ * CHILD_ROLE=consumer: a member of the RTP group that dies after the commit of an effect and before that of the offset.
+ * CHILD_ROLE=engine: a whole engine that dies when the wallet has paid a bet and before the engine has recorded it.
+ */
+import type { Broker } from '@gp/broker';
+import { testKafka, withTopicPrefix } from '@gp/broker/testing/kafka-env';
+import { consume } from '@gp/consumer';
+import { createTransportPool } from '@gp/db';
+import { HttpLedgerClient } from '@gp/ledger-client';
+import { HttpRngClient } from '@gp/rng-client';
+import { HttpWalletClient, type WalletBet } from '@gp/wallet-client';
+import { RTP_GROUP, RTP_IGNORED, RTP_TOPICS, RgsRuntime, productionGames, rtpHandlers } from '../src/index';
+
+const { CHILD_ROLE, CHILD_DB, CHILD_PREFIX, CHILD_DIE_AFTER, CHILD_SKEW, CHILD_WALLET, CHILD_RNG, CHILD_LEDGER } = process.env as Record<string, string>;
+const broker = withTopicPrefix(testKafka(), CHILD_PREFIX!);
+const pool = createTransportPool(CHILD_DB!);
+let left = Number(CHILD_DIE_AFTER);
+const countdown = () => { if (--left === 0) process.kill(process.pid, 'SIGKILL'); };
+
+if (CHILD_ROLE === 'consumer') {
+  const deadly: Broker = { ...broker, subscribe: (o) => broker.subscribe({ ...o, handler: async (m) => { await o.handler(m); countdown(); } }) };
+  void consume({ pool, broker: deadly, group: RTP_GROUP, topics: RTP_TOPICS, handlers: rtpHandlers, ignore: RTP_IGNORED });
+} else {
+  class DeadlyWallet extends HttpWalletClient {
+    override async settle(betId: string, payout: bigint): Promise<WalletBet> { const r = await super.settle(betId, payout); countdown(); return r; }
+  }
+  void new RgsRuntime({
+    pool, broker, games: productionGames(), wallet: new DeadlyWallet(CHILD_WALLET!), rng: new HttpRngClient(CHILD_RNG!), ledger: new HttpLedgerClient(CHILD_LEDGER!), pollMs: 5, leaseMs: 500,
+    now: (t) => new Date(t.getTime() + Number(CHILD_SKEW)),
+  }).start();
+}
