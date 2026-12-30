@@ -5,7 +5,7 @@ import { ErrorCode, PLAYER_ID_RE, TABLE_ID_RE, WALLET_ID_RE, type DrawValue, typ
 import { planOf, type JsonObject, type PlannedDraw } from '@gp/game-sdk';
 import { enqueueEvent, type Queryable } from '@gp/outbox';
 import type { HttpRngClient } from '@gp/rng-client';
-import { CLIENT_SEED_RE } from '@gp/rng/src/fair';
+import { CLIENT_SEED_RE } from '@gp/fair';
 import { appendRoundEvent } from './chain';
 import type { Configs, LoadedConfig } from './configs';
 import { parseInput, refuse, unavailable, type Guard } from './errors';

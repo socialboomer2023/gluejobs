@@ -10,6 +10,7 @@
     "@gp/consumer": "*",
     "@gp/contracts": "*",
     "@gp/db": "*",
+    "@gp/fair": "*",
     "@gp/game-roulette": "*",
     "@gp/game-sdk": "*",
     "@gp/http-kit": "*",
@@ -17,7 +18,6 @@
     "@gp/ledger-client": "*",
     "@gp/money": "*",
     "@gp/outbox": "*",
-    "@gp/rng": "*",
     "@gp/rng-client": "*",
     "@gp/wallet-client": "*",
     "zod": "^3.23.0"
@@ -26,6 +26,7 @@
     "@gp/ledger": "*",
     "@gp/outbox-relay": "*",
     "@gp/player": "*",
+    "@gp/rng": "*",
     "@gp/rules": "*",
     "@gp/rules-client": "*",
     "@gp/wallet": "*"

@@ -4,7 +4,7 @@ import { resolveChecked, type GameConfig, type JsonObject, type PlacedBet, type 
 import { fingerprint } from '@gp/idempotency';
 import type { Queryable } from '@gp/outbox';
 import { VirtualProvider } from '@gp/rng-client';
-import { sha256Hex } from '@gp/rng/src/fair';
+import { sha256Hex } from '@gp/fair';
 import type { BetWallet, ReserveBet } from '@gp/wallet-client';
 import { emitBet, type BetRow } from './bets';
 import type { DrawBreaker } from './breaker';

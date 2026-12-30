@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ErrorCode } from '@gp/contracts';
 import { COIN_CONFIG } from '@gp/game-sdk/testing';
-import { sha256Hex } from '@gp/rng/src/fair';
+import { sha256Hex } from '@gp/fair';
 import { Kit, RED } from '../test/kit';
 
 let k: Kit;

@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { createTransportPool } from '@gp/db';
 import { TestBroker, until } from '@gp/broker/testing';
-import { verifyFairDraw } from '@gp/rng/src/fair';
+import { verifyFairDraw } from '@gp/fair';
 import { HttpRngClient } from '@gp/rng-client';
 import { HttpWalletClient } from '@gp/wallet-client';
 import { RgsService, compareRtp, productionGames, runVerifyCli } from '../src/index';

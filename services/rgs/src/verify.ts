@@ -3,7 +3,7 @@ import type { Pool } from '@gp/db';
 import { ErrorCode, HOUSE_PAYOUTS, HOUSE_WAGERS, playerAccount, type LedgerClient, type LedgerEntry, type LoggedDraw } from '@gp/contracts';
 import { resolveChecked, type JsonObject } from '@gp/game-sdk';
 import { fingerprint } from '@gp/idempotency';
-import { verifyFairDraw } from '@gp/rng/src/fair';
+import { verifyFairDraw } from '@gp/fair';
 import { outcomeHashOf, payoutsHashOf, placedBetOf, storedDraws } from './advance';
 import { toBet, type Bet, type BetRow } from './bets';
 import { readRoundEvents, verifyChain, type RoundEvent } from './chain';

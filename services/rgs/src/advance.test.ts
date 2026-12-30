@@ -3,7 +3,7 @@ import { ErrorCode, PlatformError } from '@gp/contracts';
 import { europeanRoulette } from '@gp/game-roulette';
 import { GameRegistry } from '@gp/game-sdk';
 import { COIN_CONFIG } from '@gp/game-sdk/testing';
-import { verifyFairDraw } from '@gp/rng/src/fair';
+import { verifyFairDraw } from '@gp/fair';
 import { Kit, RED, down, straight } from '../test/kit';
 import type { PlaceBet, RgsService } from './index';
 

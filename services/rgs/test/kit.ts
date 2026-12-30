@@ -7,7 +7,7 @@ import { europeanRoulette } from '@gp/game-roulette';
 import { GameRegistry } from '@gp/game-sdk';
 import { COIN_CONFIG, coinFlip } from '@gp/game-sdk/testing';
 import { outboxMigrations } from '@gp/outbox';
-import { evaluateSpec, fairByteSource, sha256Hex } from '@gp/rng/src/fair';
+import { evaluateSpec, fairByteSource, sha256Hex } from '@gp/fair';
 import type { BetWallet, ReserveBet, WalletBet } from '@gp/wallet-client';
 import { RgsService, rgsMigrations, type FailureInfo, type RgsServiceOptions, type RngPort } from '../src/index';
 

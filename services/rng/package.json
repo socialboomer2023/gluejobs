@@ -8,6 +8,7 @@
   "dependencies": {
     "@gp/contracts": "*",
     "@gp/db": "*",
+    "@gp/fair": "*",
     "@gp/http-kit": "*",
     "@gp/idempotency": "*",
     "zod": "^3.23.0"
