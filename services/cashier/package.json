@@ -1,0 +1,22 @@
+{
+  "name": "@gp/cashier",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "dependencies": {
+    "@gp/auth-kit": "*",
+    "@gp/broker": "*",
+    "@gp/contracts": "*",
+    "@gp/db": "*",
+    "@gp/http-kit": "*",
+    "@gp/idempotency": "*",
+    "@gp/ledger-client": "*",
+    "@gp/money": "*",
+    "@gp/outbox": "*",
+    "@gp/rules-client": "*",
+    "@gp/service-kit": "*",
+    "zod": "^3.23.0"
+  }
+}

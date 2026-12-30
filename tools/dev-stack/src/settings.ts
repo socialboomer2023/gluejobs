@@ -57,7 +57,10 @@ export function environments({ secrets, ports, databaseUrl, broker, common = {},
     rng: { RNG_SEAL_KEY: secrets.RNG_SEAL_KEY },
     rules: { LEDGER_URL: at(ports.ledger), AUTO_OPEN_CURRENCIES: DEMO_CURRENCIES.map((c) => c.code).join(',') },
     rgs: { RNG_URL: at(ports.rng), WALLET_URL: at(ports.wallet), LEDGER_URL: at(ports.ledger) },
-    cashier: {},
+    cashier: {
+      LEDGER_URL: at(ports.ledger), RULES_URL: at(ports.rules), WALLET_URL: at(ports.wallet), PAYMENTS_MODE: 'sandbox', PSP_WEBHOOK_SECRET: secrets.PSP_WEBHOOK_SECRET,
+      CASHIER_CURRENCIES: JSON.stringify(Object.fromEntries(DEMO_CURRENCIES.map((c) => [c.code, { provider: 'sandbox', min: '100', max: '1000000' }]))),
+    },
     gateway: {},
     backoffice: {},
   };
