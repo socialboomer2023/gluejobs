@@ -3,6 +3,8 @@ import { createApp, type CreateAppOptions, type FastifyInstance } from '@gp/http
 import { ErrorCode, PlatformError, PostEntryBody, activityToJson, entryToJson, isLedgerText, isValidAccountId, ledgerTextRule } from '@gp/contracts';
 import { isCurrencyCode } from '@gp/money';
 import { getActivity, parseActivityQuery } from './activity';
+import { EntriesParams, EntriesQuery, listPlayerEntries } from './entries';
+import { checkRights } from './rights';
 import { audit, findEntry, getBalance, listBalances, postEntry } from './ledger';
 
 const bad = (msg: string) => new PlatformError(ErrorCode.VALIDATION, msg);
@@ -14,6 +16,7 @@ export function buildLedgerApp(pool: Pool, opts: CreateAppOptions = {}): Fastify
 
   app.post('/v1/entries', async (req, reply) => {
     const body = PostEntryBody.parse(req.body);
+    checkRights(req.caller, body);
     const result = await postEntry(pool, { ...body, postings: body.postings.map((p) => ({ accountId: p.accountId, amount: BigInt(p.amount) })) });
     return reply.status(result.replayed ? 200 : 201).send({ entry: entryToJson(result.entry), replayed: result.replayed });
   });
@@ -48,6 +51,8 @@ export function buildLedgerApp(pool: Pool, opts: CreateAppOptions = {}): Fastify
     const { currency, from, to } = req.query as Record<string, unknown>;
     return activityToJson(await getActivity(pool, parseActivityQuery({ playerId, currency, from, to })));
   });
+
+  app.get('/v1/players/:playerId/entries', async (req) => listPlayerEntries(pool, EntriesParams.parse(req.params).playerId, EntriesQuery.parse(req.query)));
 
   app.get('/v1/audit/:currency', async (req) => {
     const { currency } = req.params as { currency: string };
