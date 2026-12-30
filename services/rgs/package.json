@@ -1,0 +1,33 @@
+{
+  "name": "@gp/rgs",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "dependencies": {
+    "@gp/broker": "*",
+    "@gp/consumer": "*",
+    "@gp/contracts": "*",
+    "@gp/db": "*",
+    "@gp/game-roulette": "*",
+    "@gp/game-sdk": "*",
+    "@gp/http-kit": "*",
+    "@gp/idempotency": "*",
+    "@gp/ledger-client": "*",
+    "@gp/money": "*",
+    "@gp/outbox": "*",
+    "@gp/rng": "*",
+    "@gp/rng-client": "*",
+    "@gp/wallet-client": "*",
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "@gp/ledger": "*",
+    "@gp/outbox-relay": "*",
+    "@gp/player": "*",
+    "@gp/rules": "*",
+    "@gp/rules-client": "*",
+    "@gp/wallet": "*"
+  }
+}
