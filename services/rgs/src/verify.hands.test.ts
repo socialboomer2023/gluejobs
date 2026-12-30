@@ -154,7 +154,7 @@ describe('verifyRound of a round with decisions', () => {
     change(rows);
     let prev = '0'.repeat(64);
     for (const r of rows) { r.prev_hash = prev; r.hash = prev = actionHashOf(r); }
-    for (const r of rows) await asOwner('update round_actions set at = $3, requested_at = $4, action = $5, automatic = $6, action_id = $7, state_hash = $8, prev_hash = $9, hash = $10 where round_id = $1 and seq = $2', [roundId, r.seq, r.at, r.requested_at, r.action, r.automatic, r.action_id, r.state_hash, r.prev_hash, r.hash]);
+    for (const r of rows) await asOwner('update round_actions set at = $3, requested_at = $4, action = $5, automatic = $6, action_id = $7, state_hash = $8, prev_hash = $9, hash = $10, turn = $11, hand = $12 where round_id = $1 and seq = $2', [roundId, r.seq, r.at, r.requested_at, r.action, r.automatic, r.action_id, r.state_hash, r.prev_hash, r.hash, r.turn, r.hand]);
     await asOwner('update rounds set actions_hash = $2 where round_id = $1', [roundId, prev]);
     return codes(await verify(roundId));
   }
@@ -169,6 +169,25 @@ describe('verifyRound of a round with decisions', () => {
     const { roundId } = await rich();
     expect(await rewrite(roundId, (rows) => { for (const r of rows.slice(5)) r.at = r.requested_at = new Date(r.at.getTime() - 5_000); })).toEqual(['actions', 'history']);
     expect(await problemsOf(roundId)).toContain('action 6, stand of seat 0, was decided for a player who still had time');
+  });
+  it('finds a single action with a hash that fits it, by those before and after', async () => {
+    for (const [seq, says] of [[3, 'action 4 does not follow the one before it'], [7, 'the log does not end where it should']] as const) {
+      const { roundId } = await rich();
+      const [row] = await k.query('select * from round_actions where round_id = $1 and seq = $2', [roundId, seq]);
+      row.action_id = seq === 7 ? '#8' : 'another';
+      await asOwner('update round_actions set action_id = $3, hash = $4 where round_id = $1 and seq = $2', [roundId, seq, row.action_id, actionHashOf(row)]);
+      expect(await problemsOf(roundId)).toBe(says);
+    }
+  });
+  it('finds a turn, a hand and a time of a stake that are not those of the round', async () => {
+    for (const [change, says] of [
+      [(r: any) => { r.turn = 7; }, 'action 5, double of seat 0, is recorded for another turn or hand'], [(r: any) => { r.hand = 1; }, 'action 5, double of seat 0, is recorded for another turn or hand'],
+      [(r: any) => { r.requested_at = new Date(r.requested_at.getTime() - 1); }, 'action 5, double of seat 0, and its stake have different times'],
+    ] as const) {
+      const { roundId } = await rich();
+      expect(await rewrite(roundId, (rows) => change(rows[4]))).toEqual(['actions', 'history']);
+      expect(await problemsOf(roundId)).toBe(says);
+    }
   });
   it('finds an automatic action that is not the one of the rules', async () => {
     const { roundId } = await rich();
