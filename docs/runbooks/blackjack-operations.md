@@ -109,7 +109,19 @@ A shoe is one shuffle of all cards and a salt of 32 bytes, drawn by the RNG serv
 
 **`every-round` is the default for a reason.** With `cut-card`, whoever can read `round_draws` in the database of the engine, or `draw_log` in that of the RNG service, knows the cards of the next round while bets are taken. Before you use it: who has read access to both, to their backups and replicas? Is every access on record? The identity `operator` can read the draws of a round from the RNG service (`GET /v1/rounds/:id/draws`), also those of a shoe in use: with `cut-card`, take that route off its list in `packages/service-kit/src/access.ts` or give the key to nobody who can play. In both modes such a person knows the hole card while a hand is played.
 
-A shoe ends when a round has ended at or behind the cut card, or when a new version of the configuration takes effect. Nothing else ends one, on purpose: dropping a shoe is choosing between shoes. The last shoe of a table that was closed is told when the table opens its next one.
+A shoe ends when a round has ended at or behind the cut card, or when a new version of the configuration, or another configuration for the table, takes effect. Nothing else ends one, on purpose: dropping a shoe is choosing between shoes.
+
+**Closing a `cut-card` table for good.** Closing alone does not end the shoe, because the table can be opened again and must then go on with it: otherwise closing and opening would be a way to choose between shoes. As long as that is open the order is told to nobody, and players and auditors cannot check the last rounds. So let the rules end the shoe first:
+
+1. `PATCH /v1/tables/:id` with the `configKey` of a configuration with `shuffle: "every-round"`.
+2. Wait until the table has opened its next round. With that the order of the old shoe is told (`shoe_finished`). The new round has a shoe of its own, which is told with its result; without bets none is drawn.
+3. `PATCH /v1/tables/:id` with `"status": "closed"`.
+
+A table that was closed without this: open it with that configuration, and go on with step 2. This finds them:
+
+```sql
+select t.table_id, s.round_id as shoe from tables t join rounds s using (table_id) where t.status = 'closed' and s.shoe_round_id = s.round_id and s.shoe_commitment is not null and s.shoe_finished_at is null;
+```
 
 Rounds that go on with a shoe cannot be voided by an operator, for their cards exist. To stop a table, close it: the running round is played to its end.
 

@@ -197,6 +197,26 @@ describe('the shoe of a table with a cut card', () => {
     expect((await k.service.rounds.get(next)).play!.shoe).toMatchObject({ roundId: next, commitment: null });
     expect((await k.service.rounds.get(roundId)).draws).toHaveLength(2);
   });
+  it('of a table that closes for good is told by the steps of the runbook, and only by them', async () => {
+    const p = k.player();
+    const { roundId, tableId } = await dealt(['T 9', 'T 7'], [p], cut);
+    await act(roundId, p, 'stand');
+    const { tables, rounds, verifier } = k.service;
+    const untold = () => k.query(`select s.round_id as shoe from tables t join rounds s using (table_id) where t.status = 'closed' and s.shoe_round_id = s.round_id and s.shoe_commitment is not null and s.shoe_finished_at is null and t.table_id = $1`, [tableId]);
+    await tables.update({ tableId, actor: 't', status: 'closed' });
+    k.skewMs += 20_000;
+    await rounds.openDue();
+    expect((await rounds.get(roundId)).draws, 'the table could go on with it').toEqual([]);
+    expect(await untold()).toEqual([{ shoe: roundId }]);
+    await tables.update({ tableId, actor: 't', status: 'open', configKey: await k.blackjack({ seats: 1, maxSeatsPerPlayer: 1 }) });
+    const last = await k.nextRound(tableId);
+    await tables.update({ tableId, actor: 't', status: 'closed' });
+    expect((await rounds.get(roundId)).draws).toHaveLength(2);
+    expect(await verifier.bundle(roundId)).toMatchObject({ shoeWithheld: false, verification: { ok: true } });
+    k.skewMs += 20_000;
+    expect(await advance(last)).toBe('VOIDED');
+    expect(await untold()).toEqual([]);
+  });
   it('the next round can open while the round that drew the shoe is being worked on: neither waits for the other in a circle', async () => {
     const p = k.player();
     const { roundId, tableId } = await dealt(['T 9', 'T 7'], [p], await k.blackjack({ seats: 1, maxSeatsPerPlayer: 1, shuffle: 'cut-card', cutCard: 9 }));
