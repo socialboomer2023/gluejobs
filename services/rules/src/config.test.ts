@@ -33,6 +33,7 @@ describe('schemas', () => {
       [{ utcOffsetMinutes: 60 }, ['jurisdiction']],
       [{ authorizationTtlMs: 60_000 }, ['jurisdiction']],
       [{ limitRaiseCoolingOffMs: 1000 }, ['jurisdiction']],
+      [{ maxAuthorizationAgeMs: 60_000 }, ['jurisdiction']],
       [{ session: { maxDurationMs: 1000 } }, ['jurisdiction', 'player']],
       [{ limits: { loss: { day: '5' } } }, ['jurisdiction', 'currency', 'player']],
       [{ currencyKinds: { real: { depositAllowed: false } } }, ['jurisdiction', 'currency', 'player']],
@@ -52,7 +53,7 @@ describe('schemas', () => {
 
   it('refuses unknown keys, numbers for amounts, and values out of range', () => {
     const bad = [{ betMaximum: '5' }, { betMin: 5 }, { betMin: '-1' }, { betMin: '1.5' }, { betMin: '10', betMax: '9' }, { limits: { loss: { year: '5' } } }, { limits: { loss: { day: 5 } } },
-      { utcOffsetMinutes: 50 }, { utcOffsetMinutes: 900 }, { authorizationTtlMs: 0 }, { limitRaiseCoolingOffMs: 0 }, { limitRaiseCoolingOffMs: 1.5 }, { kycMinLevel: { bet: 6 } },
+      { maxAuthorizationAgeMs: 0 }, { utcOffsetMinutes: 50 }, { utcOffsetMinutes: 900 }, { authorizationTtlMs: 0 }, { limitRaiseCoolingOffMs: 0 }, { limitRaiseCoolingOffMs: 1.5 }, { kycMinLevel: { bet: 6 } },
       { session: { maxDurationMs: 0 } }, { session: { idleTimeoutMs: null } }, { currencyKinds: { gold: {} } }, null, [], 'x'];
     for (const b of bad) expect(() => parseRules('jurisdiction', b), JSON.stringify(b)).toThrow(expect.objectContaining({ code: ErrorCode.VALIDATION }));
   });
@@ -75,7 +76,7 @@ describe('merge', () => {
   it('fills in the two operational defaults and leaves its input alone', () => {
     const before = structuredClone(GLOBAL_RULES);
     const merged = mergeRules([GLOBAL_RULES, { limits: { loss: { day: '1' } } }]);
-    expect(merged).toMatchObject({ authorizationTtlMs: 300_000, limitRaiseCoolingOffMs: 86_400_000, utcOffsetMinutes: 0, lossFloorAtZero: true });
+    expect(merged).toMatchObject({ authorizationTtlMs: 300_000, maxAuthorizationAgeMs: 1_800_000, limitRaiseCoolingOffMs: 86_400_000, utcOffsetMinutes: 0, lossFloorAtZero: true });
     expect(GLOBAL_RULES).toEqual(before);
   });
   it('an idle time above the shortest break is refused in one configuration, and cut to it when it comes from two', () => {

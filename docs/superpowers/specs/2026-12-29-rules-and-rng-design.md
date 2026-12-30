@@ -60,10 +60,10 @@ Decisions:
 
 `POST /v1/checks/bet` with `{betId, playerId, currency, currencyKind, roundId, amount, game?}`.
 
-1. Idempotent by `betId`: **a denial is final; an allow is valid only while its authorization is open, and every replay of an allow that is not yet posted re-checks eligibility.** In detail, for an existing authorization:
+1. Idempotent by `betId`: **a denial is final; an allow is valid only while its authorization is open, and every replay of an allow that is not yet posted re-checks all rules.** In detail, for an existing authorization:
    - Denied, now or at any replay: the denial is returned, for good.
    - Allowed and posted (its ledger event has been counted): the allow is returned; no money depends on it any more.
-   - Allowed and open: player status, self-exclusion, jurisdiction, KYC and currency policy are evaluated again. If they pass, the allow stands without looking at limits, because the amount counts already, and its time begins anew. If one fails, the answer is a denial.
+   - Allowed and open: all rules are evaluated again as of now, with its own amount counted once. If they pass, the allow stands and its time begins anew; if one fails, the answer is a denial. After `maxAuthorizationAgeMs` (30 minutes by default) an allowance is a new decision instead of the stored one.
    - Allowed and expired: the amount no longer counts, so everything is evaluated like a new bet. If allowed, the authorization is open again; if denied, that is final.
    - Each of these decisions adds an audit row (`decisions.attempt`). The authorization row keeps the first verdict.
 2. Resolve effective config (most specific scope wins) as of now; record its version.

@@ -101,7 +101,7 @@ it('self-exclusion at the player service stops bets and deposits here; bets in p
 });
 
 describe('verdicts are final', () => {
-  it('a wallet that crashes after the verdict gets the same one, although everything has changed', async () => {
+  it('a wallet that crashes after the verdict gets the same one; an allowance only if the limits still admit it', async () => {
     const p = await funded();
     const [allowed, denied] = [w.id('crash'), w.id('crash')];
     const direct = new HttpRulesClient(rules.url);
@@ -109,12 +109,19 @@ describe('verdicts are final', () => {
     await limit(p, 'loss', 100n);
     expect((await ask(allowed, 100n)).allowed).toBe(true); // and here the wallet dies, before it has recorded the bet
     expect((await ask(denied, 1n)).allowed).toBe(false);
-    await limit(p, 'loss', 5n);
     expect((await bet(p, 100n, allowed)).state).toBe('RESERVED');
+    await limit(p, 'loss', 5n);
     await wallet.refundBet(allowed);
     await w.settled();
     await expect(bet(p, 1n, denied)).rejects.toMatchObject(refusal('loss_limit'));
     await bet(p, 1n); // the same bet under a new id
+
+    const other = await funded();
+    const kept = w.id('crash');
+    expect((await direct.checkBet({ betId: kept, roundId: 'r', playerId: other, currency: 'USD', currencyKind: 'real', amount: 100n })).allowed).toBe(true);
+    await limit(other, 'loss', 0n); // before the wallet is back
+    await expect(bet(other, 100n, kept)).rejects.toMatchObject(refusal('loss_limit'));
+    expect(await w.ledger.find('wallet', `reserve:${kept}`)).toBeNull();
   });
 
   it('a lost answer changes nothing for a deposit either', async () => {

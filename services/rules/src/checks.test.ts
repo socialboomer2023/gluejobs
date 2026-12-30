@@ -70,11 +70,11 @@ describe('a verdict', () => {
     ]);
   });
 
-  it('that denies is final; one that allows is returned while its authorization is open, also when configuration or limits have become stricter', async () => {
+  it('that denies is final; one that allows is returned while its authorization is open and nothing speaks against it now', async () => {
     await configure({ betMax: '100' });
     const allowed = await checks.checkBet(bet('a'));
     const denied = await checks.checkBet(bet('b', { amount: 101n }));
-    await configure({ betMax: '200', betMin: '101', limits: { wager: { day: '1' } } }, 2);
+    await configure({ betMax: '101', betMin: '100', limits: { wager: { day: '100' }, loss: { day: '100' } } }, 2); // exactly the amount, which counts once
     expect(await checks.checkBet(bet('a'))).toEqual({ ...allowed, replayed: true });
     expect(await checks.checkBet(bet('b', { amount: 101n }))).toEqual({ ...denied, replayed: true });
     expect(await audited('a')).toEqual([[1, 'allow', null], [2, 'allow', null]]); // an allowance is looked at again each time
@@ -341,6 +341,106 @@ describe('an allowance that is asked for again', () => {
       expect((await db.pool.query(`select verdict, rule, released_at is null as open from ${table} where player_id = $1`, [player])).rows).toEqual([{ verdict: 'allow', rule: null, open: !expired }]);
       expect((await db.pool.query('select attempt, verdict, rule from decisions where player_id = $1 order by id', [player])).rows).toEqual([{ attempt: 1, verdict: 'allow', rule: null }, { attempt: 2, verdict: 'deny', rule }]);
     }
+  });
+
+  describe('while its authorization is open: limits, amounts and session time', () => {
+    const MIN = 60_000;
+    const start = now;
+    afterEach(() => { now = start; });
+    const session = (maxMinutes: number) => ({ maxDurationMs: maxMinutes * MIN, realityCheckIntervalMs: null, idleTimeoutMs: 600 * MIN, minBreakMs: 600 * MIN });
+    const denial = (rule: string) => ({ verdict: 'deny', rule, replayed: false });
+    const opened = async (id: string) => (await db.pool.query('select opened_at, expires_at from authorizations where bet_id = $1', [`${player}-${id}`])).rows[0];
+
+    it('session limit of 60 minutes: replays after 61 and after 300 minutes are refused, however often the authorization was extended', async () => {
+      await configure({ session: session(60) });
+      for (const id of ['a', 'b']) expect((await checks.checkBet(bet(id))).verdict).toBe('allow');
+      for (let i = 0; i < 14; i++) { later(4 * MIN); await checks.sweepExpired(); expect((await checks.checkBet(bet('a'))).verdict, String(i)).toBe('allow'); await checks.checkBet(bet('b')); }
+      later(5 * MIN - 1);
+      expect(await checks.checkBet(bet('a'))).toMatchObject(denial('session_limit'));
+      later(1 + 239 * MIN);
+      expect(await checks.checkBet(bet('b'))).toMatchObject(denial('session_limit'));
+    });
+    it('session limit: also for an authorization that is minutes old', async () => {
+      await configure({ session: session(60) });
+      await checks.checkBet(bet('first'));
+      later(58 * MIN);
+      expect((await checks.checkBet(bet('a'))).verdict).toBe('allow');
+      later(2 * MIN - 1);
+      expect(await checks.checkBet(bet('a'))).toMatchObject({ verdict: 'allow', replayed: true });
+      later(1);
+      expect(await checks.checkBet(bet('a'))).toMatchObject(denial('session_limit'));
+    });
+    it('an allowed replay is activity like any bet: the time between is no break', async () => {
+      await configure({ session: { ...session(60), idleTimeoutMs: 10 * MIN, minBreakMs: 10 * MIN } });
+      await checks.checkBet(bet('a'));
+      for (let i = 0; i < 6; i++) { expect((await checks.checkBet(bet('a'))).verdict).toBe('allow'); later(9.9 * MIN); }
+      expect((await checks.checkBet(bet('a'))).verdict).toBe('allow');
+      later(0.6 * MIN);
+      expect((await checks.checkBet(bet('b'))).rule).toBe('session_limit');
+    });
+    it('limits lowered since, to zero or by one unit, by the player or by the operator', async () => {
+      const lower = (kind: string, amount: number) => db.pool.query(`insert into player_limits (player_id, currency, limit_kind, period_kind, amount, updated_at) values ($1, 'USD', $2, 'day', $3, now())`, [player, kind, amount]);
+      for (const [rule, change] of [['loss_limit', () => lower('loss', 0)], ['wager_limit', () => lower('wager', 99)], ['loss_limit', () => configure({ limits: { loss: { week: '99' } } })]] as const) {
+        player = `p${++n}`;
+        await seedPlayer(db.pool, player);
+        await checks.checkBet(bet('a'));
+        await change();
+        expect(await checks.checkBet(bet('a'))).toMatchObject(denial(rule));
+        expect(await checks.checkBet(bet('a'))).toMatchObject({ verdict: 'deny', rule, replayed: true }); // for good
+      }
+      await checks.checkDeposit(deposit('a'));
+      await lower('deposit', 99);
+      expect(await checks.checkDeposit(deposit('a'))).toMatchObject(denial('deposit_limit'));
+    });
+    it('a limit that is exactly what counts already admits the replay; what is counted and other open amounts count too, its own once', async () => {
+      await configure({ limits: { loss: { day: '300' } } });
+      for (const id of ['a', 'b', 'c']) await checks.checkBet(bet(id));
+      await counted('c', 100n);
+      expect(await checks.checkBet(bet('a'))).toMatchObject({ verdict: 'allow', replayed: true });
+      await configure({ limits: { loss: { day: '299' } } }, 2);
+      expect(await checks.checkBet(bet('a'))).toMatchObject(denial('loss_limit'));
+      expect((await db.pool.query(`select inputs from decisions where subject_id = $1 order by attempt desc limit 1`, [`${player}-a`])).rows[0].inputs).toMatchObject({ open: '100', used: { loss: { day: '100' } }, limits: { loss: { day: '299' } } });
+    });
+    it('the smallest and the largest bet', async () => {
+      await checks.checkBet(bet('a'));
+      await checks.checkBet(bet('b'));
+      await configure({ betMin: '101' });
+      expect(await checks.checkBet(bet('a'))).toMatchObject(denial('bet_min'));
+      await configure({ betMax: '99' }, 2);
+      expect(await checks.checkBet(bet('b'))).toMatchObject(denial('bet_max'));
+    });
+
+    it.each([[undefined, 30], [7, 7]])('maxAuthorizationAgeMs %s: after that a replay is a new question, and the age begins anew', async (minutes, expected) => {
+      const player2 = { jurisdiction: `K${n % 26 < 13 ? 'A' : 'B'}-${n}` };
+      await configs.create({ scope: 'jurisdiction', scopeKey: player2.jurisdiction, version: 1, createdBy: 'ops', rules: { authorizationTtlMs: 2 * MIN, ...(minutes ? { maxAuthorizationAgeMs: minutes * MIN } : {}) } });
+      await seedPlayer(db.pool, player, player2);
+      const first = now;
+      const at = (m: number) => { now = new Date(first.getTime() + m); };
+      const ask = async () => { const a = await checks.checkBet(bet('a')); await checks.sweepExpired(); return [a.verdict, a.replayed]; };
+      expect(await ask()).toEqual(['allow', false]);
+      for (let m = 1; m < expected; m++) { at(m * MIN); expect(await ask(), String(m)).toEqual(['allow', true]); }
+      at(expected * MIN - 1);
+      expect(await ask()).toEqual(['allow', true]);
+      expect(await opened('a')).toEqual({ opened_at: first, expires_at: new Date(now.getTime() + 2 * MIN) }); // a post that follows has its full time
+      at(expected * MIN);
+      expect(await ask()).toEqual(['allow', false]);
+      expect(await opened('a')).toEqual({ opened_at: now, expires_at: new Date(now.getTime() + 2 * MIN) });
+      at((expected + 1) * MIN);
+      expect(await ask()).toEqual(['allow', true]);
+      expect(await decisions()).toBe(expected + 3);
+      expect(await count(`select sum(amount) as n from authorizations where player_id = $1 and released_at is null`, [player])).toBe(100);
+    });
+    it('the age begins anew when an expired authorization is granted again; that of a row without the time begins with the first question', async () => {
+      await checks.checkBet(bet('a'));
+      later(29 * MIN);
+      await checks.sweepExpired();
+      expect((await checks.checkBet(bet('a'))).replayed).toBe(false);
+      later(2 * MIN);
+      expect((await checks.checkBet(bet('a'))).replayed).toBe(true);
+      await db.pool.query('update authorizations set opened_at = null where player_id = $1', [player]);
+      expect((await checks.checkBet(bet('a'))).replayed).toBe(false);
+      expect((await opened('a')).opened_at).toEqual(now);
+    });
   });
 
   it('thirty days later is refused to a player who has excluded themselves since', async () => {

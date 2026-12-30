@@ -7,7 +7,7 @@ import {
 } from '@gp/contracts';
 import { scopeKeysFor, type ConfigStore, type EffectiveRules } from './config';
 import { unavailable, type Guard } from './errors';
-import { evaluateBet, evaluateDeposit, evaluateEligibility, limitInForce, type LimitTable, type Outcome } from './evaluate';
+import { evaluateBet, evaluateDeposit, limitInForce, type LimitTable, type Outcome } from './evaluate';
 import { periodStart } from './periods';
 import { playSession } from './sessions';
 import { databaseTime, lockPlayer, readEligibility, readTime, transaction, type Clock } from './store';
@@ -69,8 +69,8 @@ const MAX_FAILURES_IN_A_ROW = 3;
  * ledger has confirmed after the time-out that there is none.
  *
  * A denial is final. An allowance is valid only while its authorization is open: whoever asks again, before the ledger entry has
- * been counted, gets it only if the player may still play; and once the authorization has expired, the amount no longer counts,
- * so the question is evaluated like a new one.
+ * been counted, gets it only if all rules still allow it. While the authorization is open its amount counts already, and once;
+ * when it has expired, others may have used the room. After `maxAuthorizationAgeMs` the answer is a new decision in any case.
  */
 export class Checks {
   private readonly now: Clock;
@@ -121,30 +121,29 @@ export class Checks {
       [kind, q.id, attempt, q.playerId, q.currency, q.amount.toString(), ...verdictOf(outcome), version, JSON.stringify(inputs), now],
     );
 
-    if (earlier?.held) {
-      // The amount counts already, so the limits have nothing to add. The player may have become ineligible since.
-      const outcome = decided(evaluateEligibility(kind, { now, rules, player, currencyKind: q.currencyKind }), player);
-      await audit(earlier.attempts + 1, outcome, who);
-      // After a denial the amount goes on counting until its time is up: an earlier post may still be on its way.
-      if (!outcome.allowed) return this.answer(kind, q, outcome, version, false);
-      await c.query(`update ${t.table} set expires_at = greatest(expires_at, $2) where ${t.id} = $1`, [q.id, new Date(now.getTime() + earlier.ttlMs)]);
-      return earlier.held;
-    }
-
     const playerLimits = await readLimits(c, q.playerId, q.currency);
-    const { used, open } = await readUsage(c, kind, q, rules, now);
+    const usage = await readUsage(c, kind, q, rules, now);
+    const { used } = usage;
+    const open = earlier?.held ? usage.open - q.amount : usage.open; // its own amount is in there, and must count once
     const facts = { now, amount: q.amount, currencyKind: q.currencyKind, rules, player, playerLimits, used, open };
     const session = kind === 'bet' ? await playSession(c, q.playerId, now, rules.session) : null;
     const outcome = decided(session ? evaluateBet({ ...facts, playedMs: session.playedMs }) : evaluateDeposit(facts), player);
     const realityCheckDue = outcome.allowed && session !== null && session.realityCheckDue;
     const expiresAt = new Date(now.getTime() + rules.authorizationTtlMs);
+    const extended = earlier?.held && now.getTime() - earlier.openedAt.getTime() < rules.maxAuthorizationAgeMs ? earlier.held : null;
     if (earlier) {
-      if (outcome.allowed) await c.query(`update ${t.table} set released_at = null, release_reason = null, expires_at = $2 where ${t.id} = $1`, [q.id, expiresAt]);
+      // After a denial the amount of an open authorization goes on counting until its time is up: an earlier post may be on its way.
+      if (outcome.allowed) {
+        await c.query(
+          `update ${t.table} set released_at = null, release_reason = null, expires_at = greatest(expires_at, $2), opened_at = $3 where ${t.id} = $1`,
+          [q.id, extended ? new Date(now.getTime() + earlier.ttlMs) : expiresAt, extended ? earlier.openedAt : now],
+        );
+      }
     } else {
       // The entry may have been counted already, if someone posts without asking first. Its authorization has nothing left to bridge.
       const inserted = await c.query(
-        `insert into ${t.table} (${t.id}, request_hash, player_id, currency, amount, verdict, rule, reason, config_version, reality_check_due, ttl_ms, created_at, expires_at, released_at, release_reason)
-         select $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz,$13::timestamptz, case when counted then $12::timestamptz end, case when counted then 'posted' end
+        `insert into ${t.table} (${t.id}, request_hash, player_id, currency, amount, verdict, rule, reason, config_version, reality_check_due, ttl_ms, created_at, opened_at, expires_at, released_at, release_reason)
+         select $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz,$12::timestamptz,$13::timestamptz, case when counted then $12::timestamptz end, case when counted then 'posted' end
          from (select exists (select 1 from applied_entries where client = '${WALLET}' and idempotency_key = $14) as counted) x
          on conflict do nothing`,
         [q.id, hash, q.playerId, q.currency, q.amount.toString(), ...verdictOf(outcome), version, realityCheckDue, rules.authorizationTtlMs, now, expiresAt, t.prefix + q.id],
@@ -160,7 +159,7 @@ export class Checks {
       ...who, ...(session ? { playedMs: session.playedMs } : {}),
       open: open.toString(), used: textTable((k, p) => used[k][p]), limits: textTable((k, p) => limitInForce(facts, k, p)),
     });
-    return this.answer(kind, q, outcome, version, realityCheckDue);
+    return outcome.allowed && extended ? extended : this.answer(kind, q, outcome, version, realityCheckDue);
   }
 
   private answer(kind: CheckKind, q: Question, outcome: Outcome, configVersion: string, realityCheckDue: boolean): CheckAnswer {
@@ -173,7 +172,7 @@ export class Checks {
    * been counted, so that no money depends on the answer any more. `held` is an allowance whose authorization is open. Neither:
    * an allowance that has expired.
    */
-  private async earlier(c: PoolClient, kind: CheckKind, id: string, hash: string): Promise<{ attempts: number; ttlMs: number; final: CheckAnswer | null; held: CheckAnswer | null } | null> {
+  private async earlier(c: PoolClient, kind: CheckKind, id: string, hash: string): Promise<{ attempts: number; ttlMs: number; openedAt: Date; final: CheckAnswer | null; held: CheckAnswer | null } | null> {
     const t = AUTHORIZATIONS[kind];
     const { rows: [r] } = await c.query(`select * from ${t.table} where ${t.id} = $1 for update`, [id]);
     if (!r) return null;
@@ -183,7 +182,7 @@ export class Checks {
     const stored: CheckAnswer = { id, kind, playerId: r.player_id, currency: r.currency, amount: r.amount, verdict: r.verdict, rule: r.rule, reason: r.reason, configVersion: r.config_version, realityCheckDue: r.reality_check_due, replayed: true };
     const denied = r.verdict === 'allow' && last?.verdict === 'deny' ? { ...stored, verdict: 'deny' as const, rule: last.rule, reason: last.reason, configVersion: last.config_version, realityCheckDue: false } : null;
     const final = denied ?? (r.verdict === 'deny' || r.release_reason === 'posted' ? stored : null);
-    return { attempts, ttlMs: Number(r.ttl_ms), final, held: final === null && r.released_at === null ? stored : null };
+    return { attempts, ttlMs: Number(r.ttl_ms), openedAt: r.opened_at ?? r.created_at, final, held: final === null && r.released_at === null ? stored : null };
   }
 
   /**

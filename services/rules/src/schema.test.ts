@@ -39,7 +39,7 @@ describe.each([['authorizations', 'bet_id'], ['deposit_authorizations', 'deposit
     for (const set of [`verdict = 'allow', rule = null, reason = null`, `amount = 1`, `player_id = 'q'`, `request_hash = 'i'`, `rule = 'bet_max'`, `config_version = 'w'`]) {
       await expect(q(`update ${table} set ${set}`), set).rejects.toMatchObject({ code: '55000' });
     }
-    await q(`update ${table} set released_at = now(), release_reason = 'posted', expires_at = now()`);
+    await q(`update ${table} set released_at = now(), release_reason = 'posted', expires_at = now(), opened_at = now()`);
     await expect(q(`delete from ${table}`)).rejects.toMatchObject({ code: '55000' });
     await expect(q(`truncate ${table}`)).rejects.toMatchObject({ code: '55000' });
   });

@@ -14,7 +14,7 @@ export interface Facts {
   playerLimits: LimitTable;
   /** What counts against each limit so far, from counted ledger entries. `loss` is negative when the player has won. */
   used: Record<LimitKind, Record<PeriodKind, bigint>>;
-  /** Allowed amounts of the same kind (bets or deposits) that have not been counted yet. */
+  /** Allowed amounts of the same kind (bets or deposits) that have not been counted yet, without the one that is evaluated. */
   open: bigint;
 }
 export interface BetFacts extends Facts {
@@ -50,9 +50,8 @@ const periodLimit = (kind: LimitKind): Rule<Facts> => (f) => {
 };
 
 /** The rules about who may play at all, with what: the first of both lists. Limits, amounts and session time are not among them. */
-export const ELIGIBILITY_RULES = ['player_status', 'self_exclusion', 'jurisdiction_allowed', 'kyc_level', 'currency_kind_policy'] as const satisfies readonly (BetRule & DepositRule)[];
-type EligibilityRule = (typeof ELIGIBILITY_RULES)[number];
-export type EligibilityFacts = Pick<Facts, 'now' | 'rules' | 'player' | 'currencyKind'>;
+type EligibilityRule = 'player_status' | 'self_exclusion' | 'jurisdiction_allowed' | 'kyc_level' | 'currency_kind_policy';
+type EligibilityFacts = Pick<Facts, 'now' | 'rules' | 'player' | 'currencyKind'>;
 
 const eligibility = (what: 'bet' | 'deposit'): Record<EligibilityRule, Rule<EligibilityFacts>> => ({
   player_status: ({ player: { status } }) => (status === 'active' || status === 'self_excluded' ? null : 'the player account is not active'),
@@ -86,5 +85,3 @@ function firstFailing<R extends string, F>(order: readonly R[], rules: Record<R,
 
 export const evaluateBet = (f: BetFacts): Outcome<BetRule> => firstFailing(BET_RULES, betRules, f);
 export const evaluateDeposit = (f: Facts): Outcome<DepositRule> => firstFailing(DEPOSIT_RULES, depositRules, f);
-/** For an amount that was allowed before and counts already. */
-export const evaluateEligibility = (what: 'bet' | 'deposit', f: EligibilityFacts): Outcome<EligibilityRule> => firstFailing(ELIGIBILITY_RULES, eligibility(what), f);

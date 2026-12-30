@@ -55,14 +55,19 @@ For step 4 the ledger topic must reach back 33 days, or to the first entry. If i
 | 503 `RULES_UNAVAILABLE` | Not decided | the same error; no money moves |
 | 409 `IDEMPOTENCY_CONFLICT` | The id was used for something else | the same error |
 
-**A denial is final for its id. An allowance is valid only while its authorization is open, and every replay of an allowance that is not posted yet re-checks eligibility.** What a repeated check of the same id gets:
+**A denial is final for its id. An allowance is valid only while its authorization is open, and every replay of an allowance that is not posted yet re-checks all rules.** What a repeated check of the same id gets:
 
 | Stored | Answer |
 |---|---|
 | denied, at first or at a later attempt | the same denial, for good. The next attempt needs a new id |
 | allowed, and the ledger entry has been counted | the same allowance; the money has moved |
-| allowed, authorization open | status, self-exclusion, jurisdiction, KYC level and currency policy are evaluated again; limits are not, because the amount counts already. The authorization is extended |
+| allowed, authorization open | all rules are evaluated again with the configuration and the limits of now: the player, `bet_min`, `bet_max`, `session_limit` and the period limits. Its own amount counts already and is not added a second time, so a replay does not meet a limit that has not changed; one that was lowered below what counts refuses it. If allowed, the same answer again, and the authorization is extended |
+| allowed, authorization open for `maxAuthorizationAgeMs` (30 minutes by default) or longer | the same evaluation, but as a new decision: `replayed` is false, `realityCheckDue` and `configVersion` are those of now, and the age begins anew |
 | allowed, authorization expired | everything is evaluated like a new question; if allowed, the amount counts again |
+
+If a limit is lowered while several amounts are open, each replay is measured against all of them, so that all can be refused although one would fit. After a denial, the amount of an open authorization goes on counting until its time is up, because an earlier post can be on its way. An allowed replay counts as activity of the session, like a new bet.
+
+`maxAuthorizationAgeMs` (global and jurisdiction) limits how long repeating a question can keep an authorization alive. A replay just before that age still gets the whole `authorizationTtlMs`, or the post that follows it could land after the authorization has expired. The longest time without a new decision is therefore the sum of both.
 
 `replayed` is true when the answer is an earlier verdict, and false when this call decided. Every decision has a row in `decisions`; `attempt` numbers those of one id. The row in `authorizations` keeps the first verdict.
 
@@ -104,6 +109,7 @@ Evaluated in this order; the first that fails is reported: `player_status`, `sel
 - Lower, or a first limit: at once. It also withdraws a raise that is waiting.
 - Raise or removal: after `limitRaiseCoolingOffMs` of the player's jurisdiction, 24 hours by default. The time is fixed when the request is made. Asking again for the same amount does not restart it; another amount does.
 - Never above the operator's limit.
+- A lowered limit also holds for bets and deposits that were allowed before and are not posted yet, when they are sent again.
 - Raises are applied every 30 s by a loop. If the loop stands still, the old, lower limit stays in force.
 - No interface shortens the period, for support staff either. Do not do it in the database: `limit_changes` would no longer explain the limit.
 - Each step is a row in `limit_changes` and an event `rules.limit_changed`. `reason` must not contain personal data.
@@ -165,7 +171,7 @@ from players p where p.kyc_level = 0
 Scopes from general to specific: `global` (`*`), `jurisdiction` (`US`, then `US-NJ`), `currency` (`EUR`, then `DE:EUR`), `game`, `player`. Each field comes from the most specific scope that sets it. `null` removes a limit that a more general scope has set.
 
 - **The most specific value wins, not the strictest.** A `betMax` for the currency `EUR` replaces one for the jurisdiction `DE`, and a game or a player can replace both. What a regulator prescribes therefore belongs in the [floor](#regulatory-floor).
-- Which scope can set what: `floor`, `lossFloorAtZero`, `jurisdictionAllowed`, `utcOffsetMinutes`, `authorizationTtlMs`, `limitRaiseCoolingOffMs` only `global` and `jurisdiction`; `session` also `player`; `limits` and `currencyKinds` not `game`.
+- Which scope can set what: `floor`, `lossFloorAtZero`, `jurisdictionAllowed`, `utcOffsetMinutes`, `authorizationTtlMs`, `maxAuthorizationAgeMs`, `limitRaiseCoolingOffMs` only `global` and `jurisdiction`; `session` also `player`; `limits` and `currencyKinds` not `game`.
 - Amounts are minor units of whatever currency is checked. Amounts in `global` or `jurisdiction` apply to every currency alike.
 - `version` is the latest version of that scope plus one. Sending the same request again is safe. `INVALID_STATE` names the latest version.
 - `effectiveFrom` must not be in the past; without it the version applies now. Of several versions the one that began last applies.

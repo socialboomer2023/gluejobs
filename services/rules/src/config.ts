@@ -81,6 +81,8 @@ const fields = {
   utcOffsetMinutes: z.number().refine(isOffset, 'must be a multiple of 15 from -720 to 840'),
   /** After this long, the ledger is asked whether an allowed amount was ever posted. */
   authorizationTtlMs: duration,
+  /** An authorization that is still open after this long is not extended by asking again: the question is evaluated like a new one. */
+  maxAuthorizationAgeMs: duration,
   /** Wait before a raised or removed limit takes effect. */
   limitRaiseCoolingOffMs: duration,
   kycMinLevel: z.object({ bet: level, deposit: level }).strict(),
@@ -112,7 +114,7 @@ const perCurrency = { ...anywhere, currencyKinds: partialKinds.optional(), limit
 const wide = {
   ...perCurrency, session: session.partial().optional(),
   jurisdictionAllowed: fields.jurisdictionAllowed.optional(), utcOffsetMinutes: fields.utcOffsetMinutes.optional(),
-  authorizationTtlMs: fields.authorizationTtlMs.optional(), limitRaiseCoolingOffMs: fields.limitRaiseCoolingOffMs.optional(),
+  authorizationTtlMs: fields.authorizationTtlMs.optional(), maxAuthorizationAgeMs: fields.maxAuthorizationAgeMs.optional(), limitRaiseCoolingOffMs: fields.limitRaiseCoolingOffMs.optional(),
   lossFloorAtZero: fields.lossFloorAtZero.optional(), floor: floor.optional(),
 };
 
@@ -145,6 +147,7 @@ export function parseRules(scope: Scope, input: unknown): Rules {
 
 /** Operational defaults, not licence values. */
 export const DEFAULT_AUTHORIZATION_TTL_MS = 5 * 60_000;
+export const DEFAULT_MAX_AUTHORIZATION_AGE_MS = 30 * 60_000;
 export const DEFAULT_COOLING_OFF_MS = 24 * 3_600_000;
 
 const EffectiveSchema = z
@@ -152,6 +155,7 @@ const EffectiveSchema = z
     ...fields,
     utcOffsetMinutes: fields.utcOffsetMinutes.default(0),
     authorizationTtlMs: fields.authorizationTtlMs.default(DEFAULT_AUTHORIZATION_TTL_MS),
+    maxAuthorizationAgeMs: fields.maxAuthorizationAgeMs.default(DEFAULT_MAX_AUTHORIZATION_AGE_MS),
     limitRaiseCoolingOffMs: fields.limitRaiseCoolingOffMs.default(DEFAULT_COOLING_OFF_MS),
     betMin: fields.betMin.default(null),
     betMax: fields.betMax.default(null),
