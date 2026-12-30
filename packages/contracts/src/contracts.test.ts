@@ -156,7 +156,7 @@ describe('httpStatusFor', () => {
   it('covers every code', () => {
     const expected: Record<string, number> = {
       VALIDATION: 400, NOT_FOUND: 404, INSUFFICIENT_FUNDS: 409, IDEMPOTENCY_CONFLICT: 409, INVALID_STATE: 409,
-      RULE_VIOLATION: 403, CURRENCY_INACTIVE: 422, LEDGER_UNAVAILABLE: 503, RNG_UNAVAILABLE: 503, RULES_UNAVAILABLE: 503, INTERNAL: 500,
+      RULE_VIOLATION: 403, CURRENCY_INACTIVE: 422, LEDGER_UNAVAILABLE: 503, RNG_UNAVAILABLE: 503, RULES_UNAVAILABLE: 503, WALLET_UNAVAILABLE: 503, RGS_UNAVAILABLE: 503, INTERNAL: 500,
     };
     expect(Object.keys(ErrorCode).sort()).toEqual(Object.keys(expected).sort());
     for (const [code, status] of Object.entries(expected)) expect(httpStatusFor(code as ErrorCode)).toBe(status);

@@ -3,7 +3,8 @@ import { isCurrencyCode } from '@gp/money';
 import { PLAYER_ID_RE, isValidAccountId } from './accounts';
 import { AmountString, isLedgerText } from './ledger';
 import { PLAYER_STATUSES } from './player';
-import { LIMIT_CHANGES, LIMIT_KINDS, MAX_CONFIG_VERSION_LENGTH, PERIOD_KINDS } from './rules';
+import { BET_TYPE_RE, CONFIG_KEY_RE, GAME_VERSION_RE, ROUND_MODES, ROUND_VOID_REASONS, TABLE_ID_RE } from './rgs';
+import { GAME_ID_RE, LIMIT_CHANGES, LIMIT_KINDS, MAX_CONFIG_VERSION_LENGTH, PERIOD_KINDS } from './rules';
 import { isIsoInstant } from './time';
 
 /**
@@ -132,6 +133,41 @@ const LimitChangedV1 = z
   })
   .strict();
 
+// ---- payloads of the game engine ----
+
+const roundRef = { roundId: walletId, tableId: z.string().regex(TABLE_ID_RE), gameId: z.string().regex(GAME_ID_RE) };
+/** The exact logic and data that decided. */
+const pinned = {
+  gameVersion: z.string().regex(GAME_VERSION_RE),
+  configKey: z.string().regex(CONFIG_KEY_RE),
+  configVersion: z.number().int().positive().max(1_000_000_000),
+};
+/** A sum of amounts, which can be larger than one amount may be. */
+const sum = z.string().regex(/^(0|[1-9]\d{0,38})$/);
+const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+
+const RoundOpenedV1 = z
+  .object({ ...roundRef, ...pinned, sequence: count.min(1), mode: z.enum(ROUND_MODES), drawMode: z.enum(['standard', 'fair']), openedAt: isoInstant, closesAt: isoInstant })
+  .strict();
+const RoundLockedV1 = z.object({ ...roundRef, lockedAt: isoInstant }).strict();
+const RoundResolvedV1 = z
+  .object({ ...roundRef, ...pinned, /** As defined by the game and its version. */ results: z.record(z.unknown()), outcomeHash: z.string().regex(/^[0-9a-f]{64}$/), resolvedAt: isoInstant })
+  .strict();
+const RoundSettledV1 = z
+  .object({ ...roundRef, settledAt: isoInstant, /** Accepted bets, per currency. */ totals: z.array(z.object({ currency, bets: count, wagered: sum, paid: sum }).strict()) })
+  .strict()
+  .superRefine((r, ctx) => {
+    if (new Set(r.totals.map((t) => t.currency)).size !== r.totals.length) ctx.addIssue({ code: 'custom', path: ['totals'], message: 'duplicate currency' });
+  });
+const RoundVoidedV1 = z.object({ ...roundRef, reason: z.enum(ROUND_VOID_REASONS), voidedAt: isoInstant }).strict();
+
+const engineBet = { betId: walletId, ...roundRef, ...pinned, playerId, currency, betType: z.string().regex(BET_TYPE_RE), amount: positiveAmount };
+/** The bet takes part in the round: its stake is reserved. A bet that was refused or came too late has no event. */
+const BetPlacedV1 = z.object({ ...engineBet, acceptedAt: isoInstant }).strict();
+const BetSettledV1 = z.object({ ...engineBet, payout: nonNegativeAmount, settledAt: isoInstant }).strict();
+/** An accepted bet of a voided round. Its stake has been returned. */
+const BetVoidedV1 = z.object({ ...engineBet, voidedAt: isoInstant }).strict();
+
 // ---- registry ----
 
 interface EventDefinition<S extends z.ZodTypeAny = z.ZodTypeAny> {
@@ -148,6 +184,12 @@ const define = <S extends z.ZodTypeAny>(d: EventDefinition<S>): EventDefinition<
 const walletEvent = <S extends z.ZodType<{ playerId: string }, z.ZodTypeDef, unknown>>(payload: S) =>
   define({ topic: 'wallet.reservation', producer: 'wallet', payload, key: (p: z.infer<S>) => p.playerId });
 
+const roundEvent = <S extends z.ZodType<{ roundId: string }, z.ZodTypeDef, unknown>>(payload: S) =>
+  define({ topic: 'rgs.round', producer: 'rgs', payload, key: (p: z.infer<S>) => p.roundId });
+/** By player, not by round: limits, bonuses and histories need the bets of one player in order, across rounds. */
+const betEvent = <S extends z.ZodType<{ playerId: string }, z.ZodTypeDef, unknown>>(payload: S) =>
+  define({ topic: 'rgs.bet', producer: 'rgs', payload, key: (p: z.infer<S>) => p.playerId });
+
 /** Every event that may cross a service boundary, as `<type>@<version>`. */
 export const EVENTS = {
   'ledger.entry.posted@1': define({ topic: 'ledger.entry', producer: 'ledger', payload: LedgerEntryPostedV1, key: (p) => p.playerId ?? p.id }),
@@ -162,6 +204,14 @@ export const EVENTS = {
   'player.kyc_level_set@1': define({ topic: 'player', producer: 'player', payload: PlayerKycLevelSetV1, key: (p) => p.playerId }),
   'player.status_changed@1': define({ topic: 'player', producer: 'player', payload: PlayerStatusChangedV1, key: (p) => p.playerId }),
   'rules.limit_changed@1': define({ topic: 'rules.limit', producer: 'rules', payload: LimitChangedV1, key: (p) => p.playerId }),
+  'rgs.round.opened@1': roundEvent(RoundOpenedV1),
+  'rgs.round.locked@1': roundEvent(RoundLockedV1),
+  'rgs.round.resolved@1': roundEvent(RoundResolvedV1),
+  'rgs.round.settled@1': roundEvent(RoundSettledV1),
+  'rgs.round.voided@1': roundEvent(RoundVoidedV1),
+  'rgs.bet.placed@1': betEvent(BetPlacedV1),
+  'rgs.bet.settled@1': betEvent(BetSettledV1),
+  'rgs.bet.voided@1': betEvent(BetVoidedV1),
 } as const;
 
 export type EventName = keyof typeof EVENTS;
