@@ -8,6 +8,7 @@ import { Bets, type PlaceBet, type PlacedBetResult } from './bets';
 import { Configs } from './configs';
 import { Guard, type FailureInfo } from './errors';
 import { Rounds, type RngPort, type RoundView } from './rounds';
+import { readRtp, type RtpFilter, type RtpRow } from './rtp';
 import { databaseTime, type Clock } from './store';
 import { Tables } from './tables';
 import { Verifier } from './verify';
@@ -48,6 +49,7 @@ export interface RgsServiceOptions {
 
 /** The operations of the engine. RgsRuntime keeps the rounds moving. */
 export class RgsService {
+  private readonly pool: Pool;
   readonly configs: Configs;
   readonly tables: Tables;
   readonly rounds: Rounds;
@@ -61,7 +63,8 @@ export class RgsService {
     const { pool, games, rng, wallet, now = databaseTime, reservationTtlMs = 7 * DAY_MS } = o;
     // A table may keep a round open for a day and wait another for the draw.
     if (!Number.isSafeInteger(reservationTtlMs) || reservationTtlMs < 3 * DAY_MS || reservationTtlMs > 30 * DAY_MS) throw new Error('reservationTtlMs must be from 3 to 30 days');
-        this.guard = new Guard(o.onFailure);
+        this.pool = pool;
+    this.guard = new Guard(o.onFailure);
     this.configs = new Configs({ pool, games, now });
     this.tables = new Tables({ pool, configs: this.configs, now });
     this.rounds = new Rounds({ pool, configs: this.configs, rng, guard: this.guard, now, maxOpenInstantRounds: positive('maxOpenInstantRounds', o.maxOpenInstantRounds, 5) });
@@ -76,4 +79,5 @@ export class RgsService {
 
   placeBet(bet: PlaceBet): Promise<PlacedBetResult> { return this.guard.run('placeBet', () => this.bets.place(bet)); }
   openInstant(q: { playerId: string; roundKey: string; tableId: string }): Promise<RoundView> { return this.guard.run('openInstant', () => this.rounds.openInstant(q)); }
+  rtp(filter?: RtpFilter): Promise<RtpRow[]> { return this.guard.run('rtp', () => readRtp(this.pool, filter)); }
 }

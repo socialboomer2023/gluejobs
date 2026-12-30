@@ -8,6 +8,7 @@ export * from './bets';
 export * from './advance';
 export * from './verify';
 export * from './verify-cli';
+export * from './rtp';
 export * from './games';
 export * from './service';
 export { databaseTime, type Clock } from './store';
