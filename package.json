@@ -23,6 +23,9 @@
     "dev:check": "node --import tsx tools/dev-stack/src/check.ts",
     "dev:reset": "node --import tsx tools/dev-stack/src/reset.ts",
     "admin:create": "node --import tsx tools/dev-stack/src/admin.ts create",
+    "admin:reset-credentials": "node --import tsx tools/dev-stack/src/admin.ts reset-credentials",
+    "admin:set-roles": "node --import tsx tools/dev-stack/src/admin.ts set-roles",
+    "admin:enable": "node --import tsx tools/dev-stack/src/admin.ts enable",
     "admin:verify-audit": "node --import tsx tools/dev-stack/src/admin.ts verify-audit",
     "test:e2e": "vitest run --config vitest.e2e.config.ts"
   },

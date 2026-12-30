@@ -58,6 +58,8 @@ export function App() {
 function Login({ api, onIn, notice }: { api: Api; onIn: () => Promise<void>; notice?: string | undefined }) {
   const [f, set] = useState({ username: '', password: '', code: '' });
   const [needsCode, setNeedsCode] = useState(false);
+  const [first, setFirst] = useState(false);
+  const [ready, setReady] = useState(false);
   const { busy, error, go } = useAction(async () => {
     try {
       api.token = (await api.once<{ token: string }>('POST', '/v1/auth/login', { username: f.username, password: f.password, ...(needsCode ? { code: f.code.replace(/\s/g, '') } : {}) })).token;
@@ -67,6 +69,7 @@ function Login({ api, onIn, notice }: { api: Api; onIn: () => Promise<void>; not
     }
     await onIn();
   });
+  if (first) return <FirstLogin api={api} onDone={(username) => { set({ username, password: '', code: '' }); setNeedsCode(false); setFirst(false); setReady(true); }} onBack={() => setFirst(false)} />;
   const submit = (e: FormEvent) => { e.preventDefault(); void go(); };
   return (
     <main className="auth">
@@ -74,13 +77,47 @@ function Login({ api, onIn, notice }: { api: Api; onIn: () => Promise<void>; not
       <form className="card" onSubmit={submit}>
         <h1>Log in</h1>
         {notice && <Notice>{notice}</Notice>}
+        {ready && <Notice kind="success">Your login is ready. Wait for the next code of your app if you use one.</Notice>}
         {error && <Notice kind="error">{error}</Notice>}
         <Field label="User name" name="username" autoComplete="username" required value={f.username} onChange={(e) => set((s) => ({ ...s, username: e.target.value }))} />
         <Field label="Password" name="password" type="password" autoComplete="current-password" required value={f.password} onChange={(e) => set((s) => ({ ...s, password: e.target.value }))} />
         {needsCode && <Field label="Code of your app" name="code" inputMode="numeric" autoComplete="one-time-code" autoFocus required value={f.code} onChange={(e) => set((s) => ({ ...s, code: e.target.value }))} hint="Six digits. Each code works once." />}
         <Button kind="primary" type="submit" busy={busy}>Log in</Button>
       </form>
+      <p className="center"><button type="button" className="link" onClick={() => setFirst(true)}>First login? Set it up with your code</button></p>
       <p className="hint center">Every login is recorded.</p>
+    </main>
+  );
+}
+
+/** The operator sets up a login with the code that others have handed over. The password and the second factor are theirs alone. */
+function FirstLogin({ api, onDone, onBack }: { api: Api; onDone: (username: string) => void; onBack: () => void }) {
+  const [f, set] = useState({ username: '', code: '', next: '', again: '', totp: '' });
+  const [known, setKnown] = useState<{ username: string; otpauthUri: string | null }>();
+  const { busy, error, go } = useAction(async () => {
+    if (!known) { setKnown(await api.once<{ username: string; otpauthUri: string | null }>('POST', '/v1/auth/activation', { username: f.username, code: f.code })); return; }
+    if (f.next !== f.again) throw new ApiError(400, 'VALIDATION', 'The two passwords are not the same.');
+    await api.once('POST', '/v1/auth/activation/complete', { username: f.username, code: f.code, password: f.next, ...(known.otpauthUri ? { totp: f.totp.replace(/\s/g, '') } : {}) });
+    onDone(known.username);
+  });
+  const field = (k: keyof typeof f, label: string, more: object = {}) => <Field label={label} name={k} required value={f[k]} onChange={(e) => set((s) => ({ ...s, [k]: e.target.value }))} {...more} />;
+  return (
+    <main className="auth">
+      <div className="brand big"><img src="/icon.svg" alt="" /> Admin console</div>
+      <form className="card" onSubmit={(e) => { e.preventDefault(); void go(); }}>
+        <h1>First login</h1>
+        {error && <Notice kind="error">{error}</Notice>}
+        {!known ? <>{field('username', 'User name', { autoComplete: 'username' })}{field('code', 'Code', { autoComplete: 'off', hint: 'If two people gave you a half each: the first half, then the second.' })}</> : (
+          <>
+            <p>Welcome, {known.username}.</p>
+            {known.otpauthUri && <><p>Add this account to your app for one-time codes. Do not show it to anybody, also not to whoever gave you the code.</p><dl className="facts"><dt>Key</dt><dd><code data-testid="totp-key">{new URL(known.otpauthUri).searchParams.get('secret')}</code></dd><dt>Address</dt><dd><a href={known.otpauthUri}>open in an app on this device</a></dd></dl></>}
+            {field('next', 'New password (at least 12 characters)', { type: 'password', autoComplete: 'new-password' })}{field('again', 'The same again', { type: 'password', autoComplete: 'new-password' })}
+            {known.otpauthUri && field('totp', 'Code of your app', { inputMode: 'numeric', autoComplete: 'one-time-code' })}
+          </>
+        )}
+        <Button kind="primary" type="submit" busy={busy}>{known ? 'Set up my login' : 'Continue'}</Button>
+      </form>
+      <p className="center"><button type="button" className="link" onClick={onBack}>Back to the login</button></p>
     </main>
   );
 }

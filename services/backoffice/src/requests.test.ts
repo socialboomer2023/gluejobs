@@ -280,30 +280,29 @@ describe('the refund of a deposit', () => {
 
 describe('changes to operators', () => {
   const change = (who: Awaited<ReturnType<Kit['me']>>, c: Parameters<Requests['changeAdmin']>[2], r = k.requests) => r.changeAdmin(who.me, who.actor, c, 'a reason that is long enough', k.key());
-  it('one superadmin alone may do everything but remove themselves; with two, both are needed for superadmins', async () => {
+  it('one superadmin alone may not make a second one or remove themselves; with two, both are needed for superadmins', async () => {
     const own = await Kit.create('backoffice_supers');
     const go = (who: Awaited<ReturnType<Kit['me']>>, c: Parameters<Requests['changeAdmin']>[2]) => own.requests.changeAdmin(who.me, who.actor, c, 'a reason that is long enough', own.key());
     const a = await own.me('superadmin');
     await expect(go(a, { type: 'disable', adminId: a.me.adminId })).rejects.toMatchObject({ detail: { reason: 'own_account' } });
-    const second = await go(a, { type: 'create', username: 'second.super', roles: ['superadmin'] });
-    expect(second.credentials).toMatchObject({ username: 'second.super', password: expect.stringMatching(/^[\w-]{20}$/) });
-    const token = await own.login('second.super', second.credentials!.password!);
-    const b = { me: await own.admins.authenticate(token), actor: { id: second.credentials!.adminId, name: 'second.super' }, token };
-    expect(b.me.mustChangePassword).toBe(true);
+    // Else one person would hold both. The second comes from the command line.
+    await expect(go(a, { type: 'create', username: 'second.super', roles: ['superadmin'] })).rejects.toMatchObject({ detail: { reason: 'second_superadmin_required' } });
+    const b = await own.me('superadmin');
     // Now there are two.
     const viewer = await go(a, { type: 'create', username: 'a.viewer', roles: ['viewer'] });
     expect(viewer.request).toBeNull();
     for (const c of [{ type: 'create', username: 'third.super', roles: ['superadmin'] }, { type: 'set_roles', adminId: viewer.credentials!.adminId, roles: ['superadmin'] }, { type: 'disable', adminId: b.me.adminId }, { type: 'reset_credentials', adminId: b.me.adminId }] as const) {
       const r = await go(a, { ...c, ...('roles' in c ? { roles: [...(c.roles as readonly string[])] } : {}) } as never);
-      expect(r, c.type).toMatchObject({ request: { state: 'PENDING', kind: 'admin_change' }, credentials: null });
+      expect(r, c.type).toMatchObject({ request: { state: 'PENDING', kind: 'admin_change' }, credentials: c.type === 'disable' ? null : { part: 'first' } });
       await expect(own.requests.approve(a.me, a.actor, r.request!.requestId, null)).rejects.toMatchObject({ detail: { reason: 'self_approval' } });
       if (c.type === 'create') {
         const done = await own.requests.approve(b.me, b.actor, r.request!.requestId, null);
-        expect(done).toMatchObject({ request: { state: 'EXECUTED' }, credentials: { username: 'third.super', password: expect.any(String) } });
+        expect(done).toMatchObject({ request: { state: 'EXECUTED' }, credentials: { username: 'third.super', part: 'second' } });
+        await own.admins.activate({ username: 'third.super', code: r.credentials!.activationCode + done.credentials!.activationCode, password: 'a password of their own' }, { address: '10.0.0.1' });
       } else await own.requests.reject(b.me, b.actor, r.request!.requestId, 'no, that is wrong');
     }
-    expect((await own.admins.list()).filter((x) => x.roles.includes('superadmin')).map((x) => x.username).sort()).toEqual([a.me.username, 'second.super', 'third.super'].sort());
-    expect(JSON.stringify(await own.query('select * from admin_audit')) + JSON.stringify(await own.query('select * from requests'))).not.toContain(second.credentials!.password!);
+    expect((await own.admins.list()).filter((x) => x.roles.includes('superadmin')).map((x) => x.username).sort()).toEqual([a.me.username, b.me.username, 'third.super'].sort());
+    expect(JSON.stringify(await own.query('select * from admin_audit')) + JSON.stringify(await own.query('select * from requests'))).not.toContain(viewer.credentials!.activationCode);
     expect((await verifyAudit(own.db.pool)).ok).toBe(true);
     await own.db.drop();
   });
@@ -337,11 +336,12 @@ describe('changes to operators', () => {
     const { credentials } = await change(boss, { type: 'reset_credentials', adminId: v.me.adminId });
     await expect(k.admins.authenticate(v.token)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
     await expect(k.login(v.me.username)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
-    const token = await k.login(v.me.username, credentials!.password!);
+    await k.admins.activate({ username: v.me.username, code: credentials!.activationCode, password: 'a password of their own' }, { address: '10.0.0.1' });
+    const token = await k.login(v.me.username, 'a password of their own');
     await change(boss, { type: 'disable', adminId: v.me.adminId });
     await expect(k.admins.authenticate(token)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
     await change(boss, { type: 'enable', adminId: v.me.adminId });
-    await expect(k.login(v.me.username, credentials!.password!)).resolves.toBeTypeOf('string');
+    await expect(k.login(v.me.username, 'a password of their own')).resolves.toBeTypeOf('string');
     expect(await k.auditOf(v.me.adminId)).toContain('admin_reset_credentials');
   });
 });

@@ -31,7 +31,7 @@ const MATRIX: [method: 'GET' | 'POST' | 'PUT', route: string, allowed: Role[], b
   ['GET', '/v1/audit', ['superadmin', 'risk']], ['GET', '/v1/audit/verify', ['superadmin', 'risk']],
   ['POST', '/v1/auth/logout', all, none],
 ];
-const PUBLIC = ['POST /v1/auth/login'];
+const PUBLIC = ['POST /v1/auth/login', 'POST /v1/auth/activation', 'POST /v1/auth/activation/complete'];
 
 describe('who may do what', () => {
   it.each(MATRIX.map(([m, r, a, b]) => ({ name: `${m} ${r}`, m, r, a, b })))('$name', async ({ m, r, a, b }) => {

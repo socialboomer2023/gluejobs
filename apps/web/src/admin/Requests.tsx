@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { moneyText } from '../shared/money';
 import { Button, Dialog, Field, Notice, Select, useAction, useLoaded, when } from '../shared/ui';
-import { State, exponentOf, useConsole, type Credentials, type MoneyRequest } from './console';
+import { State, exponentOf, useConsole, type Activation, type MoneyRequest } from './console';
 
 const PERMISSION = { adjustment: 'adjustment.approve', deposit_refund: 'refund.approve', admin_change: 'admin.approve' } as const;
 
@@ -31,7 +31,7 @@ const what = (r: MoneyRequest, exponent: number): string => {
 export function RequestCard({ request: r, onChanged }: { request: MoneyRequest; onChanged: () => Promise<void> }) {
   const { api, me, config, can } = useConsole();
   const [note, setNote] = useState('');
-  const [credentials, setCredentials] = useState<Credentials>();
+  const [credentials, setCredentials] = useState<Activation>();
   const own = r.createdBy.adminId === me.adminId;
   const decide = useAction(async (yes: boolean) => {
     if (yes) { const a = await api.post(`/v1/requests/${r.requestId}/approve`, note ? { note } : {}); if (a.credentials) { setCredentials(a.credentials); return; } } else await api.post(`/v1/requests/${r.requestId}/reject`, { note: note || (own ? 'taken back by its maker' : 'rejected') });
@@ -56,11 +56,11 @@ export function RequestCard({ request: r, onChanged }: { request: MoneyRequest; 
   );
 }
 
-export function ShownOnce({ credentials: c, onClose }: { credentials: Credentials; onClose: () => void }) {
+export function ShownOnce({ credentials: c, onClose }: { credentials: Activation; onClose: () => void }) {
   return (
     <Dialog title={`Login of ${c.username}`}>
-      <p>Hand this over in person. It is shown only now, and the password must be changed at the first login.</p>
-      <dl className="facts"><dt>User name</dt><dd><code>{c.username}</code></dd><dt>Password</dt><dd><code>{c.password}</code></dd>{c.otpauthUri && <><dt>For the app</dt><dd><code>{c.otpauthUri}</code></dd></>}</dl>
+      <p>{c.part === 'whole' ? 'Hand this code over in person.' : c.part === 'first' ? 'Hand this first half of the code over in person. It is good for something only when another superadmin has approved the request and has handed over the second half.' : 'Hand this second half of the code over in person. The first half is with whoever asked for this.'} It is shown only now. The operator opens "First login" on the login page and chooses a password: nobody else learns it.</p>
+      <dl className="facts"><dt>User name</dt><dd><code>{c.username}</code></dd><dt>{c.part === 'whole' ? 'Code' : c.part === 'first' ? 'First half' : 'Second half'}</dt><dd><code>{c.activationCode}</code></dd>{c.expiresAt && <><dt>Good until</dt><dd>{when(c.expiresAt)}</dd></>}</dl>
       <div className="actions"><Button kind="primary" onClick={onClose}>I have noted it</Button></div>
     </Dialog>
   );

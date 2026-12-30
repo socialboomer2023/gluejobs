@@ -16,6 +16,11 @@ export const ADMIN_CLI_USAGE = `usage:
       Creates an operator. Roles: superadmin, finance, risk, support, viewer.
       Asks for the password, or takes it from ADMIN_BOOTSTRAP_PASSWORD. --totp: with a second factor, which is
       always created when ADMIN_2FA is "required" (the default).
+  reset-credentials --username <name>
+  set-roles --username <name> --role <role> [--role <role> ...]
+  enable --username <name>
+      For what takes two superadmins in the console, when there is only one. Prints a code if the operator has to set up
+      their login again. Written to the audit trail with the user of this machine.
   verify-audit
       Works out the chain of the audit trail again. Exit code 1 if it is broken.
 If your shell swallows the options (PowerShell does that to "npm run ... --"), call the script with node directly.`;
@@ -36,7 +41,9 @@ export async function runAdminCli(argv: string[], env: EnvSource, io: AdminCliIo
   try {
     q = parseArgs({ args: rest, options: { username: { type: 'string' }, role: { type: 'string', multiple: true }, totp: { type: 'boolean' }, 'must-change-password': { type: 'boolean' } } }).values;
   } catch (e) { return usage(errorText(e)); }
-  if (command === 'create' ? !q.username || !q.role?.length : command !== 'verify-audit' || rest.length > 0) return usage();
+  const change = command === 'reset-credentials' || command === 'set-roles' || command === 'enable';
+  const fits = command === 'create' ? !!q.username && !!q.role?.length : change ? !!q.username && (command === 'set-roles') === !!q.role?.length && !q.totp && !q['must-change-password'] : command === 'verify-audit' && rest.length === 0;
+  if (!fits) return usage();
   try {
     const e = readEnv({ NODE_ENV: COMMON_ENV.NODE_ENV, DATABASE_URL: COMMON_ENV.DATABASE_URL, ...ADMIN_ENV }, env);
     checkAdminEnv(e);
@@ -48,17 +55,25 @@ export async function runAdminCli(argv: string[], env: EnvSource, io: AdminCliIo
         io.print(r.ok ? `The audit trail is unbroken: ${r.entries} entries.` : `THE AUDIT TRAIL IS BROKEN ${r.brokenAt === null ? 'at its end' : `at entry ${r.brokenAt}`}.`);
         return r.ok ? 0 : 1;
       }
+      // Signs nothing here; the class needs a key.
+      const admins = new Admins({ pool, sealKey: e.ADMIN_SEAL_KEY, twoFactor: e.ADMIN_2FA, hasher: new PasswordHasher({ logN: e.SCRYPT_LOG_N }), jwt: new JwtIssuer({ privateKey: generateServiceKey().privateKey, issuer: 'cli', audience: 'none', ttlMs: 1_000 }) });
+      const actor = { id: null, name: `cli:${osUser()}@${hostname()}` };
+      if (change) {
+        const username = q.username!;
+        const code = await admins.byCommand(command === 'set-roles' ? { type: 'set_roles', username, roles: q.role! } : { type: command === 'enable' ? 'enable' : 'reset_credentials', username }, actor);
+        io.print(`Done: ${command} of ${username}.`);
+        if (code) io.print(`They set up their login again in the console, under "First login", with this code. It is shown only now and good until ${code.expiresAt}:\n${code.activationCode}`);
+        return 0;
+      }
       let password = env.ADMIN_BOOTSTRAP_PASSWORD || null;
       if (password === null) {
         password = await io.askHidden('Password (at least 12 characters, not shown): ');
         if (password === null) throw new Error('no terminal to ask for the password: set ADMIN_BOOTSTRAP_PASSWORD');
         if (password !== (await io.askHidden('The same again: '))) throw new Error('the two are not the same');
       }
-      // Signs nothing here; the class needs a key.
-      const admins = new Admins({ pool, sealKey: e.ADMIN_SEAL_KEY, twoFactor: e.ADMIN_2FA, hasher: new PasswordHasher({ logN: e.SCRYPT_LOG_N }), jwt: new JwtIssuer({ privateKey: generateServiceKey().privateKey, issuer: 'cli', audience: 'none', ttlMs: 1_000 }) });
       const created = await admins.bootstrap(
         { username: q.username!, password, roles: q.role!, totp: q.totp === true || e.ADMIN_2FA === 'required', mustChangePassword: q['must-change-password'] === true },
-        { id: null, name: `cli:${osUser()}@${hostname()}` },
+        actor,
       );
       io.print(`Created ${created.username} (${q.role!.join(', ')}), id ${created.adminId}.`);
       if (created.otpauthUri) {

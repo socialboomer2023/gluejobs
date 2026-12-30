@@ -96,6 +96,8 @@ Should your shell get the options wrong, call it directly:
 node --import tsx tools/dev-stack/src/admin.ts create --username your.name --role superadmin --role finance
 ```
 
+You can also add operators in the console, under **Operators**. You get a code to hand over, and never their password: they open **First login** on the login page and choose one. In production an operator who can move money takes a second superadmin; as soon as this stack has two, you see that here too, only that you may approve your own requests.
+
 ## 6. Check it, start over, stop
 
 ```powershell

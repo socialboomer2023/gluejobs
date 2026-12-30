@@ -55,3 +55,25 @@ it('whoever was given a password must choose another one first', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Change password' }));
   await waitFor(() => expect(screen.getByRole('heading', { name: 'Players' })).toBeDefined());
 });
+it('the first login: the code first, then the operator chooses a password and adds the key to an app', async () => {
+  const calls = server({ '/v1/auth/activation': () => [200, { username: 'maria', expiresAt: '', otpauthUri: 'otpauth://totp/x:maria?secret=THEKEY&issuer=x' }], '/v1/auth/activation/complete': (b) => (b.totp === '123456' ? [200, { ok: true }] : [400, { error: { code: 'VALIDATION', message: 'the code of the app is not right', detail: { reason: 'totp' } } }]) });
+  render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: /First login/ }));
+  fill('User name', 'Maria');
+  fill('Code', 'AAAA-BBBB');
+  fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+  expect((await screen.findByTestId('totp-key')).textContent).toBe('THEKEY');
+  fill('New password (at least 12 characters)', 'my own long password');
+  fill('The same again', 'my own wrong password');
+  fill('Code of your app', '000 000');
+  fireEvent.click(screen.getByRole('button', { name: 'Set up my login' }));
+  await screen.findByText('The two passwords are not the same.');
+  fill('The same again', 'my own long password');
+  fireEvent.click(screen.getByRole('button', { name: 'Set up my login' }));
+  await waitFor(() => expect(screen.getByRole('alert').textContent).not.toContain('same'));
+  fill('Code of your app', '123 456');
+  fireEvent.click(screen.getByRole('button', { name: 'Set up my login' }));
+  await screen.findByText(/Your login is ready/);
+  expect(calls.at(-1)!.body).toEqual({ username: 'Maria', code: 'AAAA-BBBB', password: 'my own long password', totp: '123456' });
+  expect((screen.getByLabelText('User name') as HTMLInputElement).value).toBe('maria');
+});

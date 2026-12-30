@@ -189,7 +189,7 @@ describe('operators', () => {
     await player.goto(`${base}/#/history`);
     await player.getByRole('cell', { name: 'Adjustment by the operator' }).first().waitFor();
   });
-  it('a superadmin adds an operator, who must choose a password first', async () => {
+  it('a superadmin adds an operator, who sets up their own login with a code', async () => {
     const admin = await operator(platform.people.admin!);
     await admin.getByRole('link', { name: 'Operators' }).click();
     const form = admin.getByRole('form', { name: 'Add an operator' });
@@ -197,17 +197,20 @@ describe('operators', () => {
     await form.getByLabel('Why').fill('for the browser test');
     await form.getByRole('button', { name: 'Add' }).click();
     const dialog = admin.getByRole('dialog', { name: 'Login of new.viewer' });
-    const password = (await dialog.locator('code').nth(1).textContent())!;
+    const code = (await dialog.locator('code').nth(1).textContent())!;
     await dialog.getByRole('button', { name: 'I have noted it' }).click();
     const p = await page();
     await p.goto(`${base}/admin/`);
+    await p.getByRole('button', { name: 'First login? Set it up with your code' }).click();
     await p.getByLabel('User name').fill('new.viewer');
-    await p.getByLabel('Password').fill(password);
-    await p.getByRole('button', { name: 'Log in' }).click();
-    await p.getByLabel('Present password').fill(password);
+    await p.getByLabel('Code').fill(code);
+    await p.getByRole('button', { name: 'Continue' }).click();
     await p.getByLabel('New password').fill('a password of my own');
-    await p.getByLabel('The new one again').fill('a password of my own');
-    await p.getByRole('button', { name: 'Change password' }).click();
+    await p.getByLabel('The same again').fill('a password of my own');
+    await p.getByRole('button', { name: 'Set up my login' }).click();
+    await p.getByText('Your login is ready.').waitFor();
+    await p.getByLabel('Password').fill('a password of my own');
+    await p.getByRole('button', { name: 'Log in' }).click();
     await p.getByRole('heading', { name: 'Players' }).waitFor();
     expect(await p.getByRole('link', { name: 'Operators' }).count()).toBe(0);
   });

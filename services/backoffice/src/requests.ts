@@ -5,7 +5,7 @@ import { assertQueryTimeout, transientDbCause, withTx, type PoolClient } from '@
 import { fingerprint } from '@gp/idempotency';
 import { enqueueEvent } from '@gp/outbox';
 import { audit, type Actor } from './audit';
-import { Admins, refuse, type AdminChange, type Credentials, type Me } from './admins';
+import { Admins, refuse, type Activation, type AdminChange, type Me } from './admins';
 
 export interface AdjustmentCurrency {
   /** A request below this amount needs no second person. */
@@ -48,7 +48,7 @@ export type RequestKind = 'adjustment' | 'deposit_refund' | 'admin_change';
 interface Row {
   request_id: string; kind: RequestKind; payload: any; state: RequestState; created_by: string; idempotency_key: string; request_hash: string; note: string; player_id: string | null; currency: string | null; amount: string | null;
   direction: 'credit' | 'debit' | null; reason_code: string | null; override_reason: string | null; auto_approved: boolean; self_approved: boolean; decided_by: string | null; decided_at: Date | null; decision_note: string | null; failure: string | null;
-  attempts: number; last_attempt_at: Date | null; due_at: Date | null; expires_at: Date; created_at: Date; updated_at: Date; maker?: string; checker?: string | null;
+  attempts: number; last_attempt_at: Date | null; due_at: Date | null; expires_at: Date; created_at: Date; updated_at: Date; activation_first: string | null; maker?: string; checker?: string | null;
 }
 export interface RequestView {
   requestId: string; kind: RequestKind; state: RequestState; createdBy: { adminId: string; username: string }; createdAt: string; note: string;
@@ -127,23 +127,34 @@ export class Requests {
   }
 
   /**
-   * A change to an account of the back office. It is made at once, unless it concerns a superadmin and there is another superadmin who
-   * can be asked. Credentials that it creates are in the answer, and nowhere else.
+   * A change to an account of the back office. Another superadmin has to approve it if it concerns a superadmin, or if it gives somebody
+   * rights that move money or decide about operators, or a new way into an account that has them. For the latter there must be another
+   * one: alone, it takes the command line (or a development setup, and then it is marked). A change that is made at once is a request
+   * too, so that its key counts. A code, or the half of one, is in the first answer only.
    */
-  async changeAdmin(me: Me, actor: Actor, change: AdminChange, note: string, key: string): Promise<{ request: RequestView | null; credentials: Credentials | null }> {
+  async changeAdmin(me: Me, actor: Actor, change: AdminChange, note: string, key: string): Promise<{ request: RequestView | null; credentials: Activation | null }> {
     if (note.trim().length < MIN_NOTE) refuse(ErrorCode.VALIDATION, `explain it in at least ${MIN_NOTE} characters`, { reason: 'note' });
     const hash = fingerprint({ kind: 'admin_change', change, note });
     const known = await this.replay(me, key, hash);
     if (known) return { request: known, credentials: null };
-    const prepared = await this.o.admins.prepare(change);
     const result = await withTx(this.pool, async (c) => {
-      const { concernsSuperadmin, before } = await this.o.admins.examine(c, me, change);
-      const { rows: [n] } = await c.query(`select count(*)::int as n from admins a join admin_roles r using (admin_id) where r.role = 'superadmin' and a.status = 'active'`);
+      await Admins.lockSuperadmins(c);
+      if ((await c.query('select 1 from requests where created_by = $1 and idempotency_key = $2', [me.adminId, key])).rowCount) return null; // the same request, a moment ago
+      const x = await this.o.admins.examine(c, me, change);
       const now = await this.clock.now(c);
-      if (concernsSuperadmin && n.n > 1) return { id: await this.insert(c, now, me, actor, { kind: 'admin_change', payload: change, note: note.trim(), key, hash }) };
-      return { credentials: await this.o.admins.apply(c, now, actor, change, prepared, before) };
+      const q = { kind: 'admin_change' as const, payload: change, note: note.trim(), key, hash };
+      if ((x.givesPower || x.concernsSuperadmin) && x.others > 0) {
+        const half = x.activates ? this.o.admins.firstHalf(x.username) : null;
+        return { waiting: await this.insert(c, now, me, actor, { ...q, first: half?.hash ?? null }), credentials: half?.activation ?? null };
+      }
+      if (x.givesPower && !this.o.allowSelfApproval) refuse(ErrorCode.INVALID_STATE, 'this takes a second superadmin who approves it; without one, use the command line on the server', { reason: 'second_superadmin_required' });
+      const id = await this.insert(c, now, me, actor, q);
+      await c.query(`update requests set state = 'APPROVED', auto_approved = true, decided_by = $2, decided_at = $3, updated_at = $3 where request_id = $1`, [id, me.adminId, now]);
+      await c.query(`update requests set state = 'EXECUTED', updated_at = $2 where request_id = $1`, [id, now]);
+      return { waiting: null, credentials: await this.o.admins.apply(c, now, actor, change, x, { alone: x.givesPower }) };
     });
-    return 'id' in result ? { request: await this.get(result.id!), credentials: null } : { request: null, credentials: result.credentials };
+    if (!result) return { request: await this.replay(me, key, hash), credentials: null };
+    return { request: result.waiting === null ? null : await this.get(result.waiting), credentials: result.credentials };
   }
 
   private async replay(me: Me, key: string, hash: string): Promise<(RequestView & { replayed: boolean }) | null> {
@@ -153,12 +164,12 @@ export class Requests {
     return { ...toView(r), replayed: true };
   }
 
-  private async insert(c: PoolClient, now: Date, me: Me, actor: Actor, q: { kind: RequestKind; payload: object; note: string; key: string; hash: string; player?: string; currency?: string; amount?: bigint; direction?: string; reasonCode?: string; overrideReason?: string | null }): Promise<string> {
+  private async insert(c: PoolClient, now: Date, me: Me, actor: Actor, q: { kind: RequestKind; payload: object; note: string; key: string; hash: string; player?: string; currency?: string; amount?: bigint; direction?: string; reasonCode?: string; overrideReason?: string | null; first?: string | null }): Promise<string> {
     const id = randomUUID();
     await c.query(
-      `insert into requests (request_id, kind, payload, state, created_by, idempotency_key, request_hash, note, player_id, currency, amount, direction, reason_code, override_reason, expires_at, created_at, updated_at)
-       values ($1,$2,$3::jsonb,'PENDING',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15)`,
-      [id, q.kind, JSON.stringify(q.payload), me.adminId, q.key, q.hash, q.note, q.player ?? null, q.currency ?? null, q.amount?.toString() ?? null, q.direction ?? null, q.reasonCode ?? null, q.overrideReason ?? null, new Date(now.getTime() + this.t.expireMs), now],
+      `insert into requests (request_id, kind, payload, state, created_by, idempotency_key, request_hash, note, player_id, currency, amount, direction, reason_code, override_reason, expires_at, created_at, updated_at, activation_first)
+       values ($1,$2,$3::jsonb,'PENDING',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16)`,
+      [id, q.kind, JSON.stringify(q.payload), me.adminId, q.key, q.hash, q.note, q.player ?? null, q.currency ?? null, q.amount?.toString() ?? null, q.direction ?? null, q.reasonCode ?? null, q.overrideReason ?? null, new Date(now.getTime() + this.t.expireMs), now, q.first ?? null],
     );
     await audit(c, now, actor, { action: 'request_created', target: { type: 'request', id }, detail: { kind: q.kind, ...q.payload, playerId: q.player, currency: q.currency, amount: q.amount, direction: q.direction, reasonCode: q.reasonCode, note: q.note, overrideReason: q.overrideReason ?? undefined } });
     return id;
@@ -185,12 +196,11 @@ export class Requests {
 
   // ---- deciding ----
 
-  async approve(me: Me, actor: Actor, requestId: string, note: string | null): Promise<{ request: RequestView; credentials: Credentials | null }> {
+  async approve(me: Me, actor: Actor, requestId: string, note: string | null): Promise<{ request: RequestView; credentials: Activation | null }> {
     const seen = await this.get(requestId);
     if (!me.permissions.has(APPROVE_PERMISSION[seen.kind])) refuse(ErrorCode.FORBIDDEN, 'your role may not decide this', { reason: 'permission' });
     // As it is now: the player may have been excluded since the request was made.
     if (seen.kind === 'adjustment' && seen.state === 'PENDING') this.checkStatus(await this.o.playerStatus(seen.playerId!), seen.direction!, seen.overrideReason);
-    const prepared = seen.adminChange ? await this.o.admins.prepare(seen.adminChange) : null;
     const credentials = await withTx(this.pool, async (c) => {
       if (seen.kind === 'admin_change') await Admins.lockSuperadmins(c);
       const r = await this.pending(c, requestId);
@@ -198,10 +208,12 @@ export class Requests {
       if (own && !this.o.allowSelfApproval) refuse(ErrorCode.FORBIDDEN, 'somebody else has to approve this', { reason: 'self_approval' });
       const now = await this.clock.now(c);
       await c.query(`update requests set state = 'APPROVED', self_approved = $2, decided_by = $3, decided_at = $4, decision_note = $5, updated_at = $4, due_at = $6 where request_id = $1`, [requestId, own, me.adminId, now, note, r.kind === 'admin_change' ? null : new Date(now.getTime() + this.t.leaseMs)]);
-      let created: Credentials | null = null;
+      let created: Activation | null = null;
       if (r.kind === 'admin_change') {
-        const { before } = await this.o.admins.examine(c, me, r.payload, true);
-        created = await this.o.admins.apply(c, now, actor, r.payload, prepared, before);
+        const x = await this.o.admins.examine(c, me, r.payload, true);
+        // The maker would have been given a half of the code: what they asked for was something else.
+        if (x.activates && r.activation_first === null) refuse(ErrorCode.INVALID_STATE, 'the account has changed since this was asked for: ask again', { reason: 'changed' });
+        created = await this.o.admins.apply(c, now, actor, r.payload, x, { first: r.activation_first, alone: own && x.givesPower });
         await c.query(`update requests set state = 'EXECUTED', updated_at = $2 where request_id = $1`, [requestId, now]);
       }
       await audit(c, now, actor, { action: 'request_approved', target: { type: 'request', id: requestId }, before: { state: 'PENDING' }, after: { state: 'APPROVED' }, detail: { kind: r.kind, selfApproved: own, maker: r.created_by, note } });

@@ -14,7 +14,7 @@ NODE_ENV=production DATABASE_URL=... ADMIN_SEAL_KEY=... node --import tsx servic
 
 It asks for the password twice without showing it; for automation it reads `ADMIN_BOOTSTRAP_PASSWORD`. It prints a QR code and an `otpauth://` address for an app, once. On the development stack: `npm run admin:create -- --username maria.s --role superadmin --role finance`.
 
-Make **two** superadmins. From then on, whatever concerns a superadmin needs both. With one of them unavailable, or against one who has gone bad, make a third on the command line; that is in the audit trail as `cli:<user>@<host>`.
+Make **two** superadmins this way, for two people who each type their own password and scan their own QR code. The console refuses to let one superadmin make the second: they would hold both. With one of them unavailable, or against one who has gone bad, use the command line (below).
 
 ## Roles
 
@@ -32,7 +32,31 @@ Roles and permissions are rows (`roles`, `role_permissions`), read with every re
 
 A superadmin cannot move money, on purpose. Whoever is given both roles can; think twice outside development. Nobody can give a role that ranks above their own, change their own account, or remove the last superadmin.
 
-New operators get a random password, shown once to whoever creates them, and must change it. Lost credentials: "New login" in the console. It ends all sessions of that operator.
+### What takes two superadmins
+
+A role is **sensitive** if it holds a permission `adjustment.*` or `refund.*`, `admin.manage` or `admin.approve`. It is the permissions that count and not the name of the role. Another superadmin has to approve, under Requests:
+
+- a new operator with a sensitive role, and new sensitive permissions for an operator who is there,
+- a new login for an operator with a sensitive role, and enabling one again,
+- everything else that concerns a superadmin.
+
+Nobody approves new sensitive permissions for themselves. Taking roles away and disabling an operator who is not a superadmin takes one person: it must be quick. **With one superadmin only, the console refuses what is sensitive** (`second_superadmin_required`). Somebody with access to the server does it then, on record as `cli:<user>@<host>`:
+
+```
+... cli.ts reset-credentials --username maria.s
+... cli.ts set-roles --username maria.s --role finance
+... cli.ts enable --username maria.s
+```
+
+On the development stack `npm run admin:reset-credentials`, `admin:set-roles` and `admin:enable`. There, with `ALLOW_SELF_APPROVAL=true`, one superadmin may go on alone; the entry in the trail then has `withoutSecondPerson: true`.
+
+Whoever has access to the server and `ADMIN_SEAL_KEY` can therefore make operators alone. Give that access to few people, not to superadmins, and look at the `cli:` entries of the trail regularly.
+
+### The first login
+
+Nobody but the operator learns their password or second factor. A new operator, one with a new login ("New login" in the console: lost phone, lost password), and one who is given sensitive permissions for the first time gets a **code**. It is good for 72 hours, once, and cannot log in: with it the operator chooses a password and adds the key to their app, under "First login" on the login page.
+
+When two superadmins decide, each of them is shown **one half**: the maker with the request, the approver with the approval. Neither can use the account; the operator needs both. Hand the halves over in person or on a channel where you know who reads it. If an operator says that their code does not work, somebody else may have used it: disable the account and look for `admin_activated` in the trail. A half that is lost cannot be shown again: ask for a new login.
 
 ## Sessions
 

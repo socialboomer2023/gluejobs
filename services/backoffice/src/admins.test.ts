@@ -194,6 +194,27 @@ describe('the command line', () => {
     expect(r.exit).toBe(exit);
     expect((await k.admins.list()).some((a) => a.username === 'x.admin')).toBe(false);
   });
+  it('does alone what takes two superadmins in the console, with a code for the operator, and is on record', async () => {
+    const a = await k.admin(['viewer']);
+    const token = await k.login(a.username);
+    const r = await run(['set-roles', '--username', a.username, '--role', 'superadmin']);
+    expect(r.exit, r.text).toBe(0);
+    const code = /^([A-Z2-7]{4}-){7}[A-Z2-7]{4}$/m.exec(r.text)![0];
+    await expect(k.admins.authenticate(token)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    await k.admins.activate({ username: a.username, code, password: PASSWORD }, { address: '10.0.0.1' });
+    expect((await k.admins.authenticate(await k.login(a.username))).roles).toEqual(['superadmin']);
+    const again = await run(['reset-credentials', '--username', a.username]);
+    expect(again.text).toMatch(/([A-Z2-7]{4}-){7}/);
+    await expect(k.login(a.username)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    const off = await k.admin(['finance']);
+    await k.query(`update admins set status = 'disabled' where admin_id = $1`, [off.adminId]);
+    expect(await run(['enable', '--username', off.username])).toMatchObject({ exit: 0, text: expect.not.stringContaining('code') });
+    await expect(k.login(off.username)).resolves.toBeTypeOf('string');
+    expect((await k.query(`select action from admin_audit where actor_name like 'cli:%' and target_id = any($1) order by seq`, [[a.adminId, off.adminId]])).map((x) => x.action)).toEqual(['admin_set_roles', 'admin_reset_credentials', 'admin_enable']);
+    expect(await run(['enable', '--username', 'no.such.one'])).toMatchObject({ exit: 1, text: expect.stringContaining('unknown operator') });
+    expect(await run(['set-roles', '--username', a.username, '--role', 'emperor'])).toMatchObject({ exit: 1 });
+    for (const bad of [['enable'], ['set-roles', '--username', 'x.y'], ['enable', '--username', 'x.y', '--role', 'viewer'], ['reset-credentials', '--username', 'x.y', '--totp']]) expect((await run(bad)).exit, bad.join(' ')).toBe(2);
+  });
   it('checks the audit trail', async () => { expect(await run(['verify-audit'])).toMatchObject({ exit: 0, text: expect.stringContaining('unbroken') }); expect(ADMIN_CLI_USAGE).toContain('verify-audit'); });
 });
 

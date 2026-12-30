@@ -40,6 +40,8 @@ const currency = z.string().refine(isCurrencyCode, 'invalid currency');
 const roles = z.array(z.string().regex(/^[a-z_]{1,40}$/)).min(1).max(10);
 
 const LoginBody = z.object({ username: text(100), password: text(1_000), code: z.string().max(10).optional() }).strict();
+const ActivationBody = z.object({ username: text(100), code: text(100) }).strict();
+const ActivateBody = ActivationBody.extend({ password: text(1_000), totp: z.string().max(10).optional() }).strict();
 const PasswordBody = z.object({ currentPassword: text(1_000), newPassword: text(1_000) }).strict();
 const AdjustBody = z.object({
   currency, amount: AmountString.refine((s) => /^[1-9]/.test(s), 'amount must be positive').transform((s) => BigInt(s)), direction: z.enum(['credit', 'debit']), reasonCode: text(40), note, overrideReason: text(500).optional(), idempotencyKey: key,
@@ -113,6 +115,9 @@ export function buildBackofficeApp({ admins, requests, desk }: { admins: Admins;
     const q = LoginBody.parse(req.body);
     return admins.login(q, { address: req.ip, requestId: req.id });
   });
+  // The first login of an operator, with the code that others have handed over. Only they see the second factor.
+  app.post('/v1/auth/activation', access('public'), async (req) => { spend(perLogin, req.ip); return admins.startActivation(ActivationBody.parse(req.body), { address: req.ip, requestId: req.id }); });
+  app.post('/v1/auth/activation/complete', access('public'), async (req) => { spend(perLogin, req.ip); await admins.activate(ActivateBody.parse(req.body), { address: req.ip, requestId: req.id }); return { ok: true }; });
   app.post('/v1/auth/renew', access('password'), async (req) => { NoBody.parse(req.body); return admins.renew(me(req)); });
   app.post('/v1/auth/logout', access('password'), async (req) => { NoBody.parse(req.body); await admins.logout(me(req), actorOf(req)); return { ok: true }; });
   app.post('/v1/auth/password', access('password'), async (req) => { const q = PasswordBody.parse(req.body); await admins.changePassword(me(req), actorOf(req), q.currentPassword, q.newPassword); return { ok: true }; });
