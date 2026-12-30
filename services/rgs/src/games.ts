@@ -15,5 +15,5 @@ export const productionGames = (): GameRegistry => new GameRegistry([europeanRou
 export function createVerifier(o: { pool: Pool; rng: RngPort; ledger: Pick<LedgerClient, 'find'>; games?: GameRegistry }): Verifier {
   const configs = new Configs({ pool: o.pool, games: o.games ?? productionGames(), now: databaseTime });
   const rounds = new Rounds({ pool: o.pool, configs, rng: o.rng, guard: new Guard(), now: databaseTime, maxOpenInstantRounds: 1 });
-  return new Verifier({ pool: o.pool, configs, rounds, rng: o.rng, ledger: o.ledger });
+  return new Verifier({ pool: o.pool, configs, rounds, rng: o.rng, ledger: o.ledger, now: databaseTime });
 }

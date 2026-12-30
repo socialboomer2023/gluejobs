@@ -80,6 +80,14 @@ A bet is `PENDING` until the wallet has reserved the stake **and** the round was
 
 **RNG service away.** Bets of the running round are still taken. After the lock the draw is retried, at most every 10 s. At the deadline (`drawDeadlineMs` after the lock) there is one last attempt, then the round is voided and every stake returned. A live table opens no other round before that. No round can be opened, for each must first be put on hold in the RNG service.
 
+**Wallet, rules or ledger away.** Bets are refused with a 503. Drawn rounds stay `SETTLING`; payments are retried and nothing is lost for as long as `reservationTtlMs`. **If an outage approaches that time, raise the alarm: the wallet's reaper would return stakes of bets that have won.** Stop the reaper until the rounds are settled.
+
+**Database of the engine away.** Everything is refused with a retryable 503. Afterwards rounds go on where they were. A round that was open longer than planned is locked then, not voided; no bet was taken after `closesAt`.
+
+**Crash.** Nothing to do. Another instance, or the restarted one, goes on after `leaseMs` at most.
+
+**Lost or restored database.** After a restore to an earlier point, rounds and bets of the lost time are missing while their money has moved. Do not start the engine. List the entries of the ledger with client `wallet` and a `ref` (the round id) that the engine does not know. The wallet's reaper returns stakes that nobody closes.
+
 ### A draw before the end of betting
 
 Round id and draw plan are public while betting is open. So the engine puts each round on hold in the RNG service before it exists for anybody else, and the RNG service refuses to draw it until the engine releases it after the lock. If there is a draw all the same, the round is voided with the reason `predrawn`.
@@ -88,14 +96,6 @@ Round id and draw plan are public while betting is open. So the engine puts each
 2. Look at the bets of the round. Whoever bet a lot on the drawn value knew it.
 3. Run the audit of the RNG service, and verify the other rounds of the period: `drawn_before_lock` is what to look for.
 4. Until the gateway phase brings authentication, the hold stops mistakes and calls in the wrong order. Somebody inside the network could release a round too; that is then found, voided and reported, not prevented. It can also be used to have rounds voided on purpose.
-
-**Wallet, rules or ledger away.** Bets are refused with a 503. Drawn rounds stay `SETTLING`; payments are retried and nothing is lost for as long as `reservationTtlMs`. **If an outage approaches that time, raise the alarm: the wallet's reaper would return stakes of bets that have won.** Stop the reaper until the rounds are settled.
-
-**Database of the engine away.** Everything is refused with a retryable 503. Afterwards rounds go on where they were. A round that was open longer than planned is locked then, not voided; no bet was taken after `closesAt`.
-
-**Crash.** Nothing to do. Another instance, or the restarted one, goes on after `leaseMs` at most.
-
-**Lost or restored database.** After a restore to an earlier point, rounds and bets of the lost time are missing while their money has moved. Do not start the engine. List the entries of the ledger with client `wallet` and a `ref` (the round id) that the engine does not know. The wallet's reaper returns stakes that nobody closes.
 
 ## Stuck rounds
 
@@ -129,24 +129,46 @@ To take a table out of service: `PATCH /v1/tables/:tableId` with `{ "actor", "st
 
 ```bash
 npx tsx services/rgs/scripts/verify-rounds.ts --round <roundId>
-npx tsx services/rgs/scripts/verify-rounds.ts --from 2026-12-01T00:00:00Z --to 2026-12-02T00:00:00Z   # exit code 1: something is wrong or unchecked
+npx tsx services/rgs/scripts/verify-rounds.ts --from 2026-12-01T00:00:00Z --to 2026-12-02T00:00:00Z --rtp   # exit code 1: something is wrong, unchecked or overdue
 ```
 
-`GET /v1/audit/rounds/:roundId` returns everything a regulator needs to repeat this: configuration, plan, draws, log entries, bets with their ledger entries, history and verdict. Run the command daily for the previous day. It makes two requests to the ledger per bet, so give it a quiet time.
+`GET /v1/audit/rounds/:roundId` returns everything a regulator needs to repeat this: configuration, plan, draws, log entries, bets with their ledger entries, history and verdict. Run the command daily for the previous day. It names every round that is not finished 10 minutes after the end of betting as `overdue` (`--overdue-minutes`), and `--rtp` compares the running totals with all bets, giving events that are on their way a minute. It makes two requests to the ledger per bet, so give it a quiet time.
 
 | Problem | Meaning |
 |---|---|
 | `chain`, `history` | The records of the round were changed after the fact, or do not fit each other. `history` also covers the order of the events, for example a bet accepted after the lock, and all times |
-| `config` | The configuration was changed after it was stored |
+| `config` | The configuration was changed after it was stored, also when its hash was changed with it: the round knows the hash that it was opened with |
 | `draw_log` | Draws, plan and the log of the RNG service differ |
 | `drawn_before_lock` | The RNG service made a draw of the round before betting had ended: by its position in the draw log before the release, or by its time. The time may be up to a second early, for clocks differ. Without a recorded release every millisecond counts. **A settled round with this problem was played with a result that somebody may have known** |
 | `voided_but_drawn` | The RNG service has draws for a voided round. One such round is a lost answer. **Several are a pattern: somebody may be voiding results they do not like** |
+| `voided_after_client_seed` | A fair round was voided although its player had given the seed, so that its result was determined. The engine does this only when the RNG service did not answer until the deadline. See [Voided after the client seed](#voided-after-the-client-seed) |
 | `fairness` | A fair draw does not follow from its seeds |
 | `outcome`, `payout`, `outcome_hash` | The stored result is not the one the draws give |
 | `ledger` | The money did not move as the bet says |
+| `ledger` with "open here" | The wallet has closed a bet that the engine still has open. In a round that is being paid this lasts for a moment and is gone at the next look |
+| `unpaid_winner` | A bet has won, and the ledger has returned its stake instead, mostly because the reservation expired. **The player is owed the payout.** See [A bet that cannot be closed](#a-bet-that-cannot-be-closed) |
+| `exposure` | The exposure recorded for the round is less than its bets can win, or above the cap: the cap was got around |
 | `unfinished_bet` | A finished round has an open bet |
 
 `unchecked` is not `ok`: a service did not answer, or this build lacks the version of the game. **Keep every game version that was ever played in `productionGames()`.**
+
+### Voided after the client seed
+
+Once the player has given the seed, server seed, client seed and plan determine the result. Somebody who can read the RNG service's database and has its seal key could work it out, and stop the draw of rounds that would cost money. A single such round is an outage: compare its time with the alerts `draw`. It cannot be hidden, because the voided round keeps its client seed and the engine reveals the server seed, so that anybody can work out what the result would have been.
+
+1. List them: `select round_id, table_id, player_id, locked_at from rounds where state = 'VOIDED' and client_seed is not null order by locked_at`.
+2. Work out what each would have paid, from the revealed seed, the plan and the bets. Over many rounds the sum must be near the theoretical RTP. Rounds that would mostly have been won by the players mean that results were selected.
+3. Look for rounds outside known outages, and for a player or a table that has more of them than others.
+
+### What protects which field
+
+| Field | Written by the service | Changed by the owner of the tables |
+|---|---|---|
+| configuration of a round, `opened_at`, `closes_at`, `locked_at`, `draw_requested_at`, `resolved_at`, `finished_at`, results, seeds; stake, selection, `accepted_at`, `closed_at`, `payout` of a bet; draws with `log_seq` and `created_at` | once, then refused by triggers | found: compared with the events of the round, or worked out again |
+| `round_exposure` | never below the worst case of the live bets, never deleted (trigger) | found: `exposure` |
+| `bets.refusal` | once, together with the refusal (trigger) | **not found.** It is what the player was told about a bet that took no part; no money depends on it |
+| `rtp_totals` | at any time: it is derived from events | found by `--rtp`; can be built again |
+| `due_at`, `attempts`, `close_attempts`, `last_error` | at any time | not checked: they only say when work is done |
 
 What verification cannot show: the chains have no secret key. Whoever owns all the databases can rewrite a round consistently in all of them. An event at the end of the chain can be missing only if the round row was changed too.
 

@@ -8,6 +8,7 @@ import { toBet, type Bet, type BetRow } from './bets';
 import { readRoundEvents, verifyChain, type RoundEvent } from './chain';
 import type { Configs, LoadedConfig, StoredConfig } from './configs';
 import { refuse, toRgsError } from './errors';
+import { readTime, type Clock } from './store';
 import type { RngPort, Rounds, RoundRow, RoundState, RoundView } from './rounds';
 
 export type ProblemCode =
@@ -23,6 +24,8 @@ export type ProblemCode =
   | 'drawn_before_lock'
   /** A round without result for which the RNG service has made draws. */
   | 'voided_but_drawn'
+  /** A fair round that was given up after its player had given the seed. Its result was determined then, and whoever voided it may have known it. */
+  | 'voided_after_client_seed'
   /** The draws do not follow from the seeds of the round, or the seeds from the commitment. */
   | 'fairness'
   /** Resolving the round again gives another result, another payout, or none. */
@@ -31,6 +34,10 @@ export type ProblemCode =
   | 'outcome_hash'
   /** A bet of a finished round is not closed. */
   | 'unfinished_bet'
+  /** A bet has won and is not paid, and never will be: the wallet has returned the stake, mostly because the reservation expired. */
+  | 'unpaid_winner'
+  /** The exposure recorded for the round is below the worst case of its bets, or above the cap. */
+  | 'exposure'
   /** The money did not move as the bets say. */
   | 'ledger';
 
@@ -39,6 +46,8 @@ export interface Verification {
   state: RoundState;
   /** False: only what has happened so far could be checked. */
   finished: boolean;
+  /** How long after the end of betting the round is still not finished. 0 for a finished one. */
+  overdueMs: number;
   /** Everything was checked and nothing is wrong. */
   ok: boolean;
   problems: { code: ProblemCode; detail: string }[];
@@ -65,6 +74,7 @@ export interface VerifierDeps {
   rounds: Rounds;
   rng: Pick<RngPort, 'listDraws'>;
   ledger: Pick<LedgerClient, 'find'>;
+  now: Clock;
   /** How far the clocks of the engine's database and of the RNG service may differ, and a clock be set back. Default CLOCK_TOLERANCE_MS. */
   clockToleranceMs?: number;
 }
@@ -75,6 +85,10 @@ export const CLOCK_TOLERANCE_MS = 1000;
 type Entries = Map<string, { reserve: LedgerEntry | null; close: LedgerEntry | null }>;
 const same = (a: unknown, b: unknown): boolean => { try { return fingerprint(a) === fingerprint(b); } catch { return false; } };
 const LEDGER_LOOKUPS = 8;
+/** An unfinished round is verified again when it moved on meanwhile, up to this often. */
+const MOVING_RETRIES = 4;
+/** A round that is not finished this long after the end of betting needs somebody to look at it. */
+export const DEFAULT_OVERDUE_MS = 10 * 60_000;
 
 /** What happens to a round at most once, in this order. */
 const STEPS = ['opened', 'locked', 'drawing', 'draw_requested', 'drawn', 'resolved', 'settling', 'voided', 'settled', 'refunded'];
@@ -93,8 +107,20 @@ export class Verifier {
   constructor(private readonly o: VerifierDeps) { this.tolerance = o.clockToleranceMs ?? CLOCK_TOLERANCE_MS; }
 
   async verifyRound(roundId: string): Promise<Verification> {
-    const { round, bets } = await this.read(roundId);
-    return this.check(round, bets, await this.logged(roundId), await this.entries(bets));
+    return (await this.steady(roundId, async () => {
+      const { round, bets } = await this.read(roundId);
+      return { seen: round, verification: await this.check(round, bets, await this.logged(roundId), await this.entries(bets)) };
+    })).verification;
+  }
+
+  /** The parts of a round are read one after the other. If it moved on in between, what does not fit may be only that. */
+  private async steady<T extends { seen: Pick<RoundRow, 'events_count'>; verification: Verification }>(roundId: string, look: () => Promise<T>): Promise<T> {
+    for (let i = 0; ; i++) {
+      const found = await look();
+      if (found.verification.finished || found.verification.problems.length === 0 || i === MOVING_RETRIES) return found;
+      const { rows: [now] } = await this.o.pool.query('select events_count from rounds where round_id = $1', [roundId]);
+      if (now.events_count === found.seen.events_count) return found;
+    }
   }
 
   private async read(roundId: string): Promise<{ round: RoundRow; bets: BetRow[] }> {
@@ -133,6 +159,7 @@ export class Verifier {
     this.checkOrder(round, bets, recorded, events, (detail) => problem('history', detail));
     for (const d of log ?? []) if (this.tooEarly(round, d, events)) problem('drawn_before_lock', `draw ${d.purpose} ${d.drawSeq} was made before betting had ended`);
 
+    if (round.state === 'VOIDED' && round.client_seed !== null) problem('voided_after_client_seed', 'the round was voided although its result was determined');
     // The draws against the plan and the log of the RNG service.
     if (log === null) unchecked.push('draw_log');
     else if (round.state === 'VOIDED') { if (log.length > 0) problem('voided_but_drawn', `the RNG service has ${log.length} draws for a voided round`); }
@@ -152,11 +179,15 @@ export class Verifier {
     }
 
     // The result, worked out again.
+    const { rows: [stored] } = await this.o.pool.query('select game_id, game_version, config, config_hash from game_configs where config_key = $1 and version = $2', [round.config_key, round.config_version]);
+    const intact = stored !== undefined && stored.game_id === round.game_id && stored.game_version === round.game_version && fingerprint(stored.config) === stored.config_hash
+      && stored.config_hash === events.find((e) => e.type === 'opened')?.data.configHash;
+    if (!intact) problem('config', 'the configuration is damaged or missing, or not the one that the round was opened with');
     let conf: LoadedConfig | undefined;
     try { conf = await this.o.configs.load(this.o.pool, round.config_key, round.config_version, true); } catch (e) {
       const { detail } = toRgsError(e);
       if (detail.cause === 'game_not_available') unchecked.push('resolution');
-      else if (detail.cause === 'invalid_configuration' || detail.cause === 'no_configuration') problem('config', 'the configuration is damaged or missing');
+      else if (detail.cause === 'invalid_configuration' || detail.cause === 'no_configuration') { if (intact) problem('config', 'the configuration cannot be read'); }
       else throw e;
     }
     if (round.outcome !== null) {
@@ -175,9 +206,24 @@ export class Verifier {
 
     if (round.finished_at !== null) for (const b of bets) if (b.closed_at === null) problem('unfinished_bet', `bet ${b.bet_id} is ${b.state}`);
     if (entries === null) unchecked.push('ledger');
-    else for (const b of bets) for (const p of ledgerProblems(b, entries.get(b.bet_id)!)) problem('ledger', `bet ${b.bet_id}: ${p}`);
+    else for (const b of bets) {
+      const e = entries.get(b.bet_id)!;
+      if (b.closed_at === null && Number(b.payout ?? 0) > 0 && (e.close?.kind === 'expire' || e.close?.kind === 'refund')) problem('unpaid_winner', `bet ${b.bet_id} is owed ${b.payout}; the ledger has returned its stake (${e.close.kind})`);
+      else for (const p of ledgerProblems(b, e)) problem('ledger', `bet ${b.bet_id}: ${p}`);
+    }
+    await this.checkExposure(round, bets, conf, (detail) => problem('exposure', detail));
+    const now = await readTime(this.o.pool, this.o.now);
 
-    return { roundId: round.round_id, state: round.state, finished: round.finished_at !== null, ok: problems.length === 0 && unchecked.length === 0, problems, unchecked };
+    return { roundId: round.round_id, state: round.state, finished: round.finished_at !== null, overdueMs: round.finished_at !== null ? 0 : Math.max(0, now.getTime() - round.closes_at.getTime()), ok: problems.length === 0 && unchecked.length === 0, problems, unchecked };
+  }
+
+  private async checkExposure(round: RoundRow, bets: BetRow[], conf: LoadedConfig | undefined, problem: (detail: string) => void): Promise<void> {
+    const worst = new Map<string, bigint>();
+    for (const b of bets) if (b.accepted_at !== null || b.state === 'PENDING') worst.set(b.currency, (worst.get(b.currency) ?? 0n) + BigInt(b.max_payout));
+    const { rows } = await this.o.pool.query('select currency, liability from round_exposure where round_id = $1', [round.round_id]);
+    const recorded = new Map<string, bigint>(rows.map((r) => [r.currency, BigInt(r.liability)]));
+    for (const [currency, amount] of worst) if ((recorded.get(currency) ?? 0n) < amount) problem(`the bets can win ${amount} ${currency}, recorded are ${recorded.get(currency) ?? 0n}`);
+    if (conf) for (const [currency, amount] of recorded) if (amount > (conf.config.exposureCap(currency) ?? 0n)) problem(`${amount} ${currency} is above the cap`);
   }
 
   /** The rows against the events that were written together with them. */
@@ -262,6 +308,10 @@ export class Verifier {
   }
 
   async bundle(roundId: string): Promise<AuditBundle> {
+    return (await this.steady(roundId, async () => { const { seen, bundle } = await this.collect(roundId); return { seen, bundle, verification: bundle.verification }; })).bundle;
+  }
+
+  private async collect(roundId: string): Promise<{ seen: RoundRow; bundle: AuditBundle }> {
     const { round, bets } = await this.read(roundId);
     const [log, entries, view, draws, events, { rows: exposure }, configs] = await Promise.all([
       this.logged(roundId), this.entries(bets), this.o.rounds.get(roundId), storedDraws(this.o.pool, roundId), readRoundEvents(this.o.pool, roundId),
@@ -269,16 +319,19 @@ export class Verifier {
     ]);
     const { rows: [raw] } = await this.o.pool.query('select config from game_configs where config_key = $1 and version = $2', [round.config_key, round.config_version]);
     const ref = (e: LedgerEntry | null): LedgerRef | null => (e ? { entryId: e.id, seq: e.seq, kind: e.kind, createdAt: e.createdAt.toISOString() } : null);
-    return {
+    return { seen: round, bundle: {
       round: view, config: { ...configs.find((c) => c.version === round.config_version)!, config: raw.config }, draws, drawLog: log, events, exposure,
       bets: bets.map((b) => { const e = entries?.get(b.bet_id); return { ...toBet(b), ledger: e ? { reserve: ref(e.reserve), close: ref(e.close) } : null }; }),
       verification: await this.check(round, bets, log, entries),
-    };
+    } };
   }
 
-  /** Verifies every round opened in [from, to), oldest first, and tells `onRound` about each. */
-  async verifyAll(o: { from: Date; to?: Date; onRound?: (v: Verification) => unknown; signal?: AbortSignal }): Promise<{ rounds: number; ok: number; withProblems: number; unchecked: number; unfinished: number }> {
-    const sum = { rounds: 0, ok: 0, withProblems: 0, unchecked: 0, unfinished: 0 };
+  /**
+   * Verifies every round opened in [from, to), oldest first, and tells `onRound` about each. `overdue` names the rounds that are not
+   * finished `overdueMs` after the end of betting.
+   */
+  async verifyAll(o: { from: Date; to?: Date; overdueMs?: number; onRound?: (v: Verification) => unknown; signal?: AbortSignal }): Promise<{ rounds: number; ok: number; withProblems: number; unchecked: number; unfinished: number; overdue: string[] }> {
+    const sum = { rounds: 0, ok: 0, withProblems: 0, unchecked: 0, unfinished: 0, overdue: [] as string[] };
     let after = { at: o.from, id: '' };
     for (;;) {
       const { rows } = await this.o.pool.query('select round_id, opened_at from rounds where (opened_at, round_id) > ($1, $2) and ($3::timestamptz is null or opened_at < $3) order by opened_at, round_id limit 100', [after.at, after.id, o.to ?? null]);
@@ -289,6 +342,7 @@ export class Verifier {
         sum.rounds++;
         if (v.ok) sum.ok++; else if (v.problems.length > 0) sum.withProblems++; else sum.unchecked++;
         if (!v.finished) sum.unfinished++;
+        if (v.overdueMs > (o.overdueMs ?? DEFAULT_OVERDUE_MS)) sum.overdue.push(v.roundId);
         o.onRound?.(v);
       }
       const last = rows.at(-1)!;
@@ -309,7 +363,7 @@ function ledgerProblems(b: BetRow, { reserve, close }: { reserve: LedgerEntry | 
   if (accepted && !reserve) problems.push('the stake was never reserved');
   if (reserve && !matches(reserve, ['reserve'], [[cash, -amount], [reserved, amount]])) problems.push('the reservation is another one');
   if (close && !reserve) problems.push('closed without a reservation');
-  if (b.closed_at === null) return problems;
+  if (b.closed_at === null) { if (close) problems.push(`closed in the ledger (${close.kind}), and open here`); return problems; }
   if (reserve && !close) problems.push('the stake is still reserved');
   if (!close) return problems;
   const payout = BigInt(b.payout ?? 0);

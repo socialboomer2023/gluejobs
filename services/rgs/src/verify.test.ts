@@ -1,8 +1,11 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { ErrorCode, type LedgerEntry } from '@gp/contracts';
-import { Kit, RED, down, straight } from '../test/kit';
+import { GameRegistry } from '@gp/game-sdk';
+import { coinFlip } from '@gp/game-sdk/testing';
+import { fingerprint } from '@gp/idempotency';
+import { Kit, RED, ROULETTE_CONFIG, down, straight } from '../test/kit';
 import { withTx } from '@gp/db';
-import { appendRoundEvent, runVerifyCli, type Verification } from './index';
+import { appendRoundEvent, compareRtp, runVerifyCli, type Verification } from './index';
 
 let k: Kit;
 beforeAll(async () => { k = await Kit.create('rgs_verify'); });
@@ -12,7 +15,7 @@ afterEach(() => { k.skewMs = 0; k.rng.next = []; for (const f of [k.wallet.fault
 const codes = (v: Verification) => [...new Set(v.problems.map((p) => p.code))].sort();
 /** What an owner of the database could do. */
 const asOwner = async (sql: string, params: unknown[] = []) => {
-  const tables = ['rounds', 'bets', 'round_draws', 'round_events', 'game_configs'];
+  const tables = ['rounds', 'bets', 'round_draws', 'round_events', 'game_configs', 'round_exposure'];
   for (const t of tables) await k.query(`alter table ${t} disable trigger user`);
   try { await k.query(sql, params); } finally { for (const t of tables) await k.query(`alter table ${t} enable trigger user`); }
 };
@@ -84,7 +87,7 @@ describe('verifyRound', () => {
     ['another configuration version', `update rounds set config_version = 2 where round_id = $1`, ['history']],
     ['a changed event', `update round_events set data = '{"x":1}' where round_id = $1 and type = 'settling'`, ['chain']],
     ['a removed event', `delete from round_events where round_id = $1 and type = 'settled'`, ['chain', 'history']],
-    ['an accepted bet that was never closed', `update bets set state = 'ACCEPTED', closed_at = null where round_id = $1 and bet_key = 'l'`, ['history', 'unfinished_bet']],
+    ['an accepted bet that was never closed', `update bets set state = 'ACCEPTED', closed_at = null where round_id = $1 and bet_key = 'l'`, ['history', 'ledger', 'unfinished_bet']],
     ['a cancelled bet made to look accepted', `update bets set state = 'SETTLED', accepted_at = now(), payout = 0 where round_id = $1 and bet_key = 'c'`, ['history', 'ledger']],
   ])('finds %s', async (_what, sql, expected) => {
     const { roundId } = await live();
@@ -108,6 +111,34 @@ describe('verifyRound', () => {
     expect(codes(await verify(roundId))).toEqual(['config']);
   });
 
+  describe('a configuration that was changed together with its hash', () => {
+    /** Another paytable, with the hash that belongs to it. */
+    const forge = async (key: string) => {
+      const [{ config }] = await k.query('select config from game_configs where config_key = $1', [key]);
+      config.game.payouts.straight = 34;
+      await asOwner('update game_configs set config = $2::jsonb, config_hash = $3 where config_key = $1', [key, JSON.stringify(config), fingerprint(config)]);
+    };
+    it('is found by the hash that the round was opened with, although it gives the same result', async () => {
+      await k.service.configs.create({ configKey: 'forged', version: 1, gameId: 'european-roulette', gameVersion: '1.0.0', config: ROULETTE_CONFIG, createdBy: 't' });
+      const { roundId } = await k.liveRound('forged');
+      k.skewMs = 20_000;
+      await k.service.advancer.advance(roundId);
+      expect((await verify(roundId)).ok).toBe(true);
+      await forge('forged');
+      expect(codes(await verify(roundId))).toEqual(['config']);
+      await asOwner(`update game_configs set config_hash = repeat('a', 64) where config_key = 'forged'`);
+      expect((await verify(roundId)).problems, 'one finding, not one per check').toMatchObject([{ code: 'config' }]);
+    });
+    it('is found by a build that no longer has the game, too', async () => {
+      await k.service.configs.create({ configKey: 'forged-old', version: 1, gameId: 'european-roulette', gameVersion: '1.0.0', config: ROULETTE_CONFIG, createdBy: 't' });
+      const { roundId } = await k.liveRound('forged-old');
+      const without = k.engine({ games: new GameRegistry([coinFlip], { allowTestGames: true }) });
+      expect(await without.verifier.verifyRound(roundId)).toMatchObject({ problems: [], unchecked: ['resolution'] });
+      await forge('forged-old');
+      expect(await without.verifier.verifyRound(roundId)).toMatchObject({ problems: [{ code: 'config' }], unchecked: ['resolution'] });
+    });
+  });
+
   it('finds draws in the log of the RNG service that are not in the plan, and ones that are missing there', async () => {
     const a = await live();
     k.skewMs = 20_000; // after the lock, like the draw that counts
@@ -120,6 +151,26 @@ describe('verifyRound', () => {
     const c = await live();
     k.rng.log.find((d) => d.roundId === c.roundId)!.value = 18;
     expect(codes(await verify(c.roundId))).toEqual(['draw_log']);
+  });
+
+  it('points out a round that was voided although its result was determined, even when no draw was logged', async () => {
+    const p = k.player(1000n);
+    const { roundId } = await k.service.rounds.openInstant({ playerId: p, roundKey: 'given-up', tableId: 'solo' });
+    await k.service.bets.place({ roundId, playerId: p, betKey: 'b', currency: 'USD', amount: 100n, selection: RED });
+    await k.service.rounds.play({ roundId, playerId: p, clientSeed: 'seed' });
+    k.rng.faults.down.add('draw');
+    await k.service.advancer.advance(roundId);
+    k.skewMs = 61_000;
+    expect(await k.service.advancer.advance(roundId)).toBe('VOIDED');
+    k.rng.faults.down.clear();
+    expect(k.rng.log.filter((d) => d.roundId === roundId)).toEqual([]);
+    expect(codes(await verify(roundId))).toEqual(['voided_after_client_seed']);
+    // One whose player never gave a seed is in order.
+    k.skewMs = 0;
+    const idle = await k.service.rounds.openInstant({ playerId: k.player(), roundKey: 'idle', tableId: 'solo' });
+    k.skewMs = 600_000;
+    expect(await k.service.advancer.advance(idle.roundId)).toBe('VOIDED');
+    expect((await verify(idle.roundId)).ok).toBe(true);
   });
 
   it('points out a voided round for which a result existed', async () => {
@@ -250,6 +301,72 @@ describe('verifyRound', () => {
     expect(codes(await verify(roundId))).toEqual(['ledger']);
   });
 
+  describe('a bet that is open here and closed in the ledger', () => {
+    /** A resolved round whose payments have not begun. */
+    const unpaid = async (number: number) => {
+      const { roundId } = await k.liveRound();
+      const p = k.player(1000n);
+      const { betId } = await k.service.bets.place({ roundId, playerId: p, betKey: 'w', currency: 'USD', amount: 100n, selection: straight(17) });
+      k.skewMs = 20_000;
+      k.rng.next = [number];
+      k.wallet.faults.down.add('settle');
+      expect(await k.service.advancer.advance(roundId)).toBe('SETTLING');
+      expect(await verify(roundId)).toMatchObject({ ok: true, finished: false });
+      return { roundId, betId, p };
+    };
+    it('is an unpaid winner when its reservation has expired: the stake is back, the payout is owed', async () => {
+      const { roundId, betId, p } = await unpaid(17);
+      k.wallet.expire(betId);
+      expect(k.wallet.balance(`player:${p}:cash`)).toBe(1000n);
+      const v = await verify(roundId);
+      expect(v).toMatchObject({ ok: false, state: 'SETTLING', finished: false, problems: [{ code: 'unpaid_winner', detail: expect.stringMatching(new RegExp(`${betId}.*3600`)) }] });
+      // Neither does it go away by itself.
+      k.wallet.faults.down.clear();
+      k.skewMs += 3_600_000;
+      expect(await k.service.advancer.advance(roundId)).toBe('SETTLING');
+      expect(codes(await verify(roundId))).toEqual(['unpaid_winner']);
+    });
+    it('is a problem of the books when the bet has lost, or there is no result yet', async () => {
+      const lost = await unpaid(18);
+      k.wallet.expire(lost.betId);
+      expect(codes(await verify(lost.roundId))).toEqual(['ledger']);
+      k.skewMs = 0;
+      const { roundId } = await k.liveRound();
+      const { betId } = await k.service.bets.place({ roundId, playerId: k.player(), betKey: 'b', currency: 'USD', amount: 100n, selection: RED });
+      k.wallet.expire(betId);
+      expect(codes(await verify(roundId))).toEqual(['ledger']);
+    });
+    it('is a problem of the books when it was paid and that is not recorded', async () => {
+      const { roundId, betId } = await unpaid(17);
+      k.wallet.faults.down.clear();
+      await k.wallet.settle(betId, 3600n);
+      expect(await verify(roundId)).toMatchObject({ problems: [{ code: 'ledger', detail: expect.stringContaining('open here') }] });
+      expect(await k.service.advancer.advance(roundId)).toBe('SETTLED');
+      expect((await verify(roundId)).ok, 'the next attempt records it').toBe(true);
+    });
+    it('is not reported when the engine records it while the round is being verified', async () => {
+      const { roundId } = await unpaid(17);
+      k.wallet.faults.down.clear();
+      let once = false;
+      k.wallet.faults.on = async (op) => { if (op === 'find' && !once) { once = true; await k.service.advancer.advance(roundId); } };
+      try { expect(await verify(roundId)).toMatchObject({ ok: true, state: 'SETTLED', problems: [] }); } finally { k.wallet.faults.on = undefined; }
+      expect(once).toBe(true);
+    });
+  });
+
+  it('finds an exposure that is less than the worst case of the bets, or above the cap', async () => {
+    const { roundId } = await live(); // 3600 + 100, and 100 of a bet that was cancelled at the end
+    await asOwner('update round_exposure set liability = 3700 where round_id = $1', [roundId]);
+    expect((await verify(roundId)).ok).toBe(true);
+    await asOwner('update round_exposure set liability = 3699 where round_id = $1', [roundId]);
+    expect(codes(await verify(roundId))).toEqual(['exposure']);
+    await asOwner('delete from round_exposure where round_id = $1', [roundId]);
+    expect(codes(await verify(roundId))).toEqual(['exposure']);
+    const b = await live();
+    await asOwner('update round_exposure set liability = 1000001 where round_id = $1', [b.roundId]);
+    expect(codes(await verify(b.roundId))).toEqual(['exposure']);
+  });
+
   it('what cannot be reached is unchecked, never fine', async () => {
     const { roundId } = await live();
     k.rng.faults.down.add('listDraws');
@@ -295,6 +412,42 @@ describe('verification of many rounds', () => {
     expect(await run('--from', (await k.round(roundId)).opened_at.toISOString())).toMatchObject({ code: 1, text: expect.stringContaining('0 ok, 0 with problems, 1 unchecked') });
     expect((await run('--round', 'nope')).code).toBe(1);
     for (const bad of [[], ['--from', 'yesterday'], ['--all'], ['--round', 'a', '--from', '2026-01-01T00:00:00Z']]) expect((await run(...bad)).code, bad.join(' ')).toBe(2);
+  });
+  it('exits with 1 and names the rounds that should have ended long ago', async () => {
+    const from = new Date(Date.now() - 1000);
+    await k.query(`update tables set status = 'closed'`); // alone in its period
+    k.skewMs = 3 * 86_400_000;
+    const { roundId } = await k.liveRound();
+    const period = ['--from', new Date(from.getTime() + k.skewMs).toISOString()];
+    const closesAt = (await k.round(roundId)).closes_at.getTime() - Date.now();
+    k.skewMs = closesAt + 5 * 60_000;
+    expect(await run(...period)).toMatchObject({ code: 0, text: expect.stringContaining('1 unfinished') });
+    k.skewMs = closesAt + 10 * 60_000 + 1000;
+    const late = await run(...period);
+    expect(late).toMatchObject({ code: 1, text: expect.stringContaining(`${roundId} OPEN overdue`) });
+    expect(late.text).toContain('1 overdue');
+    expect((await run(...period, '--overdue-minutes', '11')).code).toBe(0);
+    expect((await run('--round', roundId, '--overdue-minutes', '11')).code).toBe(0);
+    expect((await run('--round', roundId)).code).toBe(1);
+    for (const bad of ['0', '-1', 'x', '1.5']) expect((await run(...period, '--overdue-minutes', bad)).code, bad).toBe(2);
+    await k.service.advancer.advance(roundId);
+    expect((await run(...period)).code).toBe(0);
+  });
+  it('compares the running totals with the bets when asked to', async () => {
+    const rtp = (...argv: string[]) => { const lines: string[] = []; return runVerifyCli(argv, { verifier: k.service.verifier, print: (l) => lines.push(l), rtp: () => compareRtp(k.db.pool), rtpPatienceMs: 0 }).then((code) => ({ code, text: lines.join('\n') })); };
+    const { roundId } = await live();
+    await k.query(`insert into rtp_totals select r.game_id, r.config_key, r.config_version, r.table_id, b.currency, count(*), sum(b.amount), sum(b.payout) from bets b join rounds r using (round_id) where b.state = 'SETTLED' group by 1, 2, 3, 4, 5`);
+    expect(await rtp('--rtp')).toMatchObject({ code: 0, text: expect.stringContaining('agree') });
+    const { table_id: tableId } = await k.round(roundId);
+    await k.query('update rtp_totals set paid = paid - 1 where table_id = $1', [tableId]);
+    expect(await rtp('--rtp')).toMatchObject({ code: 1, text: expect.stringContaining(tableId) });
+    expect((await rtp('--round', roundId, '--rtp')).code).toBe(1);
+    expect((await rtp('--round', roundId)).code).toBe(0);
+    // Events that are still on their way get a little time.
+    let asked = 0;
+    const late = await runVerifyCli(['--rtp'], { verifier: k.service.verifier, print: () => undefined, rtp: async () => (++asked < 3 ? compareRtp(k.db.pool) : []), rtpPatienceMs: 5000, rtpPauseMs: 1 });
+    expect([late, asked]).toEqual([0, 3]);
+    expect((await run('--rtp')).code, 'not available without the database').toBe(2);
   });
   it('a period without rounds is said to be empty, not fine', async () => { expect(await run('--from', '2090-01-01T00:00:00Z')).toMatchObject({ code: 1, text: expect.stringContaining('no rounds') }); });
 });

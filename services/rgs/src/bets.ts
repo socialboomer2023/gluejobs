@@ -212,7 +212,6 @@ export class Bets {
         return accepted;
       }
       const refusal: Refusal = 'refusal' in verdict ? verdict.refusal : { code: ErrorCode.INVALID_STATE, message: 'betting is closed', detail: bettingClosed(round) };
-      await c.query('update round_exposure set liability = liability - $3 where round_id = $1 and currency = $2', [roundId, bet!.currency, bet!.max_payout]);
       // The refusal of the only attempt that was ever made is the whole truth. Otherwise an earlier one may have reserved the stake,
       // or may still do so.
       const final = 'refusal' in verdict && bet!.attempts === 1;
@@ -220,6 +219,7 @@ export class Bets {
         `update bets set state = $2, refusal = $3::jsonb, closed_at = $4, due_at = $5 where bet_id = $1 returning *`,
         [betId, final ? 'REJECTED' : 'CANCELLING', JSON.stringify(refusal), final ? now : null, final ? null : now],
       );
+      await c.query('update round_exposure set liability = liability - $3 where round_id = $1 and currency = $2', [roundId, bet!.currency, bet!.max_payout]); // after the bet: the database compares them
       if (!final) await c.query('update rounds set due_at = least(due_at, $2) where round_id = $1', [roundId, now]);
       return refused;
     });

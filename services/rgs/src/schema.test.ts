@@ -161,6 +161,20 @@ describe('bets', () => {
     await refused(`update bets set payout = 9 where bet_id = $1`, [b]);
     await refused(`update bets set accepted_at = now() + interval '1 s' where bet_id = $1`, [b]);
   });
+  it('are refused with one answer, given together with the refusal', async () => {
+    const r = await newRound();
+    const [a, b, c] = [await newBet(r), await newBet(r), await newBet(r)];
+    const refusal = `'{"code":"X"}'`;
+    await refused(`update bets set refusal = ${refusal} where bet_id = $1`, [a]);
+    await accept(a);
+    await refused(`update bets set refusal = ${refusal} where bet_id = $1`, [a]);
+    await refused(`update bets set state = 'REJECTED', closed_at = now() where bet_id = $1`, [b]);
+    await refused(`update bets set state = 'CANCELLING' where bet_id = $1`, [b]);
+    await q(`update bets set state = 'REJECTED', closed_at = now(), refusal = ${refusal} where bet_id = $1`, [b]);
+    await q(`update bets set state = 'CANCELLING', refusal = ${refusal} where bet_id = $1`, [c]);
+    for (const [bet, v] of [[b, `'{"code":"Y"}'`], [b, 'null'], [c, `'{"code":"Y"}'`]]) await refused(`update bets set refusal = ${v} where bet_id = $1`, [bet]);
+    await q(`update bets set state = 'CANCELLED', closed_at = now() where bet_id = $1`, [c]);
+  });
   it('are paid at most their worst case', async () => {
     const r = await newRound();
     const b = await newBet(r);
@@ -177,6 +191,32 @@ describe('bets', () => {
     const late = await newBet(r);
     await lock(r);
     await refused(`update bets set state = 'ACCEPTED', accepted_at = now() where bet_id = $1`, [late]);
+  });
+});
+
+describe('the exposure of a round', () => {
+  const set = (r: string, liability: number) => q(`insert into round_exposure values ($1, 'USD', $2) on conflict (round_id, currency) do update set liability = excluded.liability`, [r, liability]);
+  it('is never less than the worst case of the bets that take part or still may, whoever writes it', async () => {
+    const r = await newRound();
+    const [a, b] = [await newBet(r), await newBet(r)]; // 10 each
+    await refused(`insert into round_exposure values ($1, 'USD', 19)`, [r]);
+    await set(r, 20);
+    await refused(`update round_exposure set liability = 19 where round_id = $1`, [r]);
+    await accept(a);
+    await refused(`update round_exposure set liability = 19 where round_id = $1`, [r]);
+    await q(`update bets set state = 'REJECTED', closed_at = now(), refusal = '{}' where bet_id = $1`, [b]);
+    await set(r, 10);
+    await refused(`update round_exposure set liability = 9 where round_id = $1`, [r]);
+    await set(r, 500);
+  });
+  it('cannot be moved, deleted or emptied', async () => {
+    const r = await newRound();
+    await set(r, 20);
+    const other = await newRound();
+    await refused(`update round_exposure set currency = 'EUR' where round_id = $1`, [r]);
+    await refused(`update round_exposure set round_id = $2 where round_id = $1`, [r, other]);
+    await refused('delete from round_exposure where round_id = $1', [r]);
+    await refused('truncate round_exposure');
   });
 });
 
@@ -214,6 +254,14 @@ describe('the chain of a round', () => {
       await asOwner('update round_events set seq = 3 where round_id = $1 and seq = 100', [r]);
     } else await asOwner(sql, [r]);
     expect((await problems(r)).length).toBeGreaterThan(0);
+  });
+  it('shows an event that was rewritten with a hash of its own that is right', async () => {
+    const r = await filled();
+    const { fingerprint } = await import('@gp/idempotency');
+    const [, second] = await readRoundEvents(db.pool, r);
+    const forged = { roundId: r, seq: 2, type: second!.type, data: { i: 9 }, at: second!.at.toISOString(), prevHash: second!.prevHash };
+    await asOwner(`update round_events set data = '{"i":9}', hash = $2 where round_id = $1 and seq = 2`, [r, fingerprint(forged)]);
+    expect(await problems(r), 'the event itself is sound; only the link to it is broken').toEqual(['event 3 does not follow the one before it']);
   });
   it('an event of another round does not fit, and the head cannot go back', async () => {
     const a = await filled();
