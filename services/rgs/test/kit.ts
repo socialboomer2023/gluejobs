@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { until } from '@gp/broker/testing';
 import { consumerMigrations } from '@gp/consumer';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { ErrorCode, PlatformError, type DrawRequest, type DrawResult, type DrawValue, type LedgerEntry, type LoggedDraw } from '@gp/contracts';
@@ -227,7 +228,8 @@ export class Kit {
   async liveRound(configKey = 'roulette', service = this.service): Promise<{ tableId: string; roundId: string }> {
     const tableId = this.id('table');
     await service.tables.create({ tableId, configKey, mode: 'live', bettingWindowMs: 20_000, cadenceMs: 30_000, drawDeadlineMs: 60_000, actor: 'test' });
-    await service.rounds.openDue();
+    // A runtime of the same test may be opening the round at this moment; then ours leaves it to that one.
+    await until(async () => { await service.rounds.openDue(); return (await service.rounds.current(tableId)) !== null; }, 'the round to be opened');
     return { tableId, roundId: (await service.rounds.current(tableId))!.roundId };
   }
   player(cash = 100_000n): string { const p = this.id('player'); this.wallet.fund(p, cash); return p; }
