@@ -87,6 +87,7 @@ create table rounds (
   -- When a worker should look at the round next. Claiming a round moves this into the future. Null: nothing left to do.
   due_at           timestamptz,
   attempts         int         not null default 0, -- failures in a row
+  bets_count       int         not null default 0, -- every bet that was ever stored, refused ones included
   -- The end of the chain in round_events, so that events cut off at the end are noticed.
   events_count     int         not null default 0,
   events_hash      text        not null default repeat('0', 64),
