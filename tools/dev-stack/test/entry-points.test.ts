@@ -79,7 +79,7 @@ describe('configuration that only a developer may have', () => {
 });
 
 describe('a service as a process of its own', () => {
-  const start = (args: string[], env: EnvSource) => fork(`${root}services/ledger/src/main.ts`, args, { execArgv: ['--import', 'tsx'], cwd: root, env: { PATH: process.env.PATH, ...env } as NodeJS.ProcessEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  const start = (args: string[], env: EnvSource) => fork(`${root}services/ledger/src/main.ts`, args, { execArgv: ['--import', 'tsx'], cwd: root, env: { ...process.env, ...env } as NodeJS.ProcessEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   const output = (c: ReturnType<typeof start>) => { let s = ''; c.stdout!.on('data', (d) => { s += d; }); c.stderr!.on('data', (d) => { s += d; }); return () => s; };
 
   it('starts, answers, and ends by itself on the message that also works on Windows', async () => {

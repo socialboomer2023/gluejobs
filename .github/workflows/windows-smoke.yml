@@ -1,0 +1,97 @@
+# Runs the development stack on Windows as docs/guides/local-windows.md describes it: PostgreSQL without Docker, events in memory.
+name: Windows smoke test
+
+on:
+  push:
+    branches:
+      - claude/exciting-albattani-ifc6py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Line endings are those of the repository
+        run: |
+          $crlf = git ls-files --eol | Select-String 'w/crlf'
+          if ($crlf) { $crlf; throw 'files with CRLF in the working tree' }
+
+      # The image brings PostgreSQL as a stopped service; its user and password are documented with the image. A cluster of our own does
+      # not depend on either, nor on the version.
+      - name: Start PostgreSQL
+        run: |
+          $bin = $env:PGBIN
+          if (-not $bin -or -not (Test-Path "$bin\initdb.exe")) {
+            $bin = Get-ChildItem 'C:\Program Files\PostgreSQL\*\bin\initdb.exe' | Sort-Object FullName -Descending | Select-Object -First 1 | ForEach-Object { $_.DirectoryName }
+          }
+          if (-not $bin) { throw 'no PostgreSQL on this image' }
+          $data = "$env:RUNNER_TEMP\pgdata"
+          $password = [guid]::NewGuid().ToString('N')
+          Write-Host "::add-mask::$password"
+          Set-Content -Path "$env:RUNNER_TEMP\pw.txt" -Value $password -NoNewline
+          & "$bin\initdb.exe" -D $data -U postgres -E UTF8 --locale=C -A scram-sha-256 --pwfile="$env:RUNNER_TEMP\pw.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'initdb failed' }
+          Remove-Item "$env:RUNNER_TEMP\pw.txt"
+          & "$bin\pg_ctl.exe" -D $data -l "$env:RUNNER_TEMP\postgres.log" -o '-p 55433 -c listen_addresses=localhost' -w start
+          if ($LASTEXITCODE -ne 0) { throw 'pg_ctl failed' }
+          & "$bin\postgres.exe" --version
+          "DATABASE_ADMIN_URL=postgres://postgres:$password@localhost:55433/postgres" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TEST_DATABASE_ADMIN_URL=postgres://postgres:$password@localhost:55433/postgres" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Start, seed, smoke test, stop, and all of it again
+        env:
+          GP_TABLE_WINDOW_MS: 8000
+        run: npm run dev:check
+
+      - name: Create an operator from PowerShell
+        run: |
+          $bytes = New-Object byte[] 18
+          [Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+          $env:ADMIN_BOOTSTRAP_PASSWORD = [Convert]::ToBase64String($bytes)
+          Write-Host "::add-mask::$env:ADMIN_BOOTSTRAP_PASSWORD"
+          $out = npm run admin:create -- --username ci.admin --role superadmin --role finance | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch 'Created ci.admin \(superadmin, finance\)') { throw 'the operator was not created' }
+          npm run admin:verify-audit
+          if ($LASTEXITCODE -ne 0) { throw 'the audit trail is broken' }
+
+      - name: Remove the databases
+        run: |
+          npm run dev:reset
+          if ($LASTEXITCODE -ne 0) { throw 'dev:reset failed' }
+
+      - name: Tests of the platform end to end
+        run: npx vitest run tools apps packages/service-kit packages/auth-kit services/cashier services/gateway services/backoffice
+
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          # No .env.local and no credentials.
+          path: |
+            .dev/logs/*.log
+            ${{ runner.temp }}/postgres.log
+          include-hidden-files: true
+          if-no-files-found: ignore

@@ -20,6 +20,7 @@
     "dev:up": "node --import tsx tools/dev-stack/src/stack.ts seed",
     "dev:seed": "node --import tsx tools/dev-stack/src/seed.ts",
     "dev:smoke": "node --import tsx tools/dev-stack/src/smoke.ts",
+    "dev:check": "node --import tsx tools/dev-stack/src/check.ts",
     "dev:reset": "node --import tsx tools/dev-stack/src/reset.ts",
     "admin:create": "node --import tsx tools/dev-stack/src/admin.ts create",
     "admin:verify-audit": "node --import tsx tools/dev-stack/src/admin.ts verify-audit",
