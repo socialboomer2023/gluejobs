@@ -189,16 +189,16 @@ export class Advancer {
   private async drawAndResolve(round: RoundRow): Promise<boolean> {
     let draws = await storedDraws(this.o.pool, round.round_id);
     if (draws.length === 0) {
-      let results: DrawResult[];
       try {
         if (round.draw_mode === 'fair') await this.o.rng.setClientSeed(round.round_id, round.client_seed!);
-        results = await this.providers[round.draw_mode].getResults(round.round_id, round.draw_plan.map((p) => p.spec));
+        const results = await this.providers[round.draw_mode].getResults(round.round_id, round.draw_plan.map((p) => p.spec));
         this.assertPlanned(round, results);
+        draws = await this.storeDraws(round, results);
       } catch (e) {
+        // Also when storing has failed: whether it did is looked at again, under the lock, before anything is given up.
         this.o.guard.report('draw', e, { roundId: round.round_id });
         return this.giveUpIfLate(round);
       }
-      draws = await this.storeDraws(round, results);
       if (draws.length === 0) return true; // no longer DRAWING
     }
     try {

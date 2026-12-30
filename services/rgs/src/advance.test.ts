@@ -158,6 +158,21 @@ describe('drawing', () => {
     expect(k.failures[0]).toMatchObject({ operation: 'draw' });
   });
 
+  it('a draw that belongs to another round is not taken, and the round ends at its deadline all the same', async () => {
+    const a = await k.liveRound();
+    const b = await k.liveRound();
+    const p = k.player(1000n);
+    await place(b.roundId, p);
+    close();
+    await advance(a.roundId);
+    const { drawId } = k.rng.log.find((d) => d.roundId === a.roundId)!;
+    const broken = k.engine({ rng: Object.assign(Object.create(k.rng), { draw: async (r: { roundId: string }) => ({ drawId, roundId: r.roundId, drawSeq: 0, purpose: 'spin', mode: 'standard', value: 1, seq: 1 }) }) });
+    expect(await advance(b.roundId, broken)).toBe('DRAWING');
+    k.skewMs = 90_000;
+    expect(await advance(b.roundId, broken)).toBe('VOIDED');
+    expect(k.wallet.balance(`player:${p}:cash`)).toBe(1000n);
+  });
+
   it('a round that was drawn but cannot be evaluated keeps its draw, is not voided at the deadline, and is resolved by a sound build', async () => {
     const { roundId } = await k.liveRound();
     const p = k.player(1000n);

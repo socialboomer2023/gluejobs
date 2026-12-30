@@ -122,6 +122,8 @@ export class FakeWallet implements BetWallet {
   }
 }
 
+let drawCount = 0;
+
 /** Behaves like the RNG service: draws are logged and replayed, fair rounds follow the protocol. Predictable. */
 export class FakeRng implements RngPort {
   readonly faults = new Faults();
@@ -130,7 +132,6 @@ export class FakeRng implements RngPort {
   readonly calls: string[] = [];
   /** Values to draw next, instead of made-up ones. */
   next: DrawValue[] = [];
-  private lastSeq = 0;
 
   private async call<T>(op: string, fn: () => T): Promise<T> {
     this.calls.push(op);
@@ -152,7 +153,7 @@ export class FakeRng implements RngPort {
           value = evaluateSpec(spec, fairByteSource(r.seed, r.clientSeed, roundId, spec.purpose, drawSeq));
         }
         value ??= evaluateSpec(spec, fairByteSource(createHash('sha256').update('standard').digest(), 'x', roundId, spec.purpose, drawSeq));
-        const seq = ++this.lastSeq;
+        const seq = ++drawCount;
         d = { drawId: `draw-${seq}`, roundId, drawSeq, purpose: spec.purpose, mode, value, seq, spec, hash: sha256Hex(`${seq}`) };
         this.log.push(d);
       }
