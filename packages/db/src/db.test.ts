@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import pg from 'pg';
-import { PoolConfigurationError, TransactionAbortedError, assertQueryTimeout, createPool, createTransportPool, createTestDatabase, migrate, withClient, withTx, type TestDatabase } from './index';
+import { PoolConfigurationError, TransactionAbortedError, assertQueryTimeout, createPool, createTransportPool, createTestDatabase, migrate, transientDbCause, withClient, withTx, type TestDatabase } from './index';
 import { freezableProxy } from './testing';
 
 const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? 'postgres://postgres:postgres@localhost:5432/postgres';
@@ -213,12 +213,11 @@ describe('a connection lost while checked out', () => {
   /** Runs fn while recording uncaught exceptions, which would crash a real process. */
   const uncaughtDuring = async (fn: () => Promise<void>): Promise<unknown[]> => {
     const seen: unknown[] = [];
-    const others = process.listeners('uncaughtException');
-    process.removeAllListeners('uncaughtException');
-    process.on('uncaughtException', (e) => seen.push(e));
+    const events = ['uncaughtException', 'unhandledRejection'] as const;
+    const others = events.map((e) => process.listeners(e as 'uncaughtException'));
+    for (const e of events) { process.removeAllListeners(e); process.on(e as 'uncaughtException', (error) => seen.push(error)); }
     try { await fn(); await sleep(20); } finally {
-      process.removeAllListeners('uncaughtException');
-      for (const l of others) process.on('uncaughtException', l);
+      events.forEach((e, i) => { process.removeAllListeners(e); for (const l of others[i]!) process.on(e as 'uncaughtException', l); });
     }
     return seen;
   };
@@ -255,6 +254,82 @@ describe('a connection lost while checked out', () => {
       expect(uncaught).toEqual([]);
       await usable(pool);
     });
+  });
+
+  /** Between taking the pool's own listener off and giving the client to whoever waits for it, an 'error' event meets nobody. */
+  const dieAtHandover = (pool: pg.Pool) => pool.once('acquire', (client) => {
+    const { removeListener } = client;
+    client.removeListener = function (this: pg.PoolClient, ...args: Parameters<typeof removeListener>) {
+      const result = removeListener.apply(this, args);
+      delete (client as { removeListener?: unknown }).removeListener;
+      client.emit('error', Object.assign(new Error('terminating connection due to administrator command'), { code: '57P01' }));
+      return result;
+    } as never;
+  });
+
+  it('while it is handed over: does not crash, and the client is destroyed', async () => {
+    await withFreshDb(async (pool) => {
+      for (const reused of [false, true]) {
+        const uncaught = await uncaughtDuring(async () => {
+          dieAtHandover(pool);
+          await withClient(pool, async (c) => c.query('select 1')).catch((e) => expect(e).toBeInstanceOf(Error));
+        });
+        expect(uncaught, reused ? 'an idle connection' : 'a new connection').toEqual([]);
+        expect(pool.totalCount).toBe(0);
+        await usable(pool);
+      }
+    });
+  });
+
+  it('withClient protects a pool that was not made by createPool as well', async () => {
+    const pool = new pg.Pool({ connectionString: adminUrl, max: 1 });
+    pool.on('error', () => undefined);
+    const uncaught = await uncaughtDuring(async () => {
+      dieAtHandover(pool);
+      await withClient(pool, async (c) => c.query('select 1')).catch(() => undefined);
+    });
+    expect(uncaught).toEqual([]);
+    await pool.end();
+  });
+
+  it('under load, while the server ends connection after connection: nothing escapes', async () => {
+    const url = new URL(adminUrl);
+    const name = `gp_kill_${randomBytes(4).toString('hex')}`;
+    url.searchParams.set('application_name', name);
+    const pool = createPool(url.toString(), { onError: () => undefined, connectionTimeoutMs: 0 });
+    (pool.options as { max: number }).max = 4;
+    const admin = createPool(adminUrl, () => undefined);
+    let killed = 0;
+    let committed = 0;
+    const uncaught = await uncaughtDuring(async () => {
+      const end = Date.now() + 2500;
+      const running = () => Date.now() < end && killed < 2500;
+      const work = Array.from({ length: 150 }, async () => {
+        while (running()) await withTx(pool, (c) => c.query('select 1')).then(() => { committed++; }, (e) => expect(transientDbCause(e), String(e)).toBeDefined());
+      });
+      while (running()) killed += (await admin.query('select pg_terminate_backend(pid) from pg_stat_activity where application_name = $1', [name])).rowCount ?? 0;
+      await Promise.all(work);
+    });
+    expect(uncaught.map(String)).toEqual([]);
+    expect(killed).toBeGreaterThan(200);
+    expect(committed, 'the pool goes on working').toBeGreaterThan(0);
+    expect((await withTx(pool, (c) => c.query('select 1 as one'))).rows).toEqual([{ one: 1 }]);
+    await Promise.all([pool.end(), admin.end()]);
+  });
+
+  it('is reported once in a while, with its code and without what the server said', async () => {
+    const told: Error[] = [];
+    const pool = createPool(adminUrl, { onError: (e) => told.push(e), errorReportIntervalMs: 200 });
+    const lost = (code?: string) => pool.emit('error', Object.assign(new Error('password=secret'), code ? { code, detail: 'secret' } : {}), {} as pg.PoolClient);
+    for (let i = 0; i < 5; i++) lost('57P01');
+    expect(told.map((e) => [e.message, (e as { code?: string }).code])).toEqual([['idle database connection lost: 57P01', '57P01']]);
+    await sleep(210);
+    lost(); lost();
+    expect(told[1]!.message).toBe('idle database connection lost: unknown cause (4 more since the last report)');
+    expect(JSON.stringify(told.map((e) => ({ ...e, m: e.message, s: e.stack }))), 'nothing of the original').not.toContain('secret');
+    const broken = createPool(adminUrl, () => { throw new Error('hook'); });
+    broken.emit('error', new Error('x'), {} as pg.PoolClient);
+    await Promise.all([pool.end(), broken.end()]);
   });
 
   it('leaves no listeners behind on a healthy client', async () => {

@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import pg from 'pg';
+import { transientDbCause } from './errors';
 
 export type { Pool, PoolClient } from 'pg';
 export * from './errors';
@@ -10,8 +11,13 @@ export * from './errors';
 pg.types.setTypeParser(20, (v: string) => v);
 
 export interface PoolOptions {
-  /** Receives errors of idle pooled clients. Default: console.error (message only). */
+  /**
+   * Told when idle connections are lost: at most once per `errorReportIntervalMs`, and never what the server said, only its code.
+   * Default: console.error (message only). What it throws is ignored.
+   */
   onError?: (err: Error) => void;
+  /** Shortest time between two calls of `onError`, in ms. A failover ends every connection at once. Default 10 000. */
+  errorReportIntervalMs?: number;
   /** Postgres `statement_timeout` for every connection, in ms (0 = none). Default 10 000. */
   statementTimeoutMs?: number;
   /** Postgres `lock_timeout` for every connection, in ms (0 = none). Default 5 000. */
@@ -29,6 +35,7 @@ export interface PoolOptions {
 export const DEFAULT_STATEMENT_TIMEOUT_MS = 10_000;
 export const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 export const DEFAULT_CONNECTION_TIMEOUT_MS = 5_000;
+export const DEFAULT_ERROR_REPORT_INTERVAL_MS = 10_000;
 
 const timeoutMs = (value: number | undefined, fallback: number, name: string): number => {
   const ms = value ?? fallback;
@@ -36,11 +43,25 @@ const timeoutMs = (value: number | undefined, fallback: number, name: string): n
   return ms;
 };
 
+/** Turns the errors of idle connections into short reports without the text of the server, and not more than one per interval. */
+function lossReporter(tell: (err: Error) => void, intervalMs: number): (err: unknown) => void {
+  let last = -Infinity;
+  let silent = 0;
+  return (err) => {
+    if (performance.now() - last < intervalMs) { silent++; return; }
+    const code = transientDbCause(err) ?? (typeof (err as { code?: unknown } | null)?.code === 'string' ? (err as { code: string }).code : undefined);
+    const more = silent > 0 ? ` (${silent} more since the last report)` : '';
+    last = performance.now();
+    silent = 0;
+    try { tell(Object.assign(new Error(`idle database connection lost: ${code ?? 'unknown cause'}${more}`), code === undefined ? {} : { code })); } catch { /* a broken logger must not end the process */ }
+  };
+}
+
 /**
  * Creates a pool. The second argument is either just the idle-client error handler or a PoolOptions object.
  *
- * An idle client can be killed by the server (restart, failover, admin terminate). pg emits that as a pool
- * 'error' event, which crashes the process when nobody listens, so a handler is always attached.
+ * The server can end any connection (restart, failover, admin terminate). pg emits that as an 'error' event of the pool when the
+ * connection is idle, and of the client when it is not. Either ends the process when nobody listens, so both always have a listener.
  *
  * The timeouts keep a request from staying in flight indefinitely behind a lock. They are per statement, not per
  * transaction: the wallet's `pendingGraceMs` must exceed the ledger's statement timeout, and its `recheckWindowMs` must
@@ -63,7 +84,8 @@ export const createPool = (url: string, onErrorOrOptions: ((err: Error) => void)
     connectionTimeoutMillis: timeoutMs(opts.connectionTimeoutMs, DEFAULT_CONNECTION_TIMEOUT_MS, 'connectionTimeoutMs'),
     ...(opts.queryTimeoutMs === undefined ? {} : { query_timeout: timeoutMs(opts.queryTimeoutMs, 0, 'queryTimeoutMs') }),
   });
-  pool.on('error', opts.onError ?? ((err) => console.error('pg pool idle client error:', err.message)));
+  pool.on('error', lossReporter(opts.onError ?? ((err) => console.error('pg pool:', err.message)), timeoutMs(opts.errorReportIntervalMs, DEFAULT_ERROR_REPORT_INTERVAL_MS, 'errorReportIntervalMs')));
+  watchClients(pool);
   return pool;
 };
 
@@ -91,27 +113,54 @@ export function assertQueryTimeout(pool: pg.Pool, who: string): void {
 
 const toError = (e: unknown): Error => (e instanceof Error ? e : new Error(String(e)));
 
+/** What became of a connection: `error` is the first one that it has reported by itself, and from then on it cannot be used. */
+interface Watch { error?: Error }
+/** Kept on the objects themselves, so that it is also found through a proxy around them. */
+const WATCH = Symbol('gp.watch');
+type Watched = { [WATCH]?: Watch };
+
+/**
+ * Gives every connection that the pool opens from now on a listener for its whole life.
+ *
+ * pg-pool listens to a client only while it is idle. It takes its listener off when it hands the client over, and the caller can add
+ * one only later, after its promise has resolved. When the server ends a connection just after a query (failover, admin terminate), the
+ * end of that query and the message about the termination often arrive in one packet: the first gives the client to the next waiter, and
+ * the second raises 'error' at once, while nobody listens. Node ends the process for that.
+ */
+function watchClients(pool: pg.Pool): void {
+  if ((pool as Watched)[WATCH] || typeof (pool as { on?: unknown }).on !== 'function') return; // some tests use stand-ins for a pool
+  (pool as Watched)[WATCH] = {};
+  pool.on('connect', (client) => {
+    const watch: Watch = {};
+    (client as Watched)[WATCH] = watch;
+    client.on('error', (err) => { watch.error ??= toError(err); });
+  });
+}
+
 /**
  * Checks a client out for the duration of fn and always gives it back. Use this instead of `pool.connect()`.
  *
- * pg-pool removes its own error listener at checkout, so a connection that dies while no query is running (failover, admin
- * terminate) would raise an uncaught 'error' event and crash the process. The listener attached here prevents that: later
- * queries on the client reject, and the dead client is destroyed instead of returned to the pool. fn can also call
- * `discard` when it leaves the connection in an unknown state.
+ * A connection can die at any moment, also while no query is running. That never raises an uncaught 'error' event (see
+ * `watchClients`): later queries on the client reject, and the dead client is destroyed instead of returned to the pool. fn can also
+ * call `discard` when it leaves the connection in an unknown state.
  */
 export async function withClient<T>(pool: pg.Pool, fn: (client: pg.PoolClient, discard: (err: unknown) => void) => Promise<T>): Promise<T> {
+  watchClients(pool);
   const client = await pool.connect();
   let broken: Error | undefined;
   const discard = (err: unknown): void => { broken ??= toError(err); };
-  client.on('error', discard);
+  // Without a watch: a stand-in, or a connection that is older than the first use of withClient on a pool from elsewhere.
+  const watch = (client as Watched)[WATCH];
+  if (!watch) client.on('error', discard);
   try {
     return await fn(client, discard);
   } finally {
+    broken ??= watch?.error;
     if (broken) {
       client.release(broken); // destroyed; the listener stays for any error its teardown still emits
     } else {
-      client.release(); // the pool's idle listener is attached again before ours goes
-      client.removeListener('error', discard);
+      client.release();
+      if (!watch) client.removeListener('error', discard);
     }
   }
 }
