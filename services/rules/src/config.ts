@@ -196,12 +196,13 @@ export function combineFloors(a: Floor, b: Floor): Floor {
   }) as Floor;
 }
 
-/** The fields, such as `limits.loss.day`, in which `floor` demands less than `wider`. */
-function looserFields(floor: Floor, wider: Floor): string[] {
-  const walk = (mine: Record<string, unknown>, both: Record<string, unknown>, path: string): string[] => Object.entries(mine).flatMap(([k, v]) =>
-    isObject(v) ? walk(v, (both[k] ?? {}) as Record<string, unknown>, `${path}${k}.`) : JSON.stringify(v) === JSON.stringify(both[k]) ? [] : [path + k]);
-  return walk(compact(floor), combineFloors(floor, wider), '');
-}
+/** The fields of `a`, such as `limits.loss.day`, that `b` does not have with the same value. */
+const differing = (a: Record<string, unknown>, b: Record<string, unknown>, path = ''): string[] => Object.entries(a).flatMap(([k, v]) =>
+  isObject(v) ? differing(v, (b[k] ?? {}) as Record<string, unknown>, `${path}${k}.`) : JSON.stringify(v) === JSON.stringify(b[k]) ? [] : [path + k]);
+/** The fields that `floor` has and in which it demands less than `wider`. */
+const looserFields = (floor: Floor, wider: Floor): string[] => differing(compact(floor), combineFloors(floor, wider));
+/** The fields in which `floor` demands less than `before`, or nothing any more. */
+const loosenedFields = (floor: Floor, before: Floor): string[] => differing(combineFloors(floor, before), compact(floor));
 
 /** `wide`: the same rules without currency, game and player scopes. An exemption from a floor must come from there. */
 function applyFloor(r: EffectiveRules, f: Floor, wide: EffectiveRules): EffectiveRules {
@@ -281,6 +282,8 @@ export interface NewConfig {
   /** Default: now. Never in the past. */
   effectiveFrom?: Date;
   createdBy: string;
+  /** Must be true for a floor that demands less than an earlier version of the same scope: see `checkFloor`. */
+  loosenFloor?: boolean;
 }
 export interface StoredConfig { scope: Scope; scopeKey: string; version: number; effectiveFrom: string }
 export interface ResolvedConfig {
@@ -302,14 +305,14 @@ export class ConfigStore {
   constructor(private readonly pool: Pool, private readonly now: Clock = databaseTime) {}
 
   async create(input: NewConfig): Promise<StoredConfig & { replayed: boolean }> {
-    const { scope, scopeKey, version, createdBy, effectiveFrom } = input;
+    const { scope, scopeKey, version, createdBy, effectiveFrom, loosenFloor = false } = input;
     if (!SCOPES.includes(scope)) throw invalid('unknown scope');
     if (typeof scopeKey !== 'string' || !isScopeKey[scope](scopeKey)) throw invalid(`invalid key for scope ${scope}`);
     if (!Number.isInteger(version) || version < 1 || version > 2_147_483_647) throw invalid('version must be a positive integer');
     if (typeof createdBy !== 'string' || createdBy.length > 100 || !AUDIT_TEXT_RE.test(createdBy)) throw invalid('createdBy must be 1-100 characters on one line');
     if (effectiveFrom !== undefined && Number.isNaN(effectiveFrom.getTime())) throw invalid('effectiveFrom must be a valid date');
     const rules = parseRules(scope, input.rules);
-    const hash = fingerprint({ rules, effectiveFrom: effectiveFrom?.toISOString() ?? null, createdBy });
+    const hash = fingerprint({ rules, effectiveFrom: effectiveFrom?.toISOString() ?? null, createdBy, ...(loosenFloor ? { loosenFloor } : {}) });
 
     const find = async () => (await this.pool.query('select effective_from, request_hash from rule_configs where scope = $1 and scope_key = $2 and version = $3', [scope, scopeKey, version])).rows[0];
     const replay = (row: any) => {
@@ -323,7 +326,7 @@ export class ConfigStore {
     if (from < now) throw invalid('effectiveFrom must not be in the past');
     const latest = Number((await this.pool.query('select coalesce(max(version), 0) as v from rule_configs where scope = $1 and scope_key = $2', [scope, scopeKey])).rows[0].v);
     if (version > latest + 1) throw new PlatformError(ErrorCode.INVALID_STATE, 'versions must follow each other', { latestVersion: latest });
-    await this.checkFloor(scope, scopeKey, latest, rules, from);
+    await this.checkFloor(scope, scopeKey, { latest, now, from, loosen: loosenFloor }, rules);
     const inserted = await this.pool.query(
       'insert into rule_configs (scope, scope_key, version, rules, request_hash, effective_from, created_by) values ($1,$2,$3,$4,$5,$6,$7) on conflict do nothing',
       [scope, scopeKey, version, JSON.stringify(rules), hash, from, createdBy],
@@ -333,16 +336,32 @@ export class ConfigStore {
   }
 
   /**
-   * A floor can be loosened only by a new version of its own scope that says so: one that forgets it is refused. And a jurisdiction
-   * cannot be given a floor that is looser than that of a wider scope: the wider one would count, and the text would mislead.
+   * A new version must demand at least what these versions of its own scope demand: the latest one, the one in force at `from`, and
+   * every one that takes effect between now and then. The latest alone is not enough: it can be a removal that is scheduled for
+   * later, while the floor that it removes is still in force. If one of them has a floor, the new version must have one too, so
+   * that none is lost because a version forgets it. Demanding less takes `loosenFloor`, and the new floor written down.
+   *
+   * And a jurisdiction cannot be given a floor that is looser than that of a wider scope: the wider one would count, and the text
+   * would mislead.
    */
-  private async checkFloor(scope: Scope, scopeKey: string, latest: number, { floor: own }: Rules, from: Date): Promise<void> {
+  private async checkFloor(scope: Scope, scopeKey: string, { latest, now, from, loosen }: { latest: number; now: Date; from: Date; loosen: boolean }, { floor: own }: Rules): Promise<void> {
     if (scope !== 'global' && scope !== 'jurisdiction') return;
-    if (own === undefined) {
-      const { rows: [previous] } = await this.pool.query('select rules from rule_configs where scope = $1 and scope_key = $2 and version = $3', [scope, scopeKey, latest]);
-      if (Object.keys(compact(previous?.rules.floor ?? {})).length > 0) throw invalid('the latest version has a floor: repeat it, change it, or remove it with an empty one');
-      return;
-    }
+    // Of several versions that begin at the same instant, only the highest is ever in force.
+    const { rows } = await this.pool.query(
+      `with effective as (
+         select distinct on (effective_from) version, effective_from, rules from rule_configs
+         where scope = $1 and scope_key = $2 and effective_from <= $4 order by effective_from desc, version desc
+       )
+       select rules->'floor' as floor from effective where effective_from > $3 or effective_from = (select max(effective_from) from effective)
+       union all select rules->'floor' from rule_configs where scope = $1 and scope_key = $2 and version = $5`,
+      [scope, scopeKey, now, from, latest],
+    );
+    // Not `read`: an invalid row must be replaceable. What its floor demands is unknown, so only an intended loosening can follow it.
+    const earlier = rows.map((r) => floor.safeParse(r.floor ?? {}));
+    const loosened = [...new Set(earlier.flatMap((e) => (e.success ? loosenedFields(own ?? {}, e.data) : ['floor'])))];
+    if (own === undefined && loosened.length > 0) throw invalid('an earlier version that is the latest, or in force until this one or at its instant, has a floor: repeat it or change it', { looser: loosened });
+    if (loosened.length > 0 && !loosen) throw invalid('the floor is looser than that of an earlier version of this scope: loosenFloor must say that this is intended', { looser: loosened });
+    if (own === undefined) return;
     if (scope === 'global') return;
     const wider: ScopeKey[] = [{ scope: 'global', key: '*' }, ...(scopeKey.length > 2 ? [{ scope, key: scopeKey.slice(0, 2) }] : [])];
     const above = (await this.inForce(this.pool, wider, from)).reduce<Floor>((f, r) => combineFloors(f, this.read(r).floor ?? {}), {});

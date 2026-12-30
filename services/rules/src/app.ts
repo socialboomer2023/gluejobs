@@ -17,7 +17,7 @@ const PendingQuery = z.object(limitRef).strict();
 const SessionBody = z.object({ playerId }).strict();
 const NoBody = z.union([z.undefined(), z.null(), z.object({}).strict()]);
 const ConfigBody = z
-  .object({ scope: z.enum(SCOPES), scopeKey: z.string().max(100), version: z.number(), rules: z.record(z.unknown()), effectiveFrom: instant.optional(), createdBy: text })
+  .object({ scope: z.enum(SCOPES), scopeKey: z.string().max(100), version: z.number(), rules: z.record(z.unknown()), effectiveFrom: instant.optional(), createdBy: text, loosenFloor: z.boolean().optional() })
   .strict();
 const EffectiveQuery = z.object({ playerId, jurisdiction: z.string().regex(/^[A-Z]{2}(-[A-Z0-9]{1,3})?$/), currency, game: z.string().regex(GAME_ID_RE).optional() }).strict();
 const ReconcileBody = z.object({ playerId, currency, from: instant, to: instant }).strict();

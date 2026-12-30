@@ -108,6 +108,15 @@ it('configurations: create, repeat, effective rules', async () => {
   expect((await call('GET', '/v1/configs/effective?currency=USD')).statusCode).toBe(400);
 });
 
+it('a floor is loosened only by a request that says so', async () => {
+  const floor = (version: number, betMax: string, o: object = {}) => call('POST', '/v1/configs', { scope: 'jurisdiction', scopeKey: 'SE', version, rules: { floor: { betMax } }, createdBy: 'ops', ...o });
+  expect((await floor(1, '100')).statusCode).toBe(201);
+  const refused = await floor(2, '200');
+  expect([refused.statusCode, refused.json().error.detail]).toEqual([400, { looser: ['betMax'] }]);
+  expect((await floor(2, '200', { loosenFloor: 'yes' })).statusCode).toBe(400);
+  expect((await floor(2, '200', { loosenFloor: true })).statusCode).toBe(201);
+});
+
 it('reconciliation passes an outage of the ledger on as such', async () => {
   const res = await call('POST', '/v1/reconciliations', { playerId: player, currency: 'USD', from: '2026-06-10T00:00:00Z', to: '2026-06-11T00:00:00Z' });
   expect([res.statusCode, res.json().error.code]).toEqual([503, 'LEDGER_UNAVAILABLE']);

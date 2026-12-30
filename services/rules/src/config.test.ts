@@ -236,7 +236,7 @@ describe('ConfigStore', () => {
   it('a jurisdiction cannot be given a floor looser than that of a wider scope: it would look looser than it is', async () => {
     const floor = { betMax: '100', kycMinLevel: { bet: 2 }, currencyKinds: ['real', 'virtual'], session: { minBreakMs: 1000 }, limits: { loss: { day: '5' } } };
     await store.create(config({ scope: 'jurisdiction', scopeKey: 'CA', rules: { floor } }));
-    const part = (rules: unknown, o: Partial<NewConfig> = {}) => store.create(config({ scope: 'jurisdiction', scopeKey: 'CA-ON', rules: { floor: rules }, ...o }));
+    const part = (rules: unknown, o: Partial<NewConfig> = {}) => store.create(config({ scope: 'jurisdiction', scopeKey: 'CA-ON', rules: { floor: rules }, loosenFloor: true, ...o })); // which permits nothing against a wider scope
     for (const [loose, field] of [[{ betMax: '101' }, 'betMax'], [{ kycMinLevel: { bet: 1 } }, 'kycMinLevel.bet'], [{ currencyKinds: ['real', 'sweeps'] }, 'currencyKinds'], [{ session: { minBreakMs: 999 } }, 'session.minBreakMs'], [{ limits: { loss: { day: '6' } } }, 'limits.loss.day']] as const) {
       await expect(part(loose), field).rejects.toMatchObject({ code: ErrorCode.VALIDATION, detail: { looser: [field] } });
     }
@@ -255,13 +255,97 @@ describe('ConfigStore', () => {
     await norway('100');
   });
 
-  it('a floor does not disappear because a new version forgets it: it can be loosened or removed only by saying so', async () => {
-    const at = (version: number, rules: unknown) => store.create(config({ scope: 'jurisdiction', scopeKey: 'SE', version, rules }));
-    await at(1, { floor: { betMax: '100' } });
-    await expect(at(2, { betMax: '5' })).rejects.toMatchObject({ code: ErrorCode.VALIDATION, message: expect.stringMatching(/floor/) });
-    await at(2, { floor: { betMax: '200' } });
-    await at(3, { floor: {} });
-    await at(4, { betMax: '5' });
+  describe('a floor of the same scope', () => {
+    const DAY = 86_400_000;
+    let version = 0;
+    let scopeKey = '';
+    let places = 0;
+    beforeEach(() => { version = 0; scopeKey = `SE-${++places}`; });
+    /** Creates the next version. A refused one uses up no number. */
+    const next = async (rules: unknown, o: Partial<NewConfig> = {}) => {
+      const stored = await store.create(config({ scope: 'jurisdiction', scopeKey, version: version + 1, rules, ...o }));
+      version++;
+      return stored;
+    };
+    const refused = (looser?: string[]) => ({ code: ErrorCode.VALIDATION, message: expect.stringMatching(/floor/), ...(looser ? { detail: { looser } } : {}) });
+    const floorAt = async (at: Date) => (await store.resolve(db.pool, scopeKeysFor({ jurisdiction: scopeKey, currency: 'EUR', playerId: player }), at)).rules.floor;
+
+    it('does not disappear because a new version forgets it: it can be loosened or removed only by saying so', async () => {
+      await next({ floor: { betMax: '100' } });
+      await expect(next({ betMax: '5' })).rejects.toMatchObject(refused());
+      await expect(next({ betMax: '5' }, { loosenFloor: true })).rejects.toMatchObject(refused()); // the floor itself must be written down as well
+      await expect(next({ floor: { betMax: '200' } })).rejects.toMatchObject(refused(['betMax']));
+      await expect(next({ floor: {} })).rejects.toMatchObject(refused(['betMax']));
+      await next({ floor: { betMax: '200' } }, { loosenFloor: true });
+      await next({ floor: {} }, { loosenFloor: true });
+      await next({ betMax: '5' });
+    });
+
+    it('stays in force until a removal that is scheduled takes effect, whatever versions are written meanwhile', async () => {
+      await next({ floor: { betMax: '100' } });
+      await next({ floor: {} }, { effectiveFrom: after(365 * DAY), loosenFloor: true });
+      await expect(next({ utcOffsetMinutes: 60 })).rejects.toMatchObject(refused());
+      await expect(next({ utcOffsetMinutes: 60 }, { effectiveFrom: after(365 * DAY - 1) })).rejects.toMatchObject(refused());
+      await expect(next({ utcOffsetMinutes: 60, floor: { betMax: '101' } })).rejects.toMatchObject(refused(['betMax']));
+      expect(await floorAt(now)).toEqual({ betMax: '100' });
+      await next({ utcOffsetMinutes: 60, floor: { betMax: '100' } });
+      expect(await floorAt(now)).toEqual({ betMax: '100' });
+      expect((await store.resolve(db.pool, scopeKeysFor({ jurisdiction: scopeKey, currency: 'EUR', playerId: player }), after(365 * DAY))).version).toContain(`${scopeKey}@2`); // the removal
+    });
+
+    it('is compared with every version that takes effect before the new one, with the latest one, and with no others', async () => {
+      await next({ floor: { betMax: '100' } });
+      await next({ floor: { betMax: '50' } }, { effectiveFrom: after(10) });
+      await next({ floor: { betMax: '80' } }, { effectiveFrom: after(20), loosenFloor: true });
+      await next({ floor: { betMax: '80' } }, { effectiveFrom: after(100), loosenFloor: true }); // 50 is in force for a while before
+      await expect(next({ floor: { betMax: '60' } }, { effectiveFrom: after(30) })).rejects.toMatchObject(refused(['betMax'])); // 50 from 10 on
+      await expect(next({ floor: { betMax: '90' } }, { effectiveFrom: after(5) })).rejects.toMatchObject(refused(['betMax'])); // 80 is the latest, 100 in force
+      await next({ floor: { betMax: '80' } }, { effectiveFrom: after(5) });
+      now = after(25);
+      await next({ floor: { betMax: '80' } }, { effectiveFrom: after(30) }); // 50 is past
+    });
+
+    it('a version that another one replaces at the same instant was never in force and does not count', async () => {
+      await next({}, {});
+      await next({ floor: { betMax: '50' } }, { effectiveFrom: after(10) });
+      await next({ floor: {} }, { effectiveFrom: after(10), loosenFloor: true });
+      await next({ betMax: '5' }, { effectiveFrom: after(10) });
+    });
+
+    it('can be repeated and tightened without further ado, field by field; a field that is left out is looser', async () => {
+      const floor = { betMax: '100', kycMinLevel: { bet: 2 }, currencyKinds: ['real', 'virtual'], session: { minBreakMs: 1000 } };
+      await next({ floor });
+      await next({ utcOffsetMinutes: 60, floor });
+      await next({ floor: { ...floor, currencyKinds: ['virtual', 'real'] } });
+      await next({ floor: { betMax: '99', kycMinLevel: { bet: 3, deposit: 1 }, currencyKinds: ['real'], session: { minBreakMs: 1001 }, limits: { loss: { day: '5' } } } });
+      await expect(next({ floor: { betMax: '99', kycMinLevel: { bet: 3 }, currencyKinds: ['real', 'sweeps'], session: { minBreakMs: 1001 }, limits: {} } })).rejects.toMatchObject(refused(['limits.loss.day', 'kycMinLevel.deposit', 'currencyKinds']));
+    });
+
+    it('holds for the global scope too', async () => {
+      const far = after(60 * DAY); // so that no other test sees it
+      const latest = Number((await db.pool.query(`select max(version) as v from rule_configs where scope = 'global'`)).rows[0].v);
+      const global = (v: number, rules: unknown, o: Partial<NewConfig> = {}) => store.create(config({ scope: 'global', scopeKey: '*', version: latest + v, rules, effectiveFrom: far, ...o }));
+      await global(1, { ...GLOBAL_RULES, floor: { betMax: '100' } });
+      await global(2, { ...GLOBAL_RULES, floor: {} }, { effectiveFrom: after(90 * DAY), loosenFloor: true });
+      await expect(global(3, GLOBAL_RULES)).rejects.toMatchObject(refused());
+      await global(3, { ...GLOBAL_RULES, floor: {} }, { loosenFloor: true });
+    });
+
+    it('a stored version that cannot be read is replaced only on purpose', async () => {
+      await db.pool.query(`insert into rule_configs (scope, scope_key, version, rules, request_hash, effective_from, created_by) values ('jurisdiction', $1, 1, '{"floor": {"betMax": 5}}', 'h', $2, 'x')`, [scopeKey, T0]);
+      version = 1;
+      await expect(next({})).rejects.toMatchObject(refused());
+      await expect(next({ floor: { betMax: '5' } })).rejects.toMatchObject(refused(['floor']));
+      await next({ floor: { betMax: '5' } }, { loosenFloor: true });
+    });
+
+    it('a retry must agree about the loosening', async () => {
+      await next({ floor: { betMax: '100' } });
+      await next({ floor: {} }, { loosenFloor: true });
+      version = 1;
+      await expect(next({ floor: {} })).rejects.toMatchObject({ code: ErrorCode.IDEMPOTENCY_CONFLICT });
+      expect(await next({ floor: {} }, { loosenFloor: true })).toMatchObject({ replayed: true });
+    });
   });
 
   it('of two concurrent writers of one version exactly one succeeds', async () => {
