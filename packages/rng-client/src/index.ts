@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import {
-  DrawRequestSchema, ErrorCode, PlatformError, RNG_ID_RE, validateDrawValue,
-  type DrawRequest, type DrawResult, type DrawSpec, type ResultProvider,
+  DrawRequestSchema, DrawSpecSchema, ErrorCode, PlatformError, RNG_ID_RE, validateDrawValue,
+  type DrawRequest, type DrawResult, type DrawSpec, type LoggedDraw, type ResultProvider,
 } from '@gp/contracts';
 
 const DrawResultSchema = z.object({
@@ -12,6 +12,12 @@ const DrawResultSchema = z.object({
   mode: z.enum(['standard', 'fair']),
   value: z.union([z.number().int(), z.array(z.number().int()), z.string().regex(/^[0-9a-f]+$/)]),
   seq: z.number().int().min(1),
+});
+
+const LoggedDrawsSchema = z.object({
+  draws: z.array(
+    DrawResultSchema.extend({ spec: DrawSpecSchema, hash: z.string().regex(/^[0-9a-f]{64}$/) }).refine((d) => d.spec.purpose === d.purpose && validateDrawValue(d.spec, d.value), 'does not fit its request'),
+  ),
 });
 
 /** `retryable` tells the caller whether trying again later may succeed: true for transport/5xx failures, false for malformed or mismatched answers. */
@@ -130,6 +136,18 @@ export class HttpRngClient {
     if (!parsed.success) throw unavailable('rng returned a malformed client seed');
     if (parsed.data.clientSeed !== clientSeed) throw unavailable('rng stored a different client seed than requested');
     return parsed.data;
+  }
+
+  /**
+   * Every draw that was ever logged for a round, in the order of the log. For auditors: compare it with the draws the published
+   * rules allow, because an extra draw is as suspicious as a missing one. Never makes a draw. Empty for an unknown round.
+   */
+  async listDraws(roundId: string): Promise<LoggedDraw[]> {
+    if (!RNG_ID_RE.test(roundId)) throw validation('invalid round id');
+    const parsed = LoggedDrawsSchema.safeParse(await this.call('GET', `/v1/rounds/${encodeURIComponent(roundId)}/draws`));
+    if (!parsed.success) throw unavailable('rng returned a malformed list of draws');
+    if (parsed.data.draws.some((d) => d.roundId !== roundId)) throw unavailable('rng answered with draws of another round');
+    return parsed.data.draws;
   }
 
   async close(roundId: string): Promise<{ state: 'CLOSED' | 'REVEALED' }> {

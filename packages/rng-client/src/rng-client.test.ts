@@ -50,6 +50,13 @@ describe('against the real RNG service', () => {
     expect(await provider.getResults('c3', specs)).toEqual(first);
   });
 
+  it('lists the logged draws of a round', async () => {
+    const drawn = await client.draw({ roundId: 'listed', drawSeq: 0, spec: wheel });
+    expect(await client.listDraws('listed')).toEqual([{ ...drawn, spec: wheel, hash: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+    expect(await client.listDraws('no-draws')).toEqual([]);
+    await expect(client.listDraws('bad id')).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+  });
+
   it('accepts what the service really draws, for every kind and mode', async () => {
     const specs: DrawSpec[] = [
       wheel, { kind: 'int', purpose: 'one', min: -3, max: -3 }, { kind: 'int', purpose: 'wide', min: -Number.MAX_SAFE_INTEGER, max: -1 },
@@ -411,5 +418,18 @@ describe('oversized answers', () => {
         expect(e.detail).toEqual(expected);
       } finally { await s.close(); }
     }
+  });
+});
+
+describe('listDraws refuses', () => {
+  const good = { drawId: 'd', roundId: 'r', drawSeq: 0, purpose: 'wheel', mode: 'standard', value: 3, seq: 1, spec: wheel, hash: 'a'.repeat(64) };
+  it.each<[string, unknown]>([
+    ['a draw of another round', { draws: [{ ...good, roundId: 'other' }] }], ['a value outside its spec', { draws: [{ ...good, value: 37 }] }], ['a purpose unlike its spec', { draws: [{ ...good, purpose: 'x' }] }],
+    ['a broken hash', { draws: [{ ...good, hash: 'A' }] }], ['no list', { draws: null }], ['a bare list', [good]], ['a broken spec', { draws: [{ ...good, spec: { ...wheel, max: -1 } }] }],
+  ])('%s', async (_what, body) => {
+    const s = await scripted(200, JSON.stringify(body));
+    try {
+      await expect(new HttpRngClient(s.url).listDraws('r')).rejects.toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: false } });
+    } finally { await s.close(); }
   });
 });

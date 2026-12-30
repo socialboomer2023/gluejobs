@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
 import { withClient, withTx, type Pool, type PoolClient } from '@gp/db';
 import { fingerprint } from '@gp/idempotency';
-import { DrawRequestSchema, DrawSpecSchema, ErrorCode, PlatformError, RNG_ID_RE, validateDrawValue, validationDetail, type DrawRequest, type DrawResult, type DrawValue } from '@gp/contracts';
+import { DrawRequestSchema, DrawSpecSchema, ErrorCode, PlatformError, RNG_ID_RE, validateDrawValue, validationDetail, type DrawRequest, type DrawResult, type DrawValue, type LoggedDraw } from '@gp/contracts';
 import { EngineFailureError, EngineUnavailableError, RngEngine, SeedReusedError, type ReseedEvent } from './engine';
 import { CLIENT_SEED_RE, evaluateSpec, fairByteSource, open, seal, sha256Hex } from './fair';
 import { isRetryableInfrastructureError, retryableCause } from './infrastructure';
@@ -223,6 +223,9 @@ export function toPlatformError(e: unknown): unknown {
 /** The caller learns only which round is damaged. `why` is for the logs and must not contain any part of a seed. */
 const seedMismatch = (roundId: string, why: string): PlatformError => withCause(new PlatformError(ErrorCode.INTERNAL, 'round seed failed its integrity check', { roundId }), new Error(why));
 
+/** Most draws that `listDraws` gives. A game draws far fewer in one round. */
+export const MAX_LISTED_DRAWS = 1000;
+
 const SEAL_KEY_BYTES = 32;
 /** Fewest different byte values in a seal key. A random key has fewer with a probability below 10^-30. */
 const MIN_DISTINCT_KEY_BYTES = 8;
@@ -381,6 +384,26 @@ export class DrawService {
       const seq = Number(ins.rows[0].seq);
       await c.query('update chain_head set last_hash = $1, last_seq = $2 where id = 1', [hash, seq]);
       return { drawId, roundId: req.roundId, drawSeq: req.drawSeq, purpose: req.spec.purpose, mode, value, seq };
+    });
+  }
+
+  /**
+   * Every logged draw of a round, in the order of the log, for auditors. Never makes a draw. Each entry is checked against its own
+   * hash; whether the chain as a whole is intact is for `audit` to say. More than MAX_LISTED_DRAWS are refused, never cut off:
+   * a list that looks complete and is not would hide what an auditor looks for.
+   */
+  listDraws(roundId: string): Promise<LoggedDraw[]> {
+    return this.typed('listDraws', () => this.listDrawsTx(roundId, MAX_LISTED_DRAWS));
+  }
+
+  private async listDrawsTx(roundId: string, max: number): Promise<LoggedDraw[]> {
+    if (!RNG_ID_RE.test(roundId)) throw validation('invalid round id');
+    const { rows } = await this.pool.query('select * from draw_log where round_id = $1 order by seq limit $2', [roundId, max + 1]);
+    if (rows.length > max) throw new PlatformError(ErrorCode.INVALID_STATE, 'the round has too many draws to list', { roundId, max });
+    return rows.map((row) => {
+      const problem = drawEntryProblem(row, row.prev_hash);
+      if (problem) throw withCause(new PlatformError(ErrorCode.INTERNAL, 'stored draw failed its integrity check', {}), new Error(`draw ${row.draw_id}: ${problem}`));
+      return { ...rowToResult(row), spec: row.request, hash: row.hash };
     });
   }
 

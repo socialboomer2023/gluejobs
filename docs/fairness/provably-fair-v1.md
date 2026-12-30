@@ -154,7 +154,7 @@ The draw service MUST satisfy the following.
 
 The player, or an auditor, MUST therefore treat each of these as a failure: a gap in `drawSeq` for a purpose, extra draws for the round, a spec that the rules do not allow, and a round that was never closed and revealed. The ORDER of draws and the starting `drawSeq` must be fixed by the published rules.
 
-The service does not enforce contiguity, and a draw plan is not registered at commit time today. Planned: register the plan at commit time, or return the round's complete draw list at reveal and have the verifier check it. Not implemented.
+The service does not enforce contiguity, and a draw plan is not registered with it at commit time. `GET /v1/rounds/:roundId/draws` returns every draw that was logged for a round, so an auditor can compare them with the plan. The list is only as trustworthy as the operator's log. The game engine (`services/rgs`) stores its draw plan before the client seed exists, returns it to the caller together with the commitment, and its verifier reports any difference between the plan and that list.
 
 For a standard draw the player trusts the operator, including everyone who can write to the operator's database. The log of section 7 does not remove that trust; see "What the chains do not prove".
 

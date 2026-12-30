@@ -41,6 +41,12 @@ export interface DrawResult {
   seq: number;
 }
 
+/** An entry of the draw log, for auditors: the draw, what was asked for, and the hash that puts it in the chain. */
+export interface LoggedDraw extends DrawResult {
+  spec: DrawSpec;
+  hash: string;
+}
+
 /** The only way a game obtains its outcome. A live-studio provider can implement the same interface later. */
 export interface ResultProvider {
   /**

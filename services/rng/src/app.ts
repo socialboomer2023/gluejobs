@@ -56,6 +56,7 @@ export function buildRngApp(service: DrawService, opts: CreateAppOptions = {}): 
     NoBody.parse(req.body);
     return service.reveal(RoundParams.parse(req.params).roundId);
   });
+  app.get('/v1/rounds/:roundId/draws', async (req) => ({ draws: await service.listDraws(RoundParams.parse(req.params).roundId) }));
   app.get('/v1/audit', async () => service.audit());
 
   return app;
