@@ -4,7 +4,9 @@
   "type": "module",
   "workspaces": [
     "packages/*",
-    "services/*"
+    "services/*",
+    "apps/*",
+    "tools/*"
   ],
   "scripts": {
     "test": "vitest run",

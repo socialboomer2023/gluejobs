@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import { ZodError } from 'zod';
 import { ErrorCode, PlatformError, UNSTORABLE_TEXT, holdsOnlyStorableText, httpStatusFor, validationDetail } from '@gp/contracts';
@@ -8,6 +9,13 @@ export * from './internal-auth';
 export interface CreateAppOptions {
   /** How callers are recognised: `internalAuth(...)` for a service that only other services call. Required outside tests. */
   auth?: AuthMode;
+  /** Applied to every error before it is answered, for example to give errors of a database driver a type. */
+  mapError?: (e: unknown) => unknown;
+  /**
+   * Request ids for the logs, also sent back as `x-request-id`. `own`: always a new one, for APIs that strangers reach. `accept`: that
+   * of the calling service, if it is well formed. Default: Fastify's counter, and no header.
+   */
+  requestIds?: 'own' | 'accept';
   /** Max request body in bytes (Fastify default 1 MiB). */
   bodyLimit?: number;
   /**
@@ -37,6 +45,8 @@ export interface CreateAppOptions {
  * learn the outcome and repeats it, and requests that change something are idempotent.
  */
 export const DEFAULT_CLOSE_GRACE_MS = 20_000;
+
+const REQUEST_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
 
 /** While closing: how often connections are closed whose answer began before that, so that it could not say `Connection: close`. */
 const CLOSE_IDLE_INTERVAL_MS = 100;
@@ -105,6 +115,10 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
     routerOptions: { maxParamLength: MAX_PARAM_LENGTH },
     // HEAD of a GET route must not run the handler (e.g. a full audit scan): it is a typed 404.
     exposeHeadRoutes: false,
+    ...(opts.requestIds ? { requestIdHeader: false as const, genReqId: (req: { headers: Record<string, string | string[] | undefined> }) => {
+      const given = req.headers['x-request-id'];
+      return opts.requestIds === 'accept' && typeof given === 'string' && REQUEST_ID_RE.test(given) ? given : randomUUID();
+    } } : {}),
     ...(opts.bodyLimit !== undefined ? { bodyLimit: opts.bodyLimit } : {}),
     // Router-level failures (bad percent-encoding, over-long param) never reach setErrorHandler; type them here.
     frameworkErrors: (err, _req, reply) => {
@@ -114,7 +128,8 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
       return (reply as unknown as { status(n: number): { send(p: unknown): unknown } }).status(status).send(payload);
     },
   });
-  // First of all hooks, and before the body is read.
+  if (opts.requestIds) app.addHook('onRequest', async (req, reply) => { reply.header('x-request-id', req.id); });
+  // Before the body is read.
   if (auth) app.addHook('onRequest', async (req) => auth.check(req));
   let closing = false;
   app.addHook('preClose', async () => {
@@ -141,7 +156,8 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
       return secureParse(req, body as string, done);
     });
   }
-  app.setErrorHandler((err, _req, reply) => {
+  app.setErrorHandler((raw, _req, reply) => {
+    const err = opts.mapError ? opts.mapError(raw) : raw;
     if (err instanceof PlatformError) {
       const status = httpStatusFor(err.code);
       if (status >= 500) {
