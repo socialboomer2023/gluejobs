@@ -10,6 +10,8 @@ gateway ──> rgs ──> wallet ──> rules     rgs ──> rng       rgs �
 
 **Internal networks only.** Callers prove who they are with a signed service token, and may use only the routes that `packages/service-kit/src/access.ts` lists for them ([gateway runbook](gateway-operations.md#internal-authentication)). The gateway vouches for `playerId`, and its list keeps players away from `/v1/audit`, `/v1/game-configs`, `/v1/platform`, `/v1/rtp`, and from every call that creates, changes or voids.
 
+Games in which players decide between the cards have more states and rules of their own: [Blackjack](blackjack-operations.md).
+
 ## Starting an instance
 
 `services/rgs/src/main.ts` starts it, with settings from the environment (`RNG_URL`, `WALLET_URL`, `LEDGER_URL`, `POLL_MS` and the [common ones](gateway-operations.md#settings-of-every-service)). What it composes:
@@ -35,7 +37,7 @@ Run any number of instances. Run the service as a database role that owns nothin
 | `reservationTtlMs` | 7 days | After this the wallet returns a stake by itself, and a winning bet **can no longer be paid**. Must exceed the longest outage that settlement is to survive. 3 to 30 days |
 | `cancelGraceMs` | 60 s | How long "the wallet does not know this bet" is not believed. Must exceed the timeout of the wallet client plus the longest time the wallet can work on a request |
 | `leaseMs` | 30 s | A round whose worker died is taken over after this |
-| `pollMs` | 100 ms | Pause between two looks at what is due. Opening, locking, drawing, paying and probing have a loop each. A round is locked at most about this much late, however slow the wallet and the RNG service are, for locking needs only the database. Opening also waits for one call to the RNG service per table. Paying has no such bound: it takes what the wallet takes, for 4 rounds and `closeConcurrency` bets at a time |
+| `pollMs` | 100 ms | Pause between two looks at what is due. Opening, locking, drawing, playing (decisions whose time is over), paying and probing have a loop each. A round is locked at most about this much late, however slow the wallet and the RNG service are, for locking needs only the database. Opening also waits for one call to the RNG service per table. Paying has no such bound: it takes what the wallet takes, for 4 rounds and `closeConcurrency` bets at a time |
 | `drawBreakerThreshold` | 5 | After so many rounds in a row that could not be drawn, a table stops |
 | `probeIntervalMs` | 30 s | How often a stopped table is tried |
 | `closeConcurrency` | 4 | Payments at the same time per instance. Keep it below the connections of the pool |
@@ -48,7 +50,7 @@ Run any number of instances. Run the service as a database role that owns nothin
 |---|---|---|
 | `OPEN` | Configuration version, game version and draw plan are fixed. Bets are taken until `closesAt`, by the time of the database | Live: locked at `closesAt`. Single player: locked by `play`; voided (`not_played`) if nobody plays |
 | `LOCKED` | No bet is accepted any more. Bets that were not accepted yet are cancelled | At once `DRAWING` |
-| `DRAWING` | The engine makes sure that the RNG service has no draw for the round, records that it now asks for them, releases the round there, and then stores and evaluates the draws | `RESOLVED`; `VOIDED` at the draw deadline if no draw could be stored; `VOIDED` with `predrawn` if there was a draw already |
+| `DRAWING` | The engine makes sure that the RNG service has no draw for the round, records that it now asks for them, releases the round there, and then stores and evaluates the draws | `RESOLVED`; `VOIDED` at the draw deadline if no draw could be stored; `VOIDED` with `predrawn` if there was a draw already. In games with decisions this state is called `DEALING`, and `PLAYING` and `DEALER` follow it |
 | `RESOLVED` | Result and every payout are stored, and can no longer change | At once `SETTLING` |
 | `SETTLING` | Bets are being closed in the wallet | `SETTLED` when none is open |
 | `SETTLED` | Every bet is closed. End | A fair round is revealed, if that has not happened yet |
@@ -238,7 +240,7 @@ Nothing in the engine deletes data, and there is no archiving job yet. Plan for 
 
 | Table | Kind | Rule |
 |---|---|---|
-| `rounds`, `round_events`, `round_draws`, `round_exposure`, `bets`, `game_configs`, `platform_rtp_bounds`, `operator_actions` | audit | Never deleted by the service: triggers refuse it. Archive as below. Configurations, bounds and operator actions are few: keep them for good |
+| `rounds`, `round_events`, `round_draws`, `round_actions`, `round_exposure`, `bets`, `game_configs`, `platform_rtp_bounds`, `operator_actions` | audit | Never deleted by the service: triggers refuse it. Archive as below. Configurations, bounds and operator actions are few: keep them for good |
 | `outbox` | transport | May be deleted once published, after the time described in the [transport runbook](transport-operations.md). The rounds and bets hold the same facts |
 | `processed_events` | transport | Only older than anything that can still be delivered or replayed, see there. Deleting too early counts bets twice |
 | `rtp_totals` | derived | Small. **After rounds have been removed `--rtp` differs and the totals can no longer be built from the bets**: keep a copy of the totals at each archiving |
@@ -254,4 +256,4 @@ To archive a period:
 
 ## Adding a game
 
-Implement `GameDefinition` of `packages/game-sdk` as pure functions, prove every bet type by enumeration as in `packages/game-roulette/src/roulette.test.ts`, add the definition to `services/rgs/src/games.ts`, and create a configuration and a table. The engine needs no change for games in which all bets of a round share one outcome.
+For games in which players decide, implement `InteractiveGame`, with `packages/game-blackjack` as the example: its state is worked out from the draws and the log of actions, may hold only what was dealt, and what a seat gets must not depend on when others act. For all others implement `GameDefinition` of `packages/game-sdk` as pure functions, prove every bet type by enumeration as in `packages/game-roulette/src/roulette.test.ts`, add the definition to `services/rgs/src/games.ts`, and create a configuration and a table. The engine needs no change for games in which all bets of a round share one outcome.

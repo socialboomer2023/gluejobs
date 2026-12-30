@@ -206,3 +206,43 @@ The chains have no secret key, so they prove nothing against somebody who can wr
 It does detect edited, deleted, reordered or cut-off entries, a commitment or client seed changed after a fair draw, and, once the seed is revealed, a fair draw whose value was forged.
 
 The control today is restricted access to the database ([operations](../runbooks/rng-operations.md), "What a database writer can and cannot do"). A keyed MAC per entry, with a key held outside the database, and the publication of round commitments and head hashes to an external append-only store are planned and **not implemented yet**.
+
+## 8. Blackjack
+
+This is what the game engine and the game `blackjack` 1.0.0 do with the protocol. It changes nothing above.
+
+**A hand for one player** is a fair round with two draws, fixed before the client seed is asked for: `shuffle` with purpose `shoe` and `n` = 52 × decks, and `bytes` with purpose `shoe-salt` and `n` = 32. Both have `drawSeq` 0. The client seed is final before any card is dealt, and the server seed is told when the hand is over, so nobody can work out a card during the hand except the server.
+
+**What a player checks**, on top of section 5:
+
+1. The numbers of the shoe are cards: `n mod 52` counts ace to king of spades, then hearts, diamonds, clubs.
+2. The shoe is dealt in rows of `seats + 1` cards, one for each seat and the last for the dealer; with one seat, places 0, 2, 4, … belong to the player and 1, 3, 5, … to the dealer. A split hand takes its cards from the same column, in the order of the player's decisions. So neither the time of a decision nor anybody else can change which card comes next.
+3. The *commitment of the shoe*, shown with the first cards, is `SHA-256` over the compact JSON `{"order":[…],"protocol":"gp-shoe-v1","salt":"…"}`. It binds the server to the order before the first decision.
+
+```python
+# After the functions of section 5.
+def shoe(seed, client_seed, round_id, decks):
+    return shuffle(52 * decks, stream(seed, client_seed, round_id, "shoe", 0))
+
+def salt(seed, client_seed, round_id):
+    return stream(seed, client_seed, round_id, "shoe-salt", 0)(32).hex()
+
+def commitment_of(order, salt_hex):
+    text = json.dumps({"order": order, "protocol": "gp-shoe-v1", "salt": salt_hex}, separators=(',', ':'))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+def card(n):
+    return "A23456789TJQK"[n % 13] + "SHDC"[n % 52 // 13]
+
+order = shoe(bytes(range(32)), "player-seed", "round_1", 1)
+assert [card(n) for n in order[:12]] == "AC 5C 5H AS TH KD 4S 2S 6C 6D 2D 3D".split()
+assert salt(bytes(range(32)), "player-seed", "round_1") == "8f45970da3fafcd75ade79a14360f2d1626d6e9087b64253525907afbe30b214"
+assert commitment_of(order, salt(bytes(range(32)), "player-seed", "round_1")) == "b7117a51d6458d12ec1f8061a6b285b666126c12c7a4e0644a3d78006f48ab30"
+```
+
+**At a table with several seats** the draws are standard ones: no player has a seed in them, and nobody can check that the shoe was drawn at random. What can be checked:
+
+- *A shoe for every round:* the cards do not exist while bets are taken. The commitment is shown with the first cards, and order and salt when the round has its result. This proves that the server did not change a card in answer to a decision, and not that the shoe was a fair one.
+- *A shoe for several rounds:* the commitment is shown before betting opens in every round but the first, and the order when the shoe is finished. This proves the same for all its rounds. It does not prove that nobody at the operator knew the cards while bets were taken.
+
+For the rest a player has to trust the operator, the log of section 7, and whoever audits both.

@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task by task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **STATUS: EXECUTED. The repository is authoritative.** Differences from the text below: Tasks 3 and 4 are one commit; the dev stack (10) came before the web pages (9); a stake that comes back after the player has chosen something else is returned at once.
+
 **Goal:** Blackjack as a live table for up to seven seats and as a provably-fair game for one player, on the existing engine. Players decide between cards, the server alone knows the shoe, every extra stake goes through wallet and rules like a bet, every hand can be played again from its log, and a crash at any moment loses neither a card nor a cent. European roulette does not change.
 
 **Architecture:** `packages/game-sdk` gets a second kind of game, `interactive`: pure functions over a state that is worked out from the draws and an append-only log of actions. `packages/game-blackjack` implements it and computes the RTP of a rule set. `services/rgs` keeps the log, takes the stakes, applies decision times, and resolves, settles and verifies as before. Gateway and web show what the state allows to be seen.
@@ -131,18 +133,18 @@ HTTP: engine `POST /v1/rounds/:roundId/actions` `{ playerId, seat, turn, action,
 
 Every task: failing test, implementation, whole suite of the package, commit.
 
-- [ ] **1. Contracts.** `HandViewSchema`, `rgs.hand.dealt@1`, `rgs.hand.action@1`, void reason `no_bets`. Tests: examples, an unknown field is refused (a hidden card cannot slip through), keys.
-- [ ] **2. Game SDK.** `InteractiveGame`, `foldPlay`, `resolvePlay`, registry and configuration for both kinds. Tests with a small interactive game: every way to break the contract; roulette untouched.
-- [ ] **3. Blackjack.** Cards, rules, state, dealer, payouts. Tests: totals against an independent count over all multisets, dealer play against an oracle over all short shoes for every rule, matrix of legal actions, each flow, payouts up to 2^63-1, no card twice, order of decisions does not matter.
-- [ ] **4. RTP.** Analysis, strategy, `rtpModel`. Tests: all decks of small shoes, direction of each rule, 200 000 hands; slow: two million with the real generator.
-- [ ] **5. Schema, tables, seats, opening.** Migration with guards; tables with `decisionMs`, `resultPauseMs`; one stake per seat; liability; shoe carried on. Tests: each trigger, refused tables, seats under concurrency, cut card.
-- [ ] **6. Dealing, actions, automatic actions, resolution.** Tests: lifecycles of both modes, every action, idempotency, refusals, outages, late answers, deadlines, limits between deal and double.
-- [ ] **7. Verifier.** Tests: sound rounds of each kind, one tampering per stored field.
-- [ ] **8. HTTP, gateway, realtime.** Tests: ownership, strict bodies, views; search for hidden cards in everything that leaves.
-- [ ] **9. Web.** Page, view logic, 390 px, accessible cards.
-- [ ] **10. Dev stack.** Demo tables, bounds, smoke test, browser test with `blackjack-scripted`.
-- [ ] **11. Crashes, concurrency, real services, statistics, Kafka.**
-- [ ] **12. Runbook, fairness document, README, mutants, stability, report.**
+- [x] **1. Contracts.** `HandViewSchema`, `rgs.hand.dealt@1`, `rgs.hand.action@1`, void reason `no_bets`. Tests: examples, an unknown field is refused (a hidden card cannot slip through), keys.
+- [x] **2. Game SDK.** `InteractiveGame`, `foldPlay`, `resolvePlay`, registry and configuration for both kinds. Tests with a small interactive game: every way to break the contract; roulette untouched.
+- [x] **3. Blackjack.** Cards, rules, state, dealer, payouts. Tests: totals against an independent count over all multisets, dealer play against an oracle over all short shoes for every rule, matrix of legal actions, each flow, payouts up to 2^63-1, no card twice, order of decisions does not matter.
+- [x] **4. RTP.** Analysis, strategy, `rtpModel`. Tests: all decks of small shoes, direction of each rule, 200 000 hands; slow: two million with the real generator.
+- [x] **5. Schema, tables, seats, opening.** Migration with guards; tables with `decisionMs`, `resultPauseMs`; one stake per seat; liability; shoe carried on. Tests: each trigger, refused tables, seats under concurrency, cut card.
+- [x] **6. Dealing, actions, automatic actions, resolution.** Tests: lifecycles of both modes, every action, idempotency, refusals, outages, late answers, deadlines, limits between deal and double.
+- [x] **7. Verifier.** Tests: sound rounds of each kind, one tampering per stored field.
+- [x] **8. HTTP, gateway, realtime.** Tests: ownership, strict bodies, views; search for hidden cards in everything that leaves.
+- [x] **9. Web.** Page, view logic, 390 px, accessible cards.
+- [x] **10. Dev stack.** Demo tables, bounds, smoke test, browser test with `blackjack-scripted`.
+- [x] **11. Crashes, concurrency, real services, statistics, Kafka.**
+- [x] **12. Runbook, fairness document, README, mutants, stability, report.**
 
 ## Self-review
 
