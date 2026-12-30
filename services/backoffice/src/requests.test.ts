@@ -144,6 +144,67 @@ describe('what a request needs', () => {
   });
 });
 
+describe('a large amount in small parts', () => {
+  it('what an operator has moved alone in a day counts together, in both directions', async () => {
+    await people();
+    expect(await adjust({ amount: 600n })).toMatchObject({ state: 'EXECUTED', autoApproved: true });
+    expect(await adjust({ amount: 399n })).toMatchObject({ state: 'EXECUTED', autoApproved: true }); // 999 of 1 000
+    const next = await adjust({ amount: 1n });
+    expect(next).toMatchObject({ state: 'PENDING', autoApproved: false });
+    await k.requests.reject(checker.me, checker.actor, next.requestId, 'never mind that');
+    expect(await adjust({ amount: 1n, direction: 'debit' })).toMatchObject({ state: 'PENDING' });
+    expect(await adjust({ amount: 600n }, k.requests, checker)).toMatchObject({ state: 'EXECUTED' }); // a limit for each person
+    k.skewMs += 24 * 3_600_000;
+    expect(await adjust({ amount: 999n })).toMatchObject({ state: 'EXECUTED' });
+  });
+  it('what waits counts, what has been decided by somebody else does not, nor what has failed', async () => {
+    await people();
+    const waits = await adjust({ amount: 1_000n });
+    expect(await adjust({ amount: 1n })).toMatchObject({ state: 'PENDING' });
+    for (const r of await k.requests.list({ state: 'PENDING', limit: 200 })) if (r.createdBy.adminId === maker.me.adminId) await k.requests.approve(checker.me, checker.actor, r.requestId, null);
+    expect((await k.requests.get(waits.requestId)).state).toBe('EXECUTED');
+    expect(await adjust({ amount: 900n, direction: 'debit' })).toMatchObject({ state: 'FAILED', autoApproved: true }); // the player has nothing
+    expect(await adjust({ amount: 999n })).toMatchObject({ state: 'EXECUTED' });
+  });
+  it('is counted for each currency, and at the same time as well', async () => {
+    await people();
+    const two = k.newRequests({ currencies: new Map(['DEMO', 'FUN'].map((c) => [c, { autoApproveBelow: 1_000n, dailyCapPerAdmin: 50_000n }])) });
+    expect(await adjust({ amount: 999n }, two)).toMatchObject({ state: 'EXECUTED' });
+    expect(await adjust({ amount: 999n, currency: 'FUN' }, two)).toMatchObject({ state: 'EXECUTED' });
+    await people();
+    const all = await Promise.all(Array.from({ length: 10 }, () => adjust({ amount: 300n })));
+    expect(all.filter((r) => r.autoApproved)).toHaveLength(3);
+  });
+  it('the cap of the day counts what still waits', async () => {
+    await people();
+    for (const amount of [30_000n, 19_000n]) expect(await adjust({ amount })).toMatchObject({ state: 'PENDING' });
+    await expect(adjust({ amount: 1_001n })).rejects.toMatchObject({ code: 'RULE_VIOLATION', detail: { rule: 'daily_cap', max: '1000' } });
+    expect(await adjust({ amount: 1_000n })).toMatchObject({ state: 'PENDING' });
+  });
+});
+
+describe('a maker who is not allowed any more', () => {
+  it.each([
+    ['is disabled', `update admins set status = 'disabled' where admin_id = $1`], ['has lost the role', `delete from admin_roles where admin_id = $1`], ['has to set up their login again', `update admins set password_hash = null, activation_hash = 'x', activation_expires_at = now() where admin_id = $1`],
+  ])('%s: nobody can approve what they have asked for, only reject it', async (_, sql) => {
+    await people();
+    const r = await adjust({ amount: 5_000n });
+    const refund = await k.requests.refund(maker.me, maker.actor, { playerId: k.player(), depositId: 'd', note: 'because the test says so', idempotencyKey: k.key() });
+    await k.query(sql, [maker.me.adminId]);
+    for (const { requestId } of [r, refund]) await expect(k.requests.approve(checker.me, checker.actor, requestId, null)).rejects.toMatchObject({ code: 'INVALID_STATE', detail: { reason: 'maker' } });
+    expect(await k.requests.get(r.requestId)).toMatchObject({ state: 'PENDING' });
+    expect(cash(r.playerId!)).toBe(0n);
+    expect(await k.requests.reject(checker.me, checker.actor, r.requestId, 'the maker has left')).toMatchObject({ state: 'REJECTED' });
+  });
+  it('the same for changes to operators', async () => {
+    const [a, b] = [await k.me('superadmin'), await k.me('superadmin')];
+    const { request } = await k.requests.changeAdmin(a.me, a.actor, { type: 'create', username: 'by.who.left', roles: ['finance'] }, 'a reason that is long enough', k.key());
+    await k.query(`update admins set status = 'disabled' where admin_id = $1`, [a.me.adminId]);
+    await expect(k.requests.approve(b.me, b.actor, request!.requestId, null)).rejects.toMatchObject({ detail: { reason: 'maker' } });
+    expect((await k.admins.list()).some((x) => x.username === 'by.who.left')).toBe(false);
+  });
+});
+
 describe('players who are blocked or have excluded themselves', () => {
   it.each(['blocked', 'suspended', 'self_excluded'] as const)('%s: a credit needs an explicit exception, a debit does not', async (status) => {
     await people();
@@ -236,8 +297,9 @@ describe('when the ledger does not answer', () => {
       k.books.faults.length = 0;
       k.books.faults.push(...(faults as 'before'[]));
       const player = k.player();
+      const generous = k.newRequests({ currencies: new Map([['DEMO', { autoApproveBelow: 10_000n, dailyCapPerAdmin: 50_000n }]]) }); // nothing has to wait for a person
       for (const [direction, amount, then] of steps) {
-        await k.requests.adjust(maker.me, maker.actor, k.adjustment(player, { direction, amount: BigInt(amount) }));
+        await generous.adjust(maker.me, maker.actor, k.adjustment(player, { direction, amount: BigInt(amount) }));
         k.skewMs += 5;
         if (then === 'work') await k.requests.runDue(100);
         if (then === 'land') k.books.land();

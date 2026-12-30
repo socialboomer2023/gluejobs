@@ -42,6 +42,7 @@ const TOUCH_MS = 30_000;
 export const ACTIVATION_MS = 72 * 60 * MINUTE;
 export const USERNAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{2,29}$/;
 const keyOf = (name: string): string => name.normalize('NFKC').trim().toLowerCase();
+const UNKNOWN: Actor = { id: null, name: 'unknown' };
 const wrong = () => new PlatformError(ErrorCode.UNAUTHENTICATED, 'the login is not correct');
 export const refuse = (code: ErrorCode, message: string, detail: Record<string, unknown> = {}): never => { throw new PlatformError(code, message, detail); };
 
@@ -99,22 +100,23 @@ export class Admins {
   // ---- login and sessions ----
 
   async login(q: { username: string; password: string; code?: string | undefined }, from: { address: string; requestId?: string }): Promise<Token> {
-    const nobody: Actor = { id: null, name: q.username, ...from };
+    const { rows: [a] } = await this.pool.query('select * from admins where username_key = $1', [keyOf(q.username)]);
+    // A name that nobody has is not written down: people type passwords into the wrong field, and the trail is for ever.
+    const who: Actor = a ? { id: a.admin_id, name: a.username, ...from } : { ...UNKNOWN, ...from };
     const name: ThrottleKey = { scope: 'admin', key: keyOf(q.username), free: 5, baseMs: MINUTE, maxMs: 60 * MINUTE, forgetMs: 24 * 60 * MINUTE };
     const address: ThrottleKey = { scope: 'admin_address', key: from.address, free: 20, baseMs: MINUTE, maxMs: 60 * MINUTE, forgetMs: 60 * MINUTE };
     try { await this.throttle.attempt([address, name]); } catch (e) {
-      await this.note(nobody, { action: 'login_failed', detail: { reason: 'too_many_attempts' } });
+      await this.note(who, { action: 'login_failed', ...(a ? { target: { type: 'admin', id: a.admin_id } } : {}), detail: { reason: 'too_many_attempts' } });
       throw e;
     }
-    const failed = async (reason: string, answer: PlatformError, a?: any): Promise<never> => {
-      await this.note(a ? { ...nobody, id: a.admin_id } : nobody, { action: 'login_failed', ...(a ? { target: { type: 'admin', id: a.admin_id } } : {}), detail: { reason } });
+    const failed = async (reason: string, answer: PlatformError): Promise<never> => {
+      await this.note(who, { action: 'login_failed', ...(a ? { target: { type: 'admin', id: a.admin_id } } : {}), detail: { reason } });
       throw answer;
     };
-    const { rows: [a] } = await this.pool.query('select * from admins where username_key = $1', [keyOf(q.username)]);
     const { ok } = await this.o.hasher.verify(q.password, a?.password_hash ?? null);
-    if (!a || !ok) return failed(!a ? 'unknown' : a.activation_hash !== null ? 'not_activated' : 'password', wrong(), a);
-    if (a.status !== 'active') return failed('disabled', wrong(), a);
-    if (a.totp_sealed === null && this.o.twoFactor === 'required') return failed('no_second_factor', new PlatformError(ErrorCode.FORBIDDEN, 'this account has no second factor; it must be set up again', { reason: 'no_second_factor' }), a);
+    if (!a || !ok) return failed(!a ? 'unknown' : a.activation_hash !== null ? 'not_activated' : 'password', wrong());
+    if (a.status !== 'active') return failed('disabled', wrong());
+    if (a.totp_sealed === null && this.o.twoFactor === 'required') return failed('no_second_factor', new PlatformError(ErrorCode.FORBIDDEN, 'this account has no second factor; it must be set up again', { reason: 'no_second_factor' }));
 
     const sessionId = randomUUID();
     const tokenId = randomUUID();
@@ -133,8 +135,8 @@ export class Admins {
       await audit(c, now, { id: a.admin_id, name: a.username, ...from }, { action: 'login', target: { type: 'admin', id: a.admin_id }, detail: { twoFactor: fresh.totp_sealed !== null } });
       return 'ok';
     });
-    if (result === 'code_required') return failed('code_missing', new PlatformError(ErrorCode.UNAUTHENTICATED, 'enter the code of your app', { reason: 'code_required' }), a);
-    if (result !== 'ok') return failed(result === 'code' ? 'code' : 'changed', wrong(), a);
+    if (result === 'code_required') return failed('code_missing', new PlatformError(ErrorCode.UNAUTHENTICATED, 'enter the code of your app', { reason: 'code_required' }));
+    if (result !== 'ok') return failed(result === 'code' ? 'code' : 'changed', wrong());
     await this.throttle.succeeded([name], [address]);
     return this.token(a.admin_id, sessionId, tokenId);
   }
@@ -353,7 +355,7 @@ export class Admins {
     const right = a?.activation_hash != null && code.length === 2 * HALF && activationHash(halfHash(code.slice(0, HALF)), halfHash(code.slice(HALF))) === a.activation_hash;
     const reason = !a ? 'unknown' : !right ? 'code' : a.status !== 'active' ? 'disabled' : a.activation_expires_at <= now ? 'expired' : null;
     if (reason !== null) {
-      await this.note(a ? { id: a.admin_id, name: a.username, ...from } : { id: null, name: 'unknown', ...from }, { action: 'activation_failed', ...(a ? { target: { type: 'admin', id: a.admin_id } } : {}), detail: { reason } });
+      await this.note(a ? { id: a.admin_id, name: a.username, ...from } : { ...UNKNOWN, ...from }, { action: 'activation_failed', ...(a ? { target: { type: 'admin', id: a.admin_id } } : {}), detail: { reason } });
       throw new PlatformError(ErrorCode.UNAUTHENTICATED, 'this name and code are not good, or not any more: ask for a new code');
     }
     await this.throttle.succeeded([name], [address]);

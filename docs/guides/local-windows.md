@@ -76,8 +76,8 @@ Use another browser or a private window, so that you can see both sides at once.
 1. Open http://localhost:5173/admin/ and log in as `demo.admin` with the password from `.gp-dev\dev-credentials.txt`.
 2. Paste the player id (or type the user name) into the search.
 3. Under **Add or remove money**: amount, reason, a note of at least 10 characters, **Add money**.
-   - Below 100.00 it happens at once. Watch the balance on the player's table change.
-   - From 100.00 on it waits under **Requests** until somebody approves it. In this development stack you may approve your own. To see the real rule, log in as `demo.approver` in a third window and approve it there.
+   - It happens at once while everything that you have added and removed today, together, is below 100.00. Watch the balance on the player's table change.
+   - From 100.00 on, in one amount or in several, it waits under **Requests** until somebody approves it. In this development stack you may approve your own. To see the real rule, log in as `demo.approver` in a third window and approve it there.
 4. **Audit trail** shows all of it.
 
 The player sees such a credit as "Adjustment by the operator" and not as a deposit: see [the runbook](../runbooks/backoffice-operations.md#adjustments).

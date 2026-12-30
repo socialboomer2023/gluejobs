@@ -8,7 +8,7 @@ import { audit, type Actor } from './audit';
 import { Admins, refuse, type Activation, type AdminChange, type Me } from './admins';
 
 export interface AdjustmentCurrency {
-  /** A request below this amount needs no second person. */
+  /** Below this an operator needs no second person: for everything together that they do in one day (UTC). */
   autoApproveBelow: bigint;
   /** Most that one operator may ask for in one day (UTC), credits and debits together. */
   dailyCapPerAdmin: bigint;
@@ -64,6 +64,8 @@ const toView = (r: Row): RequestView => ({
 
 /** Who may decide which kind. */
 export const APPROVE_PERMISSION: Record<RequestKind, string> = { adjustment: 'adjustment.approve', deposit_refund: 'refund.approve', admin_change: 'admin.approve' };
+/** Who may ask for which kind. */
+export const CREATE_PERMISSION: Record<RequestKind, string> = { adjustment: 'adjustment.create', deposit_refund: 'refund.create', admin_change: 'admin.manage' };
 export const MIN_NOTE = 10;
 export const adjustmentKey = (requestId: string): string => `adjustment:${requestId}`;
 
@@ -102,10 +104,11 @@ export class Requests {
 
     return this.create(me, actor, { kind: 'adjustment', payload: {}, note: q.note.trim(), key: q.idempotencyKey, hash, player: q.playerId, currency: q.currency, amount: q.amount, direction: q.direction, reasonCode: q.reasonCode, overrideReason: q.overrideReason?.trim() ?? null }, async (c, now) => {
       const day = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-      const { rows: [used] } = await c.query(`select coalesce(sum(amount), 0)::text as total from requests where created_by = $1 and currency = $2 and kind = 'adjustment' and created_at >= $3 and state in ('PENDING', 'APPROVED', 'EXECUTED')`, [me.adminId, q.currency, day]);
+      const { rows: [used] } = await c.query(`select coalesce(sum(amount), 0)::text as total, coalesce(sum(amount) filter (where auto_approved or state = 'PENDING'), 0)::text as alone from requests where created_by = $1 and currency = $2 and kind = 'adjustment' and created_at >= $3 and state in ('PENDING', 'APPROVED', 'EXECUTED')`, [me.adminId, q.currency, day]);
       const left = limits.dailyCapPerAdmin - BigInt(used.total);
       if (q.amount > left) refuse(ErrorCode.RULE_VIOLATION, 'this exceeds what one operator may move in a day', { rule: 'daily_cap', max: (left > 0n ? left : 0n).toString() });
-      return q.amount < limits.autoApproveBelow && me.permissions.has(APPROVE_PERMISSION.adjustment);
+      // The total and not each amount: else a large one goes through in small parts.
+      return BigInt(used.alone) + q.amount < limits.autoApproveBelow && me.permissions.has(APPROVE_PERMISSION.adjustment);
     });
   }
 
@@ -206,14 +209,18 @@ export class Requests {
       const r = await this.pending(c, requestId);
       const own = r.created_by === me.adminId;
       if (own && !this.o.allowSelfApproval) refuse(ErrorCode.FORBIDDEN, 'somebody else has to approve this', { reason: 'self_approval' });
+      const change = r.kind === 'admin_change' ? await this.o.admins.examine(c, me, r.payload, true) : null;
+      // Two people must stand behind it. A maker who has been locked out since, or whose role is gone, does not any more.
+      const { rowCount: maker } = await c.query(
+        `select 1 from admins a where a.admin_id = $1 and a.status = 'active' and a.activation_hash is null and exists (select 1 from admin_roles r join role_permissions p using (role) where r.admin_id = a.admin_id and p.permission = $2) for share of a`, [r.created_by, CREATE_PERMISSION[r.kind]]);
+      if (!maker) refuse(ErrorCode.INVALID_STATE, 'whoever asked for this may not do so any more: reject it, and ask again if it is right', { reason: 'maker' });
       const now = await this.clock.now(c);
       await c.query(`update requests set state = 'APPROVED', self_approved = $2, decided_by = $3, decided_at = $4, decision_note = $5, updated_at = $4, due_at = $6 where request_id = $1`, [requestId, own, me.adminId, now, note, r.kind === 'admin_change' ? null : new Date(now.getTime() + this.t.leaseMs)]);
       let created: Activation | null = null;
-      if (r.kind === 'admin_change') {
-        const x = await this.o.admins.examine(c, me, r.payload, true);
+      if (change) {
         // The maker would have been given a half of the code: what they asked for was something else.
-        if (x.activates && r.activation_first === null) refuse(ErrorCode.INVALID_STATE, 'the account has changed since this was asked for: ask again', { reason: 'changed' });
-        created = await this.o.admins.apply(c, now, actor, r.payload, x, { first: r.activation_first, alone: own && x.givesPower });
+        if (change.activates && r.activation_first === null) refuse(ErrorCode.INVALID_STATE, 'the account has changed since this was asked for: ask again', { reason: 'changed' });
+        created = await this.o.admins.apply(c, now, actor, r.payload, change, { first: r.activation_first, alone: own && change.givesPower });
         await c.query(`update requests set state = 'EXECUTED', updated_at = $2 where request_id = $1`, [requestId, now]);
       }
       await audit(c, now, actor, { action: 'request_approved', target: { type: 'request', id: requestId }, before: { state: 'PENDING' }, after: { state: 'APPROVED' }, detail: { kind: r.kind, selfApproved: own, maker: r.created_by, note } });

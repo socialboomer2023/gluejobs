@@ -36,6 +36,19 @@ describe('login', () => {
     expect(reasons).toEqual(['disabled', 'password', 'unknown']);
     expect(await k.login(a.username.toUpperCase())).toBeTypeOf('string');
   });
+  it('never keeps a name that nobody has: it could be a password in the wrong field', async () => {
+    const typed = 'My-Secret-Passw0rd!';
+    await expect(k.admins.login({ username: typed, password: 'x' }, at)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    for (let i = 0; i < 6; i++) await k.admins.login({ username: `${typed}2`, password: 'x' }, { address: `10.2.0.${i}` }).catch(() => undefined);
+    await expect(k.admins.startActivation({ username: typed, code: 'x' }, at)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    expect(JSON.stringify(await k.query('select * from admin_audit')).toLowerCase()).not.toContain('secret-passw0rd');
+    expect(await k.query(`select 1 from admin_audit where action = 'login_failed' and actor_id is null and actor_name = 'unknown' and detail->>'reason' = 'too_many_attempts'`)).not.toEqual([]);
+    // Somebody who exists is named as the account is, also while they have to wait.
+    const a = await k.admin(['viewer']);
+    for (let i = 0; i < 6; i++) await k.admins.login({ username: a.username.toUpperCase(), password: 'x' }, { address: `10.3.0.${i}` }).catch(() => undefined);
+    expect(await k.query(`select distinct actor_name, actor_id from admin_audit where target_id = $1`, [a.adminId])).toEqual(expect.arrayContaining([{ actor_name: a.username, actor_id: a.adminId }]));
+    expect(await k.query(`select 1 from admin_audit where actor_id = $1 and detail->>'reason' = 'too_many_attempts'`, [a.adminId])).toHaveLength(1);
+  });
   it('a hundred guesses at once are five', async () => {
     const a = await k.admin(['viewer']);
     const all = await Promise.allSettled(Array.from({ length: 100 }, (_, i) => k.admins.login({ username: a.username, password: `guess number ${i}` }, { address: `10.1.0.${i}` })));

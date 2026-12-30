@@ -95,7 +95,7 @@ function AdjustForm({ playerId, active, onDone }: { playerId: string; active: bo
   return (
     <form className="card" aria-label="Add or remove money" onSubmit={(e: FormEvent) => { e.preventDefault(); void send.go(); }}>
       <h2>Add or remove money</h2>
-      <p className="hint">Below {moneyText(c.adjustments!.autoApproveBelow, c.exponent, c.code)} it happens at once, from there on it needs {config.allowSelfApproval ? 'an approval' : 'the approval of another operator'}. It is not a deposit: it counts towards no limit, and the player sees it as an adjustment.</p>
+      <p className="hint">It happens at once while everything you have added and removed today, together, is below {moneyText(c.adjustments!.autoApproveBelow, c.exponent, c.code)}. From there on it needs {config.allowSelfApproval ? 'an approval' : 'the approval of another operator'}. It is not a deposit: it counts towards no limit, and the player sees it as an adjustment.</p>
       <div className="columns">
         <div>
           <div className="pair">

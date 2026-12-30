@@ -67,10 +67,11 @@ Password, then a code (RFC 6238, each works once). 15 minutes without use or 8 h
 A manual credit or debit. It is **not a deposit**: ledger kind `adjustment`, against the account `house:adjustments`. It counts towards no limit, wager or loss of the player, in either direction, and the player's statement calls it "Adjustment by the operator".
 
 1. An operator with `finance` asks: amount, direction, a reason from the list, a note. No personal data in the note: it stays in the audit trail for ever.
-2. Below `autoApproveBelow` it is approved at once and marked so. From there on another person with `finance` has to approve it within 7 days.
+2. It is approved at once, and marked so, while the total of this operator, currency and day (UTC) is below `autoApproveBelow`: this amount, everything else that was approved at once, and everything that still waits, credits and debits together. A large amount in small parts therefore waits too. From there on another person with `finance` has to approve it within 7 days.
 3. It is posted under `adjustment:<request id>`, once, however often anything is repeated.
 
 - **Cap:** one operator can ask for at most `dailyCapPerAdmin` per currency and day (UTC), credits and debits together, waiting requests included.
+- **The maker must still be allowed to ask** when somebody approves. If they have been disabled or have lost the role, the request can only be rejected.
 - **Blocked, suspended or excluded players:** a credit needs a reason for the exception, or is refused altogether (`ALLOW_CREDIT_OVERRIDE=false`). The status counts as it is at the approval. Debits are always possible.
 - **A debit cannot make a balance negative.** The ledger refuses it, and there is no setting for it.
 
@@ -108,6 +109,8 @@ Besides the [common ones](gateway-operations.md#settings-of-every-service):
 
 `admin_audit` holds logins and failed logins, refusals for lack of rights, every look at a player, every request and decision, and every change to operators, with person, address, request id, before and after. It is written in the transaction of the change; for changes that other services make (status, limits) there is one entry before and one after.
 
+A user name that nobody has is recorded as `unknown` and never as it was typed: people type passwords into the wrong field. Versions before 2026-12-30 wrote it down. Those entries (`login_failed` without an `actor_id`) cannot be removed without breaking the chain; in a development database that matters, start over with `npm run dev:reset`. Only development databases should have such entries.
+
 Check the chain every day: `cli.ts verify-audit` (exit code 1 if it is broken), `npm run admin:verify-audit`, or "Check the chain" in the console.
 
 **If it is broken:** change nothing. Take a copy of the database, find the first broken entry (`brokenAt`), compare with a backup. The service itself cannot change entries, so somebody has had direct access.
@@ -116,10 +119,10 @@ The chain has no secret. The owner of the database can write it anew from the be
 
 ## Incidents
 
-- **An operator's login is stolen:** disable the account (ends the sessions at once); `select * from admin_audit where actor_id = '...' order by seq desc`; reject their pending requests; take back what was executed with adjustments in the other direction.
+- **An operator's login is stolen:** disable the account (ends the sessions at once); `select * from admin_audit where actor_id = '...' order by seq desc`; their waiting requests can no longer be approved, reject them; take back what was executed with adjustments in the other direction.
 - **A wrong credit:** a debit with the reason `duplicate` or `technical_error`. Nothing is ever deleted.
 - **A winning that the engine could not pay** ([game engine runbook](rgs-operations.md)): an adjustment with the reason `unpaid_win` and the bet id in the note. The round stays open in the engine all the same.
 
 ## Not ready for production
 
-No alarms for unusual patterns (many small credits below the limit), no regular review of rights, no single sign-on, no hardware keys, no export for a regulator, no archive. The values of the development stack (100.00 without a second person, 10 000.00 a day) are placeholders.
+No alarms for unusual patterns (small credits to many players, day after day), no regular review of rights, no single sign-on, no hardware keys, no export for a regulator, no archive. The values of the development stack (100.00 without a second person, 10 000.00 a day) are placeholders.

@@ -88,22 +88,24 @@ export async function smoke(o: SmokeOptions): Promise<{ playerId: string; balanc
     check((await ok(o.backoffice, 'GET', `/v1/players?q=${playerId}`, admin)).players[0]?.username === username, 'the operator finds the player by id');
     check((await ok(o.backoffice, 'GET', `/v1/players?q=${username}`, admin)).players[0]?.playerId === playerId, 'and by user name');
     const adjust = (amount: string, direction = 'credit') => ok(o.backoffice, 'POST', `/v1/players/${playerId}/adjustments`, admin, { currency: CURRENCY, amount, direction, reasonCode: 'test', note: 'smoke test of the platform', idempotencyKey: randomUUID() });
+    const second = o.approver ? await enter(o.approver) : admin;
+    const approve = async (id: string) => { const { request } = await ok(o.backoffice, 'POST', `/v1/requests/${id}/approve`, second, { note: 'smoke test' }); check(request.state === 'EXECUTED' && request.selfApproved === !o.approver, 'the approval executes it'); };
     const small = await adjust('1234');
-    check(small.state === 'EXECUTED' && small.autoApproved, `a small credit is executed at once, not ${small.state}`);
+    // What an operator may do alone counts for the whole day. After some runs, or some trying out, it is used up.
+    const alone = small.state === 'EXECUTED' && small.autoApproved;
+    if (!alone) { check(small.state === 'PENDING', `a small credit is executed at once or waits, but is ${small.state}`); await approve(small.requestId); }
     balance += 1_234n;
     check((await cash()).cash === balance, 'the credit has arrived');
     const large = await adjust('20000');
     check(large.state === 'PENDING', 'a large credit waits for approval');
     check((await cash()).cash === balance, 'and moves nothing before');
-    const second = o.approver ? await enter(o.approver) : admin;
-    const { request } = await ok(o.backoffice, 'POST', `/v1/requests/${large.requestId}/approve`, second, { note: 'smoke test' });
-    check(request.state === 'EXECUTED' && request.selfApproved === !o.approver, 'the approval executes it');
+    await approve(large.requestId);
     balance += 20_000n;
     check((await cash()).cash === balance, 'the large credit has arrived');
     check((await call(o.gateway, 'GET', '/v1/me', admin)).status === 401, 'a token of the back office is worth nothing to players\' API');
     check((await call(o.backoffice, 'GET', '/v1/me', token)).status === 401, 'nor the other way round');
     check((await ok(o.backoffice, 'GET', '/v1/audit/verify', admin)).ok, 'the audit trail is unbroken');
-    say(`an operator added 12.34 alone and 200.00 with ${o.approver ? 'a second person' : 'self-approval, which only development allows'}`);
+    say(`an operator added 12.34 ${alone ? 'alone' : '(what one may do alone is used up for today)'} and 200.00 with ${o.approver ? 'a second person' : 'self-approval, which only development allows'}`);
 
     // ---- the books ----
     const { entries } = await ok(o.gateway, 'GET', '/v1/statement?currency=DEMO&limit=100', token);

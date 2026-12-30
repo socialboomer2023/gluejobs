@@ -62,6 +62,7 @@ describe('the platform', () => {
       ledgerAudit: (c) => operatorCall('ledger', `/v1/audit/${c}`),
     });
     expect(lines).toHaveLength(5);
+    expect(lines[3]).toContain('added 12.34 alone and 200.00 with a second person');
   }, 60_000);
 
   it('an exclusion holds everywhere: no deposit, no bet, and a credit only as an exception', async () => {
@@ -81,7 +82,7 @@ describe('the platform', () => {
     expect(await adjust({})).toMatchObject({ status: 403, body: { error: { detail: { rule: 'override_required' } } } });
     expect((await adjust({ overrideReason: 'a winning from before' })).body.state).toBe('EXECUTED');
     expect((await adjust({ direction: 'debit', amount: '50' })).body.state).toBe('EXECUTED');
-    expect((await adjust({ direction: 'debit', amount: '9000' })).body).toMatchObject({ state: 'FAILED', failure: 'insufficient_funds' });
+    expect((await adjust({ direction: 'debit', amount: '6000' })).body).toMatchObject({ state: 'FAILED', failure: 'insufficient_funds' });
     expect((await http('gateway', 'POST', '/v1/auth/login', undefined, { identifier: p.username, password: p.password })).status).toBe(200); // looking is allowed
   }, 60_000);
 
@@ -102,7 +103,8 @@ describe('the platform', () => {
     const p = await register();
     const put = await http('gateway', 'PUT', '/v1/limits', p.token, { currency: 'DEMO', kind: 'deposit', period: 'day', amount: '1000' });
     expect(put.status, JSON.stringify(put.body)).toBe(200);
-    const admin = await enter(people.admin!);
+    // Not the one from above: what one operator may do alone counts for the whole day.
+    const admin = await enter(people.approver!);
     expect((await http('backoffice', 'POST', `/v1/players/${p.playerId}/adjustments`, admin, { currency: 'DEMO', amount: '5000', direction: 'credit', reasonCode: 'goodwill', note: 'end to end test', idempotencyKey: randomUUID() })).body.state).toBe('EXECUTED');
     expect((await p.deposit('1000', '4000000000000077')).state).toBe('CREDITED');
     expect(await p.deposit('100')).toMatchObject({ state: 'DECLINED', reason: 'rules:deposit_limit' });
