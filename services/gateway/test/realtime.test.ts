@@ -237,7 +237,7 @@ describe('coming back', () => {
 
 describe('bad company', () => {
   it('a client that does not read is cut off, the others are not', async () => {
-    const i = await instance({ maxBufferedBytes: 20_000 });
+    const i = await instance({ maxBufferedBytes: 20_000, stallMs: 500, stallCheckMs: 20 });
     const [p, q] = [await k.register(), await k.register()];
     const good = await i.connect(q.token);
     await good.subscribe('table:slow');
@@ -251,7 +251,7 @@ describe('bad company', () => {
     socket.pause();
     await new Promise((ok) => setTimeout(ok, 50));
     let n = 0;
-    // The kernel buffers some megabytes before the server notices anything.
+    // The system takes some of it, how much differs. Written until nothing goes through any more; see sockets.test.ts for the exact rule.
     await k.db.pool.query(`insert into realtime_channels values ('table:slow', 0) on conflict do nothing`);
     while (i.sockets.size === 2 && n < 60_000) {
       await k.db.pool.query(`with s as (update realtime_channels set last_seq = last_seq + 200 where channel = 'table:slow' returning last_seq) insert into realtime_events (channel, seq, type, payload) select 'table:slow', s.last_seq - 200 + g, 'round.locked', jsonb_build_object('x', repeat('x', 5000)) from s, generate_series(1, 200) g`);
@@ -280,7 +280,7 @@ describe('bad company', () => {
     expect(all[1]!.ws.readyState).toBe(WebSocket.OPEN);
   });
   it('whoever does not answer a ping is gone', async () => {
-    const i = await instance({ heartbeatMs: 40 });
+    const i = await instance({ heartbeatMs: 400 });
     const { token } = await k.register();
     const alive = await i.connect(token);
     const dead = new Client(i.port, await i.ticket(token));

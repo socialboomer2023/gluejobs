@@ -10,7 +10,7 @@ import type { Identity } from './accounts';
 import { playerChannel, type RealtimeStore } from './realtime';
 
 export interface SocketOptions {
-  store: RealtimeStore;
+  store: Pick<RealtimeStore, 'redeem' | 'alive' | 'heads' | 'after' | 'prune'>;
   allowedOrigins: readonly string[];
   /** How often the tables are looked at for what other instances have written. Default 200. */
   pollMs?: number;
@@ -22,8 +22,14 @@ export interface SocketOptions {
   maxPerPlayer?: number;
   /** On this instance. Default 5 000. */
   maxConnections?: number;
-  /** A client that has not taken this many bytes is cut off. It can come back and gets what it missed. Default 256 KiB. */
+  /** When more than this waits for a client, it gets no further events until it has read. They stay in the database. Default 256 KiB. */
   maxBufferedBytes?: number;
+  /** A client is cut off when that much waits for it and it has taken nothing for this long. Default 10 000. */
+  stallMs?: number;
+  /** How often that is looked at. Default 1 000. */
+  stallCheckMs?: number;
+  /** Monotonic, in ms. */
+  now?: () => number;
   /** Messages from one client. */
   rate?: { capacity: number; perSecond: number };
   onError?: (e: unknown) => unknown;
@@ -51,28 +57,37 @@ interface Connection {
   cursors: Map<string, number>;
   answered: boolean;
   since: number;
+  /** While more waits than allowed: the least that has waited since then, and when the client last took something. */
+  full: { least: number; at: number } | null;
 }
 
 /**
  * The live connection to browsers. What is sent comes from the table of events and not from the consumer directly: each connection has
  * a cursor per channel and gets what follows it. So nothing is lost or repeated between catching up and following, and an instance
  * that did not consume an event sends it as well.
+ *
+ * The same cursors keep a slow client from filling our memory: it is not sent more than it can take, and goes on from its cursor when it
+ * has read. A burst alone never ends a connection, because how much of it the system takes at once says nothing about the client. Only
+ * who takes nothing at all for `stallMs` is cut off.
  */
 export class Sockets {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024, perMessageDeflate: false });
   private readonly open = new Set<Connection>();
   private readonly loops: Loop[];
   private readonly floods: RateLimiter;
+  private readonly now: () => number;
   private closing = false;
   private looking: Promise<void> | undefined;
   private lookAgain = false;
 
   constructor(private readonly o: SocketOptions) {
     this.floods = new RateLimiter(o.rate ?? { capacity: 30, perSecond: 5 });
+    this.now = o.now ?? (() => performance.now());
     const fail = (e: unknown) => { o.onError?.(e); };
     this.loops = [
       new Loop(o.pollMs ?? 200, () => this.look(), fail),
       new Loop(o.heartbeatMs ?? 20_000, async () => this.beat(), fail),
+      new Loop(o.stallCheckMs ?? 1_000, async () => this.cutStalled(), fail),
       new Loop(o.sessionCheckMs ?? 5_000, () => this.checkSessions(), fail),
       new Loop(60_000, () => o.store.prune(), fail),
     ];
@@ -96,11 +111,12 @@ export class Sockets {
     const me = await this.o.store.redeem((url.searchParams.get('ticket') ?? '').slice(0, 200));
     if (!me) return refuse(socket, 401);
     if (this.closing || socket.destroyed) return refuse(socket, 503);
-    this.wss.handleUpgrade(req, socket, head, (ws) => { this.connected(ws, me).catch((e) => { this.o.onError?.(e); ws.terminate(); }); });
+    this.wss.handleUpgrade(req, socket, head, (ws) => { this.serve(ws, me).catch((e) => { this.o.onError?.(e); ws.terminate(); }); });
   }
 
-  private async connected(ws: WebSocket, me: Identity): Promise<void> {
-    const c: Connection = { ws, me, cursors: new Map(), answered: true, since: performance.now() };
+  /** A socket whose player is known. */
+  async serve(ws: WebSocket, me: Identity): Promise<void> {
+    const c: Connection = { ws, me, cursors: new Map(), answered: true, since: performance.now(), full: null };
     const others = [...this.open].filter((x) => x.me.playerId === me.playerId).sort((a, b) => a.since - b.since);
     this.open.add(c);
     ws.on('error', () => ws.terminate());
@@ -164,7 +180,7 @@ export class Sockets {
     if (channels.size === 0) return;
     for (const [name, head] of await this.o.store.heads([...channels])) {
       for (;;) {
-        const behind = [...this.open].filter((c) => (c.cursors.get(name) ?? Infinity) < head);
+        const behind = [...this.open].filter((c) => (c.cursors.get(name) ?? Infinity) < head && !this.isFull(c)); // each gets at least one event below
         if (behind.length === 0) break;
         const events = await this.o.store.after(name, Math.min(...behind.map((c) => c.cursors.get(name) ?? head)), PAGE);
         if (events.length === 0) { for (const c of behind) if (c.cursors.has(name)) this.lost(c, name, head); break; }
@@ -173,7 +189,7 @@ export class Sockets {
           let text: string | undefined;
           for (const c of behind) {
             const at = c.cursors.get(name); // may have been changed or removed while we were reading
-            if (at === undefined || at >= e.seq) continue;
+            if (at === undefined || at >= e.seq || this.isFull(c)) continue;
             if (at < e.seq - 1) { this.lost(c, name, e.seq - 1); }
             text ??= JSON.stringify({ type: 'event', channel: this.shown(name), seq: e.seq, event: e.type, payload: e.payload, serverTime });
             c.cursors.set(name, e.seq);
@@ -192,12 +208,26 @@ export class Sockets {
   private send(c: Connection, message: object): void { this.sendText(c, JSON.stringify(message)); }
   private sendText(c: Connection, text: string): void {
     if (c.ws.readyState !== c.ws.OPEN) return;
-    if (c.ws.bufferedAmount > (this.o.maxBufferedBytes ?? 256 * 1024)) { this.open.delete(c); c.ws.terminate(); return; }
-    c.ws.send(text);
+    if (!this.isFull(c)) c.full = null; // it has read since: what it has to beat begins anew
+    c.ws.send(text, () => { if (c.full && !this.isFull(c)) { c.full = null; this.wake(); } });
+    if (this.isFull(c)) c.full ??= { least: c.ws.bufferedAmount, at: this.now() };
+  }
+  private isFull(c: Connection): boolean { return c.ws.bufferedAmount > (this.o.maxBufferedBytes ?? 256 * 1024); }
+
+  /** Progress is a queue shorter than ever since it became too long. What we add to it meanwhile, such as an answer, is none. */
+  private cutStalled(): void {
+    for (const c of this.open) {
+      const waiting = c.ws.bufferedAmount;
+      if (!this.isFull(c)) c.full = null;
+      else if (!c.full || waiting < c.full.least) c.full = { least: waiting, at: this.now() };
+      else if (this.now() - c.full.at >= (this.o.stallMs ?? 10_000)) c.ws.terminate();
+    }
   }
 
   private beat(): void {
     for (const c of this.open) {
+      // A ping would wait behind everything else. Whether this client still reads, `cutStalled` sees.
+      if (this.isFull(c)) { c.answered = true; continue; }
       if (!c.answered) { c.ws.terminate(); continue; }
       c.answered = false;
       c.ws.ping();

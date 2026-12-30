@@ -78,7 +78,7 @@ The browser gets a ticket (30 seconds, one use) and opens `/v1/realtime?ticket=.
 | 4401 | The session has ended |
 | 4409 | A sixth connection of the same player; the oldest goes |
 | 4429 | More than 30 messages at once, or 5 per second |
-| 1006 | Cut off: no answer to a ping, or more than 256 KiB not taken |
+| 1006 | Cut off: no answer to a ping, or more than 256 KiB waiting and nothing of it taken for 10 seconds. A slow client that goes on reading is not cut off; its events wait in the database |
 
 Events are kept for an hour. A client that was away longer gets `resync` and loads the state anew. Two rounds of a table can overtake each other on their way: clients go by round id and sequence.
 
