@@ -1,6 +1,6 @@
 # Run everything on a Windows laptop
 
-> **How far this is proven:** the same commands were run on Linux. On Windows they are checked by the workflow [windows-smoke.yml](../../.github/workflows/windows-smoke.yml). As long as that has not been green for the version you have, treat Windows as untested. It checks the way with an installed PostgreSQL. The way with Docker Desktop has not been run by anybody yet.
+> **How far this is proven:** the workflow [windows-smoke.yml](../../.github/workflows/windows-smoke.yml) runs the commands of this page on Windows. It was green for commit `054f8a3`: start, demo data, smoke test, a second start, `admin:create` in PowerShell 7, reset, and a part of the tests, with PostgreSQL 17.12. For the version that you have, look at its latest run. **Nobody has run on Windows yet:** the way with Docker Desktop, the `winget` commands, Windows PowerShell 5.1, Ctrl+C and closing the window, the pages in a browser, and typing a password at the prompt.
 
 You get the site for players, the admin console, and all services behind them, on your machine only, with money that is worth nothing.
 
@@ -13,7 +13,15 @@ You get the site for players, the admin console, and all services behind them, o
 | Git | gets the code | `winget install Git.Git` |
 | **One of these two** | the database | |
 | a) Docker Desktop with WSL 2 | starts PostgreSQL for you | `winget install Docker.DockerDesktop`, then restart Windows and start Docker Desktop |
-| b) PostgreSQL 16 | without Docker | `winget install PostgreSQL.PostgreSQL.16`, and remember the password you choose |
+| b) PostgreSQL 16 | without Docker | `winget install --interactive PostgreSQL.PostgreSQL.16`. The installer asks for a password: remember it |
+
+For b), do not leave out `--interactive`: `winget` otherwise installs silently and never asks you for a password. If you want no questions, give the password yourself (it stays in the history of PowerShell):
+
+```powershell
+winget install PostgreSQL.PostgreSQL.16 --override "--mode unattended --unattendedmodeui minimal --superpassword YOUR-PASSWORD"
+```
+
+(Taken from the [package](https://github.com/microsoft/winget-pkgs/tree/master/manifests/p/PostgreSQL/PostgreSQL/16) and the [options of the installer](https://www.enterprisedb.com/docs/supported-open-source/postgresql/installing/command_line_parameters/); not run by us.)
 
 Open a **new** PowerShell window after installing, so that it finds the programs. Kafka is not needed: events stay in memory.
 
@@ -27,6 +35,8 @@ cd gluejobs
 git checkout claude/exciting-albattani-ifc6py
 npm install
 ```
+
+`npm install` may end with a line such as "3 vulnerabilities". That is a list of known weaknesses in packages that we use, not a sign that something is wrong on your laptop, and everything works all the same. What we know of is in the [README](../../README.md#known-follow-ups). Do not run `npm audit fix --force`: it installs versions that nobody has tried here.
 
 Only for b), PostgreSQL without Docker: tell the stack where it is. Replace `YOUR-PASSWORD`; characters such as `@ : / #` in it must be written as `%40 %3A %2F %23`.
 

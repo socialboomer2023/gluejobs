@@ -4,7 +4,9 @@ name: Windows smoke test
 on:
   push:
     branches:
+      - main
       - claude/exciting-albattani-ifc6py
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -36,6 +38,21 @@ jobs:
         run: |
           $crlf = git ls-files --eol | Select-String 'w/crlf'
           if ($crlf) { $crlf; throw 'files with CRLF in the working tree' }
+
+      # The version of the guide. The image brings another one, which serves if the download does not work.
+      - name: Get PostgreSQL 16
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = "$env:RUNNER_TEMP\pg16.zip"
+          curl.exe --fail --location --silent --show-error --retry 3 --output $zip https://get.enterprisedb.com/postgresql/postgresql-16.4-1-windows-x64-binaries.zip
+          if ($LASTEXITCODE -ne 0) { throw 'the download failed' }
+          tar.exe -xf $zip -C $env:RUNNER_TEMP pgsql/bin pgsql/lib pgsql/share
+          if ($LASTEXITCODE -ne 0) { throw 'unpacking failed' }
+          & "$env:RUNNER_TEMP\pgsql\bin\postgres.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'it does not run' }
+          "PGBIN=$env:RUNNER_TEMP\pgsql\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       # The image brings PostgreSQL as a stopped service; its user and password are documented with the image. A cluster of our own does
       # not depend on either, nor on the version.
