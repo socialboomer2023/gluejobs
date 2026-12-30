@@ -167,6 +167,40 @@ describe('verifyRound of a round with decisions', () => {
     expect(await rewrite(roundId, (rows) => late(rows[3]))).toEqual(['actions', 'history']);
     expect(await problemsOf(roundId)).toContain('action 4, hit of seat 1, came after the time to decide');
   });
+  it('finds an action of a player who had let the time run out', async () => {
+    const p = k.player();
+    const { roundId } = await k.handRound(key);
+    await bet(roundId, 0, p);
+    k.shoe(['8 8 3 2', '', '', '9 T']);
+    await deal(roundId);
+    await act(roundId, p, 'split');
+    await runOut(roundId);
+    expect((await k.query('select action, automatic from round_actions where round_id = $1 order by seq', [roundId]))).toEqual([{ action: 'split', automatic: false }, { action: 'stand', automatic: true }, { action: 'stand', automatic: true }]);
+    expect(await verify(roundId)).toMatchObject({ ok: true });
+    // The second hand was decided at once with the first: by the clock alone, the player could have done that.
+    expect(await rewrite(roundId, (rows) => { Object.assign(rows[2], { automatic: false, action_id: 'mine' }); })).toEqual(['actions', 'history']);
+    expect(await problemsOf(roundId)).toBe('action 3, stand of seat 0, came after the time to decide');
+  });
+  it('finds a stake that was asked for when the time was over, also if the wallet was quick', async () => {
+    const p = k.player();
+    const { roundId } = await k.handRound(key);
+    await bet(roundId, 0, p);
+    k.shoe(['5 6 9', '', '', '7 T']);
+    await deal(roundId);
+    await act(roundId, p, 'double');
+    const { dealt_at: from, decision_ms: time } = await k.round(roundId);
+    const deadline = from.getTime() + time;
+    const doubled = async (asked: number, accepted: number) => {
+      const [requested, at] = [new Date(asked), new Date(accepted)];
+      await asOwner('update bets set created_at = $2, last_attempt_at = $2, accepted_at = $3 where round_id = $1 and parent_bet_id is not null', [roundId, requested, at]);
+      await rewrite(roundId, (rows) => { Object.assign(rows[0], { requested_at: requested, at }); });
+      return problemsOf(roundId);
+    };
+    const late = 'action 1, double of seat 0, came after the time to decide';
+    expect(await doubled(deadline - 1, deadline + 1_000), 'asked for in time, the answer may come a little later').toBe('');
+    expect(await doubled(deadline, deadline + 1_000)).toBe(late);
+    expect(await doubled(deadline - 1, deadline - 1 + 5_000)).toBe(late);
+  });
   it('finds a decision that was made for a player who still had time', async () => {
     const { roundId } = await rich();
     expect(await rewrite(roundId, (rows) => { for (const r of rows.slice(5)) r.at = r.requested_at = new Date(r.at.getTime() - 5_000); })).toEqual(['actions', 'history']);

@@ -165,6 +165,28 @@ describe('the shoe of a table with a cut card', () => {
     const fresh = await k.nextRound(tableId);
     expect((await k.service.rounds.get(fresh)).play!.shoe).toMatchObject({ roundId: fresh, start: 0, commitment: null });
   });
+  it('is not dealt from when its order is no longer the one that was committed to', async () => {
+    const p = k.player();
+    const { roundId: first, tableId } = await dealt(['T 9', 'T 7'], [p], cut);
+    await act(first, p, 'stand');
+    k.skewMs += 20_000;
+    const second = await k.nextRound(tableId);
+    await place(second, 0, p);
+    // Two cards that nobody has seen change places. It is a shoe like any other, but not this one.
+    const swap = async () => {
+      await k.query('alter table round_draws disable trigger user');
+      try { await k.query(`update round_draws set value = jsonb_set(jsonb_set(value, '{8}', value->50), '{50}', value->8) where round_id = $1 and idx = 0`, [first]); } finally { await k.query('alter table round_draws enable trigger user'); }
+    };
+    await swap();
+    k.skewMs += 20_000;
+    expect(await advance(second)).toBe('DEALING');
+    expect(k.failures).toMatchObject([{ operation: 'deal', roundId: second, retryable: false, causeMessage: 'the shoe is not the one that was committed to' }]);
+    expect(await k.events(second)).not.toContain('dealt');
+    expect((await k.service.rounds.get(second)).play!.hand).toBeNull();
+    await swap();
+    k.skewMs += 60_000;
+    expect(await advance(second), 'put right, it goes on').toBe('PLAYING');
+  });
   it('is dropped when the rules change, and then told', async () => {
     const p = k.player();
     const { roundId, tableId } = await dealt(['T 9', 'T 7'], [p], cut);
@@ -380,6 +402,16 @@ describe('a further stake', () => {
 });
 
 describe('time', () => {
+  it('is over at the very millisecond of the deadline, not after it', async () => {
+    const p = k.player();
+    const { roundId } = await dealt(['5 4 2', '', '', '7 T'], [p]);
+    const deadline = Date.parse((await k.service.rounds.get(roundId)).play!.hand!.seats[0]!.decideBy!);
+    const at = (ms: number) => k.engine({ now: () => new Date(ms) });
+    expect(await reasonOf(act(roundId, p, 'hit', {}, at(deadline)))).toBe('decision_time_over');
+    expect(await actionsOf(roundId)).toEqual([]);
+    await act(roundId, p, 'hit', {}, at(deadline - 1));
+    expect(await actionsOf(roundId)).toEqual(['0 hit']);
+  });
   it('that is over stands, for each seat on its own clock', async () => {
     const [a, b] = [k.player(), k.player()];
     const { roundId } = await dealt(['5 4 2', '5 4 2', '', '7 T'], [a, b]);
