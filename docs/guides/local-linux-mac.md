@@ -12,7 +12,7 @@ echo 'DATABASE_ADMIN_URL=postgres://postgres:YOUR-PASSWORD@localhost:5432/postgr
 npm run dev:up          # secrets, databases, services, pages, demo data; Ctrl+C stops it
 ```
 
-- Players: http://localhost:5173/ — Admin console: http://localhost:5173/admin/ — passwords: `dev-credentials.txt`
+- Players: http://localhost:5173/ — Admin console: http://localhost:5173/admin/ — passwords: `~/.gp-dev/dev-credentials.txt`
 
 In a second terminal:
 

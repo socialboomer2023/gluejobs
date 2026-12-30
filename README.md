@@ -11,7 +11,7 @@ npm install
 npm run dev:up
 ```
 
-Then open http://localhost:5173/ as a player and http://localhost:5173/admin/ as an operator. Passwords are random and in `dev-credentials.txt`. `npm run dev:smoke` in a second terminal checks that everything works, Ctrl+C stops it.
+Then open http://localhost:5173/ as a player and http://localhost:5173/admin/ as an operator. Passwords are random and in `.gp-dev/dev-credentials.txt` in your user folder. `npm run dev:smoke` in a second terminal checks that everything works, Ctrl+C stops it.
 
 - **[On Windows, step by step](docs/guides/local-windows.md)**: installation, test cards, creating an admin, adding money to a player, troubleshooting
 - [On Linux and macOS](docs/guides/local-linux-mac.md)

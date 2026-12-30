@@ -1,5 +1,6 @@
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ConfigError } from '@gp/service-kit';
 import { APP_SERVICES, DEFAULT_PORTS, SECRET_NAMES, completeSecrets, type AppService, type Ports, type Secrets } from './settings';
@@ -34,6 +35,17 @@ const readText = (file: string): string => { const b = readFileSync(file); retur
 /** Readable for the owner only. On Windows the mode means nothing: there the rights of the folder count. */
 const writeText = (file: string, text: string): void => { writeFileSync(file, text, { mode: 0o600 }); if (process.platform !== 'win32') chmodSync(file, 0o600); };
 const withEnd = (text: string): string => (text === '' || text.endsWith('\n') ? text : `${text}\n`);
+
+/** The passwords of the demo accounts. In the folder of the user and not in the repository: nothing that serves or packs the repository can find it, and on Windows other accounts cannot read it there. */
+export const credentialsFile = (shell: Env = process.env): string => join(shell.GP_DEV_HOME || join(homedir(), '.gp-dev'), CREDENTIALS_FILE);
+export const readCredentialsFile = (file = credentialsFile()): string | null => (existsSync(file) ? readText(file) : null);
+export function addCredentials(text: string, file = credentialsFile()): void {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const before = readCredentialsFile(file);
+  writeText(file, before === null ? `Demo accounts of this machine, with random passwords. Not for any other use.\n\n${text}` : `${withEnd(before)}\n${text}`);
+}
+/** Also the one that earlier versions wrote into the repository. */
+export function removeCredentials(root = ROOT, file = credentialsFile()): void { for (const f of [file, join(root, CREDENTIALS_FILE)]) rmSync(f, { force: true }); }
 
 /** Adds one line to the file. */
 export function saveSetting(name: string, value: string, root = ROOT): void {

@@ -40,7 +40,9 @@ Set-Content .env.local "DATABASE_ADMIN_URL=postgres://postgres:YOUR-PASSWORD@loc
 npm run dev:up
 ```
 
-This makes random secrets (`.env.local`), creates nine databases whose names begin with `gp_dev_`, starts the services and the pages, and loads demo data. At the end it shows the addresses and, **once**, the user names and passwords of three demo accounts. They are also in the file `dev-credentials.txt`. Neither file is ever committed. On Windows they are as private as the folder they are in: below your user folder (`C:\Users\you`) other accounts of the laptop cannot read them, in a folder such as `C:\src` they usually can.
+This makes random secrets (`.env.local`), creates nine databases whose names begin with `gp_dev_`, starts the services and the pages, and loads demo data. At the end it shows the addresses and, **once**, the user names and passwords of three demo accounts. The passwords are also in `C:\Users\you\.gp-dev\dev-credentials.txt`, outside of the repository: `notepad $HOME\.gp-dev\dev-credentials.txt`.
+
+**Who can read these files?** On Windows only the rights of the folder count; the programs here cannot set any for a single file (they do on Linux and macOS). Your user folder is closed to other normal accounts of the laptop, though not to its administrators. `.env.local` is in the repository, so clone below your user folder and not to a place such as `C:\src`, which other accounts can usually read. The web server of the stack answers only this laptop, and hands out neither file nor the logs.
 
 Leave this window open: the stack runs in it. **Ctrl+C** stops it. Later, start it with `npm run dev:stack` (or `dev:up` again; it changes nothing that is there).
 
@@ -71,7 +73,7 @@ Leave this window open: the stack runs in it. **Ctrl+C** stops it. Later, start 
 
 Use another browser or a private window, so that you can see both sides at once.
 
-1. Open http://localhost:5173/admin/ and log in as `demo.admin` with the password from `dev-credentials.txt`.
+1. Open http://localhost:5173/admin/ and log in as `demo.admin` with the password from `.gp-dev\dev-credentials.txt`.
 2. Paste the player id (or type the user name) into the search.
 3. Under **Add or remove money**: amount, reason, a note of at least 10 characters, **Add money**.
    - Below 100.00 it happens at once. Watch the balance on the player's table change.

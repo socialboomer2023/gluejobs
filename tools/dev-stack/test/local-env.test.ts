@@ -1,8 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { APP_SERVICES, DEFAULT_PORTS, SECRET_NAMES, databaseUrl, environments, fromNpm, loadLocalEnv, parseEnvFile, portsFrom, completeSecrets, saveSetting, ROOT } from '../src/index';
+import { APP_SERVICES, addCredentials, credentialsFile, readCredentialsFile, removeCredentials, DEFAULT_PORTS, SECRET_NAMES, databaseUrl, environments, fromNpm, loadLocalEnv, parseEnvFile, portsFrom, completeSecrets, saveSetting, ROOT } from '../src/index';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'gp-env-')); });
@@ -43,6 +43,18 @@ describe('.env.local', () => {
     expect(loadLocalEnv(dir, {}).env).toMatchObject({ GP_PORT_WEB: '6000', GP_POSTGRES_PASSWORD: 'x' });
   });
   it('is refused in production', () => { for (const NODE_ENV of ['production', 'staging']) expect(() => loadLocalEnv(dir, { NODE_ENV })).toThrow('NODE_ENV'); });
+  it('the passwords of the demo accounts are outside of the repository, for the user alone, and gone after a reset', () => {
+    expect(credentialsFile({}).startsWith(ROOT)).toBe(false);
+    const file = credentialsFile({ GP_DEV_HOME: join(dir, 'home') });
+    expect(readCredentialsFile(file)).toBeNull();
+    addCredentials('one\n', file);
+    addCredentials('two\n', file);
+    expect(readCredentialsFile(file)).toMatch(/^Demo accounts.*\n\none\n\ntwo\n$/);
+    if (process.platform !== 'win32') { expect(statSync(file).mode & 0o777).toBe(0o600); expect(statSync(join(dir, 'home')).mode & 0o777).toBe(0o700); }
+    writeFileSync(join(dir, 'dev-credentials.txt'), 'from an earlier version');
+    removeCredentials(dir, file);
+    expect([existsSync(file), existsSync(join(dir, 'dev-credentials.txt'))]).toEqual([false, false]);
+  });
   it('and the files with passwords are not for the repository', () => {
     const ignored = readFileSync(join(ROOT, '.gitignore'), 'utf8').split('\n');
     expect(ignored).toEqual(expect.arrayContaining(['.env.local', 'dev-credentials.txt', '.dev/']));

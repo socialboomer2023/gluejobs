@@ -6,7 +6,7 @@ import { fork, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { command } from './context';
-import { ROOT, loadLocalEnv, portsFrom } from './local-env';
+import { ENV_FILE, ROOT, loadLocalEnv, portsFrom } from './local-env';
 
 const script = (name: string) => join(ROOT, 'tools/dev-stack/src', name);
 const options = { cwd: ROOT, execArgv: ['--import', 'tsx'], stdio: ['ignore', 'inherit', 'inherit', 'ipc'] as ('ignore' | 'inherit' | 'ipc')[] };
@@ -38,6 +38,10 @@ command(async () => {
       for (const [path, title] of [['/', 'Roulette (demo)'], ['/admin/', 'Admin console'], ['/admin', 'Admin console'], ['/src/player/main.tsx', 'createRoot'], ['/api/v1/config', 'exclusionDays']] as const) {
         const page = await fetch(web + path).then((r) => r.text());
         if (!page.includes(title)) throw new Error(`${web}${path} does not show "${title}"`);
+      }
+      for (const file of [ENV_FILE, '.dev', 'package.json']) {
+        const { status } = await fetch(`${web}/@fs/${join(ROOT, file).replaceAll('\\', '/').replace(/^\//, '')}?raw`);
+        if (status !== 403 && status !== 404) throw new Error(`the web server hands out ${file} (${status})`);
       }
       await run('smoke.ts');
     } finally { await stop(child); }
