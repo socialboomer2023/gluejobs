@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { APP_SERVICES, addCredentials, credentialsFile, readCredentialsFile, removeCredentials, DEFAULT_PORTS, SECRET_NAMES, databaseUrl, environments, fromNpm, loadLocalEnv, parseEnvFile, portsFrom, completeSecrets, saveSetting, ROOT } from '../src/index';
+import { APP_SERVICES, addCredentials, credentialsFile, readCredentialsFile, removeCredentials, RESET_BY_HAND, resetTarget, DEFAULT_PORTS, SECRET_NAMES, databaseUrl, environments, fromNpm, loadLocalEnv, parseEnvFile, portsFrom, completeSecrets, saveSetting, ROOT } from '../src/index';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'gp-env-')); });
@@ -41,6 +41,15 @@ describe('.env.local', () => {
     writeFileSync(file, `${readFileSync(file, 'utf8')}GP_PORT_WEB=6000`);
     saveSetting('GP_POSTGRES_PASSWORD', 'x', dir);
     expect(loadLocalEnv(dir, {}).env).toMatchObject({ GP_PORT_WEB: '6000', GP_POSTGRES_PASSWORD: 'x' });
+  });
+  it('a reset works without the file: it takes the server from the shell, or says what to do, and makes no new file', () => {
+    expect(resetTarget(dir, { DATABASE_ADMIN_URL: 'postgres://me@localhost/x', GP_PORT_LEDGER: '7100' })).toMatchObject({ adminUrl: 'postgres://me@localhost/x', ports: { ledger: 7100 } });
+    expect(resetTarget(dir, {})).toMatchObject({ adminUrl: null, ports: { ledger: 7001 } });
+    expect(existsSync(join(dir, '.env.local'))).toBe(false);
+    writeFileSync(join(dir, '.env.local'), 'GP_POSTGRES_PASSWORD=abc\nGP_POSTGRES_PORT=55499\n');
+    expect(resetTarget(dir, {}).adminUrl).toBe('postgres://postgres:abc@localhost:55499/postgres');
+    const steps = RESET_BY_HAND.join('\n');
+    for (const s of ['docker compose -p gp-dev down --volumes', '.env.local', 'DATABASE_ADMIN_URL=postgres://postgres:YOUR-PASSWORD@localhost:5432/postgres', 'npm run dev:reset']) expect(steps).toContain(s);
   });
   it('is refused in production', () => { for (const NODE_ENV of ['production', 'staging']) expect(() => loadLocalEnv(dir, { NODE_ENV })).toThrow('NODE_ENV'); });
   it('the passwords of the demo accounts are outside of the repository, for the user alone, and gone after a reset', () => {

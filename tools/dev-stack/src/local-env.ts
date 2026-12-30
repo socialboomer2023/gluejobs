@@ -82,6 +82,22 @@ export function portsFrom(env: Env): Ports {
   return ports;
 }
 
+/** Where the databases of the stack are, as far as the settings say. */
+export const adminUrlFrom = (env: Env): string | null => env.DATABASE_ADMIN_URL ?? (env.GP_POSTGRES_PASSWORD ? `postgres://postgres:${env.GP_POSTGRES_PASSWORD}@localhost:${env.GP_POSTGRES_PORT ?? 55432}/postgres` : null);
+/** What `dev:reset` works on. Without `.env.local` it goes by the shell, and does not make the file. */
+export function resetTarget(root = ROOT, shell: Env = process.env): { adminUrl: string | null; ports: Ports } {
+  const env = existsSync(join(root, ENV_FILE)) ? loadLocalEnv(root, shell).env : shell;
+  return { adminUrl: adminUrlFrom(env), ports: portsFrom(env) };
+}
+export const RESET_BY_HAND = [
+  'There is no .env.local that says where the databases are, so nothing was dropped there. If there are any:',
+  '  a) with Docker:      docker compose -p gp-dev down --volumes',
+  '                       (deletes the database server of the development stack with everything in it)',
+  '  b) with PostgreSQL:  write this line into a new .env.local, with your password, and run  npm run dev:reset  again:',
+  '                       DATABASE_ADMIN_URL=postgres://postgres:YOUR-PASSWORD@localhost:5432/postgres',
+  'Then  npm run dev:up  begins anew.',
+];
+
 /** The URL of one development database on the server of `adminUrl`. */
 export function databaseUrl(adminUrl: string, service: AppService): string {
   const u = new URL(adminUrl);

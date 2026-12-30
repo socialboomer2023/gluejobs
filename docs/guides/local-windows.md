@@ -133,6 +133,7 @@ The workflow runs only a part of `npm test` on Windows: the web, gateway, cashie
 | errors about long paths while cloning | `git config --global core.longpaths true`, and clone directly below your user folder. |
 | migrations or scripts complain about strange characters | Line endings. `.gitattributes` asks for LF; if an editor changed them: `git add --renormalize .` and look at `git status`. |
 | "No table is open" or "No currency is set up yet" | The demo data is missing: `npm run dev:seed` in a second window. |
+| `.env.local` was deleted | `npm run dev:reset` says what to do. With Docker: `docker compose -p gp-dev down --volumes`. With b): write the line with `DATABASE_ADMIN_URL` from step 2 again, then `npm run dev:reset`. The old databases are useless without the old file. |
 | the demo passwords are lost | They cannot be looked up. Stop the stack, `npm run dev:reset`, `npm run dev:up`. |
 | anything else | The logs are in `.dev\logs`. More detail with `LOG_LEVEL=info` in `.env.local`. |
 
