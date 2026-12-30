@@ -31,7 +31,7 @@ These also apply to `ledger`, `wallet` and `player`:
 - A `PlatformError` with a 5xx status is logged at level `error`, with the message of its cause, when the app has a logger.
 - A validation error lists at most 20 issues; `detail.truncated` and `detail.issueCount` say when there were more.
 - Pooled database connections use TCP keepalive.
-- `app.close()` cuts connections that are still open after 20 seconds (`closeGraceMs` of `createApp`; 0: no limit), in all services. A client connection that never sends a request otherwise holds up a shutdown for a minute or more.
+- `app.close()` cuts connections that are still open after 20 seconds (`closeGraceMs` of `createApp`; 0: no limit), in all services. A client connection that never sends a request otherwise holds up a shutdown for a minute or more. Connections of clients that keep them open are closed as soon as the request in hand is answered.
 
 The body limit of 64 KiB and empty JSON bodies apply to `rng` and `rules` only; the others keep Fastify's 1 MiB and refuse an empty JSON body.
 

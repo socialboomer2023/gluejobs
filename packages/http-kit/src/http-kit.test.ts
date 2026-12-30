@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { Agent, get, type IncomingMessage } from 'node:http';
 import { connect } from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -273,6 +274,68 @@ describe('closing', () => {
     expect(await answer).toEqual({ ok: true });
     await closed;
     socket.destroy();
+  });
+  describe('with a keep-alive client', () => {
+    /** An app with a request in hand, on a connection that the client wants to keep. `early`: the head of the answer is already sent. */
+    const inHand = async (closeGraceMs: number, early: boolean) => {
+      const app = createApp({ closeGraceMs });
+      let release!: () => void;
+      const held = new Promise<void>((r) => { release = r; });
+      const arrived = new Promise<void>((r) => {
+        app.get('/slow', async (_req, reply) => {
+          if (early) { reply.hijack(); reply.raw.writeHead(200); reply.raw.write('a'); r(); await held; reply.raw.end('b'); return; }
+          r(); await held; return 'ab';
+        });
+      });
+      const url = await app.listen({ port: 0, host: '127.0.0.1' });
+      const agent = new Agent({ keepAlive: true });
+      const answer = new Promise<{ headers: IncomingMessage['headers']; body: string }>((resolve, reject) => {
+        get(`${url}/slow`, { agent }, (res) => { let body = ''; res.setEncoding('utf8').on('data', (d) => { body += d; }).on('end', () => resolve({ headers: res.headers, body })).on('error', reject); }).on('error', reject);
+      });
+      await arrived;
+      return { app, release, answer, agent, url };
+    };
+    it.each([[20_000, false], [20_000, true], [0, false], [0, true]])('closeGraceMs %i, head sent %s: close waits for the request in hand and no longer', async (grace, early) => {
+      const { app, release, answer, agent } = await inHand(grace, early);
+      let done = false;
+      const closed = app.close().then(() => { done = true; });
+      await new Promise((r) => setTimeout(r, 300));
+      expect(done).toBe(false);
+      release();
+      const released = performance.now();
+      const { headers, body } = await answer;
+      expect(body).toBe('ab');
+      if (!early) expect(headers.connection).toBe('close');
+      await closed;
+      expect(performance.now() - released).toBeLessThan(1_000);
+      agent.destroy();
+    });
+    it('a silent connection beside it still has the whole grace', async () => {
+      const { app, release, answer, agent, url } = await inHand(600, false);
+      const accepted = once(app.server, 'connection');
+      const socket = await silentConnection(url);
+      await accepted;
+      const started = performance.now();
+      const closed = app.close();
+      release();
+      await answer;
+      await closed;
+      expect(performance.now() - started).toBeGreaterThan(550);
+      expect(performance.now() - started).toBeLessThan(1_600);
+      agent.destroy();
+      socket.destroy();
+    });
+    it('answers keep the connection open as long as the app is not closing', async () => {
+      const { app, release, answer, agent } = await inHand(100, false);
+      release();
+      expect((await answer).headers.connection).toBe('keep-alive');
+      await app.close();
+      agent.destroy();
+    });
+    it('an app that never listened closes at once and leaves no timer behind', async () => {
+      const interval = vi.spyOn(globalThis, 'setInterval');
+      try { await createApp().close(); expect(interval).not.toHaveBeenCalled(); } finally { interval.mockRestore(); }
+    });
   });
   it('with closeGraceMs: 0 there is no limit: close waits for the client', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });

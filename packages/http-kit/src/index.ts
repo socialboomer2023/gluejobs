@@ -18,15 +18,23 @@ export interface CreateAppOptions {
    */
   allowEmptyJsonBody?: boolean;
   /**
-   * After this long, `app.close()` cuts the connections that are still open. Without it, close waits for every connection that is
-   * not idle, and one on which a client has never sent anything (it gave up while connecting) does not count as idle: it holds
-   * up the shutdown for a minute or more. Set it above the longest request. Default DEFAULT_CLOSE_GRACE_MS; 0: no limit.
+   * After this long, `app.close()` cuts the connections that are still open. A connection whose request has been answered is closed
+   * at once, whatever this says. But one on which a client has never sent anything (it gave up while connecting) does not count as
+   * idle: without a limit it holds up the shutdown for a minute or more. Set it above the usual length of a request. Default
+   * DEFAULT_CLOSE_GRACE_MS; 0: no limit.
    */
   closeGraceMs?: number;
 }
 
-/** Above the longest request, which the query timeout of the database bounds. */
+/**
+ * Far above the usual length of a request, and no upper bound: the query timeout of the database holds for each statement, so that
+ * a post to the ledger with its many statements can in theory take minutes. Cutting such a request is safe: its client does not
+ * learn the outcome and repeats it, and requests that change something are idempotent.
+ */
 export const DEFAULT_CLOSE_GRACE_MS = 20_000;
+
+/** While closing: how often connections are closed whose answer began before that, so that it could not say `Connection: close`. */
+const CLOSE_IDLE_INTERVAL_MS = 100;
 
 /** Longest accepted path parameter (Fastify's default is 100; ids here are short, 200 leaves headroom). Longer -> typed 414. */
 export const MAX_PARAM_LENGTH = 200;
@@ -100,13 +108,18 @@ export function createApp(opts: CreateAppOptions = {}): FastifyInstance {
       return (reply as unknown as { status(n: number): { send(p: unknown): unknown } }).status(status).send(payload);
     },
   });
-  if (closeGraceMs > 0) {
-    app.addHook('preClose', async () => {
-      const timer = setTimeout(() => app.server.closeAllConnections(), closeGraceMs);
-      timer.unref();
-      app.server.once('close', () => clearTimeout(timer));
-    });
-  }
+  let closing = false;
+  app.addHook('preClose', async () => {
+    closing = true;
+    const { server } = app;
+    if (!server.listening) return;
+    const idle = setInterval(() => server.closeIdleConnections(), CLOSE_IDLE_INTERVAL_MS);
+    const grace = closeGraceMs > 0 ? setTimeout(() => server.closeAllConnections(), closeGraceMs) : undefined;
+    grace?.unref();
+    server.once('close', () => { clearInterval(idle); clearTimeout(grace); });
+  });
+  // A client that keeps its connection would otherwise hold up close after its last answer.
+  app.addHook('onSend', async (_req, reply) => { if (closing) reply.header('Connection', 'close'); });
   if (opts.allowEmptyJsonBody === true) {
     const secureParse = app.getDefaultJsonParser('error', 'error');
     app.removeContentTypeParser('application/json');
