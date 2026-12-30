@@ -3,6 +3,7 @@ import { isCurrencyCode } from '@gp/money';
 import { PLAYER_ID_RE, isValidAccountId } from './accounts';
 import { AmountString, isLedgerText } from './ledger';
 import { DEPOSIT_STATES } from './cashier';
+import { ACTION_RE, HandViewSchema } from './hand';
 import { PLAYER_STATUSES } from './player';
 import { BET_TYPE_RE, CONFIG_KEY_RE, GAME_VERSION_RE, ROUND_MODES, ROUND_VOID_REASONS, TABLE_ID_RE } from './rgs';
 import { GAME_ID_RE, LIMIT_CHANGES, LIMIT_KINDS, MAX_CONFIG_VERSION_LENGTH, PERIOD_KINDS } from './rules';
@@ -162,6 +163,14 @@ const RoundSettledV1 = z
   });
 const RoundVoidedV1 = z.object({ ...roundRef, reason: z.enum(ROUND_VOID_REASONS), voidedAt: isoInstant }).strict();
 
+/** Of a round for one player, the player: nobody else has to see it. Null for a table that everybody can watch. */
+const onlyFor = playerId.nullable();
+const HandDealtV1 = z.object({ ...roundRef, playerId: onlyFor, view: HandViewSchema, dealtAt: isoInstant }).strict();
+/** `automatic`: made for a seat whose time was over. `view` is complete, so that whoever has missed an event needs only the next one. */
+const HandActionV1 = z
+  .object({ ...roundRef, playerId: onlyFor, seat: count, hand: count, action: z.string().regex(ACTION_RE), automatic: z.boolean(), view: HandViewSchema, actedAt: isoInstant })
+  .strict();
+
 const engineBet = { betId: walletId, ...roundRef, ...pinned, playerId, currency, betType: z.string().regex(BET_TYPE_RE), amount: positiveAmount };
 /** The bet takes part in the round: its stake is reserved. A bet that was refused or came too late has no event. */
 const BetPlacedV1 = z.object({ ...engineBet, acceptedAt: isoInstant }).strict();
@@ -237,6 +246,8 @@ export const EVENTS = {
   'rgs.round.resolved@1': roundEvent(RoundResolvedV1),
   'rgs.round.settled@1': roundEvent(RoundSettledV1),
   'rgs.round.voided@1': roundEvent(RoundVoidedV1),
+  'rgs.hand.dealt@1': roundEvent(HandDealtV1),
+  'rgs.hand.action@1': roundEvent(HandActionV1),
   'rgs.bet.placed@1': betEvent(BetPlacedV1),
   'rgs.bet.settled@1': betEvent(BetSettledV1),
   'rgs.bet.voided@1': betEvent(BetVoidedV1),

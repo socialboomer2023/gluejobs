@@ -7,7 +7,7 @@ import { Accounts, type Identity } from './accounts';
 /** Never change it: under this name the events are remembered that have been processed. */
 export const REALTIME_GROUP = 'gateway-realtime';
 export const REALTIME_TOPICS = ['rgs.round', 'rgs.bet', 'cashier.deposit', 'ledger.entry', 'player'];
-export const REALTIME_IGNORED: EventName[] = ['player.created@1', 'player.kyc_level_set@1'];
+export const REALTIME_IGNORED: EventName[] = ['player.created@1', 'player.kyc_level_set@1', 'rgs.hand.dealt@1', 'rgs.hand.action@1'];
 
 /** After this, an event is removed, and one that arrives that late is not shown any more. A client that was away longer starts anew. */
 export const RETENTION_MS = 60 * 60_000;

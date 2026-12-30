@@ -11,6 +11,11 @@ const bet = { betId: 'b:1', roundId: 'r.1', playerId: 'p1', currency: 'USD', amo
 const round = { roundId: 'r.1', tableId: 'table-1', gameId: 'european-roulette' };
 const rgsBet = { ...round, betId: 'b:1', gameVersion: '1.0.0', configKey: 'roulette-std', configVersion: 3, playerId: 'p1', currency: 'USD', betType: 'straight', amount: '500' };
 
+const view = {
+  version: 1, phase: 'playing', commitment: 'b'.repeat(64), dealer: { cards: ['9D'], hidden: 1, total: 9, soft: false, blackjack: false },
+  seats: [{ seat: 0, turn: 1, active: 0, insured: null, decideBy: at, hands: [{ cards: ['TH', '6S'], total: 16, soft: false, state: 'playing', doubled: false, result: null }] }],
+};
+
 const payloads: Record<EventName, Record<string, any>> = {
   'ledger.entry.posted@1': {
     id: ENTRY, seq: 7, client: 'wallet', idempotencyKey: 'reserve:b1', kind: 'reserve', ref: 'r1', currency: 'USD', playerId: 'p1', createdAt: at,
@@ -33,6 +38,8 @@ const payloads: Record<EventName, Record<string, any>> = {
   'rgs.round.resolved@1': { ...round, gameVersion: '1.0.0', configKey: 'roulette-std', configVersion: 3, results: { number: 17 }, outcomeHash: 'a'.repeat(64), resolvedAt: at },
   'rgs.round.settled@1': { ...round, settledAt: at, totals: [{ currency: 'USD', bets: 2, wagered: '700', paid: '0' }] },
   'rgs.round.voided@1': { ...round, reason: 'draw_timeout', voidedAt: at },
+  'rgs.hand.dealt@1': { ...round, playerId: null, view, dealtAt: at },
+  'rgs.hand.action@1': { ...round, playerId: null, seat: 0, hand: 0, action: 'hit', automatic: false, view, actedAt: at },
   'rgs.bet.placed@1': { ...rgsBet, acceptedAt: at },
   'rgs.bet.settled@1': { ...rgsBet, payout: '0', settledAt: at },
   'rgs.bet.voided@1': { ...rgsBet, voidedAt: at },
@@ -74,9 +81,16 @@ describe('events of the game engine', () => {
   it('keys rounds by round and bets by player, who may bet in many rounds', () => {
     for (const n of eventsOnTopic('rgs.round')) expect(EVENTS[n].key(payloads[n] as never), n).toBe('r.1');
     for (const n of eventsOnTopic('rgs.bet')) expect(EVENTS[n].key(payloads[n] as never), n).toBe('p1');
-    expect([eventsOnTopic('rgs.round').length, eventsOnTopic('rgs.bet').length]).toEqual([5, 3]);
+    expect([eventsOnTopic('rgs.round').length, eventsOnTopic('rgs.bet').length]).toEqual([7, 3]);
+  });
+  it('cannot carry a card that is still hidden', () => {
+    for (const n of ['rgs.hand.dealt@1', 'rgs.hand.action@1'] as const) {
+      expect(reason(envelope(n, { ...payloads[n], view: { ...view, dealer: { ...view.dealer, cards: ['9D', 'AS'] } } })), n).toBe('invalid_payload');
+      expect(reason(envelope(n, { ...payloads[n], view: { ...view, next: '5C' } })), n).toBe('invalid_payload');
+    }
   });
   it.each<[EventName, Record<string, unknown>]>([
+    ['rgs.hand.action@1', { action: 'peek at the next card' }], ['rgs.hand.action@1', { seat: -1 }], ['rgs.hand.dealt@1', { playerId: 'no player' }],
     ['rgs.bet.placed@1', { amount: '0' }], ['rgs.bet.settled@1', { payout: '-1' }], ['rgs.bet.settled@1', { payout: '1.5' }], ['rgs.bet.placed@1', { configVersion: 0 }],
     ['rgs.round.voided@1', { reason: 'because I say so' }], ['rgs.round.opened@1', { mode: 'other' }], ['rgs.round.opened@1', { sequence: 0 }],
     ['rgs.round.resolved@1', { outcomeHash: 'A'.repeat(64) }], ['rgs.round.resolved@1', { results: 17 }],

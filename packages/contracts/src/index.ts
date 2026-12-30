@@ -5,6 +5,7 @@ export * from './player';
 export * from './rules';
 export * from './rng';
 export * from './rgs';
+export * from './hand';
 export * from './cashier';
 export * from './time';
 export * from './events';
