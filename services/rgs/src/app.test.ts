@@ -1,0 +1,171 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { COIN_CONFIG } from '@gp/game-sdk/testing';
+import { ErrorCode, PlatformError } from '@gp/contracts';
+import { Kit, RED, down, straight } from '../test/kit';
+import { buildRgsApp } from './index';
+
+let k: Kit;
+let app: ReturnType<typeof buildRgsApp>;
+const logs: string[] = [];
+beforeAll(async () => {
+  k = await Kit.create('rgs_app');
+  app = buildRgsApp(k.service, { logger: { level: 'info', stream: { write: (l: string) => { logs.push(l); } } } });
+});
+afterAll(async () => { await app?.close(); await k?.stop(); });
+
+const call = (method: 'GET' | 'POST' | 'PATCH', url: string, payload?: unknown) => app.inject({ method, url, ...(payload === undefined ? {} : { payload: payload as object }) });
+const bet = (o: object = {}) => ({ playerId: 'p', betKey: 'k', currency: 'USD', amount: '100', selection: RED, ...o });
+
+describe('a live table over HTTP', () => {
+  it('shows the round, takes a bet once, and tells what became of it', async () => {
+    const { tableId, roundId } = await k.liveRound();
+    const p = k.player(1000n);
+    const current = (await call('GET', `/v1/tables/${tableId}/round`)).json();
+    expect(current.round).toMatchObject({ roundId, state: 'OPEN', bettingMsLeft: expect.any(Number), serverTime: expect.any(String) });
+    k.wallet.realityCheckDue = true;
+    const placed = await call('POST', `/v1/rounds/${roundId}/bets`, bet({ playerId: p, selection: straight(17) }));
+    k.wallet.realityCheckDue = false;
+    expect([placed.statusCode, placed.json()]).toMatchObject([201, { state: 'ACCEPTED', amount: '100', payout: null, betType: 'straight', replayed: false, realityCheckDue: true }]);
+    const again = await call('POST', `/v1/rounds/${roundId}/bets`, bet({ playerId: p, selection: straight(17) }));
+    expect([again.statusCode, again.json()]).toMatchObject([200, { betId: placed.json().betId, replayed: true }]);
+    k.skewMs = 20_000;
+    k.rng.next = [17];
+    await k.service.advancer.advance(roundId);
+    k.skewMs = 0;
+    expect((await call('GET', `/v1/rounds/${roundId}`)).json()).toMatchObject({ state: 'SETTLED', results: { number: 17 } });
+    expect((await call('GET', `/v1/players/${p}/bets/${placed.json().betId}`)).json()).toMatchObject({ state: 'SETTLED', payout: '3600' });
+    expect((await call('GET', `/v1/players/other/bets/${placed.json().betId}`)).statusCode).toBe(404);
+    const history = (await call('GET', `/v1/players/${p}/history?limit=1`)).json();
+    expect(history).toMatchObject({ items: [{ betId: placed.json().betId, payout: '3600', results: { number: 17 } }], next: null });
+    const audit = (await call('GET', `/v1/audit/rounds/${roundId}`)).json();
+    expect(audit).toMatchObject({ verification: { ok: true }, bets: [{ playerId: p, amount: '100', ledger: { close: { kind: 'settle' } } }] });
+    expect((await call('POST', `/v1/audit/rounds/${roundId}/verify`)).json()).toMatchObject({ ok: true, finished: true });
+    expect((await call('GET', '/v1/rtp')).json()).toEqual({ totals: [] });
+  });
+
+  it('answers refusals with their type and status', async () => {
+    const { roundId } = await k.liveRound();
+    const p = k.player(50n);
+    const post = async (b: object, url = `/v1/rounds/${roundId}/bets`) => { const r = await call('POST', url, bet({ playerId: p, betKey: k.id('k'), ...b })); return [r.statusCode, r.json().error.code, r.json().error.detail.rule ?? r.json().error.detail.reason]; };
+    expect(await post({ amount: '99999' })).toEqual([403, 'RULE_VIOLATION', 'bet_max']);
+    expect(await post({ selection: { type: 'split', numbers: [1, 9] } })).toEqual([400, 'VALIDATION', expect.any(String)]);
+    expect(await post({ amount: '51' })).toEqual([409, 'INSUFFICIENT_FUNDS', undefined]);
+    expect(await post({}, '/v1/rounds/nope/bets')).toEqual([404, 'NOT_FOUND', undefined]);
+    k.skewMs = 20_000;
+    expect(await post({ amount: '1' })).toEqual([409, 'INVALID_STATE', 'betting_closed']);
+    k.skewMs = 0;
+  });
+
+  it.each([ErrorCode.WALLET_UNAVAILABLE, ErrorCode.RULES_UNAVAILABLE, ErrorCode.LEDGER_UNAVAILABLE])('%s is a 503 that says when to come back', async (code) => {
+    const { roundId } = await k.liveRound();
+    k.wallet.faults.failNext('reserve', 'before', down(code));
+    const r = await call('POST', `/v1/rounds/${roundId}/bets`, bet({ playerId: k.player() }));
+    expect([r.statusCode, r.headers['retry-after'], r.json().error.code]).toEqual([503, '1', code]);
+  });
+  it('a defect is a 503 that does not ask to be repeated, and says nothing about its cause', async () => {
+    const { roundId } = await k.liveRound();
+    k.wallet.faults.failNext('reserve', 'before', new TypeError('secret detail'));
+    const r = await call('POST', `/v1/rounds/${roundId}/bets`, bet({ playerId: k.player() }));
+    expect([r.statusCode, r.headers['retry-after'], r.json().error.code]).toEqual([503, undefined, 'RGS_UNAVAILABLE']);
+    expect(r.body).not.toContain('secret detail');
+    expect(logs.join('')).toContain('secret detail');
+  });
+});
+
+describe('a provably-fair round over HTTP', () => {
+  it('is opened, bet on, played and revealed', async () => {
+    const p = k.player(1000n);
+    const opened = (await call('POST', '/v1/instant-rounds', { playerId: p, roundKey: 'one', tableId: 'solo' })).json();
+    expect(opened).toMatchObject({ state: 'OPEN', commitment: expect.stringMatching(/^[0-9a-f]{64}$/), drawPlan: [{ drawSeq: 0 }] });
+    await call('POST', `/v1/rounds/${opened.roundId}/bets`, bet({ playerId: p }));
+    const played = await call('POST', `/v1/rounds/${opened.roundId}/play`, { playerId: p, clientSeed: 'my-own-seed' });
+    expect([played.statusCode, played.json()]).toMatchObject([200, { state: 'SETTLED', results: { number: expect.any(Number) }, serverSeed: expect.stringMatching(/^[0-9a-f]{64}$/), clientSeed: 'my-own-seed', commitment: opened.commitment }]);
+    expect((await call('POST', `/v1/rounds/${opened.roundId}/play`, { playerId: p, clientSeed: 'my-own-seed' })).json().results).toEqual(played.json().results);
+  });
+  it('that cannot be drawn now is answered as it stands, and finished later', async () => {
+    const p = k.player(1000n);
+    const { roundId } = (await call('POST', '/v1/instant-rounds', { playerId: p, roundKey: 'two', tableId: 'solo' })).json();
+    await call('POST', `/v1/rounds/${roundId}/bets`, bet({ playerId: p }));
+    k.rng.faults.down.add('draw');
+    expect((await call('POST', `/v1/rounds/${roundId}/play`, { playerId: p, clientSeed: 's' })).json()).toMatchObject({ state: 'DRAWING', results: null });
+    k.rng.faults.down.clear();
+    expect((await call('POST', `/v1/rounds/${roundId}/play`, { playerId: p, clientSeed: 's' })).json()).toMatchObject({ state: 'SETTLED' });
+  });
+});
+
+describe('operators', () => {
+  it('create configurations and tables, change and void', async () => {
+    const config = { version: 1, gameId: 'coin-flip', gameVersion: '1.0.0', config: COIN_CONFIG, createdBy: 'ops' };
+    const created = await call('POST', '/v1/game-configs', { configKey: 'http', ...config });
+    expect([created.statusCode, created.json()]).toMatchObject([201, { version: 1, replayed: false, rtpReport: { ok: true } }]);
+    expect((await call('POST', '/v1/game-configs', { configKey: 'http', ...config })).statusCode).toBe(200);
+    const rich = await call('POST', '/v1/game-configs', { configKey: 'rich', ...config, config: { ...COIN_CONFIG, game: { profitPercent: 100 } } });
+    expect([rich.statusCode, rich.json().error.detail.rtpReport.ok]).toEqual([400, false]);
+    expect((await call('GET', '/v1/game-configs/http')).json().versions).toHaveLength(1);
+    const later = await call('POST', '/v1/game-configs', { configKey: 'http', ...config, version: 2, effectiveFrom: '2090-01-01T00:00:00Z' });
+    expect(later.json().effectiveFrom).toBe('2090-01-01T00:00:00.000Z');
+    expect((await call('POST', '/v1/tables', { tableId: 'http-1', configKey: 'http', mode: 'live', bettingWindowMs: 10, cadenceMs: 20, drawDeadlineMs: 30, actor: 'ops' })).statusCode).toBe(200);
+    expect((await call('PATCH', '/v1/tables/http-1', { actor: 'ops', status: 'closed' })).json()).toMatchObject({ status: 'closed' });
+    expect((await call('GET', '/v1/tables')).json().tables).toContainEqual(expect.objectContaining({ tableId: 'http-1', status: 'closed' }));
+    expect((await call('GET', '/v1/tables/http-1/round')).json()).toEqual({ round: null });
+    const { roundId } = await k.liveRound();
+    expect((await call('POST', `/v1/rounds/${roundId}/void`, { actor: 'ops', reason: 'test' })).json()).toMatchObject({ state: 'VOIDED' });
+  });
+});
+
+describe('requests', () => {
+  it('have strict bodies on every route', async () => {
+    const { roundId } = await k.liveRound();
+    const routes: ['POST' | 'PATCH', string, Record<string, unknown>][] = [
+      ['POST', `/v1/rounds/${roundId}/bets`, bet()], ['POST', `/v1/rounds/${roundId}/play`, { playerId: 'p', clientSeed: 's' }], ['POST', `/v1/rounds/${roundId}/void`, { actor: 'a', reason: 'r' }],
+      ['POST', '/v1/instant-rounds', { playerId: 'p', roundKey: 'k', tableId: 'solo' }], ['POST', '/v1/tables', { tableId: 'x', configKey: 'coin', mode: 'instant', bettingWindowMs: 1, drawDeadlineMs: 1, actor: 'a' }],
+      ['POST', '/v1/game-configs', { configKey: 'x', version: 1, gameId: 'coin-flip', gameVersion: '1.0.0', config: COIN_CONFIG, createdBy: 'a' }],
+    ];
+    for (const [method, url, good] of routes) {
+      for (const b of [{ ...good, extra: 1 }, [], ...Object.keys(good).map((key) => { const c = { ...good }; delete c[key]; return c; })]) {
+        const r = await call(method, url, b);
+        expect([r.statusCode, r.json().error?.code], `${url} ${JSON.stringify(b)}`).toEqual([400, 'VALIDATION']);
+      }
+    }
+    expect((await call('PATCH', '/v1/tables/solo', { actor: 'a', payout: 1 })).statusCode).toBe(400);
+    expect((await call('POST', `/v1/audit/rounds/${roundId}/verify`, { x: 1 })).statusCode).toBe(400);
+    for (const amount of [100, '1.5', '-1', '0', '01', ' 1', '1e3', null]) expect((await call('POST', `/v1/rounds/${roundId}/bets`, bet({ amount }))).statusCode, String(amount)).toBe(400);
+    for (const extra of [{ payout: '5' }, { maxPayout: '5' }]) expect((await call('POST', `/v1/rounds/${roundId}/bets`, bet(extra))).statusCode).toBe(400);
+  });
+  it('are limited to 64 KiB; deep nesting and broken JSON are typed errors', async () => {
+    const { roundId } = await k.liveRound();
+    const url = `/v1/rounds/${roundId}/bets`;
+    expect((await call('POST', url, bet({ selection: 'x'.repeat(65 * 1024) }))).statusCode).toBe(413);
+    const raw = (payload: string) => app.inject({ method: 'POST', url, headers: { 'content-type': 'application/json' }, payload });
+    expect((await raw('{"playerId":')).statusCode).toBe(400);
+    const nested = `${'['.repeat(30_000)}${']'.repeat(30_000)}`;
+    const started = performance.now();
+    expect((await raw(JSON.stringify(bet({ selection: 0 })).replace('"selection":0', `"selection":${nested}`))).statusCode).toBe(400);
+    expect((await raw(JSON.stringify(bet({ selection: 0 })).replace('"selection":0', `"selection":{"type":"straight","numbers":${nested}}`))).statusCode).toBe(400);
+    expect(performance.now() - started, 'no work that grows with the square of the input').toBeLessThan(2000);
+  });
+  it('have strict queries', async () => {
+    for (const url of ['/v1/players/p/history?limit=0', '/v1/players/p/history?limit=x', '/v1/players/p/history?page=2', '/v1/players/p/history?cursor=-1', '/v1/rtp?game=x', '/v1/rtp?tableId=A%20B']) expect((await call('GET', url)).statusCode, url).toBe(400);
+  });
+  it('leave nothing of players, bets and seeds in the log', async () => {
+    const { roundId } = await k.liveRound();
+    const p = k.player();
+    logs.length = 0;
+    k.wallet.rules = () => new PlatformError(ErrorCode.RULE_VIOLATION, 'no', { rule: 'x' });
+    await call('POST', `/v1/rounds/${roundId}/bets`, bet({ playerId: p, amount: '7777', betKey: 'key-secret' }));
+    k.wallet.rules = () => null;
+    k.wallet.faults.failNext('reserve', 'before', down(ErrorCode.WALLET_UNAVAILABLE));
+    await call('POST', `/v1/rounds/${roundId}/bets`, bet({ playerId: p, amount: '7777', betKey: 'key-secret-2' }));
+    await call('POST', `/v1/rounds/${roundId}/play`, { playerId: p, clientSeed: 'seed-secret' });
+    expect(logs.length).toBeGreaterThan(0);
+    for (const secret of [p, '7777', 'key-secret', 'seed-secret']) expect(logs.join('')).not.toContain(secret);
+  });
+});
+
+describe('health', () => {
+  it('without a runtime the service is not ready', async () => {
+    expect((await call('GET', '/health')).json()).toEqual({ status: 'ok' });
+    const r = await call('GET', '/ready');
+    expect([r.statusCode, r.json()]).toEqual([503, { ready: false, reasons: ['not_running'] }]);
+  });
+});

@@ -1,15 +1,15 @@
 import { assertQueryTimeout, type Pool } from '@gp/db';
-import type { LedgerClient } from '@gp/contracts';
+import { PlatformError, type LedgerClient } from '@gp/contracts';
 import type { GameRegistry } from '@gp/game-sdk';
-import { notify } from '@gp/broker';
+import { notify, withTimeout } from '@gp/broker';
 import type { BetWallet } from '@gp/wallet-client';
 import { Advancer, type Metric } from './advance';
 import { Bets, type PlaceBet, type PlacedBetResult } from './bets';
 import { Configs } from './configs';
-import { Guard, type FailureInfo } from './errors';
-import { Rounds, type RngPort, type RoundView } from './rounds';
+import { Guard, unavailable, type FailureInfo } from './errors';
+import { Rounds, type RngPort, type RoundState, type RoundView } from './rounds';
 import { readRtp, type RtpFilter, type RtpRow } from './rtp';
-import { databaseTime, type Clock } from './store';
+import { databaseTime, readTime, type Clock } from './store';
 import { Tables } from './tables';
 import { Verifier } from './verify';
 
@@ -42,6 +42,10 @@ export interface RgsServiceOptions {
   retry?: { baseMs: number; maxMs: number };
   /** Calls to the wallet at the same time while closing bets. Fewer than the connections of the pool. Default 4. */
   closeConcurrency?: number;
+  /** Longest time that `play` waits for the result. Then it answers with the round as it stands, and the workers finish it. Default 10 000. */
+  playWaitMs?: number;
+  /** Why this instance does not move rounds on, or null. RgsRuntime supplies it. */
+  workersReady?: () => string | null;
   onMetric?: (m: Metric) => unknown;
   /** Every failure that is not the caller's fault, for logs and alarms. */
   onFailure?: (info: FailureInfo) => unknown;
@@ -50,6 +54,9 @@ export interface RgsServiceOptions {
 /** The operations of the engine. RgsRuntime keeps the rounds moving. */
 export class RgsService {
   private readonly pool: Pool;
+  private readonly now: Clock;
+  private readonly playWaitMs: number;
+  private readonly blocked: () => string | null;
   readonly configs: Configs;
   readonly tables: Tables;
   readonly rounds: Rounds;
@@ -64,6 +71,9 @@ export class RgsService {
     // A table may keep a round open for a day and wait another for the draw.
     if (!Number.isSafeInteger(reservationTtlMs) || reservationTtlMs < 3 * DAY_MS || reservationTtlMs > 30 * DAY_MS) throw new Error('reservationTtlMs must be from 3 to 30 days');
         this.pool = pool;
+    this.now = now;
+    this.playWaitMs = positive('playWaitMs', o.playWaitMs, 10_000);
+    this.blocked = o.workersReady ?? (() => 'not_running');
     this.guard = new Guard(o.onFailure);
     this.configs = new Configs({ pool, games, now });
     this.tables = new Tables({ pool, configs: this.configs, now });
@@ -80,4 +90,47 @@ export class RgsService {
   placeBet(bet: PlaceBet): Promise<PlacedBetResult> { return this.guard.run('placeBet', () => this.bets.place(bet)); }
   openInstant(q: { playerId: string; roundKey: string; tableId: string }): Promise<RoundView> { return this.guard.run('openInstant', () => this.rounds.openInstant(q)); }
   rtp(filter?: RtpFilter): Promise<RtpRow[]> { return this.guard.run('rtp', () => readRtp(this.pool, filter)); }
+
+  /** Ends the betting of a player's round and gives its result, normally at once. A retry with the same seed is safe at any time. */
+  play(q: { roundId: string; playerId: string; clientSeed: string }): Promise<RoundView> {
+    return this.guard.run('play', async () => {
+      await this.rounds.play(q);
+      // The round is locked and will be finished by the workers whatever happens here.
+      try {
+        await withTimeout(this.advancer.advance(q.roundId), this.playWaitMs, () => unavailable('the round takes longer than usual', 'slow_round'));
+      } catch (e) { this.guard.report('playAdvance', e, { roundId: q.roundId }); }
+      return this.rounds.get(q.roundId);
+    });
+  }
+
+  /** What is left to do, for RuntimeStatus. */
+  async workload(): Promise<{ unfinishedRounds: Partial<Record<RoundState, number>>; dueLagMs: number; contradictions: number }> {
+    const now = await readTime(this.pool, this.now);
+    const [{ rows: states }, { rows: [due] }, { rows: [stuck] }] = await Promise.all([
+      this.pool.query('select state, count(*)::int as n from rounds where finished_at is null group by state'),
+      this.pool.query('select min(due_at) as oldest from rounds where due_at is not null'),
+      this.pool.query(`select count(*)::int as n from bets b join rounds r using (round_id) where r.finished_at is null and b.closed_at is null and b.last_error is not null and b.last_error <> 'WALLET_PENDING'`),
+    ]);
+    return { unfinishedRounds: Object.fromEntries(states.map((s) => [s.state, s.n])), dueLagMs: due.oldest === null ? 0 : Math.max(0, now.getTime() - due.oldest.getTime()), contradictions: stuck.n };
+  }
+
+  /** Whether this instance takes part in the game, and if not, why. Never throws. */
+  async ready(): Promise<{ ready: boolean; reasons: string[] }> {
+    const reasons: string[] = [];
+    const blocked = this.blocked();
+    if (blocked !== null) reasons.push(blocked);
+    try {
+      const now = await readTime(this.pool, this.now);
+      const { rows } = await this.pool.query(`select distinct config_key from tables where status = 'open'`);
+      for (const { config_key: key } of rows) {
+        try { await this.configs.resolve(this.pool, key, now); } catch (e) {
+          if (!(e instanceof PlatformError)) throw e;
+          if (e.detail.cause === 'no_configuration') continue; // that table waits for its configuration, on every instance
+          reasons.push('configuration');
+          break;
+        }
+      }
+    } catch { reasons.push('database_unavailable'); }
+    return { ready: reasons.length === 0, reasons };
+  }
 }
