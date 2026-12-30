@@ -8,6 +8,7 @@ import { DrawBreaker } from './breaker';
 import { Bets, type PlaceBet, type PlacedBetResult } from './bets';
 import { Configs } from './configs';
 import { Guard, unavailable, type FailureInfo } from './errors';
+import { Hands, type ActInput, type OwnHand } from './hands';
 import { Rounds, type RngPort, type RoundState, type RoundView } from './rounds';
 import { readRtp, type RtpFilter, type RtpRow } from './rtp';
 import { databaseTime, readTime, type Clock } from './store';
@@ -66,6 +67,7 @@ export class RgsService {
   readonly tables: Tables;
   readonly rounds: Rounds;
   readonly bets: Bets;
+  readonly hands: Hands;
   readonly guard: Guard;
   readonly advancer: Advancer;
   readonly breaker: DrawBreaker;
@@ -85,11 +87,12 @@ export class RgsService {
     this.tables = new Tables({ pool, configs: this.configs, now });
     this.rounds = new Rounds({ pool, configs: this.configs, rng, guard: this.guard, now, maxOpenInstantRounds: positive('maxOpenInstantRounds', o.maxOpenInstantRounds, 5) });
     this.bets = new Bets({ pool, configs: this.configs, wallet, guard: this.guard, now, reservationTtlMs });
+    this.hands = new Hands({ pool, configs: this.configs, bets: this.bets, rounds: this.rounds, guard: this.guard, now });
     this.verifier = new Verifier({ pool, configs: this.configs, rounds: this.rounds, rng, ledger: o.ledger, now });
     const metric = (m: Metric) => notify(o.onMetric, m);
     this.breaker = new DrawBreaker({ pool, configs: this.configs, rng, guard: this.guard, now, metric, threshold: positive('drawBreakerThreshold', o.drawBreakerThreshold, 5), probeIntervalMs: positive('probeIntervalMs', o.probeIntervalMs, 30_000) });
     this.advancer = new Advancer({
-      pool, configs: this.configs, rng, wallet, guard: this.guard, breaker: this.breaker, now, reservationTtlMs, metric,
+      pool, configs: this.configs, rng, wallet, guard: this.guard, breaker: this.breaker, hands: this.hands, now, reservationTtlMs, metric,
       cancelGraceMs: positive('cancelGraceMs', o.cancelGraceMs, 60_000), leaseMs: positive('leaseMs', o.leaseMs, 30_000), closeConcurrency: positive('closeConcurrency', o.closeConcurrency, 4),
       retry: { baseMs: positive('retry.baseMs', o.retry?.baseMs, 250), maxMs: positive('retry.maxMs', o.retry?.maxMs, 10_000) },
     });
@@ -99,14 +102,26 @@ export class RgsService {
   openInstant(q: { playerId: string; roundKey: string; tableId: string }): Promise<RoundView> { return this.guard.run('openInstant', () => this.rounds.openInstant(q)); }
   rtp(filter?: RtpFilter): Promise<RtpRow[]> { return this.guard.run('rtp', () => readRtp(this.pool, filter)); }
 
-  /** Ends the betting of a player's round and gives its result, normally at once. A retry with the same seed is safe at any time. */
+  ownHand(roundId: string, playerId: string): Promise<OwnHand> { return this.guard.run('ownHand', () => this.hands.own(roundId, playerId)); }
+  /** Takes a decision and gives the hand after it, with the result if it was the last one. A retry with the same `actionId` is safe at any time. */
+  act(q: ActInput): Promise<OwnHand> {
+    return this.guard.run('act', async () => {
+      await this.hands.act(q);
+      if ((await this.pool.query('select state from rounds where round_id = $1', [q.roundId])).rows[0].state === 'DEALER') await this.moveOn('actAdvance', q.roundId);
+      return this.hands.own(q.roundId, q.playerId);
+    });
+  }
+
+  /** Does at once what the workers would do in a moment, and does not wait longer than a player should. */
+  private async moveOn(operation: string, roundId: string): Promise<void> {
+    try { await withTimeout(this.advancer.advance(roundId), this.playWaitMs, () => unavailable('the round takes longer than usual', 'slow_round')); } catch (e) { this.guard.report(operation, e, { roundId }); }
+  }
+
+  /** Ends the betting of a player's round and gives its result, or the first cards, normally at once. A retry with the same seed is safe at any time. */
   play(q: { roundId: string; playerId: string; clientSeed: string }): Promise<RoundView> {
     return this.guard.run('play', async () => {
       await this.rounds.play(q);
-      // The round is locked and will be finished by the workers whatever happens here.
-      try {
-        await withTimeout(this.advancer.advance(q.roundId), this.playWaitMs, () => unavailable('the round takes longer than usual', 'slow_round'));
-      } catch (e) { this.guard.report('playAdvance', e, { roundId: q.roundId }); }
+      await this.moveOn('playAdvance', q.roundId); // the round is locked and will be finished by the workers whatever happens here
       return this.rounds.get(q.roundId);
     });
   }

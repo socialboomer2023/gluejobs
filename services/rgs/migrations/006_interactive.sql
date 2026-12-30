@@ -123,7 +123,7 @@ begin
 end $$;
 create trigger rounds_play_guard before insert or update on rounds for each row execute function rounds_play_guard();
 
--- The guards of 001 and 003 with what is new. Everything else is as it was.
+-- The guards of 001, 002 and 003 with what is new. Everything else is as it was.
 create or replace function rounds_guard() returns trigger language plpgsql as $$
 begin
   if tg_op = 'INSERT' then
@@ -215,6 +215,14 @@ begin
   end if;
   if new.liability < (select coalesce(sum(coalesce(exposure, max_payout)), 0) from bets where round_id = new.round_id and currency = new.currency and state in ('PENDING', 'ACCEPTED', 'SETTLED', 'VOIDED')) then
     perform rgs_refuse('the exposure cannot be less than the worst case of the bets');
+  end if;
+  return new;
+end $$;
+
+create or replace function rounds_draw_request_guard() returns trigger language plpgsql as $$
+begin
+  if new.draw_requested_at is distinct from old.draw_requested_at and (old.draw_requested_at is not null or new.draw_requested_at is null or new.state not in ('DRAWING', 'DEALING') or coalesce(new.shoe_round_id, new.round_id) <> new.round_id) then
+    perform rgs_refuse('the first request for the draws is recorded once, while the round is being drawn');
   end if;
   return new;
 end $$;

@@ -21,13 +21,13 @@
 
 **1. A second kind of game, not a second engine.** `GameDefinition` keeps `kind: 'shared-round'`. `InteractiveGame` has `kind: 'interactive'` and shares `configSchema`, `validateBet`, `plan`, `maxExposure` and `rtpModel`, so that configurations, limits, RTP bounds, bets, exposure, draws, settlement, RTP totals and history work as they are. New are `begin`, `waiting`, `legalActions`, `apply`, `autoAction`, `publicView`, `resolve`.
 
-**2. States.** `OPEN → LOCKED → DEALING → PLAYING → DEALER → RESOLVED → SETTLING → SETTLED`, `VOIDED` from `OPEN`, `LOCKED` and `DEALING` while nothing is drawn. `DEALING` is for these games what `DRAWING` is for roulette: the same code asks for the draws, with the same hold, release and deadline. The transaction that stores the draws also deals. `DEALER` is entered in the transaction of the last decision. The dealer's play is a function of the shoe, so nothing about it is stored separately.
+**2. States.** `OPEN → LOCKED → DEALING → PLAYING → DEALER → RESOLVED → SETTLING → SETTLED`, `VOIDED` from `OPEN`, `LOCKED` and `DEALING` while nothing is drawn. `DEALING` is for these games what `DRAWING` is for roulette: the same code asks for the draws, with the same hold, release and deadline. The draws are stored in a transaction of their own, as for roulette, and dealt in the next one: if dealing fails, the round is stuck with its shoe and raises an alarm. `DEALER` is entered in the transaction of the last decision. The dealer's play is a function of the shoe, so nothing about it is stored separately.
 
 **3. Extra stakes are bets.** Double, split and insurance are rows of `bets` with `parent_bet_id`, id `<betId>:<n>`, reservation `reserve:<betId>:<n>` and closing `close:<betId>:<n>`. So wallet, rules, reaper, settlement, void, RTP consumer, history and the ledger check of the verifier treat them like every bet. Each stake lies on one hand and is paid by the result of that hand.
 
 **4. An action with a stake takes three steps,** like a bet: store the stake as `PENDING` under the round lock after checking that the action is legal and in time; ask the wallet; accept the stake **and** append the action in one transaction, if both are still possible. Refused by wallet or rules: the stake is `REJECTED`, the hand is as it was, the player can do something else. No answer: the player can repeat it with the same `actionId`, or choose another action, which gives the unanswered stake up (`CANCELLING`: the engine makes sure that it is returned). A repeated request asks wallet and rules again, as for bets. So a self-exclusion or a limit set between deal and double refuses the double.
 
-**5. Decision times.** Each seat has its own clock: `decision_ms` from the deal, from the end of the insurance question, or from its own last action, by the time of the database. An action is accepted before that instant or not at all. One exception, or a double in the last second would depend on the wallet's speed: a stake that was asked for in time may be accepted up to `STAKE_WAIT_MS` (5 s) after it was asked for. When the time is over, a worker appends the automatic action (stand; no insurance), marked as such, and gives up a stake that is still pending. Both numbers are pinned in the round.
+**5. Decision times.** Each seat has its own clock: `decision_ms` from the deal, from the end of the insurance question, or from its own last action, by the time of the database. An action is accepted before that instant or not at all. One exception, or a double in the last second would depend on the wallet's speed: a stake that was asked for in time may be accepted up to `STAKE_WAIT_MS` (5 s) after it was asked for. When the time is over, a worker appends the automatic action (stand; no insurance), marked as such, and gives up a stake that is still pending. For a seat that has let its time run out all its remaining hands stand at once; it may answer again only when a new question is put. Both numbers are pinned in the round.
 
 **6. `turn`.** An action names how many actions of the seat the client has seen. Two clicks on "hit" with different ids, or a click that meets an automatic stand, are refused as `stale_turn` instead of acting on a hand the player has not seen.
 
@@ -93,10 +93,10 @@ Fixed: cards of the same value may be split, ten and king too. 21 after a split 
 
 ```
 packages/contracts/src/{events,rgs,hand}.ts     states, no_bets, HandView, rgs.hand.*
-packages/game-sdk/src/{definition,checks,registry,config}.ts   InteractiveGame, playChecked
+packages/game-sdk/src/{definition,checks,registry,config}.ts   InteractiveGame, foldPlay, resolvePlay
 packages/game-blackjack/src/{cards,rules,hand,game,rtp,scripted,index}.ts
 services/rgs/migrations/006_interactive.sql     states, shoe, round_actions, extra stakes, guards
-services/rgs/src/{hands,shoe}.ts                dealing, actions, automatic actions, views
+services/rgs/src/{play,hands}.ts                state from the log, clocks, views; dealing, actions, automatic actions
 services/rgs/src/{rounds,bets,advance,verify,service,runtime,app,tables,process}.ts
 services/gateway/src/{app,realtime}.ts          actions, hand, events
 apps/web/src/player/{blackjack.ts,BlackjackPage.tsx,cards.tsx}
@@ -121,7 +121,8 @@ interface InteractiveGame<C, S, T> {
   commitment(draws: PlanDraw[]): string;
 }
 interface PlayContext<C> { roundId: string; config: C; draws: readonly PlanDraw[]; start: number }
-playChecked(game, ctx, plan, bets, actions): { state, steps, resolution | null }   // folds the log, refuses anything illegal
+foldPlay(game, input): Play        // folds the log, refuses anything illegal
+resolvePlay(game, input): Resolution
 ```
 
 HTTP: engine `POST /v1/rounds/:roundId/actions` `{ playerId, seat, turn, action, actionId }`, `GET /v1/players/:playerId/rounds/:roundId/hand`. Gateway: the same without `playerId`, `GET /v1/rounds/:roundId/hand`. Actions: `hit`, `stand`, `double`, `split`, `surrender`, `insurance`, `no_insurance`.
@@ -131,7 +132,7 @@ HTTP: engine `POST /v1/rounds/:roundId/actions` `{ playerId, seat, turn, action,
 Every task: failing test, implementation, whole suite of the package, commit.
 
 - [ ] **1. Contracts.** `HandViewSchema`, `rgs.hand.dealt@1`, `rgs.hand.action@1`, void reason `no_bets`. Tests: examples, an unknown field is refused (a hidden card cannot slip through), keys.
-- [ ] **2. Game SDK.** `InteractiveGame`, `playChecked`, registry and configuration for both kinds. Tests with a small interactive game: every way to break the contract; roulette untouched.
+- [ ] **2. Game SDK.** `InteractiveGame`, `foldPlay`, `resolvePlay`, registry and configuration for both kinds. Tests with a small interactive game: every way to break the contract; roulette untouched.
 - [ ] **3. Blackjack.** Cards, rules, state, dealer, payouts. Tests: totals against an independent count over all multisets, dealer play against an oracle over all short shoes for every rule, matrix of legal actions, each flow, payouts up to 2^63-1, no card twice, order of decisions does not matter.
 - [ ] **4. RTP.** Analysis, strategy, `rtpModel`. Tests: all decks of small shoes, direction of each rule, 200 000 hands; slow: two million with the real generator.
 - [ ] **5. Schema, tables, seats, opening.** Migration with guards; tables with `decisionMs`, `resultPauseMs`; one stake per seat; liability; shoe carried on. Tests: each trigger, refused tables, seats under concurrency, cut card.

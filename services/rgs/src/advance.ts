@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from '@gp/db';
 import { ErrorCode, PlatformError, validateDrawValue, type DrawResult, type RoundRelease } from '@gp/contracts';
-import { resolveChecked, type GameConfig, type JsonObject } from '@gp/game-sdk';
+import { resolveChecked, resolvePlay, type GameConfig, type JsonObject, type Outcome } from '@gp/game-sdk';
 import { fingerprint } from '@gp/idempotency';
 import type { Queryable } from '@gp/outbox';
 import { VirtualProvider } from '@gp/rng-client';
@@ -11,8 +11,9 @@ import type { DrawBreaker } from './breaker';
 import { appendRoundEvent } from './chain';
 import type { Configs } from './configs';
 import { toRgsError, unavailable, type Guard } from './errors';
-import { placedBetOf, storedDraws, type StoredDraw } from './play';
-import { ROUND_STATES, emitRound, isOpen, lockRound, lockRow, pinned, roundRef, voidRound, type RngPort, type RoundRow, type RoundState } from './rounds';
+import type { Hands } from './hands';
+import { loadPlay, placedBetOf, storedDraws, type StoredDraw } from './play';
+import { ROUND_STATES, emitRound, finishShoe, goesOnWithShoe, isOpen, lockRound, lockRow, pinned, roundRef, voidRound, type RngPort, type RoundRow, type RoundState } from './rounds';
 import { readTime, transaction, type Clock } from './store';
 
 /** For metrics. Names and labels never hold player data. */
@@ -30,6 +31,7 @@ export interface AdvancerDeps {
   wallet: BetWallet;
   guard: Guard;
   breaker: DrawBreaker;
+  hands: Hands;
   now: Clock;
   metric: (m: Metric) => void;
   reservationTtlMs: number;
@@ -43,9 +45,13 @@ export interface AdvancerDeps {
 }
 
 /** What a stored draw looks like to a game. */
-/** Work that waits for the RNG service, and work that waits for the wallet. A worker for each, so that neither holds up the other. */
-export type Phase = 'draw' | 'close';
-const PHASES: Record<Phase, readonly RoundState[]> = { draw: ['LOCKED', 'DRAWING'], close: ['OPEN', 'RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED'] };
+/**
+ * Work that waits for the RNG service, work that waits for nobody but our own database, and work that waits for the wallet. A worker for
+ * each, so that none holds up the others: the time of a player who does not decide ends also when a payment hangs.
+ */
+export const PHASE_NAMES = ['draw', 'play', 'close'] as const;
+export type Phase = (typeof PHASE_NAMES)[number];
+const PHASES: Record<Phase, readonly RoundState[]> = { draw: ['LOCKED', 'DRAWING', 'DEALING'], play: ['PLAYING', 'DEALER'], close: ['OPEN', 'RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED'] };
 const CLOSE_BATCH = 200;
 const ROUNDS_AT_ONCE = 4;
 /** A contradiction between wallet and engine does not go away by itself; asking for it often helps nobody. */
@@ -139,9 +145,11 @@ export class Advancer {
   private async step(round: RoundRow): Promise<boolean> {
     switch (round.state) {
       case 'OPEN': return this.endBetting(round);
-      case 'LOCKED': return this.transition(round, 'DRAWING', 'drawing');
+      case 'LOCKED': return round.decision_ms === null ? this.transition(round, 'DRAWING', 'drawing') : this.dealOrVoid(round);
       case 'DRAWING': return this.drawAndResolve(round);
-      case 'DEALING': case 'PLAYING': case 'DEALER': return this.rest(round, true); // task 6
+      case 'DEALING': return this.drawAndDeal(round);
+      case 'PLAYING': return this.trying('tick', round, () => this.o.hands.tick(round.round_id));
+      case 'DEALER': return this.trying('resolve', round, async () => { await this.resolveHands(round); return true; });
       case 'RESOLVED': return this.transition(round, 'SETTLING', 'settling');
       case 'SETTLING': case 'SETTLED': case 'VOIDED': return this.finish(round);
     }
@@ -214,23 +222,59 @@ export class Advancer {
     return true;
   }
 
-  private async drawAndResolve(round: RoundRow): Promise<boolean> {
-    let draws = await storedDraws(this.o.pool, round.round_id);
-    if (draws.length === 0) {
-      try {
-        const release = await this.requestDraws(round);
-        if (release === null) return true;
-        if (round.draw_mode === 'fair') await this.o.rng.setClientSeed(round.round_id, round.client_seed!);
-        const results = await this.providers[round.draw_mode].getResults(round.round_id, round.draw_plan.map((p) => p.spec));
-        this.assertPlanned(round, results);
-        draws = await this.storeDraws(round, results, release);
-      } catch (e) {
-        // Also when storing has failed: whether it did is looked at again, under the lock, before anything is given up.
-        this.o.guard.report('draw', e, { roundId: round.round_id });
-        return this.giveUpIfLate(round);
-      }
-      if (draws.length === 0) return true; // no longer DRAWING
+  /** What needs only our own database, on a round that has its draws. If it fails, this build cannot do it, and it is never voided for that. */
+  private async trying(operation: string, round: RoundRow, work: () => Promise<boolean>): Promise<boolean> {
+    try { return await work(); } catch (e) {
+      this.o.guard.report(operation, e, { roundId: round.round_id });
+      return this.rest(round, true);
     }
+  }
+
+  /** Nobody has bet: nothing is dealt, and a shoe stays where it is. */
+  private async dealOrVoid(round: RoundRow): Promise<true> {
+    let to: RoundState = 'DEALING';
+    await this.inState(round, async (c, locked, now) => {
+      if (!(await c.query(`select 1 from bets where round_id = $1 and state = 'ACCEPTED' limit 1`, [round.round_id])).rowCount) { to = 'VOIDED'; return voidRound(c, locked, now, 'no_bets'); }
+      await c.query(`update rounds set state = 'DEALING', attempts = 0 where round_id = $1`, [round.round_id]);
+      await appendRoundEvent(c, round.round_id, 'dealing', {}, now);
+    });
+    this.metric('round_state', 1, round, to);
+    return true;
+  }
+
+  private async drawAndDeal(round: RoundRow): Promise<boolean> {
+    if (!goesOnWithShoe(round)) {
+      const draws = await this.drawnFor(round);
+      if (!Array.isArray(draws)) return draws === 'again';
+    }
+    return this.trying('deal', round, async () => { await this.o.hands.deal(round.round_id); this.metric('round_state', 1, round, 'PLAYING'); return true; });
+  }
+
+  private async resolveHands(round: RoundRow): Promise<void> {
+    let count = 0;
+    await this.inState(round, async (c, locked, now) => {
+      const p = await loadPlay(c, this.o.configs, locked);
+      const r = resolvePlay(p.game, p.input);
+      await this.storeResult(c, round, r, { shoeEnd: r.end, shoeFinished: r.finished }, now);
+      if (r.finished) await finishShoe(c, round.shoe_round_id!, now);
+      count = p.bets.length;
+    });
+    this.metric('round_state', 1, round, 'RESOLVED');
+    this.metric('bets_per_round', count, round);
+  }
+
+  /** The result and what every bet gets, in one step, for ever. The database refuses RESOLVED unless every accepted bet has got its payout. */
+  private async storeResult(c: PoolClient, round: RoundRow, { results, display, payouts }: Outcome, shoe: { shoeEnd: number; shoeFinished: boolean } | null, now: Date): Promise<void> {
+    await c.query('update bets set payout = x.payout from unnest($2::text[], $3::bigint[]) as x(bet_id, payout) where bets.bet_id = x.bet_id and bets.round_id = $1', [round.round_id, payouts.map((p) => p.betId), payouts.map((p) => p.payout.toString())]);
+    const outcomeHash = outcomeHashOf({ results, display });
+    await c.query(`update rounds set state = 'RESOLVED', outcome = $2::jsonb, outcome_hash = $3, resolved_at = $4, shoe_end = $5, attempts = 0 where round_id = $1`, [round.round_id, JSON.stringify({ results, display }), outcomeHash, now, shoe?.shoeEnd ?? null]);
+    await appendRoundEvent(c, round.round_id, 'resolved', { results, outcomeHash, bets: payouts.length, payoutsHash: payoutsHashOf(payouts), ...shoe }, now);
+    await emitRound(c, 'resolved', round.round_id, { ...roundRef(round), ...pinned(round), results, outcomeHash, resolvedAt: now.toISOString() });
+  }
+
+  private async drawAndResolve(round: RoundRow): Promise<boolean> {
+    const draws = await this.drawnFor(round);
+    if (!Array.isArray(draws)) return draws === 'again';
     try {
       await this.resolve(round, draws);
     } catch (e) {
@@ -239,6 +283,27 @@ export class Advancer {
       return this.rest(round, true); // never voided: there is a result, only this build cannot tell what it means
     }
     return true;
+  }
+
+  /** The draws of the round, asked for if they are not there yet. `again`: the round has moved on. `later`: it will be tried again. */
+  private async drawnFor(round: RoundRow): Promise<StoredDraw[] | 'again' | 'later'> {
+    let draws = await storedDraws(this.o.pool, round.round_id);
+    if (draws.length === 0) {
+      try {
+        const release = await this.requestDraws(round);
+        if (release === null) return 'again';
+        if (round.draw_mode === 'fair') await this.o.rng.setClientSeed(round.round_id, round.client_seed!);
+        const results = await this.providers[round.draw_mode].getResults(round.round_id, round.draw_plan.map((p) => p.spec));
+        this.assertPlanned(round, results);
+        draws = await this.storeDraws(round, results, release);
+      } catch (e) {
+        // Also when storing has failed: whether it did is looked at again, under the lock, before anything is given up.
+        this.o.guard.report('draw', e, { roundId: round.round_id });
+        return (await this.giveUpIfLate(round)) ? 'again' : 'later';
+      }
+      if (draws.length === 0) return 'again'; // no longer being drawn
+    }
+    return draws;
   }
 
   /**
@@ -319,13 +384,8 @@ export class Advancer {
     let count = 0;
     await this.inState(round, async (c, _locked, now) => {
       const { rows: bets } = (await c.query(`select * from bets where round_id = $1 and state = 'ACCEPTED' order by seq`, [round.round_id])) as { rows: BetRow[] };
-      const { results, display, payouts } = resolveChecked(game, { roundId: round.round_id, config: config as GameConfig, bets: bets.map(placedBetOf) }, round.draw_plan, draws.map(({ drawId: _d, ...d }) => d));
-      // The database refuses RESOLVED unless every accepted bet has got its payout.
-      await c.query('update bets set payout = x.payout from unnest($2::text[], $3::bigint[]) as x(bet_id, payout) where bets.bet_id = x.bet_id and bets.round_id = $1', [round.round_id, payouts.map((p) => p.betId), payouts.map((p) => p.payout.toString())]);
-      const outcomeHash = outcomeHashOf({ results, display });
-      await c.query(`update rounds set state = 'RESOLVED', outcome = $2::jsonb, outcome_hash = $3, resolved_at = $4, attempts = 0 where round_id = $1`, [round.round_id, JSON.stringify({ results, display }), outcomeHash, now]);
-      await appendRoundEvent(c, round.round_id, 'resolved', { results, outcomeHash, bets: bets.length, payoutsHash: payoutsHashOf(payouts) }, now);
-      await emitRound(c, 'resolved', round.round_id, { ...roundRef(round), ...pinned(round), results, outcomeHash, resolvedAt: now.toISOString() });
+      const outcome = resolveChecked(game, { roundId: round.round_id, config: config as GameConfig, bets: bets.map(placedBetOf) }, round.draw_plan, draws.map(({ drawId: _d, ...d }) => d));
+      await this.storeResult(c, round, outcome, null, now);
       count = bets.length;
     });
     this.metric('round_state', 1, round, 'RESOLVED');

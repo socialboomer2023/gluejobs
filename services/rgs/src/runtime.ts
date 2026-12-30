@@ -1,5 +1,6 @@
 import { notify, sleep, withTimeout, type Broker } from '@gp/broker';
 import { consume, type Consumer, type ConsumerHooks, type ConsumerStatus } from '@gp/consumer';
+import { PHASE_NAMES } from './advance';
 import { toRgsError } from './errors';
 import type { RoundState } from './rounds';
 import { RTP_GROUP, RTP_IGNORED, RTP_TOPICS, rtpHandlers } from './rtp';
@@ -36,8 +37,8 @@ export interface RuntimeOptions extends Omit<RgsServiceOptions, 'workersReady'> 
   /** For the running RTP. The events themselves are published by an OutboxRelay on the same database. */
   broker: Broker;
   /**
-   * Pause between two looks at what is due. Default 100. Rounds are opened, locked, drawn and paid by a loop each, so that a slow wallet
-   * delays neither locking nor drawing, and a slow RNG service neither locking nor payments.
+   * Pause between two looks at what is due. Default 100. Rounds are opened, locked, drawn, played and paid by a loop each, so that a slow
+   * wallet delays neither locking nor drawing nor the end of a player's time, and a slow RNG service only what waits for it.
    */
   pollMs?: number;
   /** A run of a worker longer than this makes the instance not ready. Default 60 000. */
@@ -81,7 +82,7 @@ export class RgsRuntime {
     this.loops = [
       new Loop(pollMs, (signal) => rounds.openDue(signal), (e) => guard.report('openDue', e)),
       new Loop(pollMs, (signal) => advancer.lockDue(signal), (e) => guard.report('lockDue', e)),
-      ...(['draw', 'close'] as const).map((phase) => new Loop(pollMs, async (signal) => { while ((await advancer.runDue(undefined, signal, phase)) > 0 && !signal.aborted); }, (e) => guard.report('runDue', e))),
+      ...PHASE_NAMES.map((phase) => new Loop(pollMs, async (signal) => { while ((await advancer.runDue(undefined, signal, phase)) > 0 && !signal.aborted); }, (e) => guard.report('runDue', e))),
       new Loop(pollMs * PROBE_POLLS, (signal) => breaker.probeDue(signal), (e) => guard.report('probeDue', e)),
     ];
   }

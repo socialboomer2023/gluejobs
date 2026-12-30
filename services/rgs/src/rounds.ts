@@ -347,7 +347,7 @@ export class Rounds {
 
   // ---- reading ----
 
-  private async view(db: Queryable, r: RoundRow): Promise<RoundView> {
+  async view(db: Queryable, r: RoundRow): Promise<RoundView> {
     const now = await readTime(db, this.o.now);
     const play = r.decision_ms === null ? undefined : await this.playView(db, r);
     // Until the round is resolved, a stored draw is known to nobody. And the order of a shoe not before no other round uses it.

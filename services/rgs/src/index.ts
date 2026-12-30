@@ -7,6 +7,7 @@ export * from './tables';
 export * from './rounds';
 export * from './play';
 export * from './bets';
+export * from './hands';
 export * from './advance';
 export * from './breaker';
 export * from './verify';
