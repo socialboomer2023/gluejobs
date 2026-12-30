@@ -13,7 +13,7 @@ import { lockName, readTime, recordAction, transaction, type Clock } from './sto
 import { toTable, type Table } from './tables';
 
 /** What the engine needs of the RNG service. */
-export type RngPort = Pick<HttpRngClient, 'draw' | 'commit' | 'setClientSeed' | 'close' | 'reveal' | 'listDraws'>;
+export type RngPort = Pick<HttpRngClient, 'hold' | 'release' | 'draw' | 'commit' | 'setClientSeed' | 'close' | 'reveal' | 'listDraws'>;
 
 export type RoundState = 'OPEN' | 'LOCKED' | 'DRAWING' | 'RESOLVED' | 'SETTLING' | 'SETTLED' | 'VOIDED';
 export const ROUND_STATES: readonly RoundState[] = ['OPEN', 'LOCKED', 'DRAWING', 'RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED'];
@@ -42,6 +42,7 @@ export interface RoundRow {
   draw_deadline_ms: number;
   locked_at: Date | null;
   draw_deadline_at: Date | null;
+  draw_requested_at: Date | null;
   resolved_at: Date | null;
   finished_at: Date | null;
   void_reason: RoundVoidReason | null;
@@ -137,9 +138,21 @@ export interface RoundsDeps {
   maxOpenInstantRounds: number;
 }
 
+/** Tables whose rounds are opened at the same time: opening one means a call to the RNG service. */
+const TABLES_AT_ONCE = 8;
+
 /** Opening, playing, voiding and reading rounds. What happens after the lock is the business of Advancer. */
 export class Rounds {
+  /** Per table the id of a round that the RNG service holds already and that nobody has seen: another scheduler was faster. */
+  private readonly prepared = new Map<string, string>();
   constructor(private readonly o: RoundsDeps) {}
+
+  /** A new round id. From now on the RNG service refuses its draws, until the engine releases them after the end of betting. */
+  private async heldId(): Promise<string> {
+    const roundId = randomUUID();
+    await this.o.rng.hold(roundId);
+    return roundId;
+  }
 
   // ---- opening ----
 
@@ -163,26 +176,36 @@ export class Rounds {
   async openDue(signal?: AbortSignal): Promise<number> {
     const due = await this.o.pool.query(NEXT_DUE, [await readTime(this.o.pool, this.o.now)]);
     let opened = 0;
-    for (const { table_id: tableId } of due.rows as { table_id: string }[]) {
-      if (signal?.aborted) break;
-      try {
-        opened += await transaction(this.o.pool, async (c) => {
-          // Another scheduler at the same table opens the round; the statement after the lock sees it if it has already.
-          if (!(await c.query('select 1 from tables where table_id = $1 for update skip locked', [tableId])).rowCount) return 0;
-          const now = await readTime(c, this.o.now);
-          const { rows: [row] } = await c.query(`${NEXT_DUE} and t.table_id = $2`, [now, tableId]);
-          if (!row) return 0;
-          const table = toTable(row);
-          const conf = await this.o.configs.resolve(c, table.configKey, now);
-          const roundId = randomUUID();
-          await this.insert(c, table, conf, now, { roundId, plan: planOf(conf.game, roundId, conf.config) });
-          return 1;
-        });
-      } catch (e) {
-        this.o.guard.report('openRound', e);
-      }
-    }
+    const queue = due.rows.map((r) => r.table_id as string);
+    const work = async () => {
+      for (let id = queue.shift(); id !== undefined && !signal?.aborted; id = queue.shift()) opened += await this.openNext(id);
+    };
+    await Promise.all(Array.from({ length: TABLES_AT_ONCE }, work));
     return opened;
+  }
+
+  /** 1: this call has opened a round at the table. */
+  private async openNext(tableId: string): Promise<0 | 1> {
+    try {
+      const id = this.prepared.get(tableId) ?? (await this.heldId());
+      this.prepared.delete(tableId); // after a failure it is unknown whether the round exists
+      const opened = await transaction(this.o.pool, async (c) => {
+        // Another scheduler at the same table opens the round; the statement after the lock sees it if it has already.
+        if (!(await c.query('select 1 from tables where table_id = $1 for update skip locked', [tableId])).rowCount) return 0;
+        const now = await readTime(c, this.o.now);
+        const { rows: [row] } = await c.query(`${NEXT_DUE} and t.table_id = $2`, [now, tableId]);
+        if (!row) return 0;
+        const table = toTable(row);
+        const conf = await this.o.configs.resolve(c, table.configKey, now);
+        await this.insert(c, table, conf, now, { roundId: id, plan: planOf(conf.game, id, conf.config) });
+        return 1;
+      });
+      if (opened === 0) this.prepared.set(tableId, id);
+      return opened;
+    } catch (e) {
+      this.o.guard.report('openRound', e);
+      return 0;
+    }
   }
 
   /**
@@ -208,7 +231,7 @@ export class Rounds {
     const before = await existing(this.o.pool);
     if (before) return this.view(this.o.pool, before);
     await table(this.o.pool); // so that refused requests cost the RNG service nothing
-    const roundId = randomUUID();
+    const roundId = await this.heldId();
     const { commitment } = await this.o.rng.commit(roundId);
     return transaction(this.o.pool, async (c) => {
       await lockName(c, `player:${q.playerId}`);

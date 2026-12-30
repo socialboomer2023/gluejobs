@@ -45,6 +45,18 @@ export interface DrawResult {
 export interface LoggedDraw extends DrawResult {
   spec: DrawSpec;
   hash: string;
+  /** By the clock of the RNG service. `seq` gives the order without a clock. */
+  createdAt: string;
+}
+
+/** The answer to the release of a round for drawing. */
+export interface RoundRelease {
+  roundId: string;
+  /** The round had been put on hold, so that it could not be drawn before this release. */
+  held: boolean;
+  /** The last entry of the draw log before the release. A draw of the round with a `seq` up to this was made too early. */
+  afterSeq: number;
+  releasedAt: string;
 }
 
 /** The only way a game obtains its outcome. A live-studio provider can implement the same interface later. */

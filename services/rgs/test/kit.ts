@@ -133,6 +133,10 @@ export class FakeRng implements RngPort {
   readonly log: LoggedDraw[] = [];
   readonly rounds = new Map<string, { seed: Buffer; clientSeed: string | null; state: 'COMMITTED' | 'CLOSED' | 'REVEALED' }>();
   readonly calls: string[] = [];
+  /** Rounds that wait for their release, or have had it. */
+  readonly gates = new Map<string, { held: boolean; afterSeq?: number; releasedAt?: string }>();
+  /** Its clock. The tests that move the clock of an engine move this one with it, as on synchronised machines. */
+  now: () => Date = () => new Date();
   /** Values to draw next, instead of made-up ones. */
   next: DrawValue[] = [];
 
@@ -149,6 +153,8 @@ export class FakeRng implements RngPort {
     return this.call('draw', () => {
       let d = this.log.find((x) => x.roundId === roundId && x.purpose === spec.purpose && x.drawSeq === drawSeq);
       if (!d) {
+        const gate = this.gates.get(roundId);
+        if (gate?.held && gate.afterSeq === undefined) throw new PlatformError(ErrorCode.INVALID_STATE, 'not released', { reason: 'round_not_released', roundId });
         let value = this.next.shift();
         if (mode === 'fair') {
           const r = this.round(roundId);
@@ -157,11 +163,27 @@ export class FakeRng implements RngPort {
         }
         value ??= evaluateSpec(spec, fairByteSource(createHash('sha256').update('standard').digest(), 'x', roundId, spec.purpose, drawSeq));
         const seq = ++drawCount;
-        d = { drawId: `draw-${seq}`, roundId, drawSeq, purpose: spec.purpose, mode, value, seq, spec, hash: sha256Hex(`${seq}`) };
+        d = { drawId: `draw-${seq}`, roundId, drawSeq, purpose: spec.purpose, mode, value, seq, spec, hash: sha256Hex(`${seq}`), createdAt: this.now().toISOString() };
         this.log.push(d);
       }
-      const { spec: _s, hash: _h, ...result } = d;
+      const { spec: _s, hash: _h, createdAt: _c, ...result } = d;
       return result;
+    });
+  }
+  hold(roundId: string) {
+    return this.call('hold', () => {
+      if (this.gates.get(roundId)?.afterSeq !== undefined || this.log.some((d) => d.roundId === roundId)) throw new PlatformError(ErrorCode.INVALID_STATE, 'too late', { roundId });
+      this.gates.set(roundId, { held: true });
+      return { roundId, held: true as const };
+    });
+  }
+  release(roundId: string) {
+    return this.call('release', () => {
+      const gate = this.gates.get(roundId) ?? { held: false };
+      gate.afterSeq ??= drawCount;
+      gate.releasedAt ??= this.now().toISOString();
+      this.gates.set(roundId, gate);
+      return { roundId, held: gate.held, afterSeq: gate.afterSeq, releasedAt: gate.releasedAt };
     });
   }
   commit(roundId: string) {
@@ -209,7 +231,7 @@ export class Kit {
   readonly service: RgsService;
   private seq = 0;
 
-  private constructor(readonly db: TestDatabase) { this.service = this.engine(); }
+  private constructor(readonly db: TestDatabase) { this.service = this.engine(); this.rng.now = () => new Date(Date.now() + this.skewMs); }
 
   static async create(label: string): Promise<Kit> {
     const kit = new Kit(await createTestDatabase(label, [outboxMigrations, consumerMigrations, rgsMigrations]));

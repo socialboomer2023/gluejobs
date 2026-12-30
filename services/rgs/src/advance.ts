@@ -1,5 +1,5 @@
 import type { Pool, PoolClient } from '@gp/db';
-import { ErrorCode, PlatformError, validateDrawValue, type DrawResult } from '@gp/contracts';
+import { ErrorCode, PlatformError, validateDrawValue, type DrawResult, type RoundRelease } from '@gp/contracts';
 import { resolveChecked, type GameConfig, type JsonObject, type PlacedBet, type PlanDraw } from '@gp/game-sdk';
 import { fingerprint } from '@gp/idempotency';
 import type { Queryable } from '@gp/outbox';
@@ -188,10 +188,12 @@ export class Advancer {
     let draws = await storedDraws(this.o.pool, round.round_id);
     if (draws.length === 0) {
       try {
+        const release = await this.requestDraws(round);
+        if (release === null) return true;
         if (round.draw_mode === 'fair') await this.o.rng.setClientSeed(round.round_id, round.client_seed!);
         const results = await this.providers[round.draw_mode].getResults(round.round_id, round.draw_plan.map((p) => p.spec));
         this.assertPlanned(round, results);
-        draws = await this.storeDraws(round, results);
+        draws = await this.storeDraws(round, results, release);
       } catch (e) {
         // Also when storing has failed: whether it did is looked at again, under the lock, before anything is given up.
         this.o.guard.report('draw', e, { roundId: round.round_id });
@@ -207,6 +209,31 @@ export class Advancer {
       return this.rest(round, true); // never voided: there is a result, only this build cannot tell what it means
     }
     return true;
+  }
+
+  /**
+   * Before the first request for the draws of a round nobody may have made one: betting was open, and whoever asked knew what to bet on.
+   * That there are none is checked and recorded before this engine asks, so that a draw found later is known to be its own. Then the RNG
+   * service is told that the round may be drawn. Null: the round is not to be drawn, because it was drawn before or has ended meanwhile.
+   */
+  private async requestDraws(round: RoundRow): Promise<RoundRelease | null> {
+    if (round.draw_requested_at === null) {
+      const early = await this.o.rng.listDraws(round.round_id);
+      let verdict = 'over' as 'draw' | 'predrawn' | 'over';
+      await this.inState(round, async (c, locked, now) => {
+        verdict = 'draw';
+        if (locked.draw_requested_at !== null) return; // another worker was faster, and what was found is what it has asked for
+        if (early.length > 0) { verdict = 'predrawn'; return voidRound(c, locked, now, 'predrawn'); }
+        await c.query('update rounds set draw_requested_at = $2 where round_id = $1', [round.round_id, now]);
+        await appendRoundEvent(c, round.round_id, 'draw_requested', {}, now);
+      });
+      if (verdict === 'predrawn') {
+        this.o.guard.report('predrawn', unavailable(`the RNG service had ${early.length} draws for the round before it was asked for one`, 'predrawn', false), { roundId: round.round_id });
+        this.metric('round_state', 1, round, 'VOIDED');
+      }
+      if (verdict !== 'draw') return null;
+    }
+    return this.o.rng.release(round.round_id);
   }
 
   /** The RNG client has checked each draw; this makes sure that they are the ones that were registered when the round was opened. */
@@ -233,14 +260,14 @@ export class Advancer {
   }
 
   /** Stores the draws, in a transaction of their own, before anything is computed from them. Returns what is stored, whoever stored it. */
-  private async storeDraws(round: RoundRow, results: DrawResult[]): Promise<StoredDraw[]> {
+  private async storeDraws(round: RoundRow, results: DrawResult[], release: RoundRelease): Promise<StoredDraw[]> {
     let latency: number | undefined;
     await this.inState(round, async (c, locked, now) => {
       if ((await c.query('select 1 from round_draws where round_id = $1 limit 1', [round.round_id])).rowCount) return;
       for (const [idx, d] of results.entries()) {
         await c.query('insert into round_draws (round_id, idx, purpose, draw_seq, mode, draw_id, log_seq, value, created_at) values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)', [round.round_id, idx, d.purpose, d.drawSeq, d.mode, d.drawId, d.seq, JSON.stringify(d.value), now]);
       }
-      await appendRoundEvent(c, round.round_id, 'drawn', { draws: results.map((d) => ({ purpose: d.purpose, drawSeq: d.drawSeq, drawId: d.drawId, logSeq: d.seq, value: d.value })) }, now);
+      await appendRoundEvent(c, round.round_id, 'drawn', { draws: results.map((d) => ({ purpose: d.purpose, drawSeq: d.drawSeq, drawId: d.drawId, logSeq: d.seq, value: d.value })), release: { ...release } }, now);
       latency = now.getTime() - locked.locked_at!.getTime();
     });
     if (latency !== undefined) this.metric('draw_latency_ms', latency, round);

@@ -26,6 +26,8 @@ The draw service MUST follow this lifecycle:
 
 **What the player must do.** The order is only worth something to a player who sees it: note the commitment *before* supplying the client seed, and supply a seed of one's own that the server could not predict. A commitment first shown afterwards, or a client seed assigned by the server, proves nothing about the choice of the server seed. The service enforces the order of the requests it receives; that the commitment really reaches the player in between is the duty of the game front end.
 
+The game engine adds one more step around this order: it puts the round on hold in the RNG service before the player can see it, and releases it only after the client seed is stored and betting has ended. Until then the service refuses every draw of the round. Otherwise a player could set a client seed of their own choice early, ask for the draw, and bet on what it gives.
+
 ### Details
 
 - Repeating `commit` returns the same commitment. Repeating `client-seed` with the same value succeeds while the round is open; another value is refused with `IDEMPOTENCY_CONFLICT`, and after closing any value is refused with `INVALID_STATE`.

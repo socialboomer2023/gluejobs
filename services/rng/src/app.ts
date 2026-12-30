@@ -7,7 +7,7 @@ import type { DrawService } from './draws';
 const RoundParams = z.object({ roundId: z.string().regex(RNG_ID_RE) });
 const ClientSeedBody = z.object({ clientSeed: z.string().regex(CLIENT_SEED_RE) }).strict();
 /**
- * commit, close and reveal take no body: absent, empty, or exactly `{}`. Anything else (arrays, null, strings, extra keys) is
+ * commit, close, reveal, hold and release take no body: absent, empty, or exactly `{}`. Anything else (arrays, null, strings, extra keys) is
  * rejected. For commit that includes a `clientSeed`: the server seed must be committed before the client seed is known.
  */
 const NoBody = z.union([z.undefined(), z.object({}).strict()]);
@@ -24,6 +24,7 @@ export const RNG_BODY_LIMIT = 64 * 1024;
  *
  * - The caller owns the service lifecycle: `app.close()` does NOT shut down the DrawService; call `service.shutdown()`.
  * - A provably-fair round: commit, show the commitment to the player, client-seed, fair draws, close, reveal.
+ * - A round that is put on hold (before anybody knows it) is not drawn before it is released (when betting has ended).
  * - The API is unauthenticated and meant for internal networks only until the gateway/auth plan lands.
  * - `GET /v1/audit` is a full scan of the draw log: the gateway must rate-limit and authenticate it.
  * - Bodies over RNG_BODY_LIMIT (64 KiB) are a typed 413; `opts.bodyLimit` overrides the limit.
@@ -55,6 +56,14 @@ export function buildRngApp(service: DrawService, opts: CreateAppOptions = {}): 
   app.post('/v1/rounds/:roundId/reveal', async (req) => {
     NoBody.parse(req.body);
     return service.reveal(RoundParams.parse(req.params).roundId);
+  });
+  app.post('/v1/rounds/:roundId/hold', async (req) => {
+    NoBody.parse(req.body);
+    return service.hold(RoundParams.parse(req.params).roundId);
+  });
+  app.post('/v1/rounds/:roundId/release', async (req) => {
+    NoBody.parse(req.body);
+    return service.release(RoundParams.parse(req.params).roundId);
   });
   app.get('/v1/rounds/:roundId/draws', async (req) => ({ draws: await service.listDraws(RoundParams.parse(req.params).roundId) }));
   app.get('/v1/audit', async () => service.audit());

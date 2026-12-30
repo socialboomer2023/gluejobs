@@ -29,7 +29,7 @@ export interface RgsInstance { runtime: RgsRuntime; url: string; stop(): Promise
 
 /** Every service of the platform for real: ledger, wallet, rules, player, RNG and the engine, connected by HTTP and events. */
 export class Platform {
-  /** Of the engine only. */
+  /** Of the engine and the RNG service. */
   skewMs = 0;
   readonly failures: FailureInfo[] = [];
   private constructor(
@@ -43,14 +43,17 @@ export class Platform {
     await base.open(rules);
     const [rgsDb, rngDb] = await Promise.all([createTestDatabase(`${label}_g`, [outboxMigrations, consumerMigrations, rgsMigrations]), createTestDatabase(`${label}_n`, [rngMigrations])]);
     for (const d of [rgsDb, rngDb]) (d.pool.options as { max: number }).max = 4;
-    const draws = await createDrawService({ pool: rngDb.pool, seedSource: new DeterministicSeedSource(label), sealKey: testSealKey(7) });
+    const clock = { skewMs: () => 0 };
+    const draws = await createDrawService({ now: () => new Date(Date.now() + clock.skewMs()), pool: rngDb.pool, seedSource: new DeterministicSeedSource(label), sealKey: testSealKey(7) });
     await broker.createTopics(['rgs.round', 'rgs.bet'].map((topic) => ({ topic, partitions: 4 })));
     const relay = new OutboxRelay({ pool: rgsDb.pool, broker, producer: 'rgs', batch: 25, pollIntervalMs: 5, backoff: { baseMs: 5, maxMs: 200 } });
     relay.start();
     const wallet = new Server(() => base.walletApp(rules));
     const rng = new Server(() => buildRngApp(draws));
     await Promise.all([wallet.start(), rng.start()]);
-    return new Platform(base, rules, wallet, rng, draws, rgsDb, rngDb, broker, relay);
+    const platform = new Platform(base, rules, wallet, rng, draws, rgsDb, rngDb, broker, relay);
+    clock.skewMs = () => platform.skewMs;
+    return platform;
   }
 
   async stop(): Promise<void> {

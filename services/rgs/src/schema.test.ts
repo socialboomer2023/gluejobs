@@ -112,6 +112,14 @@ describe('rounds', () => {
     await q(RESOLVE, [a]);
   });
 
+  it('the first request for the draws is recorded once, and only while drawing', async () => {
+    const r = await newRound();
+    await refused('update rounds set draw_requested_at = now() where round_id = $1', [r]);
+    await drawing(r);
+    await q('update rounds set draw_requested_at = now() where round_id = $1', [r]);
+    for (const v of ['null', `now() + interval '1 s'`]) await refused(`update rounds set draw_requested_at = ${v} where round_id = $1`, [r]);
+  });
+
   it('there is one draw per place in the plan, and only while drawing', async () => {
     const r = await newRound();
     await refused(`insert into round_draws values ($1, 0, 'spin', 0, 'standard', 'early', 1, '5', now())`, [r]);

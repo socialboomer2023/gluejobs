@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
 import { withClient, withTx, type Pool, type PoolClient } from '@gp/db';
 import { fingerprint } from '@gp/idempotency';
-import { DrawRequestSchema, DrawSpecSchema, ErrorCode, PlatformError, RNG_ID_RE, validateDrawValue, validationDetail, type DrawRequest, type DrawResult, type DrawValue, type LoggedDraw } from '@gp/contracts';
+import { DrawRequestSchema, DrawSpecSchema, ErrorCode, PlatformError, RNG_ID_RE, validateDrawValue, validationDetail, type DrawRequest, type DrawResult, type DrawValue, type LoggedDraw, type RoundRelease } from '@gp/contracts';
 import { EngineFailureError, EngineUnavailableError, RngEngine, SeedReusedError, type ReseedEvent } from './engine';
 import { CLIENT_SEED_RE, evaluateSpec, fairByteSource, open, seal, sha256Hex } from './fair';
 import { isRetryableInfrastructureError, retryableCause } from './infrastructure';
@@ -11,6 +11,7 @@ import type { SeedSource } from './seed';
 /*
  * Lock order: `chain_head` first, then `rounds`. `draw` takes both (the round FOR SHARE); `commit`, `setClientSeed`, `close` and
  * `reveal` take only the `rounds` row. Nothing may lock `rounds` and then `chain_head`: that would deadlock against `draw`.
+ * `hold` and `release` take `chain_head` only; it protects `gate_head` too.
  *
  * The FOR SHARE lock is what orders fair draws against `close` (FOR UPDATE): a draw that saw COMMITTED commits before `close`
  * can proceed, and a draw that comes later sees CLOSED. So no fair draw is ever logged after its round was closed. In the same way
@@ -75,6 +76,19 @@ export function computeReseedHash(i: ReseedHashInput): string {
   return sha256Hex(JSON.stringify([i.prevHash, i.eventId, i.reason, i.commitment, i.createdAt.toISOString()]));
 }
 
+export interface GateHashInput {
+  prevHash: string;
+  roundId: string;
+  action: 'hold' | 'release';
+  afterSeq: number;
+  createdAt: Date;
+}
+
+/** The same construction for `round_gates`. */
+export function computeGateHash(i: GateHashInput): string {
+  return sha256Hex(JSON.stringify([i.prevHash, i.roundId, i.action, i.afterSeq, i.createdAt.toISOString()]));
+}
+
 const drawRequestHash = (roundId: string, drawSeq: number, spec: unknown, mode: string): string => fingerprint({ roundId, drawSeq, spec, mode });
 
 /** What `onFailure` is told: only text and codes, never the error objects, which could carry more than they should. */
@@ -132,6 +146,12 @@ export interface AuditReport {
   reseedChainOk: boolean;
   reseedHeadMatches: boolean;
   reseedBrokenAtId: number | null;
+  /** The record of holds and releases is intact, like the reseed log. */
+  gateChainOk: boolean;
+  gateHeadMatches: boolean;
+  gateBrokenAtId: number | null;
+  /** Draws of rounds that were on hold: made before the release, or without one. */
+  gateProblems: { roundId: string; seq: number; problem: string }[];
 }
 
 export const AUDIT_PAGE_SIZE = 500;
@@ -350,6 +370,7 @@ export class DrawService {
       const head = (await c.query('select last_hash from chain_head where id = 1 for update')).rows[0];
       const logged = await this.loggedDraw(c, req, requestHash);
       if (logged) return logged;
+      await this.assertReleased(c, req.roundId);
 
       let value: DrawValue;
       let roundCommitment: string | null = null;
@@ -403,7 +424,63 @@ export class DrawService {
     return rows.map((row) => {
       const problem = drawEntryProblem(row, row.prev_hash);
       if (problem) throw withCause(new PlatformError(ErrorCode.INTERNAL, 'stored draw failed its integrity check', {}), new Error(`draw ${row.draw_id}: ${problem}`));
-      return { ...rowToResult(row), spec: row.request, hash: row.hash };
+      return { ...rowToResult(row), spec: row.request, hash: row.hash, createdAt: row.created_at.toISOString() };
+    });
+  }
+
+  // ---- rounds on hold ----
+
+  /** Refuses a new draw of a round that waits for its release. Under the lock of the chain head, which `release` takes too. */
+  private async assertReleased(c: PoolClient, roundId: string): Promise<void> {
+    const { rows } = await c.query('select action from round_gates where round_id = $1', [roundId]);
+    if (rows.some((r) => r.action === 'hold') && !rows.some((r) => r.action === 'release')) {
+      throw new PlatformError(ErrorCode.INVALID_STATE, 'the round is not released for drawing yet', { reason: 'round_not_released', roundId });
+    }
+  }
+
+  private async appendGate(c: PoolClient, roundId: string, action: 'hold' | 'release', afterSeq: number): Promise<Date> {
+    const prevHash = (await c.query('select last_hash from gate_head where id = 1')).rows[0].last_hash as string;
+    const createdAt = this.now();
+    const hash = computeGateHash({ prevHash, roundId, action, afterSeq, createdAt });
+    const { rows: [{ id }] } = await c.query('insert into round_gates (round_id, action, after_seq, prev_hash, hash, created_at) values ($1,$2,$3,$4,$5,$6) returning id', [roundId, action, afterSeq, prevHash, hash, createdAt]);
+    await c.query('update gate_head set last_hash = $1, last_id = $2 where id = 1', [hash, id]);
+    return createdAt;
+  }
+
+  private async gatesOf(c: PoolClient, roundId: string): Promise<{ lastSeq: number; hold: any; release: any }> {
+    const lastSeq = Number((await c.query('select last_seq from chain_head where id = 1 for update')).rows[0].last_seq);
+    const { rows } = await c.query('select action, after_seq, created_at from round_gates where round_id = $1', [roundId]);
+    return { lastSeq, hold: rows.find((r) => r.action === 'hold'), release: rows.find((r) => r.action === 'release') };
+  }
+
+  /**
+   * Until `release`, no draw of this round is made, in no mode, whoever asks. Call it before anybody can know the round. Idempotent.
+   * Refused for a round that has draws or was released already. The API has no authentication, and so whoever can reach it can also
+   * release: this stops mistakes and calls in the wrong order, and makes everything else visible, but it does not replace access control.
+   */
+  hold(roundId: string): Promise<{ roundId: string; held: true }> {
+    return this.typed('hold', async () => {
+      if (!RNG_ID_RE.test(roundId)) throw validation('invalid round id');
+      return this.tx(async (c) => {
+        const { lastSeq, hold, release } = await this.gatesOf(c, roundId);
+        if (release) throw new PlatformError(ErrorCode.INVALID_STATE, 'the round was released already', { reason: 'round_already_released', roundId });
+        if (hold) return { roundId, held: true };
+        if ((await c.query('select 1 from draw_log where round_id = $1 limit 1', [roundId])).rowCount) throw new PlatformError(ErrorCode.INVALID_STATE, 'the round has draws already', { reason: 'round_has_draws', roundId });
+        await this.appendGate(c, roundId, 'hold', lastSeq);
+        return { roundId, held: true };
+      });
+    });
+  }
+
+  /** Lets the round be drawn, for good. Idempotent: the first release counts, and every call gives its answer. */
+  release(roundId: string): Promise<RoundRelease> {
+    return this.typed('release', async () => {
+      if (!RNG_ID_RE.test(roundId)) throw validation('invalid round id');
+      return this.tx(async (c) => {
+        const { lastSeq, hold, release } = await this.gatesOf(c, roundId);
+        const releasedAt: Date = release ? release.created_at : await this.appendGate(c, roundId, 'release', lastSeq);
+        return { roundId, held: hold !== undefined, afterSeq: release ? Number(release.after_seq) : lastSeq, releasedAt: releasedAt.toISOString() };
+      });
     });
   }
 
@@ -541,11 +618,12 @@ export class DrawService {
         const rounds = await this.auditRounds(c);
         const draws = await this.auditDraws(c);
         const reseeds = await this.auditReseeds(c);
+        const gates = await this.auditGates(c);
         await c.query('COMMIT');
         const fairMismatches = [...rounds.fairMismatches, ...draws.fairMismatches];
         return {
-          ok: draws.chainOk && fairMismatches.length === 0 && rounds.roundProblems.length === 0 && draws.seedProblems.length === 0 && reseeds.reseedChainOk,
-          ...draws, fairMismatches, roundProblems: rounds.roundProblems, ...reseeds,
+          ok: draws.chainOk && fairMismatches.length === 0 && rounds.roundProblems.length === 0 && draws.seedProblems.length === 0 && reseeds.reseedChainOk && gates.gateChainOk && gates.gateProblems.length === 0,
+          ...draws, fairMismatches, roundProblems: rounds.roundProblems, ...reseeds, ...gates,
         };
       } catch (e) {
         await c.query('ROLLBACK').catch(discard);
@@ -555,7 +633,7 @@ export class DrawService {
   }
 
   /** Yields the rows of `table` in key order, one page at a time. */
-  private async *pages(c: PoolClient, table: 'draw_log' | 'reseed_log' | 'rounds', key: string, start: string | number): AsyncGenerator<any[]> {
+  private async *pages(c: PoolClient, table: 'draw_log' | 'reseed_log' | 'rounds' | 'round_gates', key: string, start: string | number): AsyncGenerator<any[]> {
     for (let last = start; ;) {
       const { rows } = await c.query(`select * from ${table} where ${key} > $1 order by ${key} limit $2`, [last, this.auditPageSize]);
       if (rows.length) yield rows;
@@ -637,6 +715,27 @@ export class DrawService {
     const head = (await c.query('select last_hash, last_id from reseed_head where id = 1')).rows[0];
     const reseedHeadMatches = head !== undefined && Number(head.last_id) === lastId && head.last_hash === prev;
     return { reseedChainOk: reseedHeadMatches, reseedHeadMatches, reseedBrokenAtId: null };
+  }
+
+  private async auditGates(c: PoolClient): Promise<Pick<AuditReport, 'gateChainOk' | 'gateHeadMatches' | 'gateBrokenAtId' | 'gateProblems'>> {
+    const { rows: early } = await c.query(
+      `select d.round_id, d.seq, r.id is not null as released from draw_log d join round_gates h on h.round_id = d.round_id and h.action = 'hold'
+       left join round_gates r on r.round_id = d.round_id and r.action = 'release' where r.id is null or d.seq <= r.after_seq order by d.seq limit $1`, [this.auditPageSize],
+    );
+    const gateProblems = early.map((r) => ({ roundId: r.round_id as string, seq: Number(r.seq), problem: r.released ? 'drawn before the round was released' : 'drawn although the round was never released' }));
+    let prev = GENESIS_HASH;
+    let lastId = 0;
+    for await (const page of this.pages(c, 'round_gates', 'id', 0)) {
+      for (const r of page) {
+        const intact = holds(() => r.prev_hash === prev && r.hash === computeGateHash({ prevHash: prev, roundId: r.round_id, action: r.action, afterSeq: Number(r.after_seq), createdAt: r.created_at }));
+        if (!intact) return { gateChainOk: false, gateHeadMatches: false, gateBrokenAtId: Number(r.id), gateProblems };
+        prev = r.hash;
+        lastId = Number(r.id);
+      }
+    }
+    const head = (await c.query('select last_hash, last_id from gate_head where id = 1')).rows[0];
+    const gateHeadMatches = head !== undefined && Number(head.last_id) === lastId && head.last_hash === prev;
+    return { gateChainOk: gateHeadMatches, gateHeadMatches, gateBrokenAtId: null, gateProblems };
   }
 }
 

@@ -1642,6 +1642,7 @@ describe('audit', () => {
       await s.close('revealed'); await s.reveal('revealed');
       expect(await s.audit()).toEqual({
         ok: true, entries: 7, chainOk: true, headMatches: true, brokenAtSeq: null, fairMismatches: [], roundProblems: [], seedProblems: [], reseedChainOk: true, reseedHeadMatches: true, reseedBrokenAtId: null,
+        gateChainOk: true, gateHeadMatches: true, gateBrokenAtId: null, gateProblems: [],
       });
       for (const table of ['draw_log', 'rounds', 'reseed_log']) await t.pool.query(`alter table ${table} disable trigger user`);
       await body(s, t.pool);

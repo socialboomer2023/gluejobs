@@ -21,8 +21,9 @@ it('lists every draw of the round and of no other, in the order of the log, with
   const a = await service.draw({ roundId: 'l1', drawSeq: 1, spec: wheel });
   await service.draw({ roundId: 'l10', drawSeq: 0, spec: wheel });
   const b = await service.draw({ roundId: 'l1', drawSeq: 0, spec: die });
-  const { rows } = await db.pool.query("select hash from draw_log where round_id = 'l1' order by seq");
-  expect(await service.listDraws('l1')).toEqual([{ ...a, spec: wheel, hash: rows[0].hash }, { ...b, spec: die, hash: rows[1].hash }]);
+  const { rows } = await db.pool.query("select hash, created_at from draw_log where round_id = 'l1' order by seq");
+  expect(await service.listDraws('l1')).toEqual([{ ...a, spec: wheel, hash: rows[0].hash, createdAt: rows[0].created_at.toISOString() }, { ...b, spec: die, hash: rows[1].hash, createdAt: rows[1].created_at.toISOString() }]);
+  expect(b.seq, 'the position in the log only grows').toBeGreaterThan(a.seq);
 });
 
 it('gives an empty list for a round without draws, and never makes one', async () => {

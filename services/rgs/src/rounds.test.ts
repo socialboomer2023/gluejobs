@@ -63,6 +63,52 @@ describe('rounds of a live table', () => {
     expect(k.failures).toContainEqual(expect.objectContaining({ operation: 'openRound', code: ErrorCode.RGS_UNAVAILABLE }));
   });
 
+  it('are put on hold in the RNG service before anybody can know them, and not opened without that', async () => {
+    const tableId = k.id('gated');
+    await k.service.tables.create({ tableId, configKey: 'roulette', mode: 'live', bettingWindowMs: 20_000, cadenceMs: 30_000, drawDeadlineMs: 60_000, actor: 't' });
+    k.rng.faults.down.add('hold');
+    try { await k.service.rounds.openDue(); } finally { k.rng.faults.down.clear(); }
+    expect(await k.service.rounds.current(tableId)).toBeNull();
+    let held: string | undefined;
+    const real = k.rng.hold.bind(k.rng);
+    const watching = k.engine({ rng: Object.assign(Object.create(k.rng), { hold: async (id: string) => { expect(await k.query('select 1 from rounds where round_id = $1', [id])).toEqual([]); held = id; return real(id); } }) });
+    await watching.rounds.openDue();
+    expect((await k.service.rounds.current(tableId))!.roundId).toBe(held);
+    await expect(k.rng.draw({ roundId: held!, drawSeq: 0, spec: { kind: 'int', purpose: 'spin', min: 0, max: 36 } })).rejects.toMatchObject({ detail: { reason: 'round_not_released' } });
+  });
+
+  it('a scheduler that comes second keeps the id it has prepared for the next time', async () => {
+    const tableId = k.id('gated');
+    await k.service.tables.create({ tableId, configKey: 'roulette', mode: 'live', bettingWindowMs: 20_000, cadenceMs: 30_000, drawDeadlineMs: 60_000, actor: 't' });
+    const holds: string[] = [];
+    let overtaken = false;
+    const second = k.engine({ rng: Object.assign(Object.create(k.rng), { hold: async (id: string) => { holds.push(id); const r = await k.rng.hold(id); if (!overtaken) { overtaken = true; await k.service.rounds.openDue(); } return r; } }) });
+    await second.rounds.openDue();
+    const first = (await k.service.rounds.current(tableId))!;
+    expect(holds).toHaveLength(1);
+    expect(first.roundId).not.toBe(holds[0]);
+    await k.service.rounds.void({ roundId: first.roundId, actor: 'a', reason: 'b' });
+    k.skewMs = 31_000;
+    try { await second.rounds.openDue(); } finally { k.skewMs = 0; }
+    expect((await k.service.rounds.current(tableId))!.roundId).toBe(holds[0]);
+  });
+
+  it('60 periods with two schedulers at once: exactly one round for each', async () => {
+    const tableId = k.id('race');
+    await k.service.tables.create({ tableId, configKey: 'roulette', mode: 'live', bettingWindowMs: 10, cadenceMs: 10, drawDeadlineMs: 10, actor: 't' });
+    const schedulers = [k.engine(), k.engine()];
+    const before = k.skewMs;
+    try {
+      for (let period = 1; period <= 60; period++) {
+        await Promise.all(schedulers.map((s) => s.rounds.openDue()));
+        const rounds = await k.query('select round_id, sequence::int as n from rounds where table_id = $1 order by sequence desc', [tableId]);
+        expect(rounds.map((r) => r.n), `period ${period}`).toEqual(Array.from({ length: period }, (_, i) => period - i));
+        await k.service.rounds.void({ roundId: rounds[0].round_id, actor: 'a', reason: 'b' });
+        k.skewMs += 10;
+      }
+    } finally { k.skewMs = before; await k.service.tables.update({ tableId, actor: 't', status: 'closed' }); }
+  });
+
   it('keep the configuration that they were opened with', async () => {
     const { roundId, tableId } = await k.liveRound('coin');
     await k.service.configs.create({ configKey: 'coin', version: 2, gameId: 'coin-flip', gameVersion: '1.0.0', config: { ...COIN_CONFIG, game: { profitPercent: 90 } }, createdBy: 't' });
@@ -104,9 +150,11 @@ describe('rounds of one player', () => {
   });
 
   it('need the RNG service: without a commitment there is no round', async () => {
-    k.rng.faults.down.add('commit');
     const p = k.player();
-    try { await expect(open(p)).rejects.toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE }); } finally { k.rng.faults.down.clear(); }
+    for (const op of ['commit', 'hold']) {
+      k.rng.faults.down.add(op);
+      try { await expect(open(p), op).rejects.toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE }); } finally { k.rng.faults.down.clear(); }
+    }
     expect(await k.query('select 1 from rounds where player_id = $1', [p])).toEqual([]);
     expect((await open(p)).state).toBe('OPEN');
   });

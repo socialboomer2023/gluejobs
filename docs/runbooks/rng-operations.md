@@ -58,9 +58,20 @@ There is no rotation yet: a round does not record which key sealed it, so one in
 | `fairMismatches` | `seq: null`: a revealed seed does not match its commitment. Otherwise a fair draw disagrees with its round (commitment, client seed, missing round, no client seed on the round) or does not follow from the revealed seed. | The round is not provably fair. Investigate, and decide about its bets under the game's rules. |
 | `roundProblems` | A sealed seed that cannot be opened or does not match, a malformed revealed seed, or an unknown state. | See the 500 error above. Many at once: check the seal key of the instance that ran the audit. |
 | `seedProblems` | A standard draw names a reseed that is not in the reseed log, or that is dated more than 5 seconds after the draw. | First check the clocks of the machines. A missing reseed: the reseed log was changed, or the draw was not made by the service. |
+| `gateChainOk: false` with `gateBrokenAtId`; `gateHeadMatches: false` | The same as for the draw log, for the record of holds and releases. | As for the draw log. It is the proof that no round was drawn while it could be bet on. |
+| `gateProblems` | A draw of a round that was on hold was made before its release, or without one. The service refuses that, so somebody wrote to the database. | Tampering. Compare with the engine's round: its verifier reports `drawn_before_lock`. |
 | `reseedChainOk: false` with `reseedBrokenAtId`; `reseedHeadMatches: false` | The same as for the draw log, for the reseed log. | As for the draw log. No draw value depends on it, but the proof which seed was used is gone. |
 
 `ok: true` with a jump in `seq` is normal: rolled-back transactions keep their numbers.
+
+## Rounds on hold
+
+`POST /v1/rounds/:roundId/hold` makes the service refuse every draw of a round, in both modes, with `409 INVALID_STATE` and `detail.reason: round_not_released`, until `POST /v1/rounds/:roundId/release`. The game engine puts every round on hold before anybody can see it, and releases it when betting has ended. Rounds that nobody has put on hold are drawn as before, so other callers need no change.
+
+- Both calls are idempotent. The first release counts: `afterSeq` in its answer is the last entry of the draw log at that moment. Every draw of the round must have a larger `seq`.
+- A hold is refused for a round that has draws (`round_has_draws`) or was released (`round_already_released`).
+- `round_gates` keeps both, append-only and hash-chained, and the audit checks it. A hold without a release is normal: the round was voided, or its id was never used.
+- **The API has no authentication.** Whoever can reach it can also call `release`. The hold prevents mistakes and calls in the wrong order; against a caller who means harm it makes the act visible, because the engine finds the early draw, voids the round and raises an alarm. Preventing it takes the authentication of the gateway phase.
 
 ## Test seed sources and seeds in memory
 
@@ -125,7 +136,7 @@ For fair draws there is a second line of defence that does not depend on the dat
 
 - The database role of the RNG service is used by the service alone: no other service, no person, no shared credentials. Keep its password in the secret store and rotate it when somebody who could read it leaves.
 - Separate roles: the service, operators and auditors (`SELECT` only), migrations (the owner; used only for deployments).
-- The service needs no more than: `SELECT` on all tables; `INSERT` on `draw_log`, `reseed_log` and `rounds`; `UPDATE` on `chain_head`, `reseed_head` and `rounds`; `USAGE` on the sequences. This was tested. The repository has no script yet that creates such a role.
+- The service needs no more than: `SELECT` on all tables; `INSERT` on `draw_log`, `reseed_log`, `round_gates` and `rounds`; `UPDATE` on `chain_head`, `reseed_head`, `gate_head` and `rounds`; `USAGE` on the sequences. This was tested. The repository has no script yet that creates such a role.
 - No person has direct write access. Emergency access is granted for a limited time, by a second person, and logged outside this database.
 - Only the hosts of the service can reach the database.
 - Turn on the server's statement or connection logging for the owner and send it to another system.

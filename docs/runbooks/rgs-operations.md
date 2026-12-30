@@ -46,7 +46,7 @@ Run any number of instances. Run the service as a database role that owns nothin
 |---|---|---|
 | `OPEN` | Configuration version, game version and draw plan are fixed. Bets are taken until `closesAt`, by the time of the database | Live: locked at `closesAt`. Single player: locked by `play`; voided (`not_played`) if nobody plays |
 | `LOCKED` | No bet is accepted any more. Bets that were not accepted yet are cancelled | At once `DRAWING` |
-| `DRAWING` | The draws are requested, stored, and then evaluated | `RESOLVED`, or `VOIDED` at the draw deadline if no draw could be stored |
+| `DRAWING` | The engine makes sure that the RNG service has no draw for the round, records that it now asks for them, releases the round there, and then stores and evaluates the draws | `RESOLVED`; `VOIDED` at the draw deadline if no draw could be stored; `VOIDED` with `predrawn` if there was a draw already |
 | `RESOLVED` | Result and every payout are stored, and can no longer change | At once `SETTLING` |
 | `SETTLING` | Bets are being closed in the wallet | `SETTLED` when none is open |
 | `SETTLED` | Every bet is closed. End | A fair round is revealed, if that has not happened yet |
@@ -65,6 +65,7 @@ A bet is `PENDING` until the wallet has reserved the stake **and** the round was
 | Signal | Meaning | Action |
 |---|---|---|
 | `status().contradictions > 0`, or operation `closeBet` with `INVALID_STATE`, `NOT_FOUND` or `IDEMPOTENCY_CONFLICT` | The wallet says something about a bet that cannot be. The round stays `SETTLING` | [A bet that cannot be closed](#a-bet-that-cannot-be-closed). At once |
+| `predrawn` | The RNG service had a draw for the round before the engine asked: somebody requested it while betting was open and may have bet on it. The round was voided and every stake returned | [A draw before the end of betting](#a-draw-before-the-end-of-betting). At once |
 | `drawMismatch` | The RNG service gave different draws for one round. The first stored ones count | Stop opening rounds, have the RNG audited |
 | `resolve` | A round is drawn but this build cannot evaluate it. It is retried for ever and never voided | Deploy a build that can. Nobody is told the draw meanwhile |
 | `reveal` with `seed_mismatch` | A revealed seed is not the committed one | Incident of the RNG service. The seed is not published |
@@ -77,7 +78,16 @@ A bet is `PENDING` until the wallet has reserved the stake **and** the round was
 
 ## Incidents
 
-**RNG service away.** Bets of the running round are still taken. After the lock the draw is retried, at most every 10 s. At the deadline (`drawDeadlineMs` after the lock) there is one last attempt, then the round is voided and every stake returned. A live table opens no other round before that, so an outage costs one round per deadline. If it lasts, close the tables. Single-player rounds cannot be opened.
+**RNG service away.** Bets of the running round are still taken. After the lock the draw is retried, at most every 10 s. At the deadline (`drawDeadlineMs` after the lock) there is one last attempt, then the round is voided and every stake returned. A live table opens no other round before that. No round can be opened, for each must first be put on hold in the RNG service.
+
+### A draw before the end of betting
+
+Round id and draw plan are public while betting is open. So the engine puts each round on hold in the RNG service before it exists for anybody else, and the RNG service refuses to draw it until the engine releases it after the lock. If there is a draw all the same, the round is voided with the reason `predrawn`.
+
+1. Find out who can reach the RNG service: only the engine may. Look in its request log for `POST /v1/draws` and `/release` with this round id.
+2. Look at the bets of the round. Whoever bet a lot on the drawn value knew it.
+3. Run the audit of the RNG service, and verify the other rounds of the period: `drawn_before_lock` is what to look for.
+4. Until the gateway phase brings authentication, the hold stops mistakes and calls in the wrong order. Somebody inside the network could release a round too; that is then found, voided and reported, not prevented. It can also be used to have rounds voided on purpose.
 
 **Wallet, rules or ledger away.** Bets are refused with a 503. Drawn rounds stay `SETTLING`; payments are retried and nothing is lost for as long as `reservationTtlMs`. **If an outage approaches that time, raise the alarm: the wallet's reaper would return stakes of bets that have won.** Stop the reaper until the rounds are settled.
 
@@ -126,9 +136,10 @@ npx tsx services/rgs/scripts/verify-rounds.ts --from 2026-12-01T00:00:00Z --to 2
 
 | Problem | Meaning |
 |---|---|
-| `chain`, `history` | The records of the round were changed after the fact, or do not fit each other |
+| `chain`, `history` | The records of the round were changed after the fact, or do not fit each other. `history` also covers the order of the events, for example a bet accepted after the lock, and all times |
 | `config` | The configuration was changed after it was stored |
 | `draw_log` | Draws, plan and the log of the RNG service differ |
+| `drawn_before_lock` | The RNG service made a draw of the round before betting had ended: by its position in the draw log before the release, or by its time. The time may be up to a second early, for clocks differ. Without a recorded release every millisecond counts. **A settled round with this problem was played with a result that somebody may have known** |
 | `voided_but_drawn` | The RNG service has draws for a voided round. One such round is a lost answer. **Several are a pattern: somebody may be voiding results they do not like** |
 | `fairness` | A fair draw does not follow from its seeds |
 | `outcome`, `payout`, `outcome_hash` | The stored result is not the one the draws give |

@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { ErrorCode, type LedgerEntry } from '@gp/contracts';
 import { Kit, RED, down, straight } from '../test/kit';
-import { runVerifyCli, type Verification } from './index';
+import { withTx } from '@gp/db';
+import { appendRoundEvent, runVerifyCli, type Verification } from './index';
 
 let k: Kit;
 beforeAll(async () => { k = await Kit.create('rgs_verify'); });
@@ -109,7 +110,9 @@ describe('verifyRound', () => {
 
   it('finds draws in the log of the RNG service that are not in the plan, and ones that are missing there', async () => {
     const a = await live();
+    k.skewMs = 20_000; // after the lock, like the draw that counts
     await k.rng.draw({ roundId: a.roundId, drawSeq: 1, spec: { kind: 'int', purpose: 'spin', min: 0, max: 36 } });
+    k.skewMs = 0;
     expect(codes(await verify(a.roundId))).toEqual(['draw_log']);
     const b = await live();
     k.rng.log.splice(k.rng.log.findIndex((d) => d.roundId === b.roundId), 1);
@@ -121,8 +124,96 @@ describe('verifyRound', () => {
 
   it('points out a voided round for which a result existed', async () => {
     const { roundId } = await voided();
+    k.rng.gates.delete(roundId); // on hold as it is, the RNG service would refuse
     await k.rng.draw({ roundId, drawSeq: 0, spec: { kind: 'int', purpose: 'spin', min: 0, max: 36 } });
     expect(codes(await verify(roundId))).toEqual(['voided_but_drawn']);
+  });
+
+  describe('a draw that was made before betting had ended', () => {
+    const draw = (roundId: string) => k.rng.log.find((d) => d.roundId === roundId)!;
+    const lockedAt = async (roundId: string) => (await k.round(roundId)).locked_at.getTime() as number;
+    it('is found by its position in the log, whatever its time says', async () => {
+      const { roundId } = await live();
+      await asOwner(`update round_events set data = jsonb_set(data, '{release,afterSeq}', to_jsonb($2::int)) where round_id = $1 and type = 'drawn'`, [roundId, draw(roundId).seq]);
+      expect(codes(await verify(roundId))).toEqual(['chain', 'drawn_before_lock']);
+    });
+    it('is found by its time: more than a second early is no difference between two clocks', async () => {
+      const { roundId } = await live();
+      const at = await lockedAt(roundId);
+      draw(roundId).createdAt = new Date(at - 1000).toISOString();
+      expect((await verify(roundId)).ok).toBe(true);
+      draw(roundId).createdAt = new Date(at - 1001).toISOString();
+      expect(codes(await verify(roundId))).toEqual(['drawn_before_lock']);
+    });
+    it('is found to the millisecond where no release was recorded', async () => {
+      const { roundId } = await live();
+      await asOwner(`update round_events set data = data - 'release' where round_id = $1 and type = 'drawn'`, [roundId]);
+      const at = await lockedAt(roundId);
+      draw(roundId).createdAt = new Date(at).toISOString();
+      expect(codes(await verify(roundId))).toEqual(['chain']);
+      draw(roundId).createdAt = new Date(at - 1).toISOString();
+      expect(codes(await verify(roundId))).toEqual(['chain', 'drawn_before_lock']);
+    });
+    it('is found while the round is still open', async () => {
+      const { roundId } = await k.liveRound();
+      k.rng.gates.delete(roundId);
+      await k.rng.draw({ roundId, drawSeq: 0, spec: { kind: 'int', purpose: 'spin', min: 0, max: 36 } });
+      expect(codes(await verify(roundId))).toEqual(['drawn_before_lock']);
+    });
+  });
+
+  describe('the order and the times of what happened', () => {
+    /** Writes the events of a round anew with correct hashes, as an owner of the database could. */
+    const rewrite = async (roundId: string, change: (events: { type: string; data: any; at: Date }[]) => { type: string; data: any; at: Date }[]) => {
+      const events = change((await k.query('select type, data, at from round_events where round_id = $1 order by seq', [roundId])) as never);
+      await asOwner('delete from round_events where round_id = $1', [roundId]);
+      await asOwner(`update rounds set events_count = 0, events_hash = repeat('0', 64) where round_id = $1`, [roundId]);
+      for (const e of events) await withTx(k.db.pool, (c) => appendRoundEvent(c, roundId, e.type, e.data, e.at));
+    };
+    it('a chain written anew without a change is sound', async () => {
+      const { roundId } = await live();
+      await rewrite(roundId, (e) => e);
+      expect((await verify(roundId)).problems).toEqual([]);
+    });
+    const move = (type: string, before: string) => (events: { type: string; data: any; at: Date }[]) => {
+      const e = events.splice(events.findIndex((x) => x.type === type), 1)[0]!;
+      events.splice(events.findIndex((x) => x.type === before), 0, e);
+      return events;
+    };
+    it.each<[string, Parameters<typeof rewrite>[1]]>([
+      ['a bet accepted after the lock', move('locked', 'bet_accepted')], ['a draw before the lock', move('drawn', 'locked')], ['a draw before it was requested', move('drawn', 'draw_requested')],
+      ['a payment before the result', move('bet_settled', 'resolved')], ['something before the opening', move('opened', 'locked')], ['a lock that happened twice', (e) => [...e, e.find((x) => x.type === 'locked')!]],
+      ['an event that nobody knows', (e) => [...e, { type: 'corrected', data: {}, at: e.at(-1)!.at }]],
+      ['an event dated before the one that it follows', (e) => { e.at(-1)!.at = new Date(e.at(-2)!.at.getTime() - 1001); return e; }],
+    ])('finds %s, although every hash is right', async (_what, change) => {
+      const { roundId } = await live();
+      await rewrite(roundId, change);
+      expect(codes(await verify(roundId))).toEqual(['history']);
+    });
+    it('finds an acceptance after the time at which betting had to end', async () => {
+      const { roundId, win } = await live();
+      const late = new Date((await k.round(roundId)).closes_at.getTime());
+      await rewrite(roundId, (e) => { for (const x of e) if (x.type !== 'opened') x.at = late; return e; });
+      await asOwner('update bets set accepted_at = $2 where bet_id = $1', [win, late]);
+      const { problems } = await verify(roundId);
+      expect(problems.map((p) => p.detail)).toContain(`bet ${win} was accepted after betting had ended`);
+    });
+    it.each<[string, string]>([
+      ['opened_at', `update rounds set opened_at = opened_at - interval '1 ms' where round_id = $1`], ['locked_at', `update rounds set locked_at = locked_at - interval '1 ms', draw_deadline_at = draw_deadline_at - interval '1 ms' where round_id = $1`],
+      ['draw_deadline_at', `update rounds set draw_deadline_at = draw_deadline_at + interval '1 ms' where round_id = $1`], ['draw_requested_at', `update rounds set draw_requested_at = null where round_id = $1`],
+      ['resolved_at', `update rounds set resolved_at = resolved_at + interval '1 ms' where round_id = $1`], ['finished_at', `update rounds set finished_at = finished_at + interval '1 ms' where round_id = $1`],
+      ['accepted_at', `update bets set accepted_at = accepted_at - interval '1 ms' where round_id = $1 and bet_key = 'w'`], ['closed_at', `update bets set closed_at = closed_at + interval '1 ms' where round_id = $1 and bet_key = 'w'`],
+      ['created_at of a draw', `update round_draws set created_at = created_at - interval '1 ms' where round_id = $1`],
+    ])('finds a changed %s', async (_what, sql) => {
+      const { roundId } = await live();
+      await asOwner(sql, [roundId]);
+      expect(codes(await verify(roundId))).toEqual(['history']);
+    });
+    it('finds a changed position of a draw in the log', async () => {
+      const { roundId } = await live();
+      await asOwner('update round_draws set log_seq = log_seq + 1 where round_id = $1', [roundId]);
+      expect(codes(await verify(roundId))).toEqual(['draw_log', 'history']);
+    });
   });
 
   it('finds a fair draw that does not follow from the seeds', async () => {

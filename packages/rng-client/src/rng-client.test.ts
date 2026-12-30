@@ -29,6 +29,14 @@ describe('against the real RNG service', () => {
   });
   afterAll(async () => { await app?.close(); await service?.shutdown(); await db?.drop(); });
 
+  it('a hold keeps a round from being drawn, over the real API', async () => {
+    expect(await client.hold('gated')).toEqual({ roundId: 'gated', held: true });
+    await expect(client.draw({ roundId: 'gated', drawSeq: 0, spec: wheel })).rejects.toMatchObject({ code: ErrorCode.INVALID_STATE, detail: { reason: 'round_not_released' } });
+    const release = await client.release('gated');
+    expect(release).toEqual({ roundId: 'gated', held: true, afterSeq: expect.any(Number), releasedAt: expect.any(String) });
+    expect((await client.draw({ roundId: 'gated', drawSeq: 0, spec: wheel })).seq).toBeGreaterThan(release.afterSeq);
+  });
+
   it('draws and replays', async () => {
     const a = await client.draw({ roundId: 'c1', drawSeq: 0, spec: wheel });
     expect(a).toMatchObject({ roundId: 'c1', purpose: 'wheel', mode: 'standard' });
@@ -52,7 +60,7 @@ describe('against the real RNG service', () => {
 
   it('lists the logged draws of a round', async () => {
     const drawn = await client.draw({ roundId: 'listed', drawSeq: 0, spec: wheel });
-    expect(await client.listDraws('listed')).toEqual([{ ...drawn, spec: wheel, hash: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+    expect(await client.listDraws('listed')).toEqual([{ ...drawn, spec: wheel, hash: expect.stringMatching(/^[0-9a-f]{64}$/), createdAt: expect.stringMatching(/Z$/) }]);
     expect(await client.listDraws('no-draws')).toEqual([]);
     await expect(client.listDraws('bad id')).rejects.toMatchObject({ code: ErrorCode.VALIDATION });
   });
@@ -422,14 +430,29 @@ describe('oversized answers', () => {
 });
 
 describe('listDraws refuses', () => {
-  const good = { drawId: 'd', roundId: 'r', drawSeq: 0, purpose: 'wheel', mode: 'standard', value: 3, seq: 1, spec: wheel, hash: 'a'.repeat(64) };
+  const good = { drawId: 'd', roundId: 'r', drawSeq: 0, purpose: 'wheel', mode: 'standard', value: 3, seq: 1, spec: wheel, hash: 'a'.repeat(64), createdAt: '2026-01-01T00:00:00.000Z' };
+  it('nothing about a sound list', async () => {
+    const s = await scripted(200, JSON.stringify({ draws: [good] }));
+    try { expect(await new HttpRngClient(s.url).listDraws('r')).toEqual([good]); } finally { await s.close(); }
+  });
   it.each<[string, unknown]>([
     ['a draw of another round', { draws: [{ ...good, roundId: 'other' }] }], ['a value outside its spec', { draws: [{ ...good, value: 37 }] }], ['a purpose unlike its spec', { draws: [{ ...good, purpose: 'x' }] }],
-    ['a broken hash', { draws: [{ ...good, hash: 'A' }] }], ['no list', { draws: null }], ['a bare list', [good]], ['a broken spec', { draws: [{ ...good, spec: { ...wheel, max: -1 } }] }],
+    ['a broken hash', { draws: [{ ...good, hash: 'A' }] }], ['no time', { draws: [{ ...good, createdAt: undefined }] }], ['a broken time', { draws: [{ ...good, createdAt: 'yesterday' }] }], ['no list', { draws: null }], ['a bare list', [good]], ['a broken spec', { draws: [{ ...good, spec: { ...wheel, max: -1 } }] }],
   ])('%s', async (_what, body) => {
     const s = await scripted(200, JSON.stringify(body));
     try {
       await expect(new HttpRngClient(s.url).listDraws('r')).rejects.toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE, detail: { retryable: false } });
     } finally { await s.close(); }
+  });
+});
+
+describe('hold and release', () => {
+  it.each<[string, (c: HttpRngClient) => Promise<unknown>, object]>([
+    ['the hold of another round', (c) => c.hold('r'), { roundId: 'x', held: true }], ['a hold that is not confirmed', (c) => c.hold('r'), { roundId: 'r', held: false }],
+    ['the release of another round', (c) => c.release('r'), { roundId: 'x', held: true, afterSeq: 1, releasedAt: '2026-01-01T00:00:00.000Z' }],
+    ['a release without a position', (c) => c.release('r'), { roundId: 'r', held: true, releasedAt: '2026-01-01T00:00:00.000Z' }],
+  ])('do not accept %s', async (_what, ask, body) => {
+    const s = await scripted(200, JSON.stringify(body));
+    try { await expect(ask(new HttpRngClient(s.url))).rejects.toMatchObject({ code: ErrorCode.RNG_UNAVAILABLE }); } finally { await s.close(); }
   });
 });

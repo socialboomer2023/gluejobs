@@ -39,7 +39,7 @@ describe('a live round', () => {
     expect(await k.service.bets.get(both.betId, b)).toMatchObject({ state: 'SETTLED', payout: 100n });
     expect([k.wallet.balance(`player:${a}:cash`), k.wallet.balance(`player:${b}:cash`)]).toEqual([4500n, 950n]);
     expect(k.wallet.reserved()).toBe(0n);
-    expect(await k.events(roundId)).toEqual(['opened', 'bet_accepted', 'bet_accepted', 'bet_accepted', 'locked', 'drawing', 'drawn', 'resolved', 'settling', 'bet_settled', 'bet_settled', 'bet_settled', 'settled']);
+    expect(await k.events(roundId)).toEqual(['opened', 'bet_accepted', 'bet_accepted', 'bet_accepted', 'locked', 'drawing', 'draw_requested', 'drawn', 'resolved', 'settling', 'bet_settled', 'bet_settled', 'bet_settled', 'settled']);
     const out = await k.outbox(roundId);
     expect(out.map((e) => e.topic).filter((t) => t.startsWith('rgs.round'))).toEqual(['opened', 'locked', 'resolved', 'settled'].map((t) => `rgs.round.${t}`));
     expect(out.at(-1)).toMatchObject({ topic: 'rgs.round.settled', payload: { totals: [{ currency: 'USD', bets: 3, wagered: '250', paid: '3700' }] } });
@@ -231,6 +231,70 @@ describe('drawing', () => {
     expect(await advance(roundId)).toBe('SETTLED');
     expect(k.rng.calls.filter((c) => c === 'draw').length).toBeGreaterThan(0);
     expect(k.wallet.balance(`player:${p}:cash`)).toBe(4500n);
+  });
+});
+
+describe('the first request for the draws of a round', () => {
+  const early = (roundId: string) => { k.rng.gates.delete(roundId); return k.rng.draw({ roundId, drawSeq: 0, spec: { kind: 'int', purpose: 'spin', min: 0, max: 36 } }); };
+
+  it('is recorded before it is made, and comes after the check that there are none, and the release', async () => {
+    const { roundId } = await k.liveRound();
+    expect(k.rng.gates.get(roundId)).toEqual({ held: true });
+    close();
+    k.rng.calls.length = 0;
+    k.rng.faults.on = async (op, at) => { if (op === 'release' && at === 'before') expect((await k.events(roundId)).at(-1)).toBe('draw_requested'); };
+    expect(await advance(roundId)).toBe('SETTLED');
+    expect(k.rng.calls).toEqual(['listDraws', 'release', 'draw']);
+    const [{ data }] = await k.query(`select data from round_events where round_id = $1 and type = 'drawn'`, [roundId]);
+    expect(data.release).toEqual({ roundId, held: true, afterSeq: expect.any(Number), releasedAt: expect.any(String) });
+  });
+
+  it('a draw that this engine or another one has asked for itself is not mistaken for a stranger’s', async () => {
+    const { roundId } = await k.liveRound();
+    close();
+    k.rng.faults.failNext('draw', 'after', down(ErrorCode.RNG_UNAVAILABLE));
+    expect(await advance(roundId)).toBe('DRAWING');
+    expect(k.rng.log.filter((d) => d.roundId === roundId)).toHaveLength(1);
+    expect(await advance(roundId, k.engine())).toBe('SETTLED');
+    // Another worker draws between the moment at which this one asks for the list and the moment at which it judges it.
+    const b = await k.liveRound();
+    k.skewMs += 20_000;
+    const slow = k.engine({ rng: Object.assign(Object.create(k.rng), { listDraws: async (id: string) => { expect(await advance(id, k.engine({ games: new GameRegistry([{ ...europeanRoulette, resolve: () => { throw new Error('bug'); } }]) }))).toBe('DRAWING'); return k.rng.listDraws(id); } }) });
+    expect(await advance(b.roundId, slow)).toBe('SETTLED');
+  });
+
+  it('voids the round and returns the stakes when a draw is there already, without asking for another', async () => {
+    const { roundId } = await k.liveRound();
+    const p = k.player(1000n);
+    const d = await early(roundId);
+    await place(roundId, p, { selection: straight(d.value as number) });
+    close();
+    k.rng.calls.length = 0;
+    expect(await advance(roundId)).toBe('VOIDED');
+    expect(k.rng.calls).toEqual(['listDraws']);
+    expect(await k.service.rounds.get(roundId)).toMatchObject({ voidReason: 'predrawn' });
+    expect(k.wallet.balance(`player:${p}:cash`)).toBe(1000n);
+    expect(k.failures).toContainEqual(expect.objectContaining({ operation: 'predrawn', roundId }));
+  });
+
+  it('is not made while the RNG service cannot say whether there are draws', async () => {
+    const { roundId } = await k.liveRound();
+    close();
+    k.rng.faults.down.add('listDraws');
+    k.rng.calls.length = 0;
+    expect(await advance(roundId)).toBe('DRAWING');
+    expect(k.rng.calls).toEqual(['listDraws']);
+    k.rng.faults.down.clear();
+    expect(await advance(roundId)).toBe('SETTLED');
+  });
+
+  it('of a round that was voided meanwhile is not made at all', async () => {
+    const { roundId } = await k.liveRound();
+    close();
+    const slow = k.engine({ rng: Object.assign(Object.create(k.rng), { listDraws: async () => { k.skewMs += 120_000; k.rng.faults.down.add('listDraws'); await advance(roundId); k.rng.faults.down.clear(); return []; } }) });
+    k.rng.calls.length = 0;
+    expect(await advance(roundId, slow)).toBe('VOIDED');
+    expect(k.rng.calls).not.toContain('draw');
   });
 });
 

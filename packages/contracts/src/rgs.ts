@@ -7,8 +7,9 @@ export type RoundMode = (typeof ROUND_MODES)[number];
  * - draw_timeout: no result could be drawn before the deadline
  * - not_played: a single-player round whose player never started it
  * - operator: by hand, before drawing began
+ * - predrawn: the RNG service had a draw for the round before the engine asked for one, so that somebody may have known the result
  */
-export const ROUND_VOID_REASONS = ['draw_timeout', 'not_played', 'operator'] as const;
+export const ROUND_VOID_REASONS = ['draw_timeout', 'not_played', 'operator', 'predrawn'] as const;
 export type RoundVoidReason = (typeof ROUND_VOID_REASONS)[number];
 
 /** Tables and configurations of games. Short enough that ids made from them stay within every other limit. */

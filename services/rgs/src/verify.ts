@@ -19,6 +19,8 @@ export type ProblemCode =
   | 'config'
   /** The stored draws and the log of the RNG service, or the registered plan, differ. */
   | 'draw_log'
+  /** The RNG service was asked for a draw before betting had ended: somebody may have known the result while it could be bet on. */
+  | 'drawn_before_lock'
   /** A round without result for which the RNG service has made draws. */
   | 'voided_but_drawn'
   /** The draws do not follow from the seeds of the round, or the seeds from the commitment. */
@@ -63,18 +65,32 @@ export interface VerifierDeps {
   rounds: Rounds;
   rng: Pick<RngPort, 'listDraws'>;
   ledger: Pick<LedgerClient, 'find'>;
+  /** How far the clocks of the engine's database and of the RNG service may differ, and a clock be set back. Default CLOCK_TOLERANCE_MS. */
+  clockToleranceMs?: number;
 }
+
+/** Default tolerance for differences between clocks, in ms. */
+export const CLOCK_TOLERANCE_MS = 1000;
 
 type Entries = Map<string, { reserve: LedgerEntry | null; close: LedgerEntry | null }>;
 const same = (a: unknown, b: unknown): boolean => { try { return fingerprint(a) === fingerprint(b); } catch { return false; } };
 const LEDGER_LOOKUPS = 8;
+
+/** What happens to a round at most once, in this order. */
+const STEPS = ['opened', 'locked', 'drawing', 'draw_requested', 'drawn', 'resolved', 'settling', 'voided', 'settled', 'refunded'];
+/** What can happen more than once or at different times: not before one step, and not after another. */
+const AFTER: Record<string, { from: string; until?: string }> = {
+  bet_accepted: { from: 'opened', until: 'locked' }, bet_settled: { from: 'settling', until: 'voided' }, bet_voided: { from: 'voided', until: 'settled' },
+  bet_cancelled: { from: 'opened', until: 'settled' }, revealed: { from: 'locked' },
+};
 
 /**
  * Works a round out again from what is stored: the pinned configuration, the draws and the bets, and compares the result with the
  * stored outcome and payouts, the history of the round, the log of the RNG service and the entries of the ledger. Changes nothing.
  */
 export class Verifier {
-  constructor(private readonly o: VerifierDeps) {}
+  private readonly tolerance: number;
+  constructor(private readonly o: VerifierDeps) { this.tolerance = o.clockToleranceMs ?? CLOCK_TOLERANCE_MS; }
 
   async verifyRound(roundId: string): Promise<Verification> {
     const { round, bets } = await this.read(roundId);
@@ -112,7 +128,10 @@ export class Verifier {
     for (const p of verifyChain(round.round_id, events, { count: round.events_count, hash: round.events_hash })) problem('chain', p);
 
     const draws = await storedDraws(this.o.pool, round.round_id);
+    const { rows: recorded } = (await this.o.pool.query('select log_seq, created_at from round_draws where round_id = $1 order by idx', [round.round_id])) as { rows: { log_seq: string; created_at: Date }[] };
     this.checkHistory(round, bets, draws, events, (detail) => problem('history', detail));
+    this.checkOrder(round, bets, recorded, events, (detail) => problem('history', detail));
+    for (const d of log ?? []) if (this.tooEarly(round, d, events)) problem('drawn_before_lock', `draw ${d.purpose} ${d.drawSeq} was made before betting had ended`);
 
     // The draws against the plan and the log of the RNG service.
     if (log === null) unchecked.push('draw_log');
@@ -121,7 +140,7 @@ export class Verifier {
       const fits = log.length === draws.length && round.draw_plan.length === draws.length && draws.every((d, i) => {
         const plan = round.draw_plan[i]!;
         const l = log.find((x) => x.drawId === d.drawId);
-        return l !== undefined && l.mode === round.draw_mode && l.purpose === plan.spec.purpose && l.drawSeq === plan.drawSeq && same(l.spec, plan.spec) && same(l.value, d.value) && d.purpose === l.purpose && d.drawSeq === l.drawSeq;
+        return l !== undefined && l.seq === Number(recorded[i]!.log_seq) && l.mode === round.draw_mode && l.purpose === plan.spec.purpose && l.drawSeq === plan.drawSeq && same(l.spec, plan.spec) && same(l.value, d.value) && d.purpose === l.purpose && d.drawSeq === l.drawSeq;
       });
       if (!fits) problem('draw_log', 'the draws of the round, its plan and the log of the RNG service differ');
     }
@@ -193,6 +212,52 @@ export class Verifier {
       const said = closed.get(b.bet_id);
       const expected = b.closed_at === null || b.state === 'REJECTED' ? undefined : `bet_${b.state.toLowerCase()}`;
       if (said?.type !== expected || (expected === 'bet_settled' && said!.data.payout !== b.payout)) problem(`the closing of bet ${b.bet_id}`);
+    }
+  }
+
+  /**
+   * By the position in the log of the RNG service, which needs no clock, and by the time, for which clocks may differ a little. A
+   * round without a recorded release has only the time, and then every millisecond counts.
+   */
+  private tooEarly(round: RoundRow, draw: LoggedDraw, events: RoundEvent[]): boolean {
+    if (round.void_reason === 'predrawn') return true;
+    const ended = round.locked_at ?? events.find((e) => e.type === 'voided')?.at;
+    if (!ended) return true; // betting is still open
+    const release = events.find((e) => e.type === 'drawn')?.data.release as { afterSeq?: unknown } | undefined;
+    const tolerance = release === undefined && round.state !== 'VOIDED' ? 0 : this.tolerance;
+    return (release !== undefined && !(draw.seq > Number(release.afterSeq))) || Date.parse(draw.createdAt) < ended.getTime() - tolerance;
+  }
+
+  /** The order of the events and their times, and the times of the rows that were written together with them. */
+  private checkOrder(round: RoundRow, bets: BetRow[], draws: { log_seq: string; created_at: Date }[], events: RoundEvent[], problem: (detail: string) => void): void {
+    let step = -1;
+    let latest = -Infinity;
+    for (const e of events) {
+      const rank = STEPS.indexOf(e.type);
+      const allowed = AFTER[e.type];
+      if (rank >= 0) { if (rank <= step) problem(`event ${e.seq}, ${e.type}, is out of order`); step = Math.max(step, rank); }
+      else if (!allowed) problem(`event ${e.seq} is of an unknown type`);
+      else if (step < STEPS.indexOf(allowed.from) || (allowed.until !== undefined && step >= STEPS.indexOf(allowed.until))) problem(`event ${e.seq}, ${e.type}, is out of order`);
+      if (e.at.getTime() < latest - this.tolerance) problem(`event ${e.seq} is dated before an earlier one`);
+      latest = Math.max(latest, e.at.getTime());
+    }
+    const at = (type: string): number | undefined => events.find((e) => e.type === type)?.at.getTime();
+    const agree = (what: string, row: Date | null, event: number | undefined) => { if (row?.getTime() !== event) problem(`the time of ${what}`); };
+    agree('the opening', round.opened_at, at('opened'));
+    agree('the lock', round.locked_at, at('locked'));
+    agree('the first request for the draws', round.draw_requested_at, at('draw_requested'));
+    agree('the result', round.resolved_at, at('resolved'));
+    agree('the end of the round', round.finished_at, at(round.state === 'VOIDED' ? 'refunded' : 'settled'));
+    if (round.locked_at !== null && round.draw_deadline_at?.getTime() !== round.locked_at.getTime() + round.draw_deadline_ms) problem('the deadline for the draw');
+    const drawn = events.find((e) => e.type === 'drawn');
+    const positions = ((drawn?.data.draws ?? []) as JsonObject[]).map((d) => String(d.logSeq));
+    if (!same(positions, draws.map((d) => d.log_seq))) problem('the positions of the draws in the log');
+    for (const d of draws) agree('the draws', d.created_at, drawn?.at.getTime());
+    const times = new Map(events.filter((e) => typeof e.data.betId === 'string').map((e) => [`${e.type === 'bet_accepted' ? 'accepted' : 'closed'} ${e.data.betId}`, e.at.getTime()]));
+    for (const b of bets) {
+      agree(`the acceptance of bet ${b.bet_id}`, b.accepted_at, times.get(`accepted ${b.bet_id}`));
+      if (b.state !== 'REJECTED') agree(`the closing of bet ${b.bet_id}`, b.closed_at, times.get(`closed ${b.bet_id}`));
+      if (b.accepted_at !== null && b.accepted_at >= round.closes_at) problem(`bet ${b.bet_id} was accepted after betting had ended`);
     }
   }
 

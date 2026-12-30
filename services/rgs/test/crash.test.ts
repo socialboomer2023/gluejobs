@@ -19,6 +19,7 @@ interface Outcome { crashed: boolean; trace: string[] }
 async function story(mode: 'live' | 'instant', deaths: number[], retry: boolean, bets: { selection: unknown; amount: bigint }[]): Promise<Outcome> {
   let skewMs = 0;
   const now = (t: Date) => new Date(t.getTime() + skewMs);
+  k.rng.now = () => now(new Date());
   const left = [...deaths];
   const trace: string[] = [];
   let crashed = false;

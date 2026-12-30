@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import {
-  DrawRequestSchema, DrawSpecSchema, ErrorCode, PlatformError, RNG_ID_RE, validateDrawValue,
-  type DrawRequest, type DrawResult, type DrawSpec, type LoggedDraw, type ResultProvider,
+  DrawRequestSchema, DrawSpecSchema, ErrorCode, PlatformError, RNG_ID_RE, isIsoInstant, validateDrawValue,
+  type DrawRequest, type DrawResult, type DrawSpec, type LoggedDraw, type ResultProvider, type RoundRelease,
 } from '@gp/contracts';
 
 const DrawResultSchema = z.object({
@@ -14,9 +14,11 @@ const DrawResultSchema = z.object({
   seq: z.number().int().min(1),
 });
 
+const instant = z.string().refine(isIsoInstant);
+
 const LoggedDrawsSchema = z.object({
   draws: z.array(
-    DrawResultSchema.extend({ spec: DrawSpecSchema, hash: z.string().regex(/^[0-9a-f]{64}$/) }).refine((d) => d.spec.purpose === d.purpose && validateDrawValue(d.spec, d.value), 'does not fit its request'),
+    DrawResultSchema.extend({ spec: DrawSpecSchema, hash: z.string().regex(/^[0-9a-f]{64}$/), createdAt: instant }).refine((d) => d.spec.purpose === d.purpose && validateDrawValue(d.spec, d.value), 'does not fit its request'),
   ),
 });
 
@@ -148,6 +150,25 @@ export class HttpRngClient {
     if (!parsed.success) throw unavailable('rng returned a malformed list of draws');
     if (parsed.data.draws.some((d) => d.roundId !== roundId)) throw unavailable('rng answered with draws of another round');
     return parsed.data.draws;
+  }
+
+  /**
+   * Makes the RNG service refuse every draw of the round until `release`. Call it before anybody can know the round id. Safe to
+   * repeat until the release. INVALID_STATE when the round has draws or was released already.
+   */
+  async hold(roundId: string): Promise<{ roundId: string; held: true }> {
+    const parsed = z.object({ roundId: z.literal(roundId), held: z.literal(true) }).safeParse(await this.call('POST', `/v1/rounds/${encodeURIComponent(roundId)}/hold`, {}));
+    if (!parsed.success) throw unavailable('rng did not confirm the hold');
+    return parsed.data;
+  }
+
+  /** Lets the round be drawn. Safe to repeat: the first release counts, and every call gives its answer. */
+  async release(roundId: string): Promise<RoundRelease> {
+    const parsed = z
+      .object({ roundId: z.literal(roundId), held: z.boolean(), afterSeq: z.number().int().min(0), releasedAt: instant })
+      .safeParse(await this.call('POST', `/v1/rounds/${encodeURIComponent(roundId)}/release`, {}));
+    if (!parsed.success) throw unavailable('rng returned a malformed release');
+    return parsed.data;
   }
 
   async close(roundId: string): Promise<{ state: 'CLOSED' | 'REVEALED' }> {

@@ -12,6 +12,7 @@ let instances: RgsService[] = [];
 let skewMs = 0;
 beforeAll(async () => {
   k = await Kit.create('rgs_conc');
+  k.rng.now = () => new Date(Date.now() + skewMs);
   instances = [0, 1].map(() => { const pool = createTransportPool(k.db.url, { onError: () => undefined, connectionTimeoutMs: 15_000 }); pools.push(pool); return k.engine({ pool, now: (t) => new Date(t.getTime() + skewMs) }); });
   await k.service.configs.create({ configKey: 'tight', version: 1, gameId: 'european-roulette', gameVersion: '1.0.0', createdBy: 't', config: { currencies: { USD: { exposureCap: '180035', limits: { default: { min: '1', max: '1000' } } } }, game: {} } });
 });
