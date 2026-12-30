@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { totpCode } from '@gp/auth-kit';
+import { withTx } from '@gp/db';
 import { Kit } from '../test/kit';
 import { ACTIVATION_MS, verifyAudit, type Activation, type AdminChange, type Admins, type Requests } from './index';
 
@@ -136,6 +137,14 @@ describe('with one superadmin', () => {
     const b = await k.me('superadmin');
     await expect(change(a, { type: 'set_roles', adminId: b.me.adminId, roles: ['superadmin', 'finance'] })).rejects.toMatchObject({ detail: { reason: 'second_superadmin_required' } });
   });
+  it('the last superadmin who can log in stays, even if one who cannot is still on the list', async () => {
+    await inTheWay();
+    const [a, b] = [await k.me('superadmin'), await k.me('superadmin')];
+    await k.query(`update admins set password_hash = null, activation_hash = 'x', activation_expires_at = now() where admin_id = $1`, [b.me.adminId]);
+    for (const c of [{ type: 'disable', adminId: a.me.adminId }, { type: 'reset_credentials', adminId: a.me.adminId }, { type: 'set_roles', adminId: a.me.adminId, roles: ['viewer'] }] as AdminChange[]) {
+      await expect(withTx(k.db.pool, (x) => admins.examine(x, b.me, c)), c.type).rejects.toMatchObject({ detail: { reason: 'last_superadmin' } });
+    }
+  });
   it('development goes on alone, and the trail says so', async () => {
     await inTheWay();
     const a = await k.me('superadmin');
@@ -144,9 +153,15 @@ describe('with one superadmin', () => {
     expect(r).toMatchObject({ request: null, credentials: { part: 'whole' } });
     await activate('dev.finance', r.credentials!.activationCode, PASSWORD, k.admins);
     await expect(k.login('dev.finance', PASSWORD)).resolves.toBeTypeOf('string');
+    // With two of them it waits, and may be approved by its maker: that is marked too.
+    await k.me('superadmin');
+    const asked = await change(a, { type: 'create', username: 'dev.finance.two', roles: ['finance'] }, dev);
+    const own = await approve(a, asked.request!.requestId, dev);
+    expect(own).toMatchObject({ request: { selfApproved: true }, credentials: { part: 'second' } });
     const plain = await change(a, { type: 'create', username: 'dev.viewer', roles: ['viewer'] }, dev);
     const detail = async (id: string) => (await k.query(`select detail from admin_audit where target_id = $1 and action = 'admin_created'`, [id]))[0].detail;
     expect(await detail(r.credentials!.adminId!)).toMatchObject({ withoutSecondPerson: true });
+    expect(await detail(own.credentials!.adminId!)).toMatchObject({ withoutSecondPerson: true });
     expect(await detail(plain.credentials!.adminId!)).not.toHaveProperty('withoutSecondPerson');
   });
 });
@@ -175,6 +190,11 @@ describe('the first login', () => {
     expect(await status(c.adminId!)).toMatchObject({ activation_hash: null, activation_totp_sealed: null, must_change_password: false });
     expect(await k.auditOf(c.adminId!)).toEqual(expect.arrayContaining(['admin_created', 'login_failed', 'admin_activated']));
     expect(JSON.stringify(await k.query('select * from admin_audit'))).not.toContain(secret);
+  });
+  it('is done once, also without a second factor and at the same moment', async () => {
+    const c = await fresh('both.at.once');
+    const r = await Promise.allSettled(['the first password here', 'the other password here'].map((password) => k.admins.activate({ username: c.username, code: c.activationCode, password }, FROM)));
+    expect(r.filter((x) => x.status === 'fulfilled')).toHaveLength(1);
   });
   it('is refused after its time, for a disabled account and after five guesses, and says the same each time', async () => {
     const [late, off, guessed] = [await fresh('too.late'), await fresh('is.off'), await fresh('is.guessed')];

@@ -35,7 +35,7 @@ describe.each(['dev', 'built'] as const)('the web server, %s', (mode) => {
   beforeAll(async () => {
     const common = { configFile, logLevel: 'silent' as const, cacheDir: join(dir, 'cache') };
     if (mode === 'dev') {
-      const s = await createServer({ ...common, optimizeDeps: { noDiscovery: true }, server: { port: 0, strictPort: false, hmr: false, watch: null } });
+      const s = await createServer({ ...common, optimizeDeps: { noDiscovery: true }, server: { port: 0, strictPort: false, watch: null } });
       await s.listen();
       base = `http://127.0.0.1:${(s.httpServer!.address() as AddressInfo).port}`;
       stop = () => s.close();

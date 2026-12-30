@@ -211,7 +211,7 @@ it('every state that a request reaches is told once, for the counters', async ()
 
 describe('a maker who is not allowed any more', () => {
   it.each([
-    ['is disabled', `update admins set status = 'disabled' where admin_id = $1`], ['has lost the role', `delete from admin_roles where admin_id = $1`], ['has to set up their login again', `update admins set password_hash = null, activation_hash = 'x', activation_expires_at = now() where admin_id = $1`],
+    ['is disabled', `update admins set status = 'disabled' where admin_id = $1`], ['has lost the role', `delete from admin_roles where admin_id = $1`], ['has another role now', `update admin_roles set role = 'viewer' where admin_id = $1`], ['has to set up their login again', `update admins set password_hash = null, activation_hash = 'x', activation_expires_at = now() where admin_id = $1`],
   ])('%s: nobody can approve what they have asked for, only reject it', async (_, sql) => {
     await people();
     const r = await adjust({ amount: 5_000n });

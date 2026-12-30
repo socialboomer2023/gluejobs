@@ -384,7 +384,7 @@ export class Admins {
     const { rows: [a] } = await this.pool.query('select * from admins where username_key = $1', [keyOf(q.username)]);
     const now = await this.clock.now(this.pool);
     const code = plainCode(q.code);
-    const right = a?.activation_hash != null && code.length === 2 * HALF && activationHash(halfHash(code.slice(0, HALF)), halfHash(code.slice(HALF))) === a.activation_hash;
+    const right = a?.activation_hash != null && activationHash(halfHash(code.slice(0, HALF)), halfHash(code.slice(HALF))) === a.activation_hash;
     const reason = !a ? 'unknown' : !right ? 'code' : a.status !== 'active' ? 'disabled' : a.activation_expires_at <= now ? 'expired' : null;
     if (reason !== null) {
       if (a) await this.note({ id: a.admin_id, name: a.username, ...from }, { action: 'activation_failed', target: { type: 'admin', id: a.admin_id }, detail: { reason } });
