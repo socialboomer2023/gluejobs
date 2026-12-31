@@ -3,9 +3,12 @@ import { ApiError, messageOf, newKey } from '../shared/api';
 import { moneyText } from '../shared/money';
 import { Button, Field, Notice, useAction } from '../shared/ui';
 import { Actions, HandTable } from './Blackjack';
-import { applyEvent, deciding, newer, roundOf, secondsUntil, sums, type OwnSeat, type Round, type RoundAnswer } from './blackjackModel';
+import { applyEvent, deciding, newer, roundOf, secondsUntil, sums, totalText, type OwnSeat, type Round, type RoundAnswer } from './blackjackModel';
 import { Live } from './live';
 import { useSession } from './session';
+import { sumOf } from './tableShow';
+import { TableSwitches, useSwitches, useTableShow } from './useTableShow';
+import './table.css';
 
 interface OwnAnswer { round: RoundAnswer; seats: OwnSeat[] }
 const CHIPS = [1n, 5n, 25n, 100n];
@@ -75,6 +78,15 @@ export function BlackjackPage({ tableId, solo }: { tableId: string; solo: boolea
   const nextView = round?.hand?.seats.find((s) => s.seat === next?.seat);
   const { staked, paid } = sums(seats);
 
+  const switches = useSwitches();
+  /** Bets are closed by the clock a moment before the server says so. */
+  const closed = !solo && round?.state === 'OPEN' && secondsUntil(round.closesAt, now, clock) === 0;
+  const seen = useMemo(() => (closed && round ? { ...round, state: 'LOCKED' as const } : round), [closed, round]);
+  const ownSeats = useMemo(() => (solo ? [0] : seats.map((s) => s.seat)), [seats, solo]);
+  const { beat, moving, caughtUp } = useTableShow(seen, { solo, own: ownSeats, urgent: next !== undefined, still: switches.still, sound: switches.sound });
+  const nextHand = nextView?.hands[nextView.active ?? 0];
+  const about = nextHand && round?.hand ? `You have ${totalText(nextHand)}, the dealer shows ${sumOf(round.hand.dealer.cards).soft ? 'an ace' : round.hand.dealer.total}.` : undefined;
+
   /** A request keeps its key for as long as nobody knows what became of it, so that sending it again does nothing twice. */
   const keys = useRef(new Map<string, string>());
   const keyed = async <T,>(name: string, send: (key: string) => Promise<T>): Promise<T> => {
@@ -107,20 +119,21 @@ export function BlackjackPage({ tableId, solo }: { tableId: string; solo: boolea
 
   const left = secondsUntil(round?.closesAt, now, clock);
   const money = (n: bigint) => moneyText(n, currency.exponent, code);
-  const status = !round ? 'Waiting for the next round' : round.state === 'VOIDED' ? 'Nobody has bet, or the round was called off' : over(round) ? 'The hand is over'
-    : round.state === 'OPEN' ? (solo ? 'Place your bet' : left > 0 ? `Place your bets: ${left} s` : 'No more bets') : next ? 'Your turn' : round.state === 'PLAYING' ? 'Others are deciding' : 'Dealing';
-  const outcome = !over(round) || paid === null ? null : paid > staked ? `You get ${money(paid)}` : paid === staked ? `Your stake comes back: ${money(paid)}` : paid > 0n ? `You get ${money(paid)} back` : 'No win this time';
+  const status = !round ? 'Waiting for the next round' : round.state === 'VOIDED' ? 'Nobody has bet, or the round was called off' : over(round) ? (caughtUp ? 'The hand is over' : 'The dealer plays')
+    : round.state === 'OPEN' ? (solo ? 'Place your bet' : left > 0 ? `Place your bets: ${left} s` : 'No more bets') : next ? 'Your turn' : round.state === 'PLAYING' && (caughtUp || round.hand?.version !== 0) ? 'Others are deciding' : 'Dealing';
+  // The cards tell it first.
+  const outcome = !caughtUp || !over(round) || paid === null ? null : paid > staked ? `You get ${money(paid)}` : paid === staked ? `Your stake comes back: ${money(paid)}` : paid > 0n ? `You get ${money(paid)} back` : 'No win this time';
   return (
     <div className="table-page blackjack">
       <h1>Blackjack {solo && <span className="tag">just you</span>}</h1>
       <section className="card" aria-label="Round">
         <strong data-testid="round-state">{status}</strong>
-        <p aria-live="polite" data-testid="outcome" className={paid !== null && paid > staked ? 'win' : 'hint'}>{outcome}</p>
+        <p aria-live="polite" data-testid="outcome" className={outcome && paid !== null && paid > staked ? 'win' : 'hint'}>{outcome}</p>
         {connection === 'connecting' && <p className="hint">Connecting …</p>}
       </section>
       {error && <Notice kind="error">{error}</Notice>}
-      <HandTable seats={round?.seats ?? 1} hand={round?.hand ?? null} taken={round?.taken ?? []} own={seats} exponent={currency.exponent} left={(by) => secondsUntil(by, now, clock)} stake={money(stake)} onSit={!solo && betting && stake > 0n && !sit.busy ? (n) => void sit.go(n) : null} />
-      {next && nextView && <Actions seat={next} several={seats.length > 1} exponent={currency.exponent} seconds={secondsUntil(nextView.decideBy, now, clock)} busy={act.busy} onAct={(a) => void act.go(a)} />}
+      <HandTable seats={round?.seats ?? 1} hand={round?.hand ?? null} beat={beat} moving={moving} taken={round?.taken ?? []} own={seats} alone={solo} exponent={currency.exponent} left={(by) => secondsUntil(by, now, clock)} stake={money(stake)} onSit={!solo && betting && stake > 0n && !sit.busy ? (n) => void sit.go(n) : null} />
+      {next && nextView && <Actions seat={next} several={seats.length > 1} about={about} exponent={currency.exponent} seconds={secondsUntil(nextView.decideBy, now, clock)} busy={act.busy} onAct={(a) => void act.go(a)} />}
       {(sit.error ?? deal.error ?? again.error ?? act.error) && <Notice kind="error">{sit.error ?? deal.error ?? again.error ?? act.error}</Notice>}
       {round?.state === 'OPEN' && (
         <section className="card stake" aria-label="Your stake">
@@ -132,6 +145,7 @@ export function BlackjackPage({ tableId, solo }: { tableId: string; solo: boolea
         </section>
       )}
       {solo && over(round) && <Button kind="primary" busy={again.busy} onClick={() => void again.go()}>Next hand</Button>}
+      <TableSwitches {...switches} />
       {solo && round && (
         <details className="card">
           <summary>How to check that this hand is fair</summary>

@@ -28,6 +28,10 @@ describe('the table', () => {
     expect(screen.getByTestId('seat-0').textContent).toContain('Insured');
     expect(screen.getByTestId('seat-1').textContent).toContain('Empty');
   });
+  it('for one player says "you" as soon as there are cards, before the stake is known here', () => {
+    show({ seats: 1, own: [], alone: true });
+    expect(screen.getByRole('list', { name: 'Cards of you' })).toBeDefined();
+  });
   it('shows the results in words', () => {
     show({ hand: { ...HAND, phase: 'done', dealer: { cards: ['9D', 'TS'], hidden: 0, total: 19, soft: false, blackjack: false }, seats: [{ ...HAND.seats[0]!, hands: [{ ...HAND.seats[0]!.hands[0]!, result: 'win' }] }, { ...HAND.seats[1]!, decideBy: null, active: null, hands: [{ ...card, cards: ['8S', 'TH'], result: 'lose' }, { ...card, cards: ['8H', '8C', '9C'], total: 25, state: 'bust', doubled: true, result: 'bust' }] }] } });
     expect(screen.getByTestId('seat-0').textContent).toContain('Wins');
