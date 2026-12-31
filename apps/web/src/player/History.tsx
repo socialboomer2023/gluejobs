@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { changeText, moneyText } from '../shared/money';
 import { Button, Notice, useAction, useLoaded, when } from '../shared/ui';
-import { BET_TYPES } from './blackjack';
+import { BET_TYPES } from './blackjackModel';
 import { selectionText, type Selection } from './roulette';
 import { useSession } from './session';
 

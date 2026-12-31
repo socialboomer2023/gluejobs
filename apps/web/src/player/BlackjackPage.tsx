@@ -3,7 +3,7 @@ import { ApiError, messageOf, newKey } from '../shared/api';
 import { moneyText } from '../shared/money';
 import { Button, Field, Notice, useAction } from '../shared/ui';
 import { Actions, HandTable } from './Blackjack';
-import { applyEvent, deciding, newer, roundOf, secondsUntil, sums, type OwnSeat, type Round, type RoundAnswer } from './blackjack';
+import { applyEvent, deciding, newer, roundOf, secondsUntil, sums, type OwnSeat, type Round, type RoundAnswer } from './blackjackModel';
 import { Live } from './live';
 import { useSession } from './session';
 

@@ -1,7 +1,7 @@
 import type { HandView } from '@gp/contracts';
 import { moneyText } from '../shared/money';
 import { Button } from '../shared/ui';
-import { ACTIONS, RESULTS, cardText, totalText, type OwnSeat } from './blackjack';
+import { ACTIONS, RESULTS, cardText, totalText, type OwnSeat } from './blackjackModel';
 
 export function Card({ card }: { card: string }) {
   const { rank, sign, name, red } = cardText(card);

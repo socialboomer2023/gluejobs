@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HandView } from '@gp/contracts';
 import { Actions, HandTable, type TableProps } from './Blackjack';
-import type { OwnSeat } from './blackjack';
+import type { OwnSeat } from './blackjackModel';
 
 afterEach(cleanup);
 const card = { total: 16, soft: false, state: 'playing', doubled: false, result: null } as const;

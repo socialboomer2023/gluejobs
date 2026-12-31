@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { HandView } from '@gp/contracts';
 import { cardOf } from '@gp/game-blackjack';
-import { applyEvent, cardText, deciding, newer, roundOf, secondsUntil, sums, totalText, type OwnSeat, type Round } from './blackjack';
+import { applyEvent, cardText, deciding, newer, roundOf, secondsUntil, sums, totalText, type OwnSeat, type Round } from './blackjackModel';
 
 const hand = (version: number, phase: HandView['phase'] = 'playing'): HandView => ({ version, phase, commitment: 'c'.repeat(64), dealer: { cards: ['9D'], hidden: 1, total: 9, soft: false, blackjack: false }, seats: [{ seat: 0, turn: version, active: 0, insured: null, decideBy: null, hands: [{ cards: ['TH', '6S'], total: 16, soft: false, state: 'playing', doubled: false, result: null }] }] });
 const round = (o: Partial<Round> = {}): Round => ({ roundId: 'r2', sequence: 2, state: 'OPEN', closesAt: 'x', seats: 5, taken: [], hand: null, commitment: null, serverSeed: null, ...o });
