@@ -130,6 +130,47 @@ describe.skipIf(!HAS_KAFKA)('the whole platform over real Kafka', () => {
     console.log(`blackjack under SIGKILL: ${bets} stakes, ${(await rgs!.runtime.status()).rtpConsumer.duplicates} duplicates recognised, ${JSON.stringify(rows)}`);
   });
 
+  it('baccarat: engines killed with SIGKILL between shuffling and storing the shoe, between payment and record, and at the cut card, lose nothing; so do consumers', async () => {
+    await start({ pollMs: 3_600_000 });
+    await w.setUpShoes(rgs!);
+    const { rounds, advancer } = rgs!.runtime.service;
+    const consumers = Promise.all([child('consumer', 2), child('consumer', 4)]);
+    let dead = false;
+    void consumers.then(() => { dead = true; });
+    const state = async (roundId: string) => (await call(rgs!, 'GET', `/v1/rounds/${roundId}`)).body;
+    const finish = (roundId: string) => until(async () => { await advancer.runDue(); w.skewMs += 200; return (await state(roundId)).finishedAt !== null; }, 'the survivor to finish the round', 90_000);
+    const shoes = new Set<string>();
+    let bets = 0;
+    let killed = 0;
+    for (let n = 0; n < 9 || !dead || shoes.size < 3; n++) {
+      await until(async () => { await rounds.openDue(); return (await rounds.current('shoes'))?.state === 'OPEN'; }, 'the next round', 30_000);
+      const { roundId, shoe } = (await rounds.current('shoes'))!;
+      if (shoe!.preparing) {
+        // It dies when the RNG service has given the order, and before the engine has stored it.
+        expect(await child('dealer', 1)).toBe('SIGKILL');
+        expect((await state(roundId)).results).toBeNull();
+        killed++;
+        w.skewMs += 1_000;
+        await finish(roundId);
+        shoes.add(roundId);
+        continue;
+      }
+      expect(shoe!.commitment).toBe((await state(shoe!.roundId)).shoe.commitment);
+      const ids = await players(6);
+      for (const [i, playerId] of ids.entries()) expect((await call(rgs!, 'POST', `/v1/rounds/${roundId}/bets`, { playerId, betKey: 'b', currency: 'USD', amount: '100', selection: { type: ['player', 'banker', 'tie', 'player_pair', 'banker_pair', 'either_pair'][i] } })).status).toBe(201);
+      w.skewMs += 61_000;
+      if (n % 2 === 1) { expect(await child('engine', 1 + (n % 5))).toBe('SIGKILL'); killed++; }
+      w.skewMs += 1_000;
+      await finish(roundId);
+      bets += 6;
+    }
+    expect(await consumers).toEqual(['SIGKILL', 'SIGKILL']);
+    await expectAgreement(bets);
+    const { rows: [drawn] } = await w.rngDb.pool.query(`select count(*)::int as n from draw_log where round_id = any($1)`, [[...shoes]]);
+    expect(drawn.n, 'one shuffle and one salt for each shoe, however often an engine has died over it').toBe(shoes.size * 2);
+    console.log(`baccarat under SIGKILL: ${bets} bets, ${shoes.size} shoes, ${killed} engines killed, ${(await rgs!.runtime.status()).rtpConsumer.duplicates} duplicates recognised`);
+  });
+
   it.skipIf(!CAN_KILL_KAFKA)('Kafka killed under load: rounds go on, and the totals catch up', async () => {
     await start();
     const ids = await players(6);

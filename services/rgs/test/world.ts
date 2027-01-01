@@ -11,7 +11,7 @@ import { HttpRngClient } from '@gp/rng-client';
 import { HttpWalletClient } from '@gp/wallet-client';
 import { World, type Instance } from '../../rules/test/world';
 import { RTP_GROUP, RTP_TOPICS, RgsRuntime, buildRgsApp, productionGames, rgsMigrations, type FailureInfo, type RuntimeOptions } from '../src/index';
-import { ROULETTE_CONFIG, blackjackConfig } from './kit';
+import { ROULETTE_CONFIG, baccaratConfig, blackjackConfig } from './kit';
 
 /** An HTTP app that can be stopped and come back under its old address. */
 export class Server {
@@ -93,6 +93,15 @@ export class Platform {
     await make('bj-solo', { decks: 4, seats: 1, maxSeatsPerPlayer: 1, maxHands: 3 });
     await call(i, 'POST', '/v1/tables', { tableId: 'hands', configKey: 'bj-live', mode: 'live', bettingWindowMs: 60_000, cadenceMs: 60_000, drawDeadlineMs: 60_000, decisionMs: 60_000, actor: 'ops' });
     await call(i, 'POST', '/v1/tables', { tableId: 'hands-solo', configKey: 'bj-solo', mode: 'instant', bettingWindowMs: 60_000, drawDeadlineMs: 60_000, decisionMs: 60_000, actor: 'ops' });
+  }
+
+  /** A live table of baccarat whose shoe serves some rounds, and one for a single player. */
+  async setUpShoes(i: RgsInstance): Promise<void> {
+    const make = async (configKey: string, game: object) => { const r = await call(i, 'POST', '/v1/game-configs', { configKey, version: 1, gameId: 'baccarat', gameVersion: '1.0.0', config: baccaratConfig(game), createdBy: 'ops' }); if (r.status !== 201) throw new Error(JSON.stringify(r.body)); };
+    await make('bac-live', { cutCard: 24, eitherPairPays: 5 });
+    await make('bac-solo', { cutCard: null });
+    await call(i, 'POST', '/v1/tables', { tableId: 'shoes', configKey: 'bac-live', mode: 'live', bettingWindowMs: 60_000, cadenceMs: 60_000, drawDeadlineMs: 60_000, actor: 'ops' });
+    await call(i, 'POST', '/v1/tables', { tableId: 'shoes-solo', configKey: 'bac-solo', mode: 'instant', bettingWindowMs: 60_000, drawDeadlineMs: 60_000, actor: 'ops' });
   }
 
   async fund(playerId: string, amount: string): Promise<void> {
