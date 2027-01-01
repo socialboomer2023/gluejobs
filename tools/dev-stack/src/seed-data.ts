@@ -6,7 +6,7 @@ import { createTransportPool } from '@gp/db';
 import { createServiceIdentity } from '@gp/http-kit';
 import type { EnvSource } from '@gp/service-kit';
 import { defineCurrency } from '@gp/wallet';
-import { DEMO_BACCARAT, DEMO_BLACKJACK, DEMO_GAME, DEMO_RTP_BOUNDS, DEMO_RULES, demoTables } from './demo-data';
+import { DEMO_BACCARAT, DEMO_BLACKJACK, DEMO_GAME, DEMO_RTP_BOUNDS, DEMO_RULES, DEMO_WHEEL, demoTables } from './demo-data';
 import { DEMO_CURRENCIES, serviceKey, type AppService, type Ports, type Secrets } from './settings';
 
 export interface SeedOptions { secrets: Secrets; ports: Ports; envs: Record<AppService, EnvSource>; windowMs?: number; pauseMs?: number; say?: (line: string) => void }
@@ -34,10 +34,10 @@ export async function seed({ secrets, ports, envs, windowMs = 20_000, pauseMs, s
   await call('rules', 'POST', '/v1/configs', { scope: 'global', scopeKey: '*', version: 1, rules: DEMO_RULES, createdBy: 'dev-seed' }, [409]);
   const { versions } = await call('rgs', 'GET', '/v1/platform/rtp-bounds');
   for (const b of DEMO_RTP_BOUNDS) if (versions.length < b.version) await call('rgs', 'POST', '/v1/platform/rtp-bounds', b);
-  for (const g of [DEMO_GAME, ...DEMO_BLACKJACK, ...DEMO_BACCARAT]) await call('rgs', 'POST', '/v1/game-configs', g, [409]);
+  for (const g of [DEMO_GAME, ...DEMO_BLACKJACK, ...DEMO_BACCARAT, DEMO_WHEEL]) await call('rgs', 'POST', '/v1/game-configs', g, [409]);
   const { tables } = await call('rgs', 'GET', '/v1/tables');
   for (const t of demoTables(windowMs, pauseMs)) if (!tables.some((x: { tableId: string }) => x.tableId === t.tableId)) await call('rgs', 'POST', '/v1/tables', t);
-  say('Rules, RTP bounds, roulette, blackjack, baccarat and their tables: PLACEHOLDER values for development.');
+  say('Rules, RTP bounds, roulette, blackjack, baccarat, the money wheel and their tables: PLACEHOLDER values for development.');
 
   await until(async () => (await fetch(`http://127.0.0.1:${ports.rules}/ready`)).ok, 'the rules service to open', 60_000);
 

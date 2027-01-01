@@ -1,3 +1,5 @@
+import { EXAMPLE_WHEEL } from '@gp/game-money-wheel';
+
 // Every value here is a PLACEHOLDER to try the platform with. What a licence demands is not known yet and must replace them.
 
 const MINUTE = 60_000;
@@ -47,6 +49,22 @@ const baccarat = (configKey: string, game: object) => ({
 /** The cut card lies 14 cards before the end. */
 export const DEMO_BACCARAT = [baccarat('baccarat-demo', { cutCard: 402 }), baccarat('baccarat-solo-demo', { cutCard: null })];
 
+/**
+ * A bonus can pay 20 000 to 1. So no player gets more than 500 000.00 from a round, and a round takes no bet that could make it cost more than
+ * 10 000 000.00.
+ */
+export const DEMO_WHEEL = {
+  configKey: 'wheel-demo', version: 1, gameId: 'money-wheel', gameVersion: '1.0.0', createdBy: 'dev-seed',
+  config: {
+    rtpBounds: { minBps: 9_400, maxBps: 9_700 },
+    currencies: both({
+      exposureCap: '1000000000', maxWin: '50000000',
+      limits: { default: { min: '10', max: '10000' }, number_1: { min: '10', max: '100000' }, number_2: { min: '10', max: '100000' }, number_5: { min: '10', max: '50000' }, number_10: { min: '10', max: '25000' } },
+    }),
+    game: EXAMPLE_WHEEL,
+  },
+};
+
 /** `windowMs`: how long bets are taken. `pauseMs`: from then until the next round, so that people see the result. */
 export const demoTables = (windowMs: number, pauseMs = 8_000) => [
   { tableId: 'roulette-live', configKey: 'roulette-demo', mode: 'live', bettingWindowMs: windowMs, cadenceMs: windowMs + pauseMs, drawDeadlineMs: 60_000, actor: 'dev-seed' },
@@ -55,4 +73,6 @@ export const demoTables = (windowMs: number, pauseMs = 8_000) => [
   { tableId: 'blackjack-solo', configKey: 'blackjack-solo-demo', mode: 'instant', bettingWindowMs: 10 * MINUTE, drawDeadlineMs: 60_000, decisionMs: 5 * MINUTE, actor: 'dev-seed' },
   { tableId: 'baccarat-live', configKey: 'baccarat-demo', mode: 'live', bettingWindowMs: windowMs, cadenceMs: windowMs + pauseMs, drawDeadlineMs: 60_000, resultPauseMs: pauseMs, actor: 'dev-seed' },
   { tableId: 'baccarat-solo', configKey: 'baccarat-solo-demo', mode: 'instant', bettingWindowMs: 10 * MINUTE, drawDeadlineMs: 60_000, actor: 'dev-seed' },
+  // The time for the wheel and the bonus comes on top: it is in the configuration of the game.
+  { tableId: 'wheel-live', configKey: 'wheel-demo', mode: 'live', bettingWindowMs: windowMs, cadenceMs: windowMs, drawDeadlineMs: 60_000, resultPauseMs: Math.min(pauseMs, 5_000), actor: 'dev-seed' },
 ];

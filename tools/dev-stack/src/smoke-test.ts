@@ -126,6 +126,21 @@ export async function smoke(o: SmokeOptions): Promise<{ playerId: string; balanc
     check((await ok(o.gateway, 'GET', '/v1/tables/baccarat-live/results', token)).results.length > 0, 'the scoreboard of the live table');
     say(`played a round of baccarat: ${winner}, ${punters.total} to ${bank.total}; the seed fits the commitment, and the live table has bound its shoe`);
 
+    // ---- a round at the money wheel ----
+    const chest = (await cash()).cash;
+    let wheel: any;
+    await until(async () => { wheel = (await ok(o.gateway, 'GET', '/v1/tables/wheel-live/round', token)).round; return wheel?.state === 'OPEN' && wheel.bettingMsLeft > 2_000; }, 'a round of the wheel that takes bets', 120_000);
+    check(wheel.draws.length === 0 && wheel.bonus === undefined && wheel.drawPlan.at(-1).spec.purpose === 'wheel', 'nothing is drawn while bets are taken, and the plan is public');
+    const kinds = ['number_1', 'number_2', 'number_5', 'number_10', 'coin_flip', 'target_hunt', 'pachinko', 'grand_wheel'];
+    for (const type of kinds) await ok(o.gateway, 'POST', `/v1/rounds/${wheel.roundId}/bets`, token, { betKey: randomUUID(), currency: CURRENCY, amount: '100', selection: { type } });
+    await until(async () => { wheel = await ok(o.gateway, 'GET', `/v1/rounds/${wheel.roundId}`, token); return wheel.state === 'SETTLED'; }, 'the round of the wheel to be paid', 180_000);
+    const { wheel: stop, bonus, multiplier, topSlot, topSlotHit } = wheel.results;
+    const plain = (bonus?.multiplier ?? Number(stop.segment.slice(7))) * (topSlotHit ? topSlot.multiplier : 1);
+    check(multiplier === Math.min(plain, 20_000) && wheel.draws.length > (bonus ? 4 : 2), 'the multiplier is that of the segment, the top slot and the bonus');
+    balance = chest - 800n + 100n * BigInt(multiplier + 1);
+    await until(async () => { const b = await cash(); return b.cash === balance && b.reserved === 0n; }, `the balance after the wheel: ${stop.segment} pays ${multiplier} to 1`);
+    say(`bet on everything at the money wheel: it stopped at ${stop.segment}, which paid ${multiplier} to 1`);
+
     // ---- back office ----
     const enter = async (who: { username: string; password: string }) => (await ok(o.backoffice, 'POST', '/v1/auth/login', undefined, who)).token as string;
     const admin = await enter(o.admin);

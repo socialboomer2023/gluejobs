@@ -2,6 +2,7 @@ import { InMemoryBroker } from '@gp/broker';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import type { EnvSource } from '@gp/service-kit';
 import { createServiceIdentity } from '@gp/http-kit';
+import { EXAMPLE_WHEEL, type Kind, type Wheel } from '@gp/game-money-wheel';
 import { DEFINITIONS, completeSecrets, environments, freePorts, seed, serviceKey, startAll, type AppService, type Ports, type SeedOptions, type SeedResult } from '../src/index';
 
 /**
@@ -39,7 +40,14 @@ export async function startPlatform(label: string, o: { only?: Partial<Record<Ap
       await operator('POST', '/v1/game-configs', { configKey: tableId, version: 1, gameId: 'baccarat-scripted', gameVersion: '1.0.0', createdBy: 'test', config: { currencies: { DEMO: { exposureCap: '100000000', limits: { default: { min: '100', max: '50000' } } } }, game: { eitherPairPays: 5, script: script.split(' ') } } });
       await operator('POST', '/v1/tables', { tableId, configKey: tableId, mode: 'instant', bettingWindowMs: 600_000, drawDeadlineMs: 60_000, actor: 'test' });
     };
-    return { dbs, secrets, log, ports, envs, people, stop, operator, scriptedTable, scriptedBaccarat };
+    /** A live table with a wheel that always stops at `segment`, with further draws by purpose. Its rounds go on until it is closed. */
+    const scriptedWheel = async (tableId: string, segment: Kind, script: object = {}, t: { windowMs?: number; pauseMs?: number; show?: Partial<Wheel['show']>; currency?: object } = {}) => {
+      const game = { ...EXAMPLE_WHEEL, show: { ...EXAMPLE_WHEEL.show, ...t.show }, script: { top_slot_segment: [8], top_slot_multiplier: [0], wheel: [EXAMPLE_WHEEL.wheel.indexOf(segment)], ...script } };
+      await operator('POST', '/v1/game-configs', { configKey: tableId, version: 1, gameId: 'money-wheel-scripted', gameVersion: '1.0.0', createdBy: 'test', config: { currencies: { DEMO: { exposureCap: '1000000000', maxWin: '50000000', limits: { default: { min: '100', max: '10000' } }, ...t.currency } }, game } });
+      const windowMs = t.windowMs ?? 3_000;
+      await operator('POST', '/v1/tables', { tableId, configKey: tableId, mode: 'live', bettingWindowMs: windowMs, cadenceMs: windowMs, drawDeadlineMs: 60_000, resultPauseMs: t.pauseMs ?? 500, actor: 'test' });
+    };
+    return { dbs, secrets, log, ports, envs, people, stop, operator, scriptedTable, scriptedBaccarat, scriptedWheel };
   } catch (e) { await stop(); throw e; }
 }
 export type Platform = Awaited<ReturnType<typeof startPlatform>>;

@@ -11,6 +11,7 @@
     "@gp/broker": "*",
     "@gp/cashier": "*",
     "@gp/db": "*",
+    "@gp/game-money-wheel": "*",
     "@gp/gateway": "*",
     "@gp/http-kit": "*",
     "@gp/ledger": "*",

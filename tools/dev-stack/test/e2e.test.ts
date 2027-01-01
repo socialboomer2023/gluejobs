@@ -63,11 +63,12 @@ describe('the platform', () => {
       gateway: `http://127.0.0.1:${ports.gateway}`, backoffice: `http://127.0.0.1:${ports.backoffice}`, origin, admin: people.admin!, approver: people.approver!, say: (l) => lines.push(l),
       ledgerAudit: (c) => operatorCall('ledger', `/v1/audit/${c}`),
     });
-    expect(lines).toHaveLength(7);
+    expect(lines).toHaveLength(8);
     expect(lines[3]).toContain('played a hand of blackjack');
     expect(lines[4]).toContain('played a round of baccarat');
-    expect(lines[5]).toContain('added 12.34 alone and 200.00 with a second person');
-  }, 60_000);
+    expect(lines[5]).toContain('bet on everything at the money wheel');
+    expect(lines[6]).toContain('added 12.34 alone and 200.00 with a second person');
+  }, 180_000);
 
   it('an exclusion holds everywhere: no deposit, no bet, and a credit only as an exception', async () => {
     const p = await register();
@@ -372,6 +373,124 @@ describe('baccarat', () => {
       expect(said).not.toMatch(new RegExp(`${a.playerId}|${roundId}`));
       expect(heard.filter((m) => m.type === 'event' && m.channel === 'table:baccarat-solo')).toEqual([]);
     } finally { socket.close(); }
+  }, 120_000);
+});
+
+describe('the money wheel', () => {
+  const place = (token: string, roundId: string, type: string, amount = '1000', more: object = {}) => http('gateway', 'POST', `/v1/rounds/${roundId}/bets`, token, { betKey: randomUUID(), currency: 'DEMO', amount, selection: { type, ...more } });
+  const quick = { show: { spinMs: 400, repeatMs: 100, bonusMs: { coin_flip: 200, target_hunt: 200, pachinko: 200, grand_wheel: 200 } } };
+  const openRound = async (token: string, tableId: string, leftMs = 1_500): Promise<any> => {
+    let r: any;
+    await until(async () => { r = (await http('gateway', 'GET', `/v1/tables/${tableId}/round`, token)).body.round; return r?.state === 'OPEN' && r.bettingMsLeft > leftMs; }, `a round at ${tableId}`, 60_000);
+    return r;
+  };
+  const closeTable = (tableId: string) => platform.operator('PATCH', `/v1/tables/${tableId}`, { status: 'closed', actor: 'test' });
+  const ended = async (token: string, roundId: string): Promise<any> => { let r: any; await until(async () => { r = (await http('gateway', 'GET', `/v1/rounds/${roundId}`, token)).body; return r.finishedAt !== null; }, 'the end of the round', 60_000); return r; };
+  const verified = async (roundId: string) => expect(await platform.operator('POST', `/v1/audit/rounds/${roundId}/verify`, {})).toMatchObject({ ok: true, finished: true, problems: [], unchecked: [] });
+
+  it('a number and every bonus move real money as the wheel says, the most that can be won included, and the rounds verify', async () => {
+    const row = Array.from({ length: 16 }, (_, i) => i);
+    const cells = Array.from({ length: 48 }, (_, i) => i);
+    await Promise.all([
+      platform.scriptedWheel('w-five', 'number_5', { top_slot_segment: [2], top_slot_multiplier: [5] }, quick),
+      platform.scriptedWheel('w-coin', 'coin_flip', { coin_red: [0], coin_blue: [10], coin_side: [1] }, quick),
+      platform.scriptedWheel('w-hunt', 'target_hunt', { hunt_grid: [cells], hunt_target: [47], top_slot_segment: [5], top_slot_multiplier: [1] }, quick),
+      platform.scriptedWheel('w-puck', 'pachinko', { pachinko_slots: [row], pachinko_drop: [14, 15, 13] }, quick),
+      platform.scriptedWheel('w-grand', 'grand_wheel', { grand_spin: [9, 17, 0] }, { ...quick, currency: { maxWin: '1000000', limits: { default: { min: '100', max: '1000' } } } }),
+    ]);
+    const p = await register();
+    expect((await p.deposit('50000')).state).toBe('CREDITED');
+    let cash = 50_000n;
+    const play = async (tableId: string, type: string, pays: bigint, gets = 1_000n * (pays + 1n)) => {
+      const { roundId } = await openRound(p.token, tableId);
+      await closeTable(tableId);
+      for (const t of [type, type === 'number_1' ? 'number_2' : 'number_1']) expect((await place(p.token, roundId, t)).status).toBe(201);
+      const r = await ended(p.token, roundId);
+      expect(r.results, tableId).toMatchObject({ wheel: { segment: type }, multiplier: Number(pays) });
+      cash += gets - 2_000n;
+      await until(async () => (await p.cash()) === cash, `the payouts of ${tableId}`);
+      await verified(roundId);
+      return roundId;
+    };
+    await play('w-five', 'number_5', 50n);
+    await play('w-coin', 'coin_flip', 100n);
+    await play('w-hunt', 'target_hunt', 750n);
+    await play('w-puck', 'pachinko', 260n);
+    const capped = await play('w-grand', 'grand_wheel', 1_200n, 1_000_000n);
+    const { items } = (await http('gateway', 'GET', '/v1/history?limit=5', p.token)).body;
+    expect(items.find((b: any) => b.roundId === capped && b.betType === 'grand_wheel')).toMatchObject({ payout: '1000000', fullPayout: '1201000' });
+    expect((await http('gateway', 'GET', '/v1/tables/w-grand/rules', p.token)).body).toMatchObject({ maxWin: { DEMO: '1000000' }, lowest: expect.arrayContaining([expect.objectContaining({ betType: 'grand_wheel', stake: '1000' })]) });
+  }, 90_000);
+
+  it('limits and an exclusion hold for it, between rounds too', async () => {
+    const p = await register();
+    expect((await p.deposit('10000')).state).toBe('CREDITED');
+    await platform.scriptedWheel('w-limits', 'number_2', {}, { ...quick, windowMs: 12_000 });
+    const { roundId } = await openRound(p.token, 'w-limits', 8_000);
+    expect(await place(p.token, roundId, 'pachinko', '50')).toMatchObject({ status: 403, body: { error: { detail: { rule: 'bet_min' } } } });
+    expect(await place(p.token, roundId, 'target_hunt', '1000', { pick: 4 })).toMatchObject({ status: 400 });
+    expect((await http('gateway', 'PUT', '/v1/limits', p.token, { currency: 'DEMO', kind: 'wager', period: 'day', amount: '1500' })).status).toBe(200);
+    expect((await place(p.token, roundId, 'number_2')).status).toBe(201);
+    expect(await place(p.token, roundId, 'number_1')).toMatchObject({ status: 403, body: { error: { detail: { rule: 'wager_limit' } } } });
+    expect((await http('gateway', 'POST', '/v1/self-exclusion', p.token, { days: 7, confirm: true })).body.status).toBe('self_excluded');
+    await until(async () => (await p.deposit('100')).state === 'DECLINED', 'the exclusion to arrive at the rules');
+    await ended(p.token, roundId);
+    expect((await http('gateway', 'GET', '/v1/history', p.token)).body.items.filter((b: any) => b.state !== 'REJECTED'), 'a bet made before is played and paid').toMatchObject([{ state: 'SETTLED', payout: '3000' }]);
+    const next = await openRound(p.token, 'w-limits', 8_000);
+    await closeTable('w-limits');
+    expect(await place(p.token, next.roundId, 'number_2', '100')).toMatchObject({ status: 403, body: { error: { code: 'RULE_VIOLATION' } } });
+  }, 90_000);
+
+  it('nobody learns the wheel before betting has ended, nor the bonus before it is drawn, from any answer, message or outbox', async () => {
+    const [a, b] = [await register(), await register()];
+    expect((await a.deposit('10000')).state).toBe('CREDITED');
+    const { ticket } = (await http('gateway', 'POST', '/v1/realtime/ticket', b.token, {})).body;
+    const heard: any[] = [];
+    const socket = new WebSocket(`ws://127.0.0.1:${ports.gateway}/v1/realtime?ticket=${ticket}`, { headers: { origin } } as never);
+    socket.addEventListener('message', (m) => heard.push(JSON.parse(String(m.data))));
+    try {
+      await until(async () => heard.some((m) => m.type === 'hello'), 'the live connection');
+      socket.send(JSON.stringify({ type: 'subscribe', channel: 'table:w-secret' }));
+      await platform.scriptedWheel('w-secret', 'target_hunt', { hunt_target: [47] }, { windowMs: 3_000, show: { ...quick.show, spinMs: 3_000 } });
+      const { roundId, drawPlan } = await openRound(a.token, 'w-secret');
+      await closeTable('w-secret');
+      expect(drawPlan.map((d: any) => d.spec.purpose)).toEqual(['top_slot_segment', 'top_slot_multiplier', 'wheel']);
+      expect((await place(a.token, roundId, 'target_hunt')).status).toBe(201);
+      const look = async () => { const [round, table, results] = await Promise.all([b.get(`/v1/rounds/${roundId}`), b.get('/v1/tables/w-secret/round'), b.get('/v1/tables/w-secret/results')]); return { round, all: [round, table, results] }; };
+      const logged = async () => (await dbs.get('rng')!.pool.query('select count(*)::int as n from draw_log where round_id = $1', [roundId])).rows[0].n as number;
+      const seen: string[] = [];
+      for (;;) {
+        const { round, all } = await look();
+        if (seen.at(-1) !== round.state) seen.push(round.state);
+        if (round.state === 'OPEN') { expect(JSON.stringify(all)).not.toMatch(/"wheel":\{|topSlotHit/); if ((await look()).round.state === 'OPEN') expect(await logged()).toBe(0); }
+        if (round.state === 'BONUS') {
+          expect(round).toMatchObject({ draws: [], results: null, bonus: { results: { wheel: { segment: 'target_hunt' } } } });
+          expect(JSON.stringify(all)).not.toMatch(/"grid"|"target"/);
+          if (Date.now() < Date.parse(round.bonus.drawsFrom) - 300) expect(await logged(), 'the bonus exists nowhere').toBe(3);
+        }
+        if (round.finishedAt !== null) break;
+        await new Promise((ok) => setTimeout(ok, 50));
+      }
+      expect(seen).toContain('BONUS');
+      const own = () => heard.filter((m) => m.type === 'event' && m.payload.roundId === roundId);
+      await until(async () => own().some((m) => m.event === 'round.settled'), 'all messages');
+      expect(own().map((m) => m.event)).toEqual(['round.opened', 'round.locked', 'round.bonus', 'round.resolved', 'round.settled']);
+      const [, , bonus, resolved] = own();
+      expect(bonus.payload).toMatchObject({ results: { wheel: { segment: 'target_hunt' } }, bonusAt: expect.any(String) });
+      expect(JSON.stringify(bonus)).not.toMatch(/grid|"target":/);
+      expect(Date.parse(resolved.payload.resolvedAt)).toBeGreaterThanOrEqual(Date.parse(bonus.payload.bonusAt));
+      expect(JSON.stringify(heard)).not.toContain(a.playerId);
+      await verified(roundId);
+    } finally { socket.close(); }
+  }, 90_000);
+
+  it('players cannot call a round off, nor ask an operator\'s route for one that runs', async () => {
+    const p = await register();
+    const { roundId } = await openRound(p.token, 'wheel-live');
+    for (const path of ['stuck', 'stuck/confirm', 'void']) expect((await http('gateway', 'POST', `/v1/rounds/${roundId}/${path}`, p.token, { actor: 'me', reason: 'I lost' })).status).toBe(404);
+    await expect(platform.operator('POST', `/v1/rounds/${roundId}/stuck`, { actor: 'anna', reason: 'x' })).rejects.toThrow('not_stuck');
+    const headers = createServiceIdentity('gateway', serviceKey(secrets, 'gateway')).headersFor('rgs')();
+    expect((await http('rgs', 'POST', `/v1/rounds/${roundId}/stuck`, undefined, { actor: 'a', reason: 'b' }, headers)).status).toBe(403);
   }, 120_000);
 });
 
