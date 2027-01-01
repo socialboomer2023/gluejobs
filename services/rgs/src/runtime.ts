@@ -63,6 +63,8 @@ export interface RuntimeStatus {
   contradictions: number;
   /** Tables that have stopped by themselves because their rounds could not be drawn. */
   pausedTables: number;
+  /** Rounds whose bonus could not be drawn within the deadline. Their tables stand still, and their stakes are reserved. */
+  overdueBonuses: number;
   rtpConsumer: ConsumerStatus;
 }
 

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Pool, PoolClient } from '@gp/db';
 import { ErrorCode, PLAYER_ID_RE, PlatformError, WALLET_ID_RE } from '@gp/contracts';
-import type { JsonObject } from '@gp/game-sdk';
+import { worstCase, type JsonObject } from '@gp/game-sdk';
 import { fingerprint } from '@gp/idempotency';
 import { isCurrencyCode } from '@gp/money';
 import { enqueueEvent } from '@gp/outbox';
@@ -35,6 +35,8 @@ export interface BetRow {
   last_attempt_at: Date;
   refusal: Refusal | null;
   payout: string | null;
+  /** Null: the payout was not cut. */
+  full_payout: string | null;
   created_at: Date;
   accepted_at: Date | null;
   closed_at: Date | null;
@@ -71,6 +73,8 @@ export interface Bet {
   state: BetState;
   /** Stake included. Known from the result on; paid when the state is SETTLED. */
   payout: bigint | null;
+  /** Only where the most that one player can win in a round has cut the payout: what it would have been. */
+  fullPayout?: bigint;
   refusal: Refusal | null;
   createdAt: Date;
   acceptedAt: Date | null;
@@ -92,6 +96,7 @@ export interface HistoryItem extends Omit<Bet, 'playerId'> {
 export const toBet = (r: BetRow): Bet => ({
   betId: r.bet_id, betKey: r.bet_key, roundId: r.round_id, playerId: r.player_id, currency: r.currency, amount: BigInt(r.amount), betType: r.bet_type, selection: r.selection, state: r.state,
   payout: r.payout === null ? null : BigInt(r.payout), refusal: r.refusal, createdAt: r.created_at, acceptedAt: r.accepted_at, closedAt: r.closed_at,
+  ...(r.full_payout === null ? {} : { fullPayout: BigInt(r.full_payout) }),
   ...(r.seat === null ? {} : { seat: r.seat, parentBetId: r.parent_bet_id }),
 });
 
@@ -186,7 +191,7 @@ export class Bets {
     const { betType, position, selection } = checked;
     const requestHash = fingerprint({ currency: q.currency, amount: q.amount, selection });
     const placed = { betId: '-', betType, amount: q.amount, selection };
-    const maxPayout = game.maxExposure([placed], config.game);
+    const maxPayout = worstCase(game, config, placed, q.currency);
     // With what may follow it: a double is never refused because the round has become too expensive.
     const exposure = game.kind === 'interactive' ? game.liability(placed, config.game) : null;
     const seat = game.kind === 'interactive' ? game.seatOf(placed) : null;

@@ -11,13 +11,13 @@ import type { Configs, LoadedConfig } from './configs';
 import { parseInput, refuse, unavailable, type Guard } from './errors';
 import { STAKE_WAIT_MS, handViewOf, loadPlay, storedDraws } from './play';
 import { lockName, readTime, recordAction, transaction, type Clock } from './store';
-import { maxDecisionMs, sharesShoe, shoeProblem, toTable, type Table } from './tables';
+import { maxDecisionMs, sharesShoe, shoeProblem, stageProblem, toTable, type Table } from './tables';
 
 /** What the engine needs of the RNG service. */
 export type RngPort = Pick<HttpRngClient, 'hold' | 'release' | 'draw' | 'commit' | 'setClientSeed' | 'close' | 'reveal' | 'listDraws'>;
 
-export const ROUND_STATES = ['OPEN', 'LOCKED', 'DRAWING', 'DEALING', 'PLAYING', 'DEALER', 'RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED'] as const;
-/** `DRAWING` is for games without decisions; the three after it are for the others. */
+export const ROUND_STATES = ['OPEN', 'LOCKED', 'DRAWING', 'BONUS', 'DEALING', 'PLAYING', 'DEALER', 'RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED'] as const;
+/** `DRAWING` and `BONUS`, in which a round waits for its further draws, are for games without decisions; the three after them are for the others. */
 export type RoundState = (typeof ROUND_STATES)[number];
 
 /** A row of `rounds`, as far as the engine uses it. */
@@ -68,6 +68,11 @@ export interface RoundRow {
   played_at: Date | null;
   actions_count: number;
   actions_hash: string;
+  /** What the first draws have led to, if that is further draws: all three or none. */
+  stage: { results: JsonObject; display: JsonObject } | null;
+  stage_plan: PlannedDraw[] | null;
+  stage_due_at: Date | null;
+  show_ms: number;
 }
 /** The cards of the round exist before its bets: it goes on with a shoe. Nobody may choose any more whether it counts. */
 export const goesOnWithShoe = (r: Pick<RoundRow, 'round_id' | 'shoe_round_id'>): boolean => r.shoe_round_id !== null && r.shoe_round_id !== r.round_id;
@@ -112,6 +117,11 @@ export interface RoundView {
    * only while the shoe is `preparing`, in a round that takes no bets. `finished`: the order is in `draws`, everybody can check it.
    */
   shoe?: { roundId: string; start: number; commitment: string | null; finished: boolean; preparing: boolean };
+  /**
+   * From the first draws on, if they have led to further ones: what was known then, which draws decide the rest, and from when on they can be
+   * made. They follow those of `drawPlan` in `draws`, which is empty until there is a result.
+   */
+  bonus?: { results: JsonObject; display: JsonObject; plan: PlannedDraw[]; drawsFrom: string };
   /** In games with decisions. `drawPlan` is empty and `draws` are those of the shoe when the round goes on with one. */
   play?: {
     /** How long a player may think. */
@@ -177,12 +187,13 @@ const VoidSchema = z.object({ roundId: id, actor: z.string().min(1).max(100), re
 
 /**
  * The finished states of a table's last round after which the next one may open: it has a result, or never will. A round that has prepared
- * a shoe does not last a whole cadence, for there was no betting: after it, and after every result, comes only the pause.
+ * a shoe does not last a whole cadence, for there was no betting: after it, and after every result, comes only the pause. Before the pause comes
+ * the time that the result takes to be shown.
  */
 const NEXT_DUE = `
-  select t.* from tables t left join lateral (select state, opened_at, resolved_at, decision_ms is null and shoe_round_id is not distinct from round_id as prepared from rounds r where r.table_id = t.table_id order by sequence desc limit 1) last on true
+  select t.* from tables t left join lateral (select state, opened_at, resolved_at, show_ms, decision_ms is null and shoe_round_id is not distinct from round_id as prepared from rounds r where r.table_id = t.table_id order by sequence desc limit 1) last on true
   where t.status = 'open' and t.paused_at is null and t.mode = 'live' and (last.state is null or (last.state in ('RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED') and (last.prepared or last.opened_at + t.cadence_ms * interval '1 ms' <= $1)
-    and (last.resolved_at is null or last.resolved_at + t.result_pause_ms * interval '1 ms' <= $1)))`;
+    and (last.resolved_at is null or last.resolved_at + (t.result_pause_ms + last.show_ms) * interval '1 ms' <= $1)))`;
 
 export interface RoundsDeps {
   pool: Pool;
@@ -234,7 +245,7 @@ export class Rounds {
     if (interactive && table.decisionMs === null) throw unavailable('the table has no time for decisions', 'table_settings', false);
     // The table was checked when it was changed, perhaps by an engine whose stakes live longer.
     if (interactive && table.decisionMs! > maxDecisionMs(game, table, this.o.reservationTtlMs)) throw unavailable('the time for each decision is too long for the life of a stake', 'table_settings', false);
-    const problem = game.kind === 'shared-round' ? shoeProblem(conf, table.mode) : null;
+    const problem = shoeProblem(conf, table.mode) ?? stageProblem(conf, table, this.o.reservationTtlMs)?.message ?? null;
     if (problem !== null) throw unavailable(problem, 'table_settings', false);
     const shares = interactive || sharesShoe(conf);
     const shoe = shares ? await this.shoeFor(c, table, conf, now) : null;
@@ -393,6 +404,7 @@ export class Rounds {
       draws,
       results: r.outcome?.results ?? null, display: r.outcome?.display ?? null, outcomeHash: r.outcome_hash, voidReason: r.void_reason, finishedAt: r.finished_at?.toISOString() ?? null,
       ...(play ? { play } : shoeOver === null ? {} : { shoe: { roundId: r.shoe_round_id!, start: r.shoe_start!, commitment: r.shoe_commitment, finished: shoeOver, preparing: preparesShoe(r) } }),
+      ...(r.stage === null ? {} : { bonus: { ...r.stage, plan: r.stage_plan!, drawsFrom: r.stage_due_at!.toISOString() } }),
     };
   }
 

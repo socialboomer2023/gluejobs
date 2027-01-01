@@ -13,6 +13,7 @@
     "@gp/fair": "*",
     "@gp/game-baccarat": "*",
     "@gp/game-blackjack": "*",
+    "@gp/game-money-wheel": "*",
     "@gp/game-roulette": "*",
     "@gp/game-sdk": "*",
     "@gp/http-kit": "*",

@@ -31,6 +31,17 @@ export function shoeProblem(conf: Pick<LoadedConfig, 'game' | 'config'>, mode: R
   if (conf.game.kind !== 'shared-round' || conf.game.shoe === undefined || sharesShoe(conf) === (mode === 'live')) return null;
   return mode === 'live' ? 'a live table of this game needs a shoe that serves several rounds' : 'a table for one player needs a shoe for every round';
 }
+/**
+ * Why such a table cannot have this configuration of a game with a second stage, or null. Only a live table can: a round for one player follows
+ * from its seeds at once, so that there is nothing to wait for. And no stake may outlive its round: before a result there can be the time for
+ * bets, that for the first draws, the wait, and the same time again for the further ones.
+ */
+export function stageProblem({ game, config }: Pick<LoadedConfig, 'game' | 'config'>, t: Pick<Table, 'mode' | 'bettingWindowMs' | 'drawDeadlineMs'>, reservationTtlMs: number): { reason: string; message: string } | null {
+  if (game.kind !== 'shared-round' || !game.bonus) return null;
+  if (t.mode !== 'live') return { reason: 'live_only', message: 'this game is only for live tables' };
+  const longest = t.bettingWindowMs + 2 * t.drawDeadlineMs + game.bonus.maxWaitMs(config.game);
+  return longest <= reservationTtlMs - PAYING_MARGIN_MS ? null : { reason: 'round_outlives_stakes', message: 'with these times a round could last longer than its stakes are reserved' };
+}
 const consistent = (t: { mode: RoundMode; bettingWindowMs: number; cadenceMs?: number | null | undefined }) => (t.mode === 'live' ? t.cadenceMs != null && t.cadenceMs >= t.bettingWindowMs : t.cadenceMs == null);
 const CADENCE_RULE = 'a live table needs a cadence of at least its betting window, an instant table has none';
 
@@ -74,6 +85,10 @@ export interface TableRules {
   limits: Record<string, Record<string, { min: string; max: string }>>;
   /** Of every `staked` units, `returned` come back on average, stakes included. */
   rtp: { betType: string; returned: string; staked: string }[];
+  /** By currency: the most that one player gets from a round, stakes included. Not there if there is no such limit. */
+  maxWin?: Record<string, string>;
+  /** Where `maxWin` lowers the return of the highest stake: to what. */
+  lowest?: { currency: string; betType: string; stake: string; returned: string; staked: string }[];
 }
 
 export const toTable = (r: any): Table => ({
@@ -97,6 +112,8 @@ export class Tables {
     if (problem !== null) refuse(ErrorCode.VALIDATION, problem, { reason: 'not_for_one_player' });
     const shoe = shoeProblem({ game, config }, t.mode);
     if (shoe !== null) refuse(ErrorCode.VALIDATION, shoe, { reason: 'wrong_kind_of_shoe' });
+    const stage = stageProblem({ game, config }, t, this.o.reservationTtlMs);
+    if (stage !== null) refuse(ErrorCode.VALIDATION, stage.message, { reason: stage.reason });
   }
 
   async create(input: NewTable): Promise<Table> {
@@ -163,8 +180,16 @@ export class Tables {
     const { game, config, configKey, version } = round && !round.over
       ? await this.o.configs.load(this.o.pool, round.config_key, round.config_version) : await this.o.configs.resolve(this.o.pool, t.config_key, await readTime(this.o.pool, this.o.now));
     const rtp = game.rtpModel(config.game);
-    const limits = Object.keys(config.json.currencies as JsonObject).map((currency) => [currency, Object.fromEntries(rtp.flatMap(({ betType }) => { const l = config.limits(currency, betType); return l ? [[betType, { min: l.min.toString(), max: l.max.toString() }]] : []; }))]);
-    return { tableId, gameId: game.id, gameVersion: game.version, rulesVersion: game.rulesVersion, configKey, configVersion: version, rules: config.json.game as JsonObject, limits: Object.fromEntries(limits), rtp: rtp.map((e) => ({ betType: e.betType, returned: e.returned.toString(), staked: e.staked.toString() })) };
+    const currencies = Object.keys(config.json.currencies as JsonObject);
+    const maxWin = Object.fromEntries(currencies.flatMap((c) => { const m = config.maxWin(c); return m === null ? [] : [[c, m.toString()]]; }));
+    const lowest = Object.keys(maxWin).flatMap((currency) => rtp.flatMap(({ betType, returned, staked }) => {
+      const most = config.limits(currency, betType)?.max;
+      if (most === undefined) return [];
+      const r = game.cappedReturn!(betType, most, config.maxWin(currency)!, config.game);
+      return r.returned * staked === returned * r.staked ? [] : [{ currency, betType, stake: most.toString(), returned: r.returned.toString(), staked: r.staked.toString() }];
+    }));
+    const limits = currencies.map((currency) => [currency, Object.fromEntries(rtp.flatMap(({ betType }) => { const l = config.limits(currency, betType); return l ? [[betType, { min: l.min.toString(), max: l.max.toString() }]] : []; }))]);
+    return { tableId, gameId: game.id, gameVersion: game.version, rulesVersion: game.rulesVersion, configKey, configVersion: version, rules: config.json.game as JsonObject, limits: Object.fromEntries(limits), rtp: rtp.map((e) => ({ betType: e.betType, returned: e.returned.toString(), staked: e.staked.toString() })), ...(Object.keys(maxWin).length === 0 ? {} : { maxWin, lowest }) };
   }
 
   /** `pausedAt`: the table has stopped by itself, because its rounds could not be drawn. */

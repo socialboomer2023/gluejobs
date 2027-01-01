@@ -79,7 +79,7 @@ OPEN → LOCKED → DRAWING → RESOLVED → SETTLING → SETTLED          (spin
 | It never comes back, or stored draws or configuration are damaged | Two people call the round off: decision 13 |
 | First draws changed in the database | Before every further step the engine compares them with the history of the round and refuses to go on (`draws_damaged`) |
 
-**13. The way out of a bonus that cannot be finished** (lesson of the baccarat review). `POST /v1/rounds/:id/stuck-bonus` by one person closes the table, `/confirm` by another voids the round with the reason `cannot_finish`; all stakes go back. Each time **the engine first tries to finish the round itself** and refuses if that works, if the deadline has not passed (`too_early`), or if the RNG service has draws of the bonus (`bonus_drawn`): otherwise this would be a way to choose between results. A build that does not have the game cannot tell and refuses. Database triggers ask for two names too. The verifier always reports such a round (`voided_after_draw`). Whoever had bet on the bonus gets the stake, not a guess of the win; a payment beyond that is a decision of the operator through the back office.
+**13. The way out of a bonus that cannot be finished** (lesson of the baccarat review). `POST /v1/rounds/:id/stuck` by one person closes the table, `/confirm` by another voids the round with the reason `cannot_finish`; all stakes go back. Each time **the engine first tries to finish the round itself** and refuses if that works, or if the deadline has not passed (`too_early`): otherwise this would be a way to choose between results. A build that does not have the game cannot tell and refuses. Database triggers ask for two names too. The verifier always reports such a round (`voided_after_draw`). Whoever had bet on the bonus gets the stake, not a guess of the win; a payment beyond that is a decision of the operator through the back office.
 
 **14. Events and views.** `rgs.round.bonus@1`: the result so far, and when the bonus will be drawn. `rgs.round.resolved@2` carries the whole result. Rounds have no player, so everything goes to the channel of the table. `RoundView.bonus` has the same facts while the round is there. `draws` stays empty until there is a result. A gateway that does not know the new event stops with it, so the gateway is deployed first.
 
@@ -144,7 +144,7 @@ packages/contracts/src/{rgs,events}.ts                     rgs.round.bonus@1, vo
 packages/game-sdk/src/{definition,config,checks}.ts        second stage, maxWin
 packages/game-money-wheel/src/{rules,bonus,odds,game,testing,index}.ts, test/oracle.ts
 services/rgs/migrations/009_bonus_rounds.sql
-services/rgs/src/{rounds,advance,bets,tables,stuck,verify,app,service,games,migrations}.ts
+services/rgs/src/{rounds,advance,bets,tables,calloff,damage,stuck,verify,app,service,games,configs}.ts
 services/gateway/src/realtime.ts, packages/service-kit/src/access.ts
 apps/web/src/player/{wheelModel,wheelShow}.ts, {WheelPage,WheelBoard,WheelScenes}.tsx, wheel.css
 tools/dev-stack/src/{demo-data,seed-data,smoke-test}.ts

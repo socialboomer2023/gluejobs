@@ -148,6 +148,13 @@ export class Configs {
     return loaded;
   }
 
+  /** Whether the game of a round can have further draws. A build that lacks the game does not know, and says so. */
+  hasSecondStage(r: { game_id: string; game_version: string }): boolean {
+    if (!this.o.games.has(r.game_id, r.game_version)) throw unavailable('this build does not have the game of the round', 'game_not_available', false);
+    const game = this.o.games.get(r.game_id, r.game_version);
+    return game.kind === 'shared-round' && game.bonus !== undefined;
+  }
+
   /** The newest version, also one that is not in force yet, or null: what somebody has in mind who sets up a table now. */
   async newest(configKey: string): Promise<LoadedConfig | null> {
     const last = (await this.list(configKey)).at(-1);

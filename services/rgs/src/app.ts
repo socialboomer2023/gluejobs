@@ -75,6 +75,9 @@ export function buildRgsApp(service: RgsService, opts: CreateAppOptions = {}): F
   /** Two people, one after the other: the first closes the table, the second has the stakes returned. */
   app.post('/v1/rounds/:roundId/damaged-shoe', async (req) => { const b = VoidBody.parse(req.body); return guard.run('reportDamage', () => service.damage.report({ roundId: param(req, 'roundId'), ...b })); });
   app.post('/v1/rounds/:roundId/damaged-shoe/confirm', async (req) => service.confirmDamage({ roundId: param(req, 'roundId'), ...VoidBody.parse(req.body) }));
+  /** Two people too: a round that was drawn and that the engine cannot finish. */
+  app.post('/v1/rounds/:roundId/stuck', async (req) => service.reportStuck({ roundId: param(req, 'roundId'), ...VoidBody.parse(req.body) }));
+  app.post('/v1/rounds/:roundId/stuck/confirm', async (req) => service.confirmStuck({ roundId: param(req, 'roundId'), ...VoidBody.parse(req.body) }));
   app.post('/v1/tables', async (req) => { const b = TableBody.parse(req.body); return guard.run('createTable', () => tables.create(b as NewTable)); });
   app.patch('/v1/tables/:tableId', async (req) => { const b = TableBody.parse(req.body); return guard.run('updateTable', () => tables.update({ ...b, tableId: param(req, 'tableId') } as TableUpdate)); });
   app.post('/v1/game-configs', async (req, reply) => {

@@ -1,5 +1,5 @@
 import type { HandView } from '@gp/contracts';
-import { foldPlay, type AnyInteractive, type JsonObject, type PlacedBet, type PlanDraw, type Play, type PlayInput } from '@gp/game-sdk';
+import { foldPlay, type AnyInteractive, type JsonObject, type PaidBet, type PlacedBet, type PlanDraw, type Play, type PlayInput } from '@gp/game-sdk';
 import { fingerprint } from '@gp/idempotency';
 import type { Queryable } from '@gp/outbox';
 import type { BetRow } from './bets';
@@ -34,6 +34,10 @@ export async function storedDraws(db: Queryable, roundId: string): Promise<Store
   return (await db.query('select purpose, draw_seq, value, draw_id from round_draws where round_id = $1 order by idx', [roundId])).rows.map((r) => ({ purpose: r.purpose, drawSeq: r.draw_seq, value: r.value, drawId: r.draw_id }));
 }
 export const placedBetOf = (b: Pick<BetRow, 'bet_id' | 'bet_type' | 'amount' | 'selection'>): PlacedBet<JsonObject> => ({ betId: b.bet_id, betType: b.bet_type, amount: BigInt(b.amount), selection: b.selection });
+/** With whoever is paid for it, which only the platform has to know. */
+export const paidBetOf = (b: Pick<BetRow, 'bet_id' | 'bet_type' | 'amount' | 'selection' | 'player_id' | 'currency'>): PaidBet<JsonObject> => ({ ...placedBetOf(b), payee: { player: b.player_id, currency: b.currency } });
+/** As games see them. */
+export const plainDraws = (draws: readonly StoredDraw[]): PlanDraw[] => draws.map(({ drawId: _d, ...d }) => d);
 
 /** Covers everything that an action says, its place and its round. */
 export const actionHashOf = (a: Omit<ActionRow, 'hash'>): string => fingerprint({

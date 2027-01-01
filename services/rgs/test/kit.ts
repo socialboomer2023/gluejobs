@@ -7,6 +7,8 @@ import { baccarat } from '@gp/game-baccarat';
 import { scriptedBaccarat } from '@gp/game-baccarat/testing';
 import { blackjack, cardOf } from '@gp/game-blackjack';
 import { scriptedBlackjack, stack } from '@gp/game-blackjack/testing';
+import { BONUS_GAMES, EXAMPLE_WHEEL, KINDS, isBonus, moneyWheel, type Kind, type Wheel } from '@gp/game-money-wheel';
+import { scriptedWheel } from '@gp/game-money-wheel/testing';
 import { europeanRoulette } from '@gp/game-roulette';
 import { GameRegistry } from '@gp/game-sdk';
 import { COIN_CONFIG, coinFlip } from '@gp/game-sdk/testing';
@@ -231,6 +233,15 @@ export const blackjackConfig = (game: object = {}, over: object = {}) => ({
 
 export const baccaratConfig = (game: object = {}, over: object = {}) => ({ currencies: { USD: { exposureCap: '1000000', limits: { default: { min: '20', max: '10000' } } } }, game: { cutCard: 402, ...game }, ...over });
 
+/** A wheel whose bets cost little, so that many fit under the cap. `maxWin` is 1 000 000, a stake at most 10 000. */
+export const wheelConfig = (game: object = {}, over: object = {}, usd: object = {}) => ({ currencies: { USD: { exposureCap: '100000000', maxWin: '1000000', limits: { default: { min: '10', max: '1000' } }, ...usd } }, game: { ...EXAMPLE_WHEEL, ...game }, ...over });
+/** The draws of a round in the order of its plan: where the wheel stops, what the top slot says, and the further draws. */
+export function wheelDraws(segment: Kind, o: { topSlot?: Kind | null; times?: number; bonus?: DrawValue[]; wheel?: Wheel } = {}): DrawValue[] {
+  const w = o.wheel ?? EXAMPLE_WHEEL;
+  const slot = w.topSlot ? [o.topSlot ? KINDS.indexOf(o.topSlot) : KINDS.length, w.topSlot.multipliers.findIndex((m) => m.value === (o.times ?? 2))] : [];
+  return [...slot, w.wheel.indexOf(segment), ...(isBonus(segment) ? BONUS_GAMES[segment].plan(w).map((spec, i) => o.bonus?.[i] ?? (spec.kind === 'shuffle' ? [...Array(spec.n).keys()] : 0)) : [])];
+}
+
 /** An engine with a database of its own, a wallet and an RNG that can fail, and a clock that is moved by hand. */
 export class Kit {
   /** Added to the time of the database. */
@@ -239,7 +250,7 @@ export class Kit {
   readonly wallet = new FakeWallet();
   readonly rng = new FakeRng();
   readonly failures: FailureInfo[] = [];
-  readonly games = new GameRegistry([europeanRoulette, coinFlip, blackjack, scriptedBlackjack, baccarat, scriptedBaccarat], { allowTestGames: true });
+  readonly games = new GameRegistry([europeanRoulette, coinFlip, blackjack, scriptedBlackjack, baccarat, scriptedBaccarat, moneyWheel, scriptedWheel], { allowTestGames: true });
   readonly service: RgsService;
   private seq = 0;
 
@@ -323,6 +334,17 @@ export class Kit {
     const order = [...first, ...left];
     this.rng.next = [order, '5a'.repeat(32)];
     return order;
+  }
+  async wheel(game: object = {}, over: object = {}, usd: object = {}, gameId = 'money-wheel'): Promise<string> {
+    const configKey = this.id('wheel');
+    await this.service.configs.create({ configKey, version: 1, gameId, gameVersion: '1.0.0', config: wheelConfig(game, over, usd), createdBy: 'test' });
+    return configKey;
+  }
+  /** A live table with a wheel, and its first round. */
+  async wheelTable(configKey: string, o: { resultPauseMs?: number; drawDeadlineMs?: number } = {}): Promise<{ tableId: string; roundId: string }> {
+    const tableId = this.id('table');
+    await this.service.tables.create({ tableId, configKey, mode: 'live', bettingWindowMs: 20_000, cadenceMs: 25_000, drawDeadlineMs: 60_000, ...o, actor: 'test' });
+    return { tableId, roundId: await this.nextRound(tableId) };
   }
   /** Ends the betting of a live round and plays it to its end. */
   async finish(roundId: string, service = this.service): Promise<any> {

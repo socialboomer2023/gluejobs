@@ -5,11 +5,13 @@ import { notify, withTimeout } from '@gp/broker';
 import type { BetWallet } from '@gp/wallet-client';
 import { Advancer, type Metric } from './advance';
 import { DrawBreaker } from './breaker';
+import type { CallOffInput, CallOffReport } from './calloff';
 import { DamagedShoes, type DamageInput } from './damage';
 import { Bets, type PlaceBet, type PlacedBetResult } from './bets';
 import { Configs } from './configs';
 import { Guard, unavailable, type FailureInfo } from './errors';
 import { Hands, type ActInput, type OwnHand } from './hands';
+import { StuckRounds } from './stuck';
 import { Rounds, type RngPort, type RoundState, type RoundView } from './rounds';
 import { readRtp, type RtpFilter, type RtpRow } from './rtp';
 import { databaseTime, readTime, type Clock } from './store';
@@ -74,6 +76,7 @@ export class RgsService {
   readonly breaker: DrawBreaker;
   readonly verifier: Verifier;
   readonly damage: DamagedShoes;
+  readonly stuck: StuckRounds;
 
   constructor(o: RgsServiceOptions) {
     assertQueryTimeout(o.pool, 'rgs');
@@ -92,6 +95,7 @@ export class RgsService {
     this.hands = new Hands({ pool, configs: this.configs, bets: this.bets, rounds: this.rounds, guard: this.guard, now });
     this.verifier = new Verifier({ pool, configs: this.configs, rounds: this.rounds, rng, ledger: o.ledger, now });
     this.damage = new DamagedShoes({ pool, configs: this.configs, now });
+    this.stuck = new StuckRounds({ pool, configs: this.configs, now });
     const metric = (m: Metric) => notify(o.onMetric, m);
     this.breaker = new DrawBreaker({ pool, configs: this.configs, rng, guard: this.guard, now, metric, threshold: positive('drawBreakerThreshold', o.drawBreakerThreshold, 5), probeIntervalMs: positive('probeIntervalMs', o.probeIntervalMs, 30_000) });
     this.advancer = new Advancer({
@@ -138,16 +142,31 @@ export class RgsService {
     });
   }
 
+  /** A round that was drawn and has no end. The engine itself tries once more to finish it, before a person may say that it cannot be finished. */
+  reportStuck(q: CallOffInput): Promise<CallOffReport> {
+    return this.guard.run('reportStuck', async () => { await this.moveOn('stuckAdvance', q.roundId); return this.stuck.report(q); });
+  }
+  /** The second person. Here too the engine tries first. */
+  confirmStuck(q: CallOffInput): Promise<RoundView> {
+    return this.guard.run('confirmStuck', async () => {
+      await this.moveOn('stuckAdvance', q.roundId);
+      await this.stuck.confirm(q);
+      await this.moveOn('stuckAdvance', q.roundId);
+      return this.rounds.get(q.roundId);
+    });
+  }
+
   /** What is left to do, for RuntimeStatus. */
-  async workload(): Promise<{ unfinishedRounds: Partial<Record<RoundState, number>>; dueLagMs: number; contradictions: number; pausedTables: number }> {
+  async workload(): Promise<{ unfinishedRounds: Partial<Record<RoundState, number>>; dueLagMs: number; contradictions: number; pausedTables: number; overdueBonuses: number }> {
     const now = await readTime(this.pool, this.now);
-    const [{ rows: states }, { rows: [due] }, { rows: [stuck] }, pausedTables] = await Promise.all([
+    const [{ rows: states }, { rows: [due] }, { rows: [stuck] }, { rows: [late] }, pausedTables] = await Promise.all([
       this.pool.query('select state, count(*)::int as n from rounds where finished_at is null group by state'),
       this.pool.query('select min(due_at) as oldest from rounds where due_at is not null'),
       this.pool.query(`select count(*)::int as n from bets b join rounds r using (round_id) where r.finished_at is null and b.closed_at is null and b.last_error is not null and b.last_error <> 'WALLET_PENDING'`),
+      this.pool.query(`select count(*)::int as n from rounds where state = 'BONUS' and stage_due_at + draw_deadline_ms * interval '1 ms' <= $1`, [now]),
       this.breaker.paused(this.pool),
     ]);
-    return { unfinishedRounds: Object.fromEntries(states.map((s) => [s.state, s.n])), dueLagMs: due.oldest === null ? 0 : Math.max(0, now.getTime() - due.oldest.getTime()), contradictions: stuck.n, pausedTables };
+    return { unfinishedRounds: Object.fromEntries(states.map((s) => [s.state, s.n])), dueLagMs: due.oldest === null ? 0 : Math.max(0, now.getTime() - due.oldest.getTime()), contradictions: stuck.n, pausedTables, overdueBonuses: late.n };
   }
 
   /** Whether this instance takes part in the game, and if not, why. Never throws. */
