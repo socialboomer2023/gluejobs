@@ -156,6 +156,11 @@ describe('verifyRound of rounds that share a shoe', () => {
     await asOwner(`update round_events set data = jsonb_set(data, '{shoeFinished}', 'false') where round_id = $1 and type = 'resolved'`, [ids[3]]);
     expect((await verify(ids[4]!)).problems).toEqual([{ code: 'shoe', detail: 'the shoe before this one was given up before its cut card' }]);
   });
+  it('finds a round before it that is said to have used other cards', async () => {
+    const { ids } = await table();
+    await asOwner('update rounds set shoe_end = shoe_end + 1 where round_id = $1', [ids[1]]);
+    expect((await verify(ids[2]!)).problems).toEqual([{ code: 'shoe', detail: 'the round did not begin where the round before it had ended' }]);
+  });
   it('finds draws for a round that needed none', async () => {
     const { ids } = await table();
     k.rng.gates.delete(ids[1]!);

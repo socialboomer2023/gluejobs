@@ -12,7 +12,7 @@ const engine = await RngEngine.create({ seedSource: new DeterministicSeedSource(
 /** `npm run test:slow`: some four minutes each. For both tables: the generator of the live one, and the seeds of the one for single players. */
 it.each<[string, (i: number) => Promise<number[]>]>([
   ['the generator', async () => (await engine.evaluate(spec)) as number[]],
-  ['seeds of server and player', async (i) => evaluateSpec(spec, fairByteSource(createHash('sha256').update(`server ${i}`).digest(), `player ${i}`, `round-${i}`, 'shoe', 0)) as number[]],
+  ['seeds of server and player', async (i) => evaluateSpec(spec, fairByteSource(createHash('sha256').update(`server ${i}`).digest(), `player-${i}`, `round-${i}`, 'shoe', 0)) as number[]],
 ])('50 000 shoes of eight decks from %s: every card is equally often in every place', async (_what, shuffle) => {
   const places = Array.from({ length: SIZE }, () => new Uint32Array(SIZE));
   const firstTwo = new Array<number>(52 * 52).fill(0);

@@ -26,6 +26,8 @@ describe('the big road', () => {
     expect(draw('PPPPPPPPB')).toEqual(['P B .', 'P . .', 'P . .', 'P . .', 'P . .', 'P P P']);
     // The second row turns one row higher, for the first one lies below it.
     expect(draw('PPPPPPPPBBBBBBB')).toEqual(['P B . .', 'P B . .', 'P B . .', 'P B . .', 'P B B B', 'P P P .']);
+    // Once it has turned it goes on to the right, also where there is room below again.
+    expect(draw('PPPPPPPPBBBBBBBBB')).toEqual(['P B . . . .', 'P B . . . .', 'P B . . . .', 'P B . . . .', 'P B B B B B', 'P P P . . .']);
   });
   it('keeps the pairs', () => {
     expect(bigRoad([{ winner: 'banker', playerPair: true, bankerPair: false }, { winner: 'tie', playerPair: false, bankerPair: true }]).cells).toMatchObject([{ playerPair: true, bankerPair: false, ties: 1 }]);

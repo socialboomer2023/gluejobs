@@ -4,7 +4,7 @@ import { ErrorCode } from '@gp/contracts';
 import { verifyFairDraw } from '@gp/fair';
 import { cardOf, shoeCommitment } from '@gp/game-baccarat';
 import { Kit, baccaratConfig, down } from '../test/kit';
-import type { PlaceBet } from './index';
+import { isOpen, type PlaceBet } from './index';
 
 let k: Kit;
 let key: string;
@@ -76,6 +76,12 @@ describe('a live table', () => {
     expect((await opened(shoeId)).payload.shoe).toEqual({ roundId: shoeId, start: 0, commitment: null, preparing: true });
     expect((await opened(first)).payload.shoe).toEqual({ roundId: shoeId, start: 6, commitment, preparing: false });
     expect((await k.query(`select data->'shoe' as shoe from round_events where round_id = $1 and type = 'opened'`, [first]))[0].shoe).toEqual({ roundId: shoeId, start: 6, commitment });
+  });
+
+  it('takes no bet on the round of a shuffle, not even in the millisecond in which it is open', () => {
+    const r = { state: 'OPEN' as const, closes_at: new Date(1_000), round_id: 'a', shoe_round_id: 'a', decision_ms: null };
+    expect(isOpen(r, new Date(0))).toBe(false);
+    for (const other of [{ shoe_round_id: null }, { shoe_round_id: 'b' }, { decision_ms: 5 }]) expect(isOpen({ ...r, ...other }, new Date(0)), JSON.stringify(other)).toBe(true);
   });
 
   it('waits after a shuffle for the pause of the table, and after a round for its cadence', async () => {
