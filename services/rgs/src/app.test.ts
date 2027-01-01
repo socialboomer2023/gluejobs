@@ -114,6 +114,7 @@ describe('a live table over HTTP', () => {
       ...(['playerId', 'roundKey', 'tableId'] as const).map((f): [string, 'POST', string, object] => [`instant.${f}`, 'POST', '/v1/instant-rounds', { playerId: 'p', roundKey: 'k', tableId: 'solo', [f]: x }]),
       ...(['playerId', 'clientSeed'] as const).map((f): [string, 'POST', string, object] => [`play.${f}`, 'POST', '/v1/rounds/r/play', { playerId: 'p', clientSeed: 's', [f]: x }]),
       ...(['actor', 'reason'] as const).map((f): [string, 'POST', string, object] => [`void.${f}`, 'POST', '/v1/rounds/r/void', { actor: 'a', reason: 'b', [f]: x }]),
+      ...(['damaged-shoe', 'damaged-shoe/confirm'] as const).flatMap((u) => (['actor', 'reason'] as const).map((f): [string, 'POST', string, object] => [`${u}.${f}`, 'POST', `/v1/rounds/r/${u}`, { actor: 'a', reason: 'b', [f]: x }])),
       ...(['configKey', 'gameId', 'gameVersion', 'createdBy', 'effectiveFrom'] as const).map((f): [string, 'POST', string, object] => [`config.${f}`, 'POST', '/v1/game-configs', { ...config, [f]: x }]),
       ['config.config', 'POST', '/v1/game-configs', { ...config, config: { currencies: { [x]: 1 } } }],
       ...(['tableId', 'configKey', 'mode', 'actor'] as const).map((f): [string, 'POST', string, object] => [`table.${f}`, 'POST', '/v1/tables', { ...table, [f]: x }]),
@@ -214,11 +215,33 @@ describe('operators', () => {
   });
 });
 
+it('a round whose shoe was damaged is called off over HTTP by two people', async () => {
+  const { tableId, shoeId } = await k.shoeTable(await k.baccarat());
+  await k.service.advancer.advance(shoeId);
+  const roundId = await k.nextRound(tableId);
+  const ask = (path: string, actor: string) => call('POST', `/v1/rounds/${roundId}/damaged-shoe${path}`, { actor, reason: 'incident 7' });
+  await k.query('alter table round_draws disable trigger user');
+  await k.query(`update round_draws set value = to_jsonb(repeat('00', 32)) where round_id = $1 and idx = 1`, [shoeId]);
+  await k.query('alter table round_draws enable trigger user');
+  expect([(await ask('', 'anna')).statusCode, (await ask('', 'anna')).json().error.detail.reason]).toEqual([409, 'not_being_dealt']);
+  k.skewMs = 20_000;
+  await k.service.advancer.advance(roundId);
+  expect((await ask('/confirm', 'ben')).json().error).toMatchObject({ code: 'INVALID_STATE', detail: { reason: 'not_reported' } });
+  const reported = await ask('', 'anna');
+  expect([reported.statusCode, reported.json()]).toMatchObject([200, { roundId, tableId, shoeRoundId: shoeId, reportedBy: 'anna' }]);
+  const alone = await ask('/confirm', 'anna');
+  expect([alone.statusCode, alone.json().error]).toMatchObject([403, { code: 'FORBIDDEN', detail: { reason: 'second_person' } }]);
+  const done = await ask('/confirm', 'ben');
+  expect([done.statusCode, done.json()]).toMatchObject([200, { state: 'VOIDED', voidReason: 'shoe_damaged' }]);
+  k.skewMs = 0;
+});
+
 describe('requests', () => {
   it('have strict bodies on every route', async () => {
     const { roundId } = await k.liveRound();
     const routes: ['POST' | 'PATCH', string, Record<string, unknown>][] = [
       ['POST', `/v1/rounds/${roundId}/bets`, bet()], ['POST', `/v1/rounds/${roundId}/play`, { playerId: 'p', clientSeed: 's' }], ['POST', `/v1/rounds/${roundId}/void`, { actor: 'a', reason: 'r' }],
+      ['POST', `/v1/rounds/${roundId}/damaged-shoe`, { actor: 'a', reason: 'r' }], ['POST', `/v1/rounds/${roundId}/damaged-shoe/confirm`, { actor: 'a', reason: 'r' }],
       ['POST', '/v1/instant-rounds', { playerId: 'p', roundKey: 'k', tableId: 'solo' }], ['POST', '/v1/tables', { tableId: 'x', configKey: 'coin', mode: 'instant', bettingWindowMs: 1, drawDeadlineMs: 1, actor: 'a' }],
       ['POST', '/v1/game-configs', { configKey: 'x', version: 1, gameId: 'coin-flip', gameVersion: '1.0.0', config: COIN_CONFIG, createdBy: 'a' }],
     ];

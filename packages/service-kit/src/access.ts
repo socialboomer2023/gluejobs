@@ -52,7 +52,7 @@ const BUSINESS: Record<Exclude<ServiceName, 'operator' | 'monitor' | 'backoffice
     ],
     backoffice: ['GET /v1/players/:playerId/history', 'GET /v1/rounds/:roundId'],
     operator: [
-      'GET /v1/tables', 'POST /v1/tables', 'PATCH /v1/tables/:tableId', 'POST /v1/rounds/:roundId/void', 'POST /v1/game-configs', 'GET /v1/game-configs/:configKey',
+      'GET /v1/tables', 'POST /v1/tables', 'PATCH /v1/tables/:tableId', 'POST /v1/rounds/:roundId/void', 'POST /v1/rounds/:roundId/damaged-shoe', 'POST /v1/rounds/:roundId/damaged-shoe/confirm', 'POST /v1/game-configs', 'GET /v1/game-configs/:configKey',
       'GET /v1/platform/rtp-bounds', 'POST /v1/platform/rtp-bounds', 'GET /v1/rtp', 'GET /v1/audit/rounds/:roundId', 'POST /v1/audit/rounds/:roundId/verify',
     ],
   },

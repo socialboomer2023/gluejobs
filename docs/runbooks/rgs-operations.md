@@ -135,6 +135,8 @@ Never edit `bets`, `rounds`, `round_draws` or `round_events`: triggers refuse it
 
 `POST /v1/rounds/:roundId/void` with `{ "actor", "reason" }`. Possible only before drawing, and never once a player has given a client seed: from then on the result is determined, and whoever could void could choose which results count. Stakes are returned, and the action is recorded in `operator_actions`.
 
+A round that goes on with a shoe cannot be voided at all, for its cards exist. If that shoe was changed in the database the round cannot be dealt either: [two people call it off](baccarat-operations.md#a-damaged-shoe).
+
 To take a table out of service: `PATCH /v1/tables/:tableId` with `{ "actor", "status": "closed" }`. The running round is finished, no other is opened.
 
 ## Verification
@@ -157,7 +159,7 @@ npx tsx services/rgs/scripts/verify-rounds.ts --from 2026-12-01T00:00:00Z --to 2
 | `drawn_before_lock` | The RNG service made a draw of the round before betting had ended: by its position in the draw log before the release, or by its time. The time may be up to a second early, for clocks differ. Without a recorded release every millisecond counts. **A settled round with this problem was played with a result that somebody may have known** |
 | `voided_but_drawn` | The RNG service has draws for a voided round. One such round is a lost answer. **Several are a pattern: somebody may be voiding results they do not like** |
 | `voided_after_client_seed` | A fair round was voided although its player had given the seed, so that its result was determined. The engine does this only when the RNG service did not answer until the deadline. See [Voided after the client seed](#voided-after-the-client-seed) |
-| `voided_with_cards` | A round that went on with a shoe was voided although its cards existed, and in games with decisions although somebody had bet. Neither the engine nor its triggers allow that, so it was done in the database. **Somebody who knows the shoe may be calling off the rounds that would cost money.** Compare who had bet, and how much, and work out from the shoe what the round would have paid |
+| `voided_with_cards` | A round that went on with a shoe was voided although its cards existed, and in games with decisions although somebody had bet. The engine allows that only for a [damaged shoe](baccarat-operations.md#a-damaged-shoe), by two people, and then the detail says so; otherwise it was done in the database. **Somebody who knows the shoe may be calling off the rounds that would cost money.** Compare who had bet, and how much, and work out from the shoe what the round would have paid |
 | `fairness` | A fair draw does not follow from its seeds |
 | `outcome`, `payout`, `outcome_hash` | The stored result is not the one the draws give |
 | `ledger` | The money did not move as the bet says |

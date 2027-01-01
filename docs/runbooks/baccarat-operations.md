@@ -122,7 +122,7 @@ As in the [table for every game](rgs-operations.md#the-life-of-a-round), with tw
 |---|---|---|
 | `OPEN` | For an instant. Nobody can bet | Bets until `closesAt`. The shoe is fixed |
 | `DRAWING` | The shoe is drawn. If that fails until the deadline: `VOIDED`, and the next shuffle round follows | The cards come from the stored shoe. The RNG service is not asked |
-| `VOIDED` | By the deadline, or by an operator before the draw | **Never.** Its cards exist, so nobody may decide whether it counts |
+| `VOIDED` | By the deadline, or by an operator before the draw | **Never**, for its cards exist, and nobody may decide whether it counts. The one exception is a shoe that was changed in the database and cannot be dealt: [A damaged shoe](#a-damaged-shoe) |
 
 So an operator cannot call off a round on which somebody can bet. To stop a table, close it: the running round is played and paid.
 
@@ -130,7 +130,7 @@ So an operator cannot call off a round on which somebody can bet. To stop a tabl
 
 | Signal | Meaning | Action |
 |---|---|---|
-| `resolve` with "not the one that was committed to" | Somebody has changed `round_draws`. Nothing is dealt and nothing paid from such a shoe; the round stays `DRAWING` | At once: close the table, keep the database as it is, compare with the draw log of the RNG service, verify all rounds of the shoe |
+| `resolve` with "not the one that was committed to" | Somebody has changed `round_draws`. Nothing is dealt and nothing paid from such a shoe; the round stays `DRAWING` | At once: [A damaged shoe](#a-damaged-shoe) |
 | `resolve` otherwise | This build cannot evaluate the round, mostly because the version of the game is missing | Deploy one that can. The round is tried again for ever |
 | `openRound` with `table_settings` | The newest configuration has no cut card at a live table, or has one at a table for single players | Create a version that fits |
 | `openRound` with `platform_rtp_bounds` | The bounds were changed, and a bet is outside | Tie and pairs are the lowest: see [returns](#returns) |
@@ -143,6 +143,22 @@ from rounds r where r.game_id = 'baccarat' and r.finished_at is null order by r.
 -- All rounds of one shoe
 select sequence, round_id, state, shoe_start, shoe_end, outcome->'results'->>'winner' as winner, bets_count from rounds where shoe_round_id = '...' order by sequence;
 ```
+
+### A damaged shoe
+
+The stored shoe of a round is not the one that was committed to. Somebody has changed the database. The engine deals nothing from it, so the round would stay `DRAWING` (in blackjack `DEALING`) for ever, its stakes reserved until the reservation expires, and the table would open no other round. Two people end that:
+
+1. **Keep the evidence.** Save the database of the engine and the draws of the shoe from the log of the RNG service (`GET /v1/rounds/<shoeRoundId>/draws`), which still has the right order. What follows changes neither.
+2. **The first person reports it:** `POST /v1/rounds/<roundId>/damaged-shoe` with `{ "actor": "anna", "reason": "incident 7" }`. The engine looks at the shoe itself and refuses with `shoe_intact` when it fits the commitment: then the round can be dealt, and something else is wrong. The report **closes the table** and moves no money. It answers with the round that drew the shoe.
+3. **Somebody else confirms it:** `POST /v1/rounds/<roundId>/damaged-shoe/confirm` with their own `actor` and a `reason`. The same name is refused (`second_person`), by the engine and by a trigger. The shoe is looked at once more. Then the round is `VOIDED` with `shoe_damaged`, every stake goes back at once in the normal way (the workers finish what the wallet delays), and the shoe is ended.
+4. **Verify all rounds of the shoe**, work out from the log of the RNG service what the round would have paid, and look at who had bet on it. If the rules of the licence say that the right result counts, pay the difference by the operator's own procedure.
+5. **Find out who changed the database before anybody plays again.** Then open the table, `PATCH /v1/tables/:id` with `"status": "open"`. It begins with a new shoe.
+
+- Both calls can be repeated. They need the identity `operator`. **The engine believes the names it is told**, as in every call of an operator: that two people stand behind them is for your procedure to make sure, each with their own access to the key.
+- Everything is in `operator_actions`: `damaged_shoe_reported` and `damaged_shoe_confirmed` for the round, `table_updated` for the table.
+- The round is reported as `voided_with_cards` by every verification from then on, on purpose. Somebody who changes a shoe so that a round has to be called off gets the same as somebody who voids it. The rounds before it on the same shoe are reported too, for their cards cannot be checked any more in this database.
+- When the shoe is ended its order is told like that of every shoe. What is told is the changed order: it does not fit the commitment, and players who check will see that. Tell them.
+- If the right order is put back before step 3, the round is dealt and paid as if nothing had happened, and the confirmation is refused.
 
 **RNG service away.** The round in hand is finished from the stored shoe. But none can be opened, for each is first put on hold there. **Wallet or rules away.** No bet is taken; results come out all the same, and wins are paid when the wallet is back.
 
@@ -170,7 +186,7 @@ Triggers refuse nearly all of this first, unless the owner of the tables switche
 
 ## Upgrading
 
-The gateway first, for it must know version 3 of `rgs.round.opened`, then the engine. Create tables of baccarat after that. Migration `007_shared_shoes.sql` changes only constraints and adds one trigger; rounds of other games are not touched.
+The gateway first, for it must know version 3 of `rgs.round.opened` and the reason `shoe_damaged`, then the engine. Create tables of baccarat after that. Migration `007_shared_shoes.sql` changes only constraints and adds one trigger; rounds of other games are not touched. `008_damaged_shoes.sql` changes one constraint and one trigger and adds an index.
 
 ## Tests
 

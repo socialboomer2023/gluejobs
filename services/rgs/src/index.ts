@@ -10,6 +10,7 @@ export * from './bets';
 export * from './hands';
 export * from './advance';
 export * from './breaker';
+export * from './damage';
 export * from './verify';
 export * from './verify-cli';
 export * from './rtp';

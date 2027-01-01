@@ -5,6 +5,7 @@ import { notify, withTimeout } from '@gp/broker';
 import type { BetWallet } from '@gp/wallet-client';
 import { Advancer, type Metric } from './advance';
 import { DrawBreaker } from './breaker';
+import { DamagedShoes, type DamageInput } from './damage';
 import { Bets, type PlaceBet, type PlacedBetResult } from './bets';
 import { Configs } from './configs';
 import { Guard, unavailable, type FailureInfo } from './errors';
@@ -72,6 +73,7 @@ export class RgsService {
   readonly advancer: Advancer;
   readonly breaker: DrawBreaker;
   readonly verifier: Verifier;
+  readonly damage: DamagedShoes;
 
   constructor(o: RgsServiceOptions) {
     assertQueryTimeout(o.pool, 'rgs');
@@ -89,6 +91,7 @@ export class RgsService {
     this.bets = new Bets({ pool, configs: this.configs, wallet, guard: this.guard, now, reservationTtlMs });
     this.hands = new Hands({ pool, configs: this.configs, bets: this.bets, rounds: this.rounds, guard: this.guard, now });
     this.verifier = new Verifier({ pool, configs: this.configs, rounds: this.rounds, rng, ledger: o.ledger, now });
+    this.damage = new DamagedShoes({ pool, configs: this.configs, now });
     const metric = (m: Metric) => notify(o.onMetric, m);
     this.breaker = new DrawBreaker({ pool, configs: this.configs, rng, guard: this.guard, now, metric, threshold: positive('drawBreakerThreshold', o.drawBreakerThreshold, 5), probeIntervalMs: positive('probeIntervalMs', o.probeIntervalMs, 30_000) });
     this.advancer = new Advancer({
@@ -122,6 +125,15 @@ export class RgsService {
     return this.guard.run('play', async () => {
       await this.rounds.play(q);
       await this.moveOn('playAdvance', q.roundId); // the round is locked and will be finished by the workers whatever happens here
+      return this.rounds.get(q.roundId);
+    });
+  }
+
+  /** The second person calls a round with a damaged shoe off. The stakes go back at once; what the wallet delays the workers finish. */
+  confirmDamage(q: DamageInput): Promise<RoundView> {
+    return this.guard.run('confirmDamage', async () => {
+      await this.damage.confirm(q);
+      await this.moveOn('damageAdvance', q.roundId);
       return this.rounds.get(q.roundId);
     });
   }

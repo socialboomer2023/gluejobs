@@ -132,7 +132,7 @@ A column can run out only in theory: 26 cards for one seat. Then the hand stands
 | Signal | Meaning | Action |
 |---|---|---|
 | `tick`, `deal` or `resolve` | A dealt round cannot go on in this build. It is tried again for ever and never voided | `causeMessage` says why. Mostly a build without the game version, or records that were edited: verify the round |
-| `deal` with `shoe_damaged` | The order of the shoe is not the one that was committed to | Somebody has changed `round_draws`. At once: close the table, verify all rounds of the shoe |
+| `deal` with `shoe_damaged` | The order of the shoe is not the one that was committed to | Somebody has changed `round_draws`. At once: [A damaged shoe](baccarat-operations.md#a-damaged-shoe), which holds for rounds on a `cut-card` shoe too |
 | `actAdvance`, `playAdvance` | The result took longer than a player waits | Workers finish the round |
 | `status().unfinishedRounds.PLAYING` grows | Time is not running out for players who are gone | Are the workers running? `/ready`, `dueLagMs` |
 

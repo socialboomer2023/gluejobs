@@ -33,7 +33,8 @@ export type ProblemCode =
   | 'voided_after_client_seed'
   /**
    * A round that went on with a shoe was called off: its cards existed, and whoever voided it may have known them. Without decisions no such
-   * round is ever voided; with decisions only one on which nobody has bet.
+   * round is ever voided; with decisions only one on which nobody has bet. Also reported when two operators did it by the rules, because the
+   * shoe was damaged: that is an incident.
    */
   | 'voided_with_cards'
   /** The draws do not follow from the seeds of the round, or the seeds from the commitment. */
@@ -190,7 +191,7 @@ export class Verifier {
     for (const d of log ?? []) if (this.tooEarly(round, d, events)) problem('drawn_before_lock', `draw ${d.purpose} ${d.drawSeq} was made before betting had ended`);
 
     if (round.state === 'VOIDED' && round.client_seed !== null) problem('voided_after_client_seed', 'the round was voided although its result was determined');
-    if (round.state === 'VOIDED' && goesOnWithShoe(round) && (round.decision_ms === null || bets.some((b) => b.accepted_at !== null))) problem('voided_with_cards', 'the round was voided although its cards existed');
+    if (round.state === 'VOIDED' && goesOnWithShoe(round) && (round.decision_ms === null || bets.some((b) => b.accepted_at !== null))) problem('voided_with_cards', `the round was voided although its cards existed${round.void_reason === 'shoe_damaged' ? ': called off as damaged, see operator_actions' : ''}`);
     // The draws against the plan and the log of the RNG service.
     const further = goesOnWithShoe(round);
     if (log === null || shoeLog === null) unchecked.push('draw_log');
@@ -360,9 +361,12 @@ export class Verifier {
       if (told !== null && round.state !== 'VOIDED' && (round.resolved_at === null || told < round.resolved_at)) problem('the order of the shoe was told while it was in use');
     } else {
       if (round.shoe_start !== 0) problem('a new shoe begins at its beginning');
-      if (round.mode === 'live' && before && before.finished === false && before.config_key === round.config_key && before.config_version === round.config_version) problem('the shoe before this one was given up before its cut card');
+      if (round.mode === 'live' && before && before.finished === false && before.config_key === round.config_key && before.config_version === round.config_version && !(await this.calledOff(before))) problem('the shoe before this one was given up before its cut card');
     }
   }
+
+  /** A round on that shoe was voided because the shoe was damaged, which ends it. That round is reported itself, always. */
+  private async calledOff(shoe: RoundRow): Promise<boolean> { return Boolean((await this.o.pool.query(`select 1 from rounds where shoe_round_id = $1 and table_id = $2 and void_reason = 'shoe_damaged' limit 1`, [shoe.shoe_round_id, shoe.table_id])).rowCount); }
 
   private async actions(roundId: string): Promise<ActionRow[]> { return (await this.o.pool.query('select * from round_actions where round_id = $1 order by seq', [roundId])).rows; }
 
