@@ -62,6 +62,18 @@ describe('a live table over HTTP', () => {
     for (const t of ['solo', 'none', 'NOT%20ONE']) expect([404, 400]).toContain((await call('GET', `/v1/tables/${t}/results`)).statusCode);
   });
 
+  it('everybody can read the rules of a table, the limits of its bets, and what they return', async () => {
+    const { tableId } = await k.shoeTable(await k.baccarat({ dragonBonus: null }, { currencies: { USD: { exposureCap: '777777', limits: { player: { min: '20', max: '500' }, tie: { min: '20', max: '100' } } } } }));
+    const r = (await call('GET', `/v1/tables/${tableId}/rules`)).json();
+    expect(r).toMatchObject({ tableId, gameId: 'baccarat', gameVersion: '1.0.0', rulesVersion: 'baccarat-rules-1', configVersion: 1, rules: { decks: 8, cutCard: 402, banker: { rule: 'commission', commissionBps: 500 }, tiePays: 8 } });
+    expect(r.limits).toEqual({ USD: { player: { min: '20', max: '500' }, tie: { min: '20', max: '100' } } });
+    expect(r.rtp.map((e: any) => e.betType)).toEqual(['player', 'banker', 'tie', 'player_pair', 'banker_pair']);
+    expect(Number(r.rtp[2].returned) / Number(r.rtp[2].staked)).toBeCloseTo(0.856404, 6);
+    expect(JSON.stringify(r)).not.toContain('777777');
+    expect((await call('GET', '/v1/tables/solo/rules')).json()).toMatchObject({ gameId: 'european-roulette', limits: { USD: { straight: { max: '1000' }, red: { max: '10000' } } } });
+    expect((await call('GET', '/v1/tables/none/rules')).statusCode).toBe(404);
+  });
+
   it('a round for one player is shown to that player, one at a table to everybody', async () => {
     const [a, b] = [k.player(), k.player()];
     const { roundId } = (await call('POST', '/v1/instant-rounds', { playerId: a, roundKey: 'view', tableId: 'solo' })).json();

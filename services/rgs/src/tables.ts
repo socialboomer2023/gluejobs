@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { Pool } from '@gp/db';
 import { CONFIG_KEY_RE, ErrorCode, ROUND_MODES, TABLE_ID_RE, type RoundMode } from '@gp/contracts';
-import type { AnyInteractive } from '@gp/game-sdk';
+import type { AnyInteractive, JsonObject } from '@gp/game-sdk';
 import { RESUME } from './breaker';
 import type { Configs, LoadedConfig } from './configs';
 import { parseInput, refuse } from './errors';
@@ -58,6 +58,21 @@ export interface Table {
   decisionMs: number | null;
   /** The next round of a live table opens at the earliest so long after a result. */
   resultPauseMs: number;
+}
+
+export interface TableRules {
+  tableId: string;
+  gameId: string;
+  gameVersion: string;
+  rulesVersion: string;
+  configKey: string;
+  configVersion: number;
+  /** As the game defines them. */
+  rules: JsonObject;
+  /** By currency and bet type. What is missing is not offered. */
+  limits: Record<string, Record<string, { min: string; max: string }>>;
+  /** Of every `staked` units, `returned` come back on average, stakes included. */
+  rtp: { betType: string; returned: string; staked: string }[];
 }
 
 export const toTable = (r: any): Table => ({
@@ -127,6 +142,19 @@ export class Tables {
       await recordAction(c, await readTime(c, this.o.now), who, 'table_updated', tableId, changes);
       return t;
     });
+  }
+
+  /**
+   * What is played at a table and for how much, for everybody who looks at it: the rules in force, the limits of each bet, and its exact
+   * theoretical return. Not the exposure caps: how much a round may cost is nobody's business but the operator's.
+   */
+  async rules(tableId: string): Promise<TableRules> {
+    const { rows: [t] } = await this.o.pool.query('select config_key from tables where table_id = $1', [parseInput(z.string().regex(TABLE_ID_RE), tableId)]);
+    if (!t) return refuse(ErrorCode.NOT_FOUND, 'unknown table', { tableId });
+    const { game, config, configKey, version } = await this.o.configs.resolve(this.o.pool, t.config_key, await readTime(this.o.pool, this.o.now));
+    const rtp = game.rtpModel(config.game);
+    const limits = Object.keys(config.json.currencies as JsonObject).map((currency) => [currency, Object.fromEntries(rtp.flatMap(({ betType }) => { const l = config.limits(currency, betType); return l ? [[betType, { min: l.min.toString(), max: l.max.toString() }]] : []; }))]);
+    return { tableId, gameId: game.id, gameVersion: game.version, rulesVersion: game.rulesVersion, configKey, configVersion: version, rules: config.json.game as JsonObject, limits: Object.fromEntries(limits), rtp: rtp.map((e) => ({ betType: e.betType, returned: e.returned.toString(), staked: e.staked.toString() })) };
   }
 
   /** `pausedAt`: the table has stopped by itself, because its rounds could not be drawn. */
