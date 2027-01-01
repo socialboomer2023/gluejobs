@@ -21,6 +21,16 @@ export const PAYING_MARGIN_MS = DAY_MS;
  */
 export const maxDecisionMs = (game: AnyInteractive, t: Pick<Table, 'bettingWindowMs' | 'drawDeadlineMs'>, reservationTtlMs: number): number =>
   Math.floor((reservationTtlMs - PAYING_MARGIN_MS - t.bettingWindowMs - t.drawDeadlineMs) / game.maxDecisions) - STAKE_WAIT_MS;
+/** Several rounds of this configuration use one shoe, in a game without decisions. */
+export const sharesShoe = ({ game, config }: Pick<LoadedConfig, 'game' | 'config'>): boolean => game.kind === 'shared-round' && game.shoe !== undefined && game.shoe.serves(config.game);
+/**
+ * Why such a table cannot have this configuration of a game with a shoe, or null. At a live table the cards have to be bound before the
+ * bets, and that needs a shoe that is there before. A single player has the seeds for it, which are good for one round.
+ */
+export function shoeProblem(conf: Pick<LoadedConfig, 'game' | 'config'>, mode: RoundMode): string | null {
+  if (conf.game.kind !== 'shared-round' || conf.game.shoe === undefined || sharesShoe(conf) === (mode === 'live')) return null;
+  return mode === 'live' ? 'a live table of this game needs a shoe that serves several rounds' : 'a table for one player needs a shoe for every round';
+}
 const consistent = (t: { mode: RoundMode; bettingWindowMs: number; cadenceMs?: number | null | undefined }) => (t.mode === 'live' ? t.cadenceMs != null && t.cadenceMs >= t.bettingWindowMs : t.cadenceMs == null);
 const CADENCE_RULE = 'a live table needs a cadence of at least its betting window, an instant table has none';
 
@@ -69,6 +79,8 @@ export class Tables {
     }
     const problem = game.kind === 'interactive' && t.mode === 'instant' ? game.singlePlayer(config.game) : null;
     if (problem !== null) refuse(ErrorCode.VALIDATION, problem, { reason: 'not_for_one_player' });
+    const shoe = shoeProblem({ game, config }, t.mode);
+    if (shoe !== null) refuse(ErrorCode.VALIDATION, shoe, { reason: 'wrong_kind_of_shoe' });
   }
 
   async create(input: NewTable): Promise<Table> {

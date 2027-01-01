@@ -3,6 +3,8 @@ import { until } from '@gp/broker/testing';
 import { consumerMigrations } from '@gp/consumer';
 import { createTestDatabase, type TestDatabase } from '@gp/db';
 import { ErrorCode, PlatformError, type DrawRequest, type DrawResult, type DrawValue, type LedgerEntry, type LoggedDraw } from '@gp/contracts';
+import { baccarat } from '@gp/game-baccarat';
+import { scriptedBaccarat } from '@gp/game-baccarat/testing';
 import { blackjack, cardOf } from '@gp/game-blackjack';
 import { scriptedBlackjack, stack } from '@gp/game-blackjack/testing';
 import { europeanRoulette } from '@gp/game-roulette';
@@ -227,6 +229,8 @@ export const blackjackConfig = (game: object = {}, over: object = {}) => ({
   rtpBounds: { minBps: 9000, maxBps: 9995 }, currencies: { USD: { exposureCap: '1000000', limits: { default: { min: '10', max: '10000' } } } }, game: { ...BLACKJACK_RULES, ...game }, ...over,
 });
 
+export const baccaratConfig = (game: object = {}, over: object = {}) => ({ currencies: { USD: { exposureCap: '1000000', limits: { default: { min: '20', max: '10000' } } } }, game: { cutCard: 402, ...game }, ...over });
+
 /** An engine with a database of its own, a wallet and an RNG that can fail, and a clock that is moved by hand. */
 export class Kit {
   /** Added to the time of the database. */
@@ -235,7 +239,7 @@ export class Kit {
   readonly wallet = new FakeWallet();
   readonly rng = new FakeRng();
   readonly failures: FailureInfo[] = [];
-  readonly games = new GameRegistry([europeanRoulette, coinFlip, blackjack, scriptedBlackjack], { allowTestGames: true });
+  readonly games = new GameRegistry([europeanRoulette, coinFlip, blackjack, scriptedBlackjack, baccarat, scriptedBaccarat], { allowTestGames: true });
   readonly service: RgsService;
   private seq = 0;
 
@@ -298,6 +302,34 @@ export class Kit {
     cells.forEach((w, i) => { if (!w) top[i] = pick((c) => c[0] === '2' || c[0] === '3'); });
     const order = stack([...Array(decks * 52).keys()], top.map(cardOf));
     this.rng.next = [order, '5a'.repeat(32)];
+  }
+
+  /** A configuration of baccarat, for a live table unless `cutCard` is null. Returns its key. */
+  async baccarat(game: object = {}, over: object = {}, gameId = 'baccarat'): Promise<string> {
+    const configKey = this.id('bac');
+    await this.service.configs.create({ configKey, version: 1, gameId, gameVersion: '1.0.0', config: baccaratConfig(game, over), createdBy: 'test' });
+    return configKey;
+  }
+  /** A live table of baccarat, whose first round is about to prepare a shoe. */
+  async shoeTable(configKey: string, o: { resultPauseMs?: number } = {}): Promise<{ tableId: string; shoeId: string }> {
+    const tableId = this.id('table');
+    await this.service.tables.create({ tableId, configKey, mode: 'live', bettingWindowMs: 20_000, cadenceMs: 25_000, drawDeadlineMs: 60_000, ...o, actor: 'test' });
+    return { tableId, shoeId: await this.nextRound(tableId) };
+  }
+  /** The next shoe of eight decks: these cards on top, the first of which says how many are burned. A rank alone means any suit. */
+  cards(top: string, decks = 8): number[] {
+    const left = Array.from({ length: decks * 52 }, (_, i) => i);
+    const first = top.split(' ').filter(Boolean).map((c) => { const i = left.findIndex((n) => (c.length === 1 ? cardOf(n)[0] === c : cardOf(n) === c)); if (i < 0) throw new Error(`no ${c} left`); return left.splice(i, 1)[0]!; });
+    const order = [...first, ...left];
+    this.rng.next = [order, '5a'.repeat(32)];
+    return order;
+  }
+  /** Ends the betting of a live round and plays it to its end. */
+  async finish(roundId: string, service = this.service): Promise<any> {
+    this.skewMs += 20_000;
+    const state = await service.advancer.advance(roundId);
+    if (state !== 'SETTLED') throw new Error(`the round is ${state}: ${JSON.stringify(this.failures.at(-1))}`);
+    return this.round(roundId);
   }
 
   player(cash = 100_000n): string { const p = this.id('player'); this.wallet.fund(p, cash); return p; }

@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from '@gp/db';
 import { ErrorCode, PlatformError, validateDrawValue, type DrawResult, type RoundRelease } from '@gp/contracts';
-import { resolveChecked, resolvePlay, type GameConfig, type JsonObject, type Outcome } from '@gp/game-sdk';
+import { resolveChecked, resolvePlay, resolveShoe, type GameConfig, type GameDefinition, type JsonObject, type Outcome } from '@gp/game-sdk';
 import { fingerprint } from '@gp/idempotency';
 import type { Queryable } from '@gp/outbox';
 import { VirtualProvider } from '@gp/rng-client';
@@ -13,7 +13,7 @@ import type { Configs } from './configs';
 import { toRgsError, unavailable, type Guard } from './errors';
 import type { Hands } from './hands';
 import { loadPlay, placedBetOf, storedDraws, type StoredDraw } from './play';
-import { ROUND_STATES, emitRound, finishShoe, goesOnWithShoe, isOpen, lockRound, lockRow, pinned, voidRound, type RngPort, type RoundRow, type RoundState } from './rounds';
+import { ROUND_STATES, emitRound, finishShoe, goesOnWithShoe, isOpen, lockRound, lockRow, pinned, preparesShoe, voidRound, type RngPort, type RoundRow, type RoundState } from './rounds';
 import { readTime, transaction, type Clock } from './store';
 
 /** For metrics. Names and labels never hold player data. */
@@ -264,19 +264,23 @@ export class Advancer {
   }
 
   /** The result and what every bet gets, in one step, for ever. The database refuses RESOLVED unless every accepted bet has got its payout. */
-  private async storeResult(c: PoolClient, round: RoundRow, { results, display, payouts }: Outcome, shoe: { shoeEnd: number; shoeFinished: boolean } | null, now: Date): Promise<void> {
+  private async storeResult(c: PoolClient, round: RoundRow, { results, display, payouts }: Outcome, shoe: { shoeEnd: number; shoeFinished: boolean; /** Of a shoe that this round has prepared. */ shoeCommitment?: string } | null, now: Date): Promise<void> {
     await c.query('update bets set payout = x.payout from unnest($2::text[], $3::bigint[]) as x(bet_id, payout) where bets.bet_id = x.bet_id and bets.round_id = $1', [round.round_id, payouts.map((p) => p.betId), payouts.map((p) => p.payout.toString())]);
     const outcomeHash = outcomeHashOf({ results, display });
-    await c.query(`update rounds set state = 'RESOLVED', outcome = $2::jsonb, outcome_hash = $3, resolved_at = $4, shoe_end = $5, attempts = 0 where round_id = $1`, [round.round_id, JSON.stringify({ results, display }), outcomeHash, now, shoe?.shoeEnd ?? null]);
+    await c.query(`update rounds set state = 'RESOLVED', outcome = $2::jsonb, outcome_hash = $3, resolved_at = $4, shoe_end = $5, shoe_commitment = coalesce($6, shoe_commitment), attempts = 0 where round_id = $1`, [round.round_id, JSON.stringify({ results, display }), outcomeHash, now, shoe?.shoeEnd ?? null, shoe?.shoeCommitment ?? null]);
     await appendRoundEvent(c, round.round_id, 'resolved', { results, outcomeHash, bets: payouts.length, payoutsHash: payoutsHashOf(payouts), ...shoe }, now);
     await emitRound(c, 'resolved', round, { ...pinned(round), results, outcomeHash, resolvedAt: now.toISOString() });
   }
 
   private async drawAndResolve(round: RoundRow): Promise<boolean> {
-    const draws = await this.drawnFor(round);
-    if (!Array.isArray(draws)) return draws === 'again';
+    let draws: StoredDraw[] = [];
+    if (!goesOnWithShoe(round)) {
+      const drawn = await this.drawnFor(round);
+      if (!Array.isArray(drawn)) return drawn === 'again';
+      draws = drawn;
+    }
     try {
-      await this.resolve(round, draws);
+      await (round.shoe_round_id === null ? this.resolve(round, draws) : this.resolveWithShoe(round));
     } catch (e) {
       const error = toRgsError(e);
       this.o.guard.report('resolve', error, { roundId: round.round_id });
@@ -386,6 +390,26 @@ export class Advancer {
       const { rows: bets } = (await c.query(`select * from bets where round_id = $1 and state = 'ACCEPTED' order by seq`, [round.round_id])) as { rows: BetRow[] };
       const outcome = resolveChecked(game, { roundId: round.round_id, config: config as GameConfig, bets: bets.map(placedBetOf) }, round.draw_plan, draws.map(({ drawId: _d, ...d }) => d));
       await this.storeResult(c, round, outcome, null, now);
+      count = bets.length;
+    });
+    this.metric('round_state', 1, round, 'RESOLVED');
+    this.metric('bets_per_round', count, round);
+  }
+
+  /** A round that prepares a shoe, or one that is dealt from it. Needs nothing but our own database. */
+  private async resolveWithShoe(round: RoundRow): Promise<void> {
+    const { game, config } = await this.o.configs.load(this.o.pool, round.config_key, round.config_version);
+    let count = 0;
+    await this.inState(round, async (c, locked, now) => {
+      const { rows: bets } = (await c.query(`select * from bets where round_id = $1 and state = 'ACCEPTED' order by seq`, [round.round_id])) as { rows: BetRow[] };
+      const { rows: [shoe] } = await c.query('select draw_plan from rounds where round_id = $1', [locked.shoe_round_id]);
+      const draws = (await storedDraws(c, locked.shoe_round_id!)).map(({ drawId: _d, ...d }) => d);
+      const preparing = preparesShoe(locked);
+      const r = resolveShoe(game, { roundId: round.round_id, config: config as GameConfig, bets: bets.map(placedBetOf), start: preparing ? null : locked.shoe_start! }, shoe.draw_plan, draws);
+      const commitment = (game as GameDefinition).shoe!.commitment(draws);
+      if (!preparing && commitment !== locked.shoe_commitment) throw unavailable('the shoe is not the one that was committed to', 'shoe_damaged', false);
+      await this.storeResult(c, round, r, { shoeEnd: r.end, shoeFinished: r.finished, ...(preparing ? { shoeCommitment: commitment } : {}) }, now);
+      if (r.finished) await finishShoe(c, locked.shoe_round_id!, now);
       count = bets.length;
     });
     this.metric('round_state', 1, round, 'RESOLVED');

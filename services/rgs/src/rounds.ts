@@ -11,7 +11,7 @@ import type { Configs, LoadedConfig } from './configs';
 import { parseInput, refuse, unavailable, type Guard } from './errors';
 import { STAKE_WAIT_MS, handViewOf, loadPlay, storedDraws } from './play';
 import { lockName, readTime, recordAction, transaction, type Clock } from './store';
-import { maxDecisionMs, toTable, type Table } from './tables';
+import { maxDecisionMs, sharesShoe, shoeProblem, toTable, type Table } from './tables';
 
 /** What the engine needs of the RNG service. */
 export type RngPort = Pick<HttpRngClient, 'hold' | 'release' | 'draw' | 'commit' | 'setClientSeed' | 'close' | 'reveal' | 'listDraws'>;
@@ -55,10 +55,10 @@ export interface RoundRow {
   bets_count: number;
   events_count: number;
   events_hash: string;
-  /** Null in games without decisions, like the next three. */
+  /** Null in games without decisions, like the next one. */
   decision_ms: number | null;
   stake_wait_ms: number | null;
-  /** The round that drew the shoe: this one, or an earlier one of the table. */
+  /** Null unless the cards are those of a shoe. The round that drew it: this one, or an earlier one of the table. */
   shoe_round_id: string | null;
   shoe_start: number | null;
   shoe_commitment: string | null;
@@ -71,6 +71,9 @@ export interface RoundRow {
 }
 /** The cards of the round exist before its bets: it goes on with a shoe. Nobody may choose any more whether it counts. */
 export const goesOnWithShoe = (r: Pick<RoundRow, 'round_id' | 'shoe_round_id'>): boolean => r.shoe_round_id !== null && r.shoe_round_id !== r.round_id;
+
+/** The round shuffles a shoe for the ones after it, in a game without decisions. It takes no bets. */
+export const preparesShoe = (r: Pick<RoundRow, 'round_id' | 'shoe_round_id' | 'decision_ms'>): boolean => r.decision_ms === null && r.shoe_round_id === r.round_id;
 
 /** What anybody may know about a round. Holds no player and no bets. */
 export interface RoundView {
@@ -104,6 +107,11 @@ export interface RoundView {
   voidReason: RoundVoidReason | null;
   /** All bets are closed. */
   finishedAt: string | null;
+  /**
+   * In games without decisions whose rounds share a shoe. `start`: cards used before this round. `commitment` binds to the order and is null
+   * only while the shoe is `preparing`, in a round that takes no bets. `finished`: the order is in `draws`, everybody can check it.
+   */
+  shoe?: { roundId: string; start: number; commitment: string | null; finished: boolean; preparing: boolean };
   /** In games with decisions. `drawPlan` is empty and `draws` are those of the shoe when the round goes on with one. */
   play?: {
     /** How long a player may think. */
@@ -119,13 +127,14 @@ export interface RoundView {
 }
 
 export const bettingClosed = (round: Pick<RoundRow, 'round_id' | 'state'>) => ({ reason: 'betting_closed', roundId: round.round_id, state: round.state });
-export const isOpen = (round: Pick<RoundRow, 'state' | 'closes_at'>, now: Date): boolean => round.state === 'OPEN' && now < round.closes_at;
+/** Whether bets are taken. */
+export const isOpen = (round: Pick<RoundRow, 'state' | 'closes_at' | 'round_id' | 'shoe_round_id' | 'decision_ms'>, now: Date): boolean => round.state === 'OPEN' && now < round.closes_at && !preparesShoe(round);
 export const lockRow = async (c: PoolClient, roundId: string): Promise<RoundRow | undefined> => (await c.query('select * from rounds where round_id = $1 for update', [roundId])).rows[0];
 export const roundRef = (r: Pick<RoundRow, 'round_id' | 'table_id' | 'game_id'>) => ({ roundId: r.round_id, tableId: r.table_id, gameId: r.game_id });
 export const pinned = (r: Pick<RoundRow, 'game_version' | 'config_key' | 'config_version'>) => ({ gameVersion: r.game_version, configKey: r.config_key, configVersion: r.config_version });
 /** Says whose round it is, so that the round of one player is told to nobody else. */
-export const emitRound = (c: PoolClient, type: string, round: Pick<RoundRow, 'round_id' | 'table_id' | 'game_id' | 'player_id'>, payload: object) =>
-  enqueueEvent(c, { type: `rgs.round.${type}`, version: 2, key: round.round_id, payload: { ...roundRef(round), playerId: round.player_id, ...payload }, producer: 'rgs' });
+export const emitRound = (c: PoolClient, type: string, round: Pick<RoundRow, 'round_id' | 'table_id' | 'game_id' | 'player_id'>, payload: object, version = 2) =>
+  enqueueEvent(c, { type: `rgs.round.${type}`, version, key: round.round_id, payload: { ...roundRef(round), playerId: round.player_id, ...payload }, producer: 'rgs' });
 
 /** Bets that were not accepted yet are not accepted any more. */
 async function cancelPending(c: PoolClient, round: RoundRow, now: Date): Promise<number> {
@@ -155,16 +164,24 @@ export async function finishShoe(c: PoolClient, shoeRoundId: string, now: Date):
   await appendRoundEvent(c, shoeRoundId, 'shoe_finished', {}, now);
 }
 
+/** A result at a live table, as everybody has seen it. */
+export interface PublicResult { roundId: string; sequence: number; results: JsonObject; display: JsonObject; resolvedAt: string }
+/** More than the rounds of the longest shoe: eight decks have 416 cards, and a round uses at least four. */
+const MOST_RESULTS = 120;
+
 const id = z.string().regex(WALLET_ID_RE);
 const playerId = z.string().regex(PLAYER_ID_RE);
 const InstantSchema = z.object({ playerId, roundKey: id, tableId: z.string().regex(TABLE_ID_RE) }).strict();
 const PlaySchema = z.object({ roundId: id, playerId, clientSeed: z.string().regex(CLIENT_SEED_RE) }).strict();
 const VoidSchema = z.object({ roundId: id, actor: z.string().min(1).max(100), reason: z.string().min(1).max(300) }).strict();
 
-/** The finished states of a table's last round after which the next one may open: it has a result, or never will. */
+/**
+ * The finished states of a table's last round after which the next one may open: it has a result, or never will. A round that has prepared
+ * a shoe does not last a whole cadence, for there was no betting: after it, and after every result, comes only the pause.
+ */
 const NEXT_DUE = `
-  select t.* from tables t left join lateral (select state, opened_at, resolved_at from rounds r where r.table_id = t.table_id order by sequence desc limit 1) last on true
-  where t.status = 'open' and t.paused_at is null and t.mode = 'live' and (last.state is null or (last.state in ('RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED') and last.opened_at + t.cadence_ms * interval '1 ms' <= $1
+  select t.* from tables t left join lateral (select state, opened_at, resolved_at, decision_ms is null and shoe_round_id is not distinct from round_id as prepared from rounds r where r.table_id = t.table_id order by sequence desc limit 1) last on true
+  where t.status = 'open' and t.paused_at is null and t.mode = 'live' and (last.state is null or (last.state in ('RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED') and (last.prepared or last.opened_at + t.cadence_ms * interval '1 ms' <= $1)
     and (last.resolved_at is null or last.resolved_at + t.result_pause_ms * interval '1 ms' <= $1)))`;
 
 export interface RoundsDeps {
@@ -217,23 +234,30 @@ export class Rounds {
     if (interactive && table.decisionMs === null) throw unavailable('the table has no time for decisions', 'table_settings', false);
     // The table was checked when it was changed, perhaps by an engine whose stakes live longer.
     if (interactive && table.decisionMs! > maxDecisionMs(game, table, this.o.reservationTtlMs)) throw unavailable('the time for each decision is too long for the life of a stake', 'table_settings', false);
-    const shoe = interactive ? await this.shoeFor(c, table, conf, now) : null;
+    const problem = game.kind === 'shared-round' ? shoeProblem(conf, table.mode) : null;
+    if (problem !== null) throw unavailable(problem, 'table_settings', false);
+    const shares = interactive || sharesShoe(conf);
+    const shoe = shares ? await this.shoeFor(c, table, conf, now) : null;
     const plan = shoe ? [] : planOf(game, r.roundId, conf.config);
+    // Without decisions, a new shoe has a round of its own, closed from the beginning.
+    const preparing = shares && !interactive && shoe === null;
+    const shared = shares && !interactive ? { shoe: shoe ?? { roundId: r.roundId, start: 0, commitment: null } } : null;
     const play = interactive ? { decisionMs: table.decisionMs!, stakeWaitMs: STAKE_WAIT_MS, shoe: shoe ?? { roundId: r.roundId, start: 0, commitment: null } } : null;
+    const used = (play ?? shared)?.shoe;
     const { rows: [{ last_sequence: sequence }] } = await c.query('update tables set last_sequence = last_sequence + 1 where table_id = $1 returning last_sequence', [table.tableId]);
     const rtpBounds = await this.o.configs.platformFor(c, conf);
-    const closesAt = new Date(now.getTime() + table.bettingWindowMs);
+    const closesAt = new Date(now.getTime() + (preparing ? 1 : table.bettingWindowMs));
     const { rows: [round] } = await c.query(
       `insert into rounds (round_id, table_id, sequence, mode, draw_mode, game_id, game_version, rules_version, config_key, config_version, draw_plan, player_id, round_key, commitment, state, opened_at, closes_at, draw_deadline_ms, due_at, rtp_bounds_version, decision_ms, stake_wait_ms, shoe_round_id, shoe_start, shoe_commitment)
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,'OPEN',$15,$16,$17,$16,$18,$19,$20,$21,$22,$23) returning *`,
       [r.roundId, table.tableId, sequence, table.mode, table.drawMode, game.id, game.version, game.rulesVersion, conf.configKey, conf.version, JSON.stringify(plan), r.playerId ?? null, r.roundKey ?? null, r.commitment ?? null, now, closesAt, table.drawDeadlineMs, rtpBounds.version,
-        play?.decisionMs ?? null, play?.stakeWaitMs ?? null, play?.shoe.roundId ?? null, play?.shoe.start ?? null, play?.shoe.commitment ?? null],
+        play?.decisionMs ?? null, play?.stakeWaitMs ?? null, used?.roundId ?? null, used?.start ?? null, used?.commitment ?? null],
     );
     const facts = { sequence: Number(sequence), mode: table.mode, drawMode: table.drawMode, closesAt: closesAt.toISOString() };
     await appendRoundEvent(c, r.roundId, 'opened', {
-      ...roundRef(round), ...pinned(round), ...facts, rulesVersion: game.rulesVersion, configHash: conf.configHash, drawPlan: plan as unknown as JsonObject[], commitment: r.commitment ?? null, rtpBounds: { ...rtpBounds }, ...(play ? { play } : {}),
+      ...roundRef(round), ...pinned(round), ...facts, rulesVersion: game.rulesVersion, configHash: conf.configHash, drawPlan: plan as unknown as JsonObject[], commitment: r.commitment ?? null, rtpBounds: { ...rtpBounds }, ...(play ? { play } : {}), ...shared,
     }, now);
-    await emitRound(c, 'opened', round, { ...pinned(round), ...facts, openedAt: now.toISOString() });
+    await emitRound(c, 'opened', round, { ...pinned(round), ...facts, openedAt: now.toISOString(), ...(shared ? { shoe: { ...shared.shoe, preparing } } : {}) }, shared ? 3 : 2);
   }
 
   /** Opens the next round of every live table whose time has come. Returns how many. A table that fails does not stop the others. */
@@ -358,25 +382,25 @@ export class Rounds {
   /** `damaged`: also of a round whose records do not fit together, then without its hand. For auditors. */
   async view(db: Queryable, r: RoundRow, damaged = false): Promise<RoundView> {
     const now = await readTime(db, this.o.now);
-    const play = r.decision_ms === null ? undefined : await this.playView(db, r, damaged);
+    const shoeOver = r.shoe_round_id === null ? null : (await db.query('select shoe_finished_at from rounds where round_id = $1', [r.shoe_round_id])).rows[0].shoe_finished_at !== null;
+    const play = r.decision_ms === null ? undefined : await this.playView(db, r, shoeOver!, damaged);
     // Until the round is resolved, a stored draw is known to nobody. And the order of a shoe not before no other round uses it.
-    const draws = r.outcome !== null && play?.shoe.finished !== false ? await storedDraws(db, r.shoe_round_id ?? r.round_id) : [];
+    const draws = r.outcome !== null && shoeOver !== false ? await storedDraws(db, r.shoe_round_id ?? r.round_id) : [];
     return {
       roundId: r.round_id, tableId: r.table_id, sequence: Number(r.sequence), mode: r.mode, gameId: r.game_id, rulesVersion: r.rules_version, ...pinned(r),
       state: r.state, openedAt: r.opened_at.toISOString(), closesAt: r.closes_at.toISOString(), serverTime: now.toISOString(), bettingMsLeft: isOpen(r, now) ? r.closes_at.getTime() - now.getTime() : 0,
       drawMode: r.draw_mode, drawPlan: r.draw_plan, commitment: r.commitment, clientSeed: r.client_seed, serverSeed: r.server_seed,
       draws,
       results: r.outcome?.results ?? null, display: r.outcome?.display ?? null, outcomeHash: r.outcome_hash, voidReason: r.void_reason, finishedAt: r.finished_at?.toISOString() ?? null,
-      ...(play ? { play } : {}),
+      ...(play ? { play } : shoeOver === null ? {} : { shoe: { roundId: r.shoe_round_id!, start: r.shoe_start!, commitment: r.shoe_commitment, finished: shoeOver, preparing: preparesShoe(r) } }),
     };
   }
 
-  private async playView(db: Queryable, r: RoundRow, damaged: boolean): Promise<NonNullable<RoundView['play']>> {
-    const { rows: [shoe] } = await db.query('select shoe_finished_at from rounds where round_id = $1', [r.shoe_round_id]);
+  private async playView(db: Queryable, r: RoundRow, finished: boolean, damaged: boolean): Promise<NonNullable<RoundView['play']>> {
     const { rows: taken } = await db.query(`select seat from bets where round_id = $1 and parent_bet_id is null and state in ('PENDING', 'ACCEPTED', 'SETTLED', 'VOIDED') order by seat`, [r.round_id]);
     const { game, config } = await this.o.configs.load(db, r.config_key, r.config_version);
     return {
-      decisionMs: r.decision_ms!, seats: game.kind === 'interactive' ? game.seats(config.game) : 0, shoe: { roundId: r.shoe_round_id!, start: r.shoe_start!, commitment: r.shoe_commitment, finished: shoe.shoe_finished_at !== null }, taken: taken.map((t) => t.seat),
+      decisionMs: r.decision_ms!, seats: game.kind === 'interactive' ? game.seats(config.game) : 0, shoe: { roundId: r.shoe_round_id!, start: r.shoe_start!, commitment: r.shoe_commitment, finished }, taken: taken.map((t) => t.seat),
       hand: r.dealt_at === null ? null : await loadPlay(db, this.o.configs, r).then((p) => handViewOf(r, p), (e) => { if (damaged) return null; throw e; }),
     };
   }
@@ -388,9 +412,28 @@ export class Rounds {
     return r && (forPlayer === undefined || r.player_id === null || r.player_id === forPlayer) ? this.view(this.o.pool, r) : refuse(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
   }
 
+  /** Of a table that everybody watches. A table for single players has no newest round: each of its rounds is somebody's own. */
+  private async assertLive(tableId: string): Promise<void> {
+    if (!(await this.o.pool.query(`select 1 from tables where table_id = $1 and mode = 'live'`, [parseInput(z.string().regex(TABLE_ID_RE), tableId)])).rowCount) refuse(ErrorCode.NOT_FOUND, 'unknown live table', { tableId });
+  }
+
+  /**
+   * What has come out at a live table, oldest first, for its scoreboard: the last rounds, and in a game without decisions whose rounds share
+   * a shoe those of the newest shoe. Only what every round has told with its result.
+   */
+  async results(tableId: string): Promise<PublicResult[]> {
+    await this.assertLive(tableId);
+    const { rows } = (await this.o.pool.query(
+      'select round_id, sequence, outcome, resolved_at, decision_ms, shoe_round_id from rounds where table_id = $1 and outcome is not null order by sequence desc limit $2', [tableId, MOST_RESULTS],
+    )) as { rows: RoundRow[] };
+    const shared = rows[0] && rows[0].decision_ms === null ? rows[0].shoe_round_id : null;
+    return rows.filter((r) => shared === null || r.shoe_round_id === shared).reverse()
+      .map((r) => ({ roundId: r.round_id, sequence: Number(r.sequence), results: r.outcome!.results, display: r.outcome!.display, resolvedAt: r.resolved_at!.toISOString() }));
+  }
+
   /** The newest round of a table, or null when it never had one. */
   async current(tableId: string): Promise<RoundView | null> {
-    if (!(await this.o.pool.query(`select 1 from tables where table_id = $1 and mode = 'live'`, [parseInput(z.string().regex(TABLE_ID_RE), tableId)])).rowCount) refuse(ErrorCode.NOT_FOUND, 'unknown live table', { tableId });
+    await this.assertLive(tableId);
     const { rows: [r] } = await this.o.pool.query('select * from rounds where table_id = $1 order by sequence desc limit 1', [tableId]);
     return r ? this.view(this.o.pool, r) : null;
   }
