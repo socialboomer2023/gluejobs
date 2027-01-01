@@ -10,7 +10,7 @@ const seat = (n: number, hands: HandPart[], o: Partial<HandView['seats'][number]
 const view = (version: number, dealer: string[], seats: HandView['seats'], done = false): HandView => ({
   version, phase: done ? 'done' : 'playing', commitment: 'c'.repeat(64), dealer: { cards: dealer, hidden: done ? 0 : 1, ...sumOf(dealer), blackjack: false }, seats,
 });
-const round = (o: Partial<Round> = {}): Round => ({ roundId: 'r1', sequence: 1, state: 'OPEN', closesAt: 'x', seats: 5, taken: [], hand: null, commitment: null, serverSeed: null, ...o });
+const round = (o: Partial<Round> = {}): Round => ({ roundId: 'r1', sequence: 1, state: 'OPEN', closesAt: 'x', seats: 5, taken: [], hand: null, commitment: null, clientSeed: null, serverSeed: null, ...o });
 const LIVE = { instant: false, solo: false, own: [] as number[] };
 
 /** What is seen from here until nothing moves any more. */

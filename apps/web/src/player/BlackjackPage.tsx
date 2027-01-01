@@ -138,7 +138,7 @@ export function BlackjackPage({ tableId, solo }: { tableId: string; solo: boolea
           <p className="hint">The server had chosen its seed before you chose yours. This is its fingerprint (SHA-256):</p>
           <code data-testid="commitment">{round.commitment}</code>
           {round.state === 'OPEN' ? <Field label="Your seed" value={seed} maxLength={128} onChange={(e) => setSeed(e.target.value.replace(/[^A-Za-z0-9_.:=+/-]/g, ''))} hint="Change it to whatever you like. Both seeds together decide the order of the shoe." />
-            : <p className="hint">Your seed: <code>{seed}</code>{round.serverSeed && <><br />Seed of the server: <code data-testid="server-seed">{round.serverSeed}</code></>}</p>}
+            : <p className="hint">Your seed: <code data-testid="client-seed">{round.clientSeed}</code>{round.serverSeed && <><br />Seed of the server: <code data-testid="server-seed">{round.serverSeed}</code></>}</p>}
         </details>
       )}
     </div>

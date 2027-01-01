@@ -14,10 +14,12 @@ export interface Round {
   hand: HandView | null;
   /** SHA-256 of the seed of the server, in a round for one player. */
   commitment: string | null;
+  /** That of the player, once the round is played. */
+  clientSeed: string | null;
   serverSeed: string | null;
 }
 /** What the server answers, as far as this page uses it. */
-export interface RoundAnswer { roundId: string; sequence: number; state: RoundState; closesAt: string; serverTime: string; commitment: string | null; serverSeed: string | null; play: { seats: number; taken: number[]; hand: HandView | null } }
+export interface RoundAnswer { roundId: string; sequence: number; state: RoundState; closesAt: string; serverTime: string; commitment: string | null; clientSeed: string | null; serverSeed: string | null; play: { seats: number; taken: number[]; hand: HandView | null } }
 export interface OwnSeat {
   seat: number;
   currency: string;
@@ -25,7 +27,7 @@ export interface OwnSeat {
   legal: { action: string; hand: number; stake: string | null }[];
 }
 
-export const roundOf = (v: RoundAnswer): Round => ({ roundId: v.roundId, sequence: v.sequence, state: v.state, closesAt: v.closesAt, seats: v.play.seats, taken: v.play.taken, hand: v.play.hand, commitment: v.commitment, serverSeed: v.serverSeed });
+export const roundOf = (v: RoundAnswer): Round => ({ roundId: v.roundId, sequence: v.sequence, state: v.state, closesAt: v.closesAt, seats: v.play.seats, taken: v.play.taken, hand: v.play.hand, commitment: v.commitment, clientSeed: v.clientSeed, serverSeed: v.serverSeed });
 
 /** Of two reports about a round the later one: a round never goes back, and neither do its cards. */
 export function newer(old: Round | null, fresh: Round): Round {
@@ -33,14 +35,14 @@ export function newer(old: Round | null, fresh: Round): Round {
   if (old.roundId !== fresh.roundId) return old;
   const state = ORDER[fresh.state] >= ORDER[old.state] ? fresh.state : old.state;
   const hand = !old.hand || (fresh.hand && fresh.hand.version >= old.hand.version) ? fresh.hand : old.hand;
-  return { ...fresh, state, hand, seats: fresh.seats ?? old.seats, taken: [...new Set([...old.taken, ...fresh.taken])].sort((a, b) => a - b), serverSeed: fresh.serverSeed ?? old.serverSeed };
+  return { ...fresh, state, hand, seats: fresh.seats ?? old.seats, taken: [...new Set([...old.taken, ...fresh.taken])].sort((a, b) => a - b), clientSeed: fresh.clientSeed ?? old.clientSeed, serverSeed: fresh.serverSeed ?? old.serverSeed };
 }
 
 /** The round after an event of the live connection. Events can come late, twice, or after a newer answer. */
 export function applyEvent(round: Round | null, event: string, p: any): Round | null {
   // One that names its table is an own round for one player: this page has opened it itself and knows more, or it is at another table.
   if (event === 'round.opened' && p.tableId !== undefined) return round;
-  if (event === 'round.opened') return newer(round, { roundId: p.roundId, sequence: p.sequence, state: 'OPEN', closesAt: p.closesAt, seats: round?.seats ?? null, taken: [], hand: null, commitment: null, serverSeed: null });
+  if (event === 'round.opened') return newer(round, { roundId: p.roundId, sequence: p.sequence, state: 'OPEN', closesAt: p.closesAt, seats: round?.seats ?? null, taken: [], hand: null, commitment: null, clientSeed: null, serverSeed: null });
   if (!round || round.roundId !== p.roundId) return round;
   const to = ({ 'round.locked': 'LOCKED', 'hand.dealt': 'PLAYING', 'hand.action': 'PLAYING', 'round.resolved': 'RESOLVED', 'round.settled': 'SETTLED', 'round.voided': 'VOIDED' } as Record<string, RoundState>)[event];
   return to ? newer(round, { ...round, state: to, hand: p.hand ?? round.hand }) : round;

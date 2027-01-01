@@ -12,7 +12,7 @@ const base = { commitment: 'c'.repeat(64) };
 const seat = (n: number, h: ReturnType<typeof hand>) => ({ seat: n, turn: 0, active: null, insured: null, decideBy: null, hands: [h] });
 const DEALT: HandView = { ...base, version: 0, phase: 'playing', dealer: { cards: ['TD'], hidden: 1, ...sumOf(['TD']), blackjack: false }, seats: [seat(0, hand(['8S', '9H'])), seat(2, hand(['QC', 'KH']))] };
 const DONE: HandView = { ...base, version: 1, phase: 'done', dealer: { cards: ['TD', '7C'], hidden: 0, ...sumOf(['TD', '7C']), blackjack: false }, seats: [seat(0, hand(['8S', '9H'], 'lose')), seat(2, hand(['QC', 'KH'], 'win'))] };
-const round = (o: Partial<Round> = {}): Round => ({ roundId: 'r', sequence: 1, state: 'OPEN', closesAt: 'x', seats: 3, taken: [0, 2], hand: null, commitment: null, serverSeed: null, ...o });
+const round = (o: Partial<Round> = {}): Round => ({ roundId: 'r', sequence: 1, state: 'OPEN', closesAt: 'x', seats: 3, taken: [0, 2], hand: null, commitment: null, clientSeed: null, serverSeed: null, ...o });
 const NONE: number[] = [];
 
 function Table({ round: r }: { round: Round }) {

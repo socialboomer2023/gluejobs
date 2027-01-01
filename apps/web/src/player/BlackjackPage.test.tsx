@@ -30,3 +30,24 @@ it('a round of a new version is looked at when it opens, for it can have other s
   await pass(1);
   expect(seats()).toBe(3);
 });
+
+it('after a reload it shows the seed that was played, not a new one', async () => {
+  const over = answer({ state: 'SETTLED', commitment: C, clientSeed: 'the-one-i-chose', serverSeed: 'd'.repeat(64) }, { seats: 1 });
+  server = table(over);
+  await server.open(<BlackjackPage tableId="bj" solo />);
+  expect(screen.getByTestId('client-seed').textContent).toBe('the-one-i-chose');
+});
+it('the seed in the field is the one that is sent, and the one that is shown then', async () => {
+  const before = answer({ commitment: C }, { seats: 1 });
+  let sent: string | null = null;
+  server = table(before, {
+    'POST /v1/rounds/r2/bets': {}, 'POST /v1/rounds/r2/play': (_path: string, body: { clientSeed: string }) => { sent = body.clientSeed; return {}; },
+    'GET /v1/rounds/r2/hand': () => (sent === null ? nothing() : { round: { ...before, state: 'SETTLED', clientSeed: sent, serverSeed: 'd'.repeat(64) }, seats: [] }),
+  });
+  await server.open(<BlackjackPage tableId="bj" solo />);
+  fireEvent.change(screen.getByLabelText('Your seed'), { target: { value: 'my own words' } });
+  fireEvent.click(screen.getByRole('button', { name: /^Add 1\.00/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Deal/ })); await vi.advanceTimersByTimeAsync(5); });
+  expect(sent).toBe('myownwords');
+  expect(screen.getByTestId('client-seed').textContent).toBe('myownwords');
+});

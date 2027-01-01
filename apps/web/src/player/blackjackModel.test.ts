@@ -4,7 +4,7 @@ import { cardOf } from '@gp/game-blackjack';
 import { applyEvent, cardText, deciding, newer, roundOf, secondsUntil, sums, totalText, type OwnSeat, type Round } from './blackjackModel';
 
 const hand = (version: number, phase: HandView['phase'] = 'playing'): HandView => ({ version, phase, commitment: 'c'.repeat(64), dealer: { cards: ['9D'], hidden: 1, total: 9, soft: false, blackjack: false }, seats: [{ seat: 0, turn: version, active: 0, insured: null, decideBy: null, hands: [{ cards: ['TH', '6S'], total: 16, soft: false, state: 'playing', doubled: false, result: null }] }] });
-const round = (o: Partial<Round> = {}): Round => ({ roundId: 'r2', sequence: 2, state: 'OPEN', closesAt: 'x', seats: 5, taken: [], hand: null, commitment: null, serverSeed: null, ...o });
+const round = (o: Partial<Round> = {}): Round => ({ roundId: 'r2', sequence: 2, state: 'OPEN', closesAt: 'x', seats: 5, taken: [], hand: null, commitment: null, clientSeed: null, serverSeed: null, ...o });
 const stake = (o: object = {}) => ({ betId: 'b', betType: 'main', amount: '100', state: 'SETTLED', payout: '200', ...o });
 
 describe('a round', () => {
@@ -15,7 +15,7 @@ describe('a round', () => {
     expect(newer(playing, round({ state: 'PLAYING', hand: hand(4) })).hand!.version).toBe(4);
     expect(newer(playing, round({ roundId: 'r1', sequence: 1, state: 'SETTLED' }))).toBe(playing);
     expect(newer(playing, round({ roundId: 'r3', sequence: 3 }))).toMatchObject({ roundId: 'r3', hand: null });
-    expect(newer(round({ state: 'SETTLED', serverSeed: 's' }), round({ state: 'SETTLED' })).serverSeed).toBe('s');
+    expect(newer(round({ state: 'SETTLED', clientSeed: 'c', serverSeed: 's' }), round({ state: 'SETTLED' }))).toMatchObject({ clientSeed: 'c', serverSeed: 's' });
     expect(newer(null, playing)).toBe(playing);
   });
   it('follows the events of the table, also the last version of the cards that comes twice', () => {
@@ -36,7 +36,7 @@ describe('a round', () => {
     expect(applyEvent(null, 'hand.dealt', { roundId: 'r2', hand: hand(0) })).toBeNull();
   });
   it('is read from the answer of the server', () => {
-    expect(roundOf({ roundId: 'r', sequence: 3, state: 'OPEN', closesAt: 'c', serverTime: 't', commitment: null, serverSeed: null, play: { seats: 5, taken: [4], hand: null } })).toEqual(round({ roundId: 'r', sequence: 3, closesAt: 'c', taken: [4] }));
+    expect(roundOf({ roundId: 'r', sequence: 3, state: 'OPEN', closesAt: 'c', serverTime: 't', commitment: null, clientSeed: null, serverSeed: null, play: { seats: 5, taken: [4], hand: null } })).toEqual(round({ roundId: 'r', sequence: 3, closesAt: 'c', taken: [4] }));
   });
 });
 

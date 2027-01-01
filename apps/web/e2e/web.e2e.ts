@@ -220,6 +220,8 @@ describe('blackjack', () => {
     expect(await dealer.getByRole('img').evaluateAll((e) => e.map((x) => x.getAttribute('aria-label')))).toEqual(['6 of diamonds', 'a card face down']);
     await shot(p, 'blackjack-split');
     // The page is loaded again in the middle of the hand, and goes on where it was.
+    const seed = await p.getByTestId('client-seed').textContent();
+    expect(seed!.length).toBeGreaterThan(8);
     await p.reload();
     await p.getByRole('button', { name: 'Double: 5.00 DEMO' }).click();
     await p.getByRole('button', { name: 'Stand' }).click();
@@ -230,6 +232,7 @@ describe('blackjack', () => {
     await p.getByText('How to check that this hand is fair').click();
     const [commitment, serverSeed] = [await p.getByTestId('commitment').textContent(), await p.getByTestId('server-seed').textContent()];
     expect(createHash('sha256').update(Buffer.from(serverSeed!, 'hex')).digest('hex')).toBe(commitment);
+    expect(await p.getByTestId('client-seed').textContent(), 'the one that was played, not a new one').toBe(seed);
 
     await start('bj-browser-ace', '1.00 DEMO');
     await p.getByText('The dealer shows an ace. Insurance?').waitFor();
