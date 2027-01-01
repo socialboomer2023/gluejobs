@@ -1,48 +1,17 @@
-import { useLayoutEffect, useRef, type RefObject } from 'react';
 import type { HandResult, HandView } from '@gp/contracts';
 import { moneyText } from '../shared/money';
 import { Button } from '../shared/ui';
-import { ACTIONS, RESULTS, cardText, totalText, type OwnSeat } from './blackjackModel';
+import { ACTIONS, RESULTS, totalText, type OwnSeat } from './blackjackModel';
 import { DealerFigure } from './DealerFigure';
-import { rest, tableOf, type Beat, type ShownCard, type ShownHand } from './tableShow';
+import type { ShownCard } from './beats';
+import { Card, Stack } from './TableParts';
+import { rest, tableOf, type Beat, type ShownHand } from './tableShow';
 
-/** The way that something takes over the table, from the shoe or to the tray. Browsers without this simply show it in its place. */
-function useWay(place: 'shoe' | 'tray', ms: number | null, back = false) {
-  const ref = useRef<HTMLElement>(null);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    const from = el?.closest('.felt')?.querySelector(`[data-place="${place}"]`)?.getBoundingClientRect();
-    if (ms === null || !el?.animate || !from) return;
-    const to = el.getBoundingClientRect();
-    const away = { transform: `translate(${from.x + from.width / 2 - to.x - to.width / 2}px, ${from.y + from.height / 2 - to.y - to.height / 2}px) rotate(-24deg) scale(.6)` };
-    const way = el.animate(back ? [{ transform: 'none' }, { ...away, opacity: 0 }] : [away, { transform: 'none' }], { duration: ms, easing: 'cubic-bezier(.2,.7,.3,1)', fill: back ? 'forwards' : 'none' });
-    return () => way.cancel();
-  }, [place, ms, back]);
-  return ref;
-}
-
-/** Null: face down. Then the page does not say which card it is, for it does not know. `arriving`: on its way from the shoe, for so many ms. */
-export function Card({ card, arriving = null, moving = false }: { card: ShownCard; arriving?: number | null; moving?: boolean }) {
-  const ref = useWay('shoe', arriving) as RefObject<HTMLLIElement | null>;
-  const wasDown = useRef(card === null);
-  useLayoutEffect(() => {
-    if (wasDown.current && card !== null && moving) ref.current?.animate?.([{ transform: 'rotateY(90deg)' }, { transform: 'none' }], { duration: 200, easing: 'ease-out' });
-    wasDown.current = card === null;
-  }, [card, moving, ref]);
-  if (card === null) return <li ref={ref} className="playing-card back" role="img" aria-label="a card face down" />;
-  const { rank, sign, name, red } = cardText(card);
-  return <li ref={ref} className={`playing-card ${red ? 'red' : ''}`} role="img" aria-label={name}><span aria-hidden="true">{rank}</span><span aria-hidden="true">{sign}</span></li>;
-}
 const Cards = ({ label, cards, beat, moving, at, hand = 0 }: { label: string; cards: readonly ShownCard[]; beat: Beat; moving: boolean; at: number | 'dealer'; hand?: number }) => {
   const f = beat.flying;
   return <ul className="cards" aria-label={label}>{cards.map((c, i) => <Card key={i} card={c} moving={moving} arriving={moving && f?.seat === at && f.hand === hand && f.index === i ? beat.ms : null} />)}</ul>;
 };
 
-/** Chips as a picture. Whose they are and how much, the words beside them say. */
-function Stack({ kind, count = 1, ms = null }: { kind: 'stake' | 'won' | 'lost'; count?: number; ms?: number | null }) {
-  const ref = useWay('tray', kind === 'stake' ? null : ms, kind === 'lost') as RefObject<HTMLSpanElement | null>;
-  return <span ref={ref} className={`stack ${kind}`} aria-hidden="true">{Array.from({ length: count }, (_, i) => <span key={i} className="disc" />)}</span>;
-}
 const WON: readonly (HandResult | null)[] = ['win', 'blackjack', 'charlie'];
 const LOST: readonly (HandResult | null)[] = ['lose', 'bust'];
 /** What lies on a hand: a second pile after a double, more after a win, nothing any more after a loss. */

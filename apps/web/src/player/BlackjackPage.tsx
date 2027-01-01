@@ -5,6 +5,7 @@ import { Button, Field, Notice, useAction } from '../shared/ui';
 import { Actions, HandTable } from './Blackjack';
 import { applyEvent, deciding, newer, roundOf, secondsUntil, sums, totalText, type OwnSeat, type Round, type RoundAnswer } from './blackjackModel';
 import { Live } from './live';
+import { forgetRound, openRound, useKeyed } from './requests';
 import { useSession } from './session';
 import { sumOf } from './tableShow';
 import { TableSwitches, useSwitches, useTableShow } from './useTableShow';
@@ -37,17 +38,7 @@ export function BlackjackPage({ tableId, solo }: { tableId: string; solo: boolea
     try { takeOwn(await api.get<OwnAnswer>(`/v1/rounds/${roundId}/hand`)); } catch (e) { if (!(e instanceof ApiError) || e.status !== 404) throw e; }
   }, [api, takeOwn]);
 
-  /** The key under which the next round of a single player was opened: a page that is loaded again finds the same one. */
-  const slot = `gp-round-${tableId}`;
-  const openSolo = useCallback(async () => {
-    for (;;) {
-      const roundKey = sessionStorage.getItem(slot) ?? newKey();
-      sessionStorage.setItem(slot, roundKey);
-      const r = await api.post<RoundAnswer>('/v1/instant-rounds', { roundKey, tableId });
-      if (r.state !== 'VOIDED' && !(r.state === 'OPEN' && Date.parse(r.closesAt) < Date.parse(r.serverTime) + 30_000)) { take(r); return r; }
-      sessionStorage.removeItem(slot);
-    }
-  }, [api, slot, tableId, take]);
+  const openSolo = useCallback(async () => { const r = await openRound<RoundAnswer>(api, tableId); take(r); return r; }, [api, tableId, take]);
   const load = useCallback(async () => {
     const r = solo ? await openSolo() : (await api.get<{ round: RoundAnswer | null }>(`/v1/tables/${tableId}/round`)).round;
     if (r) { take(r); await loadOwn(r.roundId); }
@@ -87,13 +78,7 @@ export function BlackjackPage({ tableId, solo }: { tableId: string; solo: boolea
   const nextHand = nextView?.hands[nextView.active ?? 0];
   const about = nextHand && round?.hand ? `You have ${totalText(nextHand)}, the dealer shows ${sumOf(round.hand.dealer.cards).soft ? 'an ace' : round.hand.dealer.total}.` : undefined;
 
-  /** A request keeps its key for as long as nobody knows what became of it, so that sending it again does nothing twice. */
-  const keys = useRef(new Map<string, string>());
-  const keyed = async <T,>(name: string, send: (key: string) => Promise<T>): Promise<T> => {
-    const key = keys.current.get(name) ?? newKey();
-    keys.current.set(name, key);
-    try { const r = await send(key); keys.current.delete(name); return r; } catch (e) { if (!(e instanceof ApiError && e.retryable)) keys.current.delete(name); throw e; }
-  };
+  const keyed = useKeyed();
   const bet = (roundId: string, seat: number) => keyed(`bet ${roundId} ${seat} ${stake}`, (betKey) => api.post(`/v1/rounds/${roundId}/bets`, { betKey, currency: code, amount: stake.toString(), selection: { seat } }));
 
   const sit = useAction(async (seat: number) => { await bet(round!.roundId, seat); await Promise.all([loadOwn(round!.roundId), refresh()]); });
@@ -104,7 +89,7 @@ export function BlackjackPage({ tableId, solo }: { tableId: string; solo: boolea
     await api.post(`/v1/rounds/${roundId}/play`, { clientSeed: seed });
     await Promise.all([loadOwn(roundId), refresh()]);
   });
-  const again = useAction(async () => { sessionStorage.removeItem(slot); setSeed(newKey()); await openSolo(); });
+  const again = useAction(async () => { forgetRound(tableId); setSeed(newKey()); await openSolo(); });
   const act = useAction(async (action: string) => {
     const { roundId, hand } = round!;
     const { seat, turn } = hand!.seats.find((s) => s.seat === next!.seat)!;

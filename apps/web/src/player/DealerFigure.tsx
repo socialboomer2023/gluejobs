@@ -1,4 +1,4 @@
-import type { Pose } from './tableShow';
+import type { Pose } from './beats';
 
 const Arm = ({ side }: { side: 'left' | 'right' }) => (
   <g className={`arm ${side}`} transform={side === 'right' ? 'matrix(-1 0 0 1 480 0)' : undefined}>

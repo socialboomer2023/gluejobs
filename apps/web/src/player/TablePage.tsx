@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, messageOf, newKey } from '../shared/api';
 import { amountText, moneyText } from '../shared/money';
-import { Button, Dialog, Notice, useAction } from '../shared/ui';
+import { Button, Notice, useAction } from '../shared/ui';
 import { BettingGrid, useWide } from './BettingGrid';
 import { Live } from './live';
 import { applyEvent, betsOf, colorOf, roundOf, selectionText, spotKey, stakeOn, totalOf, type Chips, type Round, type Selection } from './roulette';
-import { playedText } from './Safer';
+import { useRealityCheck } from './RealityCheck';
 import { useSession } from './session';
 
 interface MyBet { betId: string; roundId: string; selection: Selection; amount: string; state: string; payout: string | null; currency: string }
@@ -25,7 +25,6 @@ export function TablePage({ tableId }: { tableId: string }) {
   const [last, setLast] = useState<{ roundId: string; number: number }[]>([]);
   const [message, setMessage] = useState<{ kind: 'success' | 'info'; text: string }>();
   const [error, setError] = useState<string>();
-  const [check, setCheck] = useState<{ id: string; playedMs: number }>();
   const unit = 10n ** BigInt(currency.exponent);
   const code = currency.currency;
 
@@ -35,15 +34,11 @@ export function TablePage({ tableId }: { tableId: string }) {
     if (r) { setClock(Date.parse(r.serverTime) - Date.now()); setRound((old) => { const fresh = roundOf(r); return old && old.sequence > fresh.sequence ? old : fresh; }); }
     await Promise.all([loadBets(), refresh()]);
   }, [api, tableId, loadBets, refresh]);
-  const checkSession = useCallback(async () => {
-    const { session } = await api.get('/v1/play-session');
-    setCheck(session?.realityCheckDue ? { id: session.id, playedMs: session.playedMs } : undefined);
-  }, [api]);
+  const fail = useCallback((e: unknown) => setError(messageOf(e)), []);
+  const { look: checkSession, dialog } = useRealityCheck(fail);
 
   useEffect(() => {
-    const fail = (e: unknown) => setError(messageOf(e));
     void load().catch(fail);
-    if (me.status === 'active') void api.post('/v1/play-session').then(checkSession).catch(fail);
     // Several events come together when a round ends: one look at the server is enough for them.
     let soon: ReturnType<typeof setTimeout> | undefined;
     const later = () => { clearTimeout(soon); soon = setTimeout(() => void Promise.all([loadBets(), refresh()]).catch(fail), 150); };
@@ -59,9 +54,8 @@ export function TablePage({ tableId }: { tableId: string }) {
         if (e.event === 'round.opened') setMessage(undefined);
       },
     }).start();
-    const minute = setInterval(() => void checkSession().catch(() => undefined), 60_000);
-    return () => { live.stop(); clearInterval(minute); clearTimeout(soon); };
-  }, [api, tableId, load, loadBets, refresh, checkSession, me.status]);
+    return () => { live.stop(); clearTimeout(soon); };
+  }, [api, tableId, load, loadBets, refresh, fail]);
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 250); return () => clearInterval(t); }, []);
   useEffect(() => { setChips([]); }, [code]);
 
@@ -97,8 +91,6 @@ export function TablePage({ tableId }: { tableId: string }) {
     if (count > 0) setMessage({ kind: 'success', text: `${count} bet${count === 1 ? '' : 's'} placed. Good luck!` });
     if (problems.length > 0) throw new ApiError(400, 'BETS', problems.join(' '));
   });
-  const goOn = useAction(async () => { await api.post(`/v1/play-session/${check!.id}/reality-check`); setCheck(undefined); });
-  const pause = useAction(async () => { await api.post(`/v1/play-session/${check!.id}/end`); setCheck(undefined); location.hash = '#/safer'; });
 
   const settled = own.filter((b) => b.state === 'SETTLED');
   const paid = settled.reduce((a, b) => a + BigInt(b.payout ?? 0), 0n);
@@ -145,13 +137,7 @@ export function TablePage({ tableId }: { tableId: string }) {
             <tbody>{own.map((b) => <tr key={b.betId}><td>{selectionText(b.selection)}</td><td className="number">{amountText(b.amount, currency.exponent)}</td><td className="number">{b.state === 'SETTLED' ? amountText(b.payout!, currency.exponent) : '…'}</td></tr>)}</tbody></table>
         )}
       </section>
-      {check && (
-        <Dialog title="Time for a check">
-          <p>You have been playing for <strong>{playedText(check.playedMs)}</strong>.</p>
-          {(goOn.error ?? pause.error) && <Notice kind="error">{goOn.error ?? pause.error}</Notice>}
-          <div className="actions"><Button busy={goOn.busy} onClick={() => void goOn.go()}>Go on playing</Button><Button kind="primary" busy={pause.busy} onClick={() => void pause.go()}>Stop for now</Button></div>
-        </Dialog>
-      )}
+      {dialog}
     </div>
   );
 }

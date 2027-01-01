@@ -1,29 +1,15 @@
 import type { HandResult, HandState, HandView } from '@gp/contracts';
+import { CARD_MS, FLIP_MS, GESTURE_MS, LIMIT_MS, PAY_MS, SHUFFLE_MS, enqueue, next, type BaseBeat, type Pose, type ShownCard, type Show as AnyShow } from './beats';
 import { totalText, type Round } from './blackjackModel';
 
-/**
- * What is seen at the table, one beat after the other: the difference between two public views of the server as a dealer would play it.
- * It only ever lags behind what the server has told and never runs ahead, and nothing waits for it: decisions go by the round itself.
- */
-export type Pose = 'idle' | 'shuffling' | 'no-more-bets' | 'dealing' | 'waiting' | 'playing' | 'paying';
-/** Null: face down. Nothing here knows what it is. */
-export type ShownCard = string | null;
+/** Blackjack as a dealer would play it: the difference between two public views of the server. */
+export { CARD_MS, LIMIT_MS, next };
 /** Counted from the cards that lie face up, and 0 without any. */
 export interface ShownHand { cards: ShownCard[]; total: number; soft: boolean; state: HandState; doubled: boolean; result: HandResult | null }
 export interface ShownTable { dealer: { cards: ShownCard[]; total: number; soft: boolean; blackjack: boolean }; seats: { seat: number; insured: boolean | null; hands: ShownHand[] }[] }
 export interface Flight { seat: number | 'dealer'; hand: number; index: number }
-export interface Beat {
-  pose: Pose;
-  say: string;
-  /** How long it is seen, if something comes after it. */
-  ms: number;
-  table: ShownTable | null;
-  /** The card that comes from the shoe now. */
-  flying?: Flight;
-  /** Chips go to the winners and to the dealer now. */
-  paying?: true;
-}
-export interface Show { round: Round | null; now: Beat; queue: Beat[] }
+export interface Beat extends BaseBeat { table: ShownTable | null; flying?: Flight }
+export type Show = AnyShow<Round, Beat>;
 export interface Options {
   /** No motion: always the table as it is. */
   instant: boolean;
@@ -34,16 +20,8 @@ export interface Options {
   limit?: number;
 }
 
-export const CARD_MS = 320;
-export const LIMIT_MS = 4_000;
-/** While this player has a decision to make. */
-export const URGENT_MS = 2_000;
-const SHUFFLE_MS = 2_600;
-const GESTURE_MS = 700;
 const SPLIT_MS = 350;
-const FLIP_MS = 600;
 const DRAW_MS = 480;
-const PAY_MS = 1_200;
 
 export function sumOf(cards: readonly ShownCard[]): { total: number; soft: boolean } {
   const values = cards.flatMap((c) => (c === null ? [] : [c[0] === 'A' ? 1 : /[TJQK]/.test(c[0]!) ? 10 : Number(c[0])]));
@@ -147,16 +125,10 @@ const blank = (cards: ShownCard[]): ShownHand => ({ cards, ...sumOf(cards), stat
 // ---- the queue ----
 
 export const START: Show = { round: null, now: rest(null, []), queue: [] };
-export const next = (s: Show): Show => (s.queue.length === 0 ? s : { ...s, now: s.queue[0]!, queue: s.queue.slice(1) });
 /** Straight to the end. */
 export const skip = (s: Show, o: Pick<Options, 'own'> = { own: [] }): Show => ({ round: s.round, now: rest(s.round, o.own), queue: [] });
 
-function within(limit: number, queue: Beat[]): Beat[] {
-  const sum = queue.reduce((n, b) => n + b.ms, 0);
-  return sum <= limit ? queue : queue.map((b) => ({ ...b, ms: Math.floor((b.ms * limit) / sum) }));
-}
-
-/** Takes a report about the round in: what it adds is put behind what has not been seen yet, and all of it is hurried when it gets long. */
+/** Takes a report about the round in. */
 export function follow(show: Show, round: Round | null, o: Options): Show {
   if (!round) return show;
   const known = show.round?.roundId === round.roundId ? show.round : null;
@@ -167,10 +139,5 @@ export function follow(show: Show, round: Round | null, o: Options): Show {
   if (!known && round.state === 'OPEN') fresh.push({ pose: 'shuffling', say: 'Place your bets', ms: SHUFFLE_MS, table: null });
   if (!o.solo && round.state !== 'OPEN' && round.state !== 'VOIDED' && (known?.state ?? 'OPEN') === 'OPEN') fresh.push({ pose: 'no-more-bets', say: 'No more bets', ms: GESTURE_MS, table: null });
   if (round.hand && round.hand.version > (known?.hand?.version ?? -1)) fresh.push(...beatsTo(known?.hand ?? null, round.hand));
-  // The end of the queue is always the table as it is, by the latest report.
-  const waiting = known ? show.queue.slice(0, -1) : [];
-  if (fresh.length + waiting.length === 0) return known && show.queue.length > 0 ? { round, now: show.now, queue: [end] } : { round, now: end, queue: [] };
-  const running: Show = { round, now: show.now, queue: within(o.limit ?? LIMIT_MS, [...waiting, ...fresh, end]) };
-  const idle = !known || show.queue.length === 0 || (fresh.length > 0 && show.now.pose === 'shuffling');
-  return idle ? next(running) : running;
+  return enqueue(show, round, fresh, end, { known: known !== null, limit: o.limit });
 }

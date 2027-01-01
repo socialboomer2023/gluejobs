@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '../shared/ui';
 import type { Round } from './blackjackModel';
-import { LIMIT_MS, START, URGENT_MS, follow, next, rest, type Beat } from './tableShow';
+import { LIMIT_MS, URGENT_MS, next, type BaseBeat, type Show } from './beats';
+import { START, follow, rest, type Beat } from './tableShow';
 import { TableSounds } from './tableSounds';
 
 /** A choice that this browser remembers. Where nothing may be kept it holds until the page is left. */
@@ -40,18 +41,24 @@ export const TableSwitches = ({ still, sound, setStill, setSound }: Switches) =>
   </div>
 );
 
-export interface ShowOptions { solo: boolean; own: readonly number[]; /** This player has to decide: hurry. */ urgent: boolean; still: boolean; sound: boolean }
-/** Plays what the reports about the round say. `caughtUp`: nothing is left to be seen. */
-export function useTableShow(round: Round | null, { solo, own, urgent, still, sound }: ShowOptions): { beat: Beat; moving: boolean; caughtUp: boolean } {
+/** What a game makes of the reports about its rounds. */
+export interface Script<R, B extends BaseBeat> {
+  start: Show<R, B>;
+  follow: (show: Show<R, B>, round: R | null, o: { instant: boolean; limit: number }) => Show<R, B>;
+  /** The table with nothing left to move. */
+  rest: (round: R | null) => B;
+}
+/** Plays what the reports about the round say. `caughtUp`: nothing is left to be seen. `urgent`: this player has to decide, hurry. */
+export function useShow<R, B extends BaseBeat>(round: R | null, script: Script<R, B>, { urgent = false, still, sound }: { urgent?: boolean; still: boolean; sound: boolean }): { beat: B; moving: boolean; caughtUp: boolean } {
   const reduced = useReducedMotion();
   const hidden = useHidden();
   const instant = still || reduced || hidden;
-  const [show, setShow] = useState(START);
-  const [taken, setTaken] = useState<{ round: Round | null; instant: boolean; urgent: boolean }>({ round: null, instant, urgent });
+  const [show, setShow] = useState(script.start);
+  const [taken, setTaken] = useState<{ round: R | null; instant: boolean; urgent: boolean }>({ round: null, instant, urgent });
   // While rendering, so that the page never shows a new round with the cards of the old one.
   if (taken.round !== round || taken.instant !== instant || taken.urgent !== urgent) {
     setTaken({ round, instant, urgent });
-    setShow((s) => follow(s, round, { instant, solo, own, limit: urgent ? URGENT_MS : LIMIT_MS }));
+    setShow((s) => script.follow(s, round, { instant, limit: urgent ? URGENT_MS : LIMIT_MS }));
   }
   const caughtUp = show.queue.length === 0;
   const { now } = show;
@@ -70,5 +77,10 @@ export function useTableShow(round: Round | null, { solo, own, urgent, still, so
   }, [now, sound, instant]);
 
   // At rest it is worded anew: which seats are the own ones can be known later than the cards.
-  return { beat: caughtUp ? rest(show.round, own) : now, moving: !instant, caughtUp };
+  return { beat: caughtUp ? script.rest(show.round) : now, moving: !instant, caughtUp };
 }
+
+export interface ShowOptions { solo: boolean; own: readonly number[]; urgent: boolean; still: boolean; sound: boolean }
+/** For blackjack. */
+export const useTableShow = (round: Round | null, { solo, own, ...o }: ShowOptions): { beat: Beat; moving: boolean; caughtUp: boolean } =>
+  useShow<Round, Beat>(round, { start: START, follow: (s, r, x) => follow(s, r, { ...x, solo, own }), rest: (r) => rest(r, own) }, o);
