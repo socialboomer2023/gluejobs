@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { shoeCommitment, type BetCheck, type GameDefinition, type JsonObject, type PlacedBet, type PlanDraw } from '@gp/game-sdk';
 import { burnCount, cardOf, isPair, pointsOf, totalOf } from './cards';
-import { baccaratRtp, outcomeClasses } from './odds';
+import { baccaratLowestReturn, baccaratRtp, outcomeClasses } from './odds';
 import { payoutOf, type Facts } from './payouts';
 import { BET_TYPES, RulesSchema, offers, shoeSize, stakeUnit, type BaccaratBetType, type Rules } from './rules';
 import { bankerDraws, isNatural, playerDraws } from './tableau';
@@ -75,6 +75,7 @@ export const baccarat: GameDefinition<Rules, BaccaratSelection> = {
     return total > worst ? total : worst;
   }, 0n),
   rtpModel: baccaratRtp,
+  lowestReturn: baccaratLowestReturn,
   resolve({ bets, config }, draws) {
     const order = orderOf(draws);
     const { burn, end } = burnOf(order);

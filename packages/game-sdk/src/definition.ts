@@ -48,6 +48,8 @@ export interface RtpEntry {
   staked: bigint;
 }
 
+export interface LowestReturn { stake: bigint; returned: bigint; staked: bigint }
+
 /**
  * What all games have. Pure functions: no I/O, no clock, no randomness, no state between calls. The same arguments give the same result
  * for ever, because old rounds are resolved again by auditors. Any change of behaviour is a new `version`.
@@ -73,6 +75,11 @@ interface GameCommon<C, S> {
   maxExposure(bets: readonly PlacedBet<S>[], config: C): bigint;
   /** One entry for every bet type, exact. If selections of one type differ, the highest return. */
   rtpModel(config: C): RtpEntry[];
+  /**
+   * For games that may round a payout down, where the return depends on the stake: the stake within these limits that returns least, and
+   * exactly what it returns. Null: no payout of this bet is ever rounded. `rtpModel` is without rounding.
+   */
+  lowestReturn?(betType: string, limits: { min: bigint; max: bigint }, config: C): LowestReturn | null;
 }
 
 /** A game in which all bets of a round share one outcome. */

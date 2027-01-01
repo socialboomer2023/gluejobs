@@ -71,7 +71,17 @@ Commission is kept from the win when it is paid. Nobody ever owes any.
 | 100 | 0.46 |
 | 1 000 | 0.046 |
 
-The engine checks the unrounded return against the bounds. If your floor is close to it, set `min` for `banker` so that the difference does not matter. There is no rounding up: on a stake of less than 20 units it would pay without commission, which returns 101.2 %.
+**No stake that the limits allow may return less than the floor.** The engine works out, for each currency, which stake between `min` and `max` returns least on the banker, and refuses the configuration if that is below `rtpBounds` or the floor of the platform. The worst stake is seldom the smallest: 20 is paid exactly, 21 is not. With 5 % and eight decks:
+
+| `min` for `banker` | Worst stake | It returns |
+|---|---|---|
+| 1 | 1 | 55.38 % |
+| 3 | 3 | 85.95 % |
+| 20 | 21 | 96.87 % |
+| 100 | 101 | 98.51 % |
+| 1 000 | 1 001 | 98.90 % |
+
+The stake and its return are in the report (`lowest`), also when the configuration is refused: raise `min`. A floor that is raised later stops a table in the same way as for every other return. There is no rounding up: on a stake of less than 20 units it would pay without commission, which returns 101.2 %.
 
 ## The shoe
 

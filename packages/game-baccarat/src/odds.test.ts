@@ -65,6 +65,30 @@ describe('the odds', () => {
     expect([at(ALL, 'player_dragon'), at(ALL, 'banker_dragon'), at(ALL, 'either_pair')].map((x) => Number(x).toFixed(2))).toEqual(['2.65', '9.37', '13.71']);
   });
 
+  /** The counts are the published ones, and every stake is tried, far beyond where the remainders begin again. */
+  it.each<[string, object, (stake: bigint, six: boolean) => bigint]>([
+    ['5 %', {}, (s) => (s * 195n) / 100n], ['4 %', { banker: { rule: 'commission', commissionBps: 400 } }, (s) => (s * 196n) / 100n],
+    ['1.23 %', { banker: { rule: 'commission', commissionBps: 123 } }, (s) => (s * 19_877n) / 10_000n],
+    ['without commission', { banker: { rule: 'no-commission' } }, (s, six) => (six ? (s * 3n) / 2n : 2n * s)],
+  ])('the lowest return of a stake that is rounded down, %s', (_what, game, back) => {
+    const [six, wins, ties] = [269_232_304_455_680n, 2_292_252_566_437_888n, 475_627_426_473_216n];
+    const all = 416n * 415n * 414n * 413n * 412n * 411n;
+    const returned = (s: bigint) => six * back(s, true) + (wins - six) * back(s, false) + ties * s;
+    const r = RulesSchema.parse({ ...game, rounding: 'down' });
+    for (const [min, max] of [[1n, 30_000n], [7n, 30_000n], [20n, 30_000n], [20n, 20n], [21n, 21n], [60n, 70n], [999n, 30_000n]] as const) {
+      let worst = min;
+      for (let s = min; s <= max; s++) if (returned(s) * worst < returned(worst) * s) worst = s;
+      const found = baccarat.lowestReturn!('banker', { min, max }, r)!;
+      expect(found.stake, `${min} to ${max}`).toBe(worst);
+      same(found, returned(worst), all * worst);
+    }
+  });
+  it('nothing else is ever rounded', () => {
+    for (const rounding of ['refuse', 'down']) for (const type of ['player', 'tie', 'player_pair', 'either_pair', 'player_dragon']) expect(baccarat.lowestReturn!(type, { min: 1n, max: 100n }, RulesSchema.parse({ ...ALL, rounding }))).toBeNull();
+    expect(baccarat.lowestReturn!('banker', { min: 1n, max: 100n }, RulesSchema.parse({}))).toBeNull();
+    expect(baccarat.lowestReturn!('banker', { min: 1n, max: 100n }, RulesSchema.parse({ rounding: 'down', banker: { rule: 'commission', commissionBps: 0 } }))).toBeNull();
+  });
+
   it('burning cards changes nothing: whatever the first card is, on average the next round has the same odds', () => {
     const shoe = shoeByValue(8);
     const whole = countByValue(shoe);

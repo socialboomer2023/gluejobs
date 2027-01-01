@@ -374,7 +374,7 @@ export class Verifier {
     const opened = round.opened_at.getTime();
     const next = versions.find((v) => v.version === own.version + 1);
     if (own.createdAt.getTime() > opened + this.tolerance || (next && next.createdAt.getTime() < opened - this.tolerance)) problem(`version ${own.version} of the bounds was not in force when the round was opened`);
-    if (conf) for (const b of platformReport(conf.game, conf.config, own).betTypes) if (!b.ok) problem(`the RTP of ${b.betType}, ${b.returned}/${b.staked}, is outside the bounds`);
+    if (conf) for (const b of platformReport(conf.game, conf.config, own).betTypes) if (!b.ok) problem(`the RTP of ${b.betType}, ${b.returned}/${b.staked}${b.lowest ? `, or ${b.lowest.returned}/${b.lowest.staked} at a stake of ${b.lowest.stake} ${b.lowest.currency}` : ''}, is outside the bounds`);
   }
 
   private async checkExposure(round: RoundRow, bets: BetRow[], conf: LoadedConfig | undefined, problem: (detail: string) => void): Promise<void> {

@@ -6,6 +6,8 @@ import { GameRegistry } from '@gp/game-sdk';
 import { COIN_CONFIG, coinFlip } from '@gp/game-sdk/testing';
 import { ErrorCode } from '@gp/contracts';
 import { outboxMigrations } from '@gp/outbox';
+import { baccarat } from '@gp/game-baccarat';
+import { platformReport } from './platform';
 import { Configs, type NewGameConfig } from './configs';
 import { rgsMigrations } from './migrations';
 import { Tables } from './tables';
@@ -15,7 +17,7 @@ let configs: Configs;
 let tables: Tables;
 let skewMs = 0;
 const now = (t: Date) => new Date(t.getTime() + skewMs);
-const games = new GameRegistry([europeanRoulette, coinFlip, { ...coinFlip, version: '1.1.0' }], { allowTestGames: true });
+const games = new GameRegistry([europeanRoulette, coinFlip, { ...coinFlip, version: '1.1.0' }, baccarat], { allowTestGames: true });
 beforeAll(async () => {
   db = await createTestDatabase('rgs_conf', [outboxMigrations, consumerMigrations, rgsMigrations]);
   configs = new Configs({ pool: db.pool, games, now });
@@ -69,6 +71,18 @@ describe('configurations', () => {
     await expect(configs.create(coin('rich', 1, { config: profit(99) }))).rejects.toMatchObject({ code: ErrorCode.VALIDATION, detail: { rtpReport: { ok: false, betTypes: [{ betType: 'single', returned: '199', staked: '200', ok: false }, { betType: 'double', ok: false }] } } });
     await expect(configs.create(coin('poor', 1, { config: profit(60) }))).rejects.toMatchObject({ detail: { rtpReport: { ok: false } } });
     expect((await db.pool.query(`select 1 from game_configs where config_key in ('rich', 'poor')`)).rowCount).toBe(0);
+  });
+
+  it('refuses limits under which a stake that is rounded down returns too little, and the floor of the platform looks at the same stake', async () => {
+    const own = (configKey: string, min: string, minBps = 8_500): NewGameConfig => ({ configKey, version: 1, gameId: 'baccarat', gameVersion: '1.0.0', createdBy: 'ops', config: {
+      rtpBounds: { minBps, maxBps: 9_900 }, currencies: { USD: { exposureCap: '100000', limits: { player: { min: '1', max: '100' }, banker: { min, max: '100' } } } }, game: { rounding: 'down' },
+    } });
+    await expect(configs.create(own('small', '1'))).rejects.toMatchObject({ code: ErrorCode.VALIDATION, detail: { rtpReport: { ok: false } } });
+    await expect(configs.create(own('strict', '20', 9_750)), 'it is not the smallest stake that returns least').rejects.toMatchObject({ code: ErrorCode.VALIDATION });
+    const stored = await configs.create(own('fits', '20'));
+    expect(stored.rtpReport.betTypes.find((b) => b.betType === 'banker')).toMatchObject({ ok: true, lowest: { currency: 'USD', stake: '21' } });
+    const { game, config } = await configs.load(db.pool, 'fits', 1);
+    expect(platformReport(game, config, { version: 9, rtpFloorBps: 9_750, rtpCeilingBps: 9_900 }).betTypes.find((b) => b.betType === 'banker')!.ok).toBe(false);
   });
 
   it('refuses an unknown game or version, a change of game, and malformed input', async () => {

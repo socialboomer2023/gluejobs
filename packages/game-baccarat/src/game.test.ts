@@ -231,5 +231,22 @@ describe('the configuration', () => {
     for (const decks of [6, 8]) for (const banker of [{ rule: 'commission' }, { rule: 'no-commission' }]) expect(checkRtp(baccarat, configOf({ ...ALL, decks, banker })), `${decks}`).toMatchObject({ ok: true, minBps: 8_500, maxBps: 9_900 });
     expect(checkRtp(baccarat, configOf({ banker: { rule: 'commission', commissionBps: 0 } })).betTypes.filter((b) => !b.ok).map((b) => b.betType)).toEqual(['banker']);
   });
+  it('stakes that are rounded down count as what they return, at the worst stake that the limits allow', () => {
+    const down = (min: string, max = '100000', over: object = {}) => checkRtp(baccarat, configOf({ rounding: 'down' }, { currencies: { USD: { exposureCap: '1000000', limits: { default: { min: '1', max: '100' }, banker: { min, max } } }, EUR: { exposureCap: '1000000', limits: { default: { min: '100', max: '1000' } } } }, ...over }));
+    const wrong = (r: ReturnType<typeof down>) => r.betTypes.filter((b) => !b.ok);
+    // One unit on the banker gets one unit back when it wins.
+    expect(wrong(down('1'))).toMatchObject([{ betType: 'banker', lowest: { currency: 'USD', stake: '1' } }]);
+    expect(Number(wrong(down('1'))[0]!.lowest!.returned) / Number(wrong(down('1'))[0]!.lowest!.staked)).toBeCloseTo(0.5537, 3);
+    // 20 is paid exactly, 21 is not.
+    const strict = { rtpBounds: { minBps: 9_750, maxBps: 9_900 } };
+    const only = (min: string, max: string) => checkRtp(baccarat, configOf({ rounding: 'down' }, { currencies: { USD: { exposureCap: '1000000', limits: { banker: { min, max } } } }, ...strict })).betTypes.find((b) => b.betType === 'banker')!;
+    expect(only('20', '20').ok).toBe(true);
+    expect(only('20', '21')).toMatchObject({ ok: false, lowest: { stake: '21' } });
+    expect(only('40', '100000')).toMatchObject({ ok: true });
+    expect(down('20').ok).toBe(true);
+    expect(checkRtp(baccarat, configOf({})).betTypes.every((b) => b.lowest === undefined), 'nothing is rounded').toBe(true);
+    // A bet that no currency offers has no stake that could be rounded.
+    expect(checkRtp(baccarat, configOf({ rounding: 'down' }, { currencies: { USD: { exposureCap: '1000', limits: { player: { min: '1', max: '10' } } } } })).ok).toBe(true);
+  });
   it('the value of a card', () => expect(['AS', '2H', '9D', 'TC', 'JS', 'QS', 'KS'].map(pointsOf)).toEqual([1, 2, 9, 0, 0, 0, 0]));
 });

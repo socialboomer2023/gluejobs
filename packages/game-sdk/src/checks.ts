@@ -1,7 +1,7 @@
 import { fingerprint } from '@gp/idempotency';
 import { BET_TYPE_RE, DrawSpecSchema, validateDrawValue, type DrawSpec } from '@gp/contracts';
 import type { GameConfig } from './config';
-import type { AnyGame, AnyInteractive, LegalAction, Outcome, PlacedBet, PlanDraw, PlayContext, Resolution } from './definition';
+import type { AnyGame, AnyInteractive, JsonObject, LegalAction, LowestReturn, Outcome, PlacedBet, PlanDraw, PlayContext, Resolution } from './definition';
 
 /** A game, or the draws given to it, broke the contract. Nothing may be paid on the strength of it. */
 export class GameContractError extends Error {
@@ -16,21 +16,41 @@ export interface RtpReport {
   ok: boolean;
   minBps: number;
   maxBps: number;
-  /** The RTP is `returned / staked`, exactly. */
-  betTypes: { betType: string; returned: string; staked: string; ok: boolean }[];
+  /** The RTP is `returned / staked`, exactly. `lowest`: where payouts are rounded down, what the worst stake returns that the limits allow. */
+  betTypes: { betType: string; returned: string; staked: string; ok: boolean; lowest?: { currency: string; stake: string; returned: string; staked: string } }[];
 }
 
-/** Compares the exact theoretical RTP of every bet type with the bounds of the configuration, in integers. */
+/**
+ * Compares the exact theoretical RTP of every bet type with the bounds of the configuration, in integers. Where a game rounds payouts, no
+ * stake that the limits allow may return less than the lower bound either: otherwise small stakes would be a way around it.
+ */
 export function checkRtp(game: AnyGame, config: GameConfig): RtpReport {
   const { minBps, maxBps } = config.rtpBounds;
   const model = game.rtpModel(config.game);
   if (model.length === 0 || new Set(model.map((e) => e.betType)).size !== model.length) breach(game, 'the RTP model needs one entry per bet type');
   const betTypes = model.map(({ betType, returned, staked }) => {
     if (!BET_TYPE_RE.test(betType) || typeof returned !== 'bigint' || typeof staked !== 'bigint' || staked <= 0n || returned < 0n) breach(game, 'malformed RTP model');
-    const scaled = returned * 10_000n;
-    return { betType, returned: returned.toString(), staked: staked.toString(), ok: scaled >= BigInt(minBps) * staked && scaled <= BigInt(maxBps) * staked };
+    const enough = (r: { returned: bigint; staked: bigint }) => r.returned * 10_000n >= BigInt(minBps) * r.staked;
+    const lowest = lowestOf(game, config, betType);
+    return {
+      betType, returned: returned.toString(), staked: staked.toString(), ok: enough({ returned, staked }) && returned * 10_000n <= BigInt(maxBps) * staked && (lowest === null || enough(lowest)),
+      ...(lowest === null ? {} : { lowest: { currency: lowest.currency, stake: lowest.stake.toString(), returned: lowest.returned.toString(), staked: lowest.staked.toString() } }),
+    };
   });
   return { ok: betTypes.every((b) => b.ok), minBps, maxBps, betTypes };
+}
+
+/** Over all currencies in which the bet is offered. */
+function lowestOf(game: AnyGame, config: GameConfig, betType: string): (LowestReturn & { currency: string }) | null {
+  let worst: (LowestReturn & { currency: string }) | null = null;
+  for (const currency of Object.keys(config.json.currencies as JsonObject)) {
+    const limits = config.limits(currency, betType);
+    const r = limits && game.lowestReturn?.(betType, limits, config.game);
+    if (!r) continue;
+    if (r.staked <= 0n || r.returned < 0n) breach(game, 'malformed RTP model');
+    if (worst === null || r.returned * worst.staked < worst.returned * r.staked) worst = { ...r, currency };
+  }
+  return worst;
 }
 
 // ---- plan ----

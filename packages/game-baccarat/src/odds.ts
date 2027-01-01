@@ -1,5 +1,5 @@
-import type { RtpEntry } from '@gp/game-sdk';
-import { BET_TYPES, offers, shoeSize, type Rules } from './rules';
+import type { LowestReturn, RtpEntry } from '@gp/game-sdk';
+import { BET_TYPES, offers, shoeSize, stakeUnit, type BaccaratBetType, type Rules } from './rules';
 import { UNIT, returnOf, type Facts } from './payouts';
 import { bankerDraws, isNatural, playerDraws } from './tableau';
 
@@ -72,4 +72,23 @@ export function baccaratRtp(rules: Rules): RtpEntry[] {
   const classes = outcomeClasses(rules.decks);
   const staked = classes.reduce((a, c) => a + BigInt(c.ways), 0n) * UNIT;
   return BET_TYPES.filter((t) => offers(rules, t)).map((betType) => ({ betType, returned: classes.reduce((a, c) => a + BigInt(c.ways) * returnOf(betType, c, rules), 0n), staked }));
+}
+
+/**
+ * Where payouts are rounded down. The fraction that is lost begins anew with every multiple of the unit on which nothing is lost, and weighs
+ * less the higher the stake is: so the worst stake is among the first `unit` ones. It is seldom the smallest.
+ */
+export function baccaratLowestReturn(betType: string, { min, max }: { min: bigint; max: bigint }, rules: Rules): LowestReturn | null {
+  const type = betType as BaccaratBetType;
+  const unit = stakeUnit({ ...rules, rounding: 'refuse' }, type);
+  if (rules.rounding === 'refuse' || unit === 1n) return null;
+  const ways = new Map<bigint, bigint>();
+  for (const c of outcomeClasses(rules.decks)) { const r = returnOf(type, c, rules); ways.set(r, (ways.get(r) ?? 0n) + BigInt(c.ways)); }
+  const all = [...ways.values()].reduce((a, b) => a + b, 0n);
+  let worst: LowestReturn | null = null;
+  for (let stake = min; stake <= max && stake < min + unit; stake++) {
+    const returned = [...ways].reduce((a, [r, n]) => a + n * ((stake * r) / UNIT), 0n);
+    if (worst === null || returned * worst.stake < worst.returned * stake) worst = { stake, returned, staked: all * stake };
+  }
+  return worst;
 }
