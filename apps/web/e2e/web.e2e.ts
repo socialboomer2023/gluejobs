@@ -74,6 +74,27 @@ async function operator(who: { username: string; password: string }): Promise<Pa
 }
 const shot = async (p: Page, name: string) => { const dir = process.env.E2E_SCREENSHOTS; if (dir) { mkdirSync(dir, { recursive: true }); await p.screenshot({ path: `${dir}/${name}.png`, fullPage: true }); } };
 
+const sideways = (p: Page) => p.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+/** Every card in the order in which it comes to the table, and what lies there meanwhile, as the page shows it. */
+const watchCards = (p: Page) => p.evaluate(() => {
+  const w = window as unknown as { cards: { order: string[]; mostAtOnce: number; faces: string[] } };
+  w.cards = { order: [], mostAtOnce: 0, faces: [] };
+  const counts = new Map<string, number>();
+  const look = () => {
+    let fresh = 0;
+    for (const list of document.querySelectorAll('.felt .cards')) {
+      const label = list.getAttribute('aria-label')!;
+      for (let i = counts.get(label) ?? 0; i < list.children.length; i++) { w.cards.order.push(label.replace('Cards of ', '')); fresh++; }
+      counts.set(label, Math.max(counts.get(label) ?? 0, list.children.length));
+      for (const c of list.children) { const n = c.getAttribute('aria-label')!; if (n !== 'a card face down' && !w.cards.faces.includes(n)) w.cards.faces.push(n); }
+    }
+    w.cards.mostAtOnce = Math.max(w.cards.mostAtOnce, fresh);
+  };
+  new MutationObserver(look).observe(document.querySelector('.felt')!, { subtree: true, childList: true, attributes: true });
+});
+const watched = (p: Page) => p.evaluate(() => (window as unknown as { cards: { order: string[]; mostAtOnce: number; faces: string[] } }).cards);
+const pose = (p: Page, name: string) => p.locator(`[data-testid="dealer-figure"][data-pose="${name}"]`).waitFor();
+
 describe('a player', () => {
   it('registers, logs in, deposits with a test card, bets on roulette and sees result and balance', async () => {
     const p = await page({ viewport: { width: 1200, height: 900 } });
@@ -177,7 +198,6 @@ describe('a player', () => {
 });
 
 describe('blackjack', () => {
-  const sideways = (p: Page) => p.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
   it('a player splits, doubles, insures and loses a hand, alone with cards that are known, and the balance is that of the ledger', async () => {
     await platform.scriptedTable('bj-browser-split', '8S 6D 8H TD 3S TC TH 2C 9S 4C'); // 11 doubled to 20, and 18, against 26
     await platform.scriptedTable('bj-browser-ace', 'TS AD 9H KD'); // a blackjack of the dealer
@@ -260,26 +280,6 @@ describe('blackjack', () => {
     await state.getByText(/Place your bets/).waitFor();
     expect(await p.getByTestId('dealer').getByRole('img').count()).toBe(0);
   });
-
-  /** Every card in the order in which it comes to the table, and what lies there meanwhile, as the page shows it. */
-  const watchCards = (p: Page) => p.evaluate(() => {
-    const w = window as unknown as { cards: { order: string[]; mostAtOnce: number; faces: string[] } };
-    w.cards = { order: [], mostAtOnce: 0, faces: [] };
-    const counts = new Map<string, number>();
-    const look = () => {
-      let fresh = 0;
-      for (const list of document.querySelectorAll('.felt .cards')) {
-        const label = list.getAttribute('aria-label')!;
-        for (let i = counts.get(label) ?? 0; i < list.children.length; i++) { w.cards.order.push(label.replace('Cards of ', '')); fresh++; }
-        counts.set(label, Math.max(counts.get(label) ?? 0, list.children.length));
-        for (const c of list.children) { const n = c.getAttribute('aria-label')!; if (n !== 'a card face down' && !w.cards.faces.includes(n)) w.cards.faces.push(n); }
-      }
-      w.cards.mostAtOnce = Math.max(w.cards.mostAtOnce, fresh);
-    };
-    new MutationObserver(look).observe(document.querySelector('.felt')!, { subtree: true, childList: true, attributes: true });
-  });
-  const watched = (p: Page) => p.evaluate(() => (window as unknown as { cards: { order: string[]; mostAtOnce: number; faces: string[] } }).cards);
-  const pose = (p: Page, name: string) => p.locator(`[data-testid="dealer-figure"][data-pose="${name}"]`).waitFor();
 
   it('the dealer shuffles, deals one card at a time and turns the hole card last; nothing waits for that', async () => {
     await platform.scriptedTable('bj-browser-dealer', 'TS 6D 9H TD 2S 5C'); // 19 against 21
@@ -379,6 +379,113 @@ describe('blackjack', () => {
       expect(await p.getByRole('img', { name: 'a card face down' }).count()).toBe(0);
       await shot(p, `dealer-live-result-${width}`);
     }));
+  });
+});
+
+describe('baccarat', () => {
+  const spot = (p: Page, type: string) => p.locator(`[data-spot="${type}"]`);
+  it('alone, with cards that are known: shuffle, burn, every card in turn, what each bet gets, and a seed that fits', async () => {
+    // An ace: one card is burned. The player has 5 and draws a ten, the banker has 2 and draws a five: 5 to 7.
+    await platform.scriptedBaccarat('bac-browser', 'AS 9C 2H KD 3H 2D TS 5C');
+    for (const width of [1280, 390]) {
+      const p = await page({ viewport: { width, height: 900 } });
+      const { playerId } = await register(p);
+      await deposit(p, /4242 4242 4242 4242/, '50');
+      await balance(p, '50.00 DEMO');
+      await p.goto(`${base}/#/table/bac-browser`);
+      await pose(p, 'shuffling');
+      await shot(p, `baccarat-solo-shuffle-${width}`);
+      const commitment = await p.getByTestId('commitment').textContent();
+      await watchCards(p);
+      await p.locator('.chip.v5').click();
+      await spot(p, 'banker').click();
+      await spot(p, 'tie').click();
+      await p.getByRole('button', { name: 'Undo' }).click();
+      await p.locator('.chip.v1').click();
+      await spot(p, 'player').click();
+      expect(await spot(p, 'banker').getAttribute('aria-label')).toBe('Banker, pays 1 to 1, less 5 %, 5 to be placed');
+      await p.getByRole('button', { name: 'Deal: 6.00 DEMO' }).click();
+      await pose(p, 'dealing');
+      await shot(p, `baccarat-solo-deal-${width}`);
+      await p.getByTestId('dealer-says').getByText('Player has 5, banker 2').waitFor();
+      expect(await p.getByTestId('balance').textContent(), 'the balance does not tell it before the cards do').toBe('44.00 DEMO');
+      expect(await p.content(), 'the card that is burned is not in the page').not.toContain('9 of clubs');
+      await p.getByTestId('outcome').getByText('You get 9.75 DEMO').waitFor();
+      expect(await watched(p)).toEqual({ order: ['Burn card', 'the player', 'the banker', 'the player', 'the banker', 'the player', 'the banker'], mostAtOnce: 1, faces: ['ace of spades', '2 of hearts', 'king of diamonds', '3 of hearts', '2 of diamonds', 'ten of spades', '5 of clubs'] });
+      await p.getByTestId('dealer-says').getByText('Banker wins, 7 to 5').waitFor();
+      await balance(p, '53.75 DEMO');
+      expect(await sideways(p)).toBe(true);
+      await shot(p, `baccarat-solo-result-${width}`);
+      await p.reload(); // still the same round
+      await p.getByText('How to check that this round is fair').click();
+      const serverSeed = (await p.getByTestId('server-seed').textContent())!;
+      expect(createHash('sha256').update(Buffer.from(serverSeed, 'hex')).digest('hex')).toBe(commitment);
+      expect((await p.getByTestId('client-seed').textContent())!.length).toBeGreaterThan(8);
+      await p.getByRole('button', { name: 'Next round' }).click();
+      await p.getByTestId('round-state').getByText('Place your bets').waitFor();
+      const headers = createServiceIdentity('operator', serviceKey(platform.secrets, 'operator')).headersFor('ledger')();
+      expect(((await (await fetch(`http://127.0.0.1:${platform.ports.ledger}/v1/balances/DEMO/${encodeURIComponent(`player:${playerId}:cash`)}`, { headers })).json()) as any).balance).toBe('5375');
+      await p.getByRole('link', { name: 'History' }).click();
+      await p.getByRole('cell', { name: 'Banker 7 to 5' }).first().waitFor();
+    }
+  });
+
+  it('without motion everything is there at once', async () => {
+    await platform.scriptedBaccarat('bac-still', 'AS 9C 2H KD 3H 2D TS 5C');
+    const p = await page({ viewport: { width: 1280, height: 900 }, reducedMotion: 'reduce' });
+    await register(p);
+    await deposit(p, /4242 4242 4242 4242/, '50');
+    await balance(p, '50.00 DEMO');
+    await p.goto(`${base}/#/table/bac-still`);
+    await pose(p, 'idle');
+    await spot(p, 'player').click();
+    await p.getByRole('button', { name: 'Deal: 1.00 DEMO' }).click();
+    await p.getByTestId('outcome').getByText('No win this time').waitFor();
+    expect(await p.locator('.felt .playing-card').count()).toBe(7);
+    expect(await p.evaluate(() => document.querySelector('.felt')!.getAnimations({ subtree: true }).length)).toBe(0);
+    await shot(p, 'baccarat-still');
+  });
+
+  it('at the live table: a shoe that is bound before the bets, a result for everybody, a scoreboard that outlives a reload', async () => {
+    const both = await Promise.all([1280, 390].map(async (width) => {
+      const p = await page({ viewport: { width, height: 900 } });
+      await register(p);
+      await deposit(p, /5555 5555 5555 4444/, '30');
+      await balance(p, '30.00 DEMO');
+      await p.goto(`${base}/#/`);
+      await p.getByRole('link', { name: /Baccarat Eight decks/ }).click();
+      return { p, width };
+    }));
+    await Promise.all(both.map(async ({ p, width }) => {
+      await p.getByTestId('round-state').getByText(/Place your bets: [5-9] s/).waitFor({ timeout: 40_000 });
+      const bound = await p.getByTestId('shoe-commitment').textContent();
+      expect(bound).toMatch(/^[0-9a-f]{64}$/);
+      await p.locator('.chip.v5').click();
+      await spot(p, width === 390 ? 'player' : 'banker').click();
+      await spot(p, 'tie').click();
+      await p.getByRole('button', { name: 'Place bets: 10.00 DEMO' }).click();
+      await p.getByText('2 bets placed. Good luck!').waitFor();
+      await balance(p, '20.00 DEMO');
+      expect(await sideways(p)).toBe(true);
+      await shot(p, `baccarat-live-bets-${width}`);
+      await pose(p, 'no-more-bets');
+      await pose(p, 'dealing');
+      const before = (await p.getByTestId('score').textContent())!;
+      await p.getByTestId('dealer-says').getByText(/(wins|Tie).* \d to \d/).waitFor();
+      await p.getByTestId('outcome').getByText(/You get|Your stake comes back|No win/).waitFor();
+      const total = (t: string) => ['Player', 'Banker', 'Tie'].reduce((a, w) => a + Number(new RegExp(`${w} (\\d+)`).exec(t)![1]), 0);
+      await expect.poll(async () => total((await p.getByTestId('score').textContent())!)).toBe(total(before) + 1);
+      expect(await p.getByTestId('shoe-commitment').textContent()).toBe(bound);
+      expect(await sideways(p)).toBe(true);
+      await shot(p, `baccarat-live-result-${width}`);
+      const beads = await p.getByTestId('bead-plate').locator('.bead').count();
+      await p.reload();
+      await expect.poll(() => p.getByTestId('bead-plate').locator('.bead').count()).toBeGreaterThanOrEqual(beads);
+      await p.getByTestId('round-state').getByText(/Place your bets/).waitFor();
+      expect(await p.locator('.felt .playing-card').count()).toBe(0);
+    }));
+    const outcomes = await Promise.all(both.map(({ p }) => p.getByTestId('big-road').getAttribute('aria-label')));
+    expect(outcomes[0]).toBe(outcomes[1]);
   });
 });
 

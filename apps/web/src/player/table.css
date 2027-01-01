@@ -21,8 +21,20 @@
 .pose-playing .left .forearm { transform: rotate(38deg); } .pose-playing .dealer-head { transform: rotate(-5deg); }
 .pose-paying .left .forearm { transform: rotate(96deg); } .pose-paying .dealer-mouth { transform: translateY(1px); }
 
+/* ---- baccarat ---- */
+.punto-hands { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; margin: .8rem 0; } .punto { border: 1px solid #ffffff40; border-radius: 10px; padding: .6rem .8rem; min-width: 0; min-height: 138px; } .punto.won { border-color: var(--gold); box-shadow: 0 0 0 2px var(--gold); } .punto .cards { justify-content: center; } .punto { text-align: center; } .punto .result { margin: .4rem 0 0; }
+.burn { display: flex; align-items: center; justify-content: center; gap: .6rem; color: #d7e8de; font-size: .9rem; } .tie-said { text-align: center; margin: 0 0 .6rem; }
+.areas { display: grid; grid-template-columns: repeat(6, 1fr); gap: .5rem; } .area { grid-column: span 2; display: grid; gap: .1rem; align-content: start; justify-items: center; min-height: 84px; padding: .5rem .3rem; border-radius: 10px; border: 2px solid var(--area, #ffffff60); background: #0003; color: #fff; font: inherit; cursor: pointer; }
+.area.player, .area.banker { grid-column: span 3; } .area.player, .area.player_pair, .area.player_dragon { --area: #7fb4ff; } .area.banker, .area.banker_pair, .area.banker_dragon { --area: #ff9d94; } .area.tie, .area.either_pair { --area: #8fe3b4; } .area.tie, .area.either_pair { grid-column: 3 / span 2; }
+.area:hover:enabled { background: #ffffff1f; } .area:disabled { cursor: default; } .area.won { background: #e0bc6640; border-color: var(--gold); } .area .name { font-weight: 700; } .area .odds { font-size: .8rem; color: #d7e8de; } .area .amounts { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; min-height: 26px; font-variant-numeric: tabular-nums; } .area .staged { color: var(--gold); font-weight: 700; margin-left: .3rem; }
+.baccarat-page .controls { position: static; } .baccarat-page .after { margin-bottom: 1rem; } .baccarat-page [data-testid="outcome"] { min-height: 1.5rem; margin: .2rem 0 0; }
+.score { margin-right: 1rem; white-space: nowrap; } .score.player { color: #7fb4ff; } .score.banker { color: #ff9d94; } .score.tie { color: #8fe3b4; }
+.roads { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: .8rem; } .road { overflow-x: auto; background: #f6f4ec; border-radius: 6px; padding: 4px; min-height: 150px; } .road-grid { min-width: 100%; background: repeating-linear-gradient(90deg, transparent 0 22px, #0000001a 22px 23px), repeating-linear-gradient(transparent 0 22px, #0000001a 22px 23px); display: grid; grid-template-rows: repeat(6, 22px); grid-auto-columns: 22px; grid-auto-flow: column; gap: 1px; width: max-content; }
+.bead, .mark { position: relative; display: grid; place-items: center; border-radius: 50%; font-size: .7rem; font-weight: 700; color: #fff; } .bead.player { background: #1c5fa8; } .bead.banker { background: #b3261e; } .bead.tie { background: #14734a; } .mark { color: #14734a; border: 3px solid #1c5fa8; } .mark.banker { border-color: #b3261e; }
+.pair { position: absolute; width: 7px; height: 7px; border-radius: 50%; border: 1px solid #fff; } .pair.player { right: -1px; bottom: -1px; background: #1c5fa8; } .pair.banker { left: -1px; top: -1px; background: #b3261e; }
+
 @media (min-width: 900px) { .seats.of-5 { grid-template-columns: repeat(5, 1fr); padding-bottom: 26px; } .of-5 .seat:nth-child(2), .of-5 .seat:nth-child(4) { transform: translateY(14px); } .of-5 .seat:nth-child(3) { transform: translateY(22px); } }
-@media (max-width: 759px) { .dealer-figure { width: min(100%, 330px); } .seats { margin-top: .6rem; grid-template-columns: 1fr 1fr; } .seats.of-1 { grid-template-columns: 1fr; } }
+@media (max-width: 759px) { .dealer-figure { width: min(100%, 330px); } .seats { margin-top: .6rem; grid-template-columns: 1fr 1fr; } .seats.of-1 { grid-template-columns: 1fr; } .roads { grid-template-columns: minmax(0, 1fr); } .punto { padding: .5rem .3rem; } .punto .playing-card { width: 40px; } .area { min-height: 78px; } .area .name { font-size: .92rem; line-height: 1.2; } }
 
 @media (prefers-reduced-motion: no-preference) {
   .moving .upper-arm, .moving .forearm, .moving .dealer-head, .moving .deck { transition: transform .3s ease-in-out, opacity .2s; }

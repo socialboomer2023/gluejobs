@@ -1,17 +1,18 @@
 import { useState } from 'react';
 import { changeText, moneyText } from '../shared/money';
 import { Button, Notice, useAction, useLoaded, when } from '../shared/ui';
+import { BET_LABELS, resultText as baccaratText, type Deal } from './baccaratModel';
 import { BET_TYPES } from './blackjackModel';
 import { selectionText, type Selection } from './roulette';
 import { useSession } from './session';
 
-interface Bet { betId: string; currency: string; amount: string; selection: Selection & { seat?: number }; betType: string; seat?: number; state: string; payout: string | null; createdAt: string; results: { number?: number; dealer?: { total: number; blackjack: boolean } } | null }
+interface Bet { betId: string; currency: string; amount: string; selection: Selection & { seat?: number }; betType: string; seat?: number; state: string; payout: string | null; createdAt: string; results: { number?: number; dealer?: { total: number; blackjack: boolean }; winner?: Deal['winner'] } | null }
 interface Entry { id: string; kind: string; currency: string; createdAt: string; cash: string; reserved: string }
 export const KINDS: Record<string, string> = { deposit: 'Deposit', deposit_refund: 'Deposit refunded', deposit_refund_reversal: 'Refund reversed', reserve: 'Stake', settle: 'Bet settled', refund: 'Stake returned', expire: 'Stake returned', adjustment: 'Adjustment by the operator' };
 const STATES: Record<string, string> = { PENDING: 'Being placed', ACCEPTED: 'In play', SETTLED: 'Settled', VOIDED: 'Round void, stake returned', REJECTED: 'Refused', CANCELLING: 'Being returned', CANCELLED: 'Returned' };
 
-const betText = (b: Bet): string => (b.seat === undefined ? selectionText(b.selection) : `${BET_TYPES[b.betType] ?? b.betType}, seat ${b.seat + 1}`);
-const resultText = ({ results: r, state }: Bet): string | number | undefined => r?.number ?? (r?.dealer ? `Dealer ${r.dealer.blackjack ? 'blackjack' : r.dealer.total}` : STATES[state]);
+const betText = (b: Bet): string => (b.seat === undefined ? BET_LABELS[b.betType] ?? selectionText(b.selection) : `${BET_TYPES[b.betType] ?? b.betType}, seat ${b.seat + 1}`);
+const resultText = ({ results: r, state }: Bet): string | number | undefined => (r?.winner ? baccaratText(r as unknown as Deal) : undefined) ?? r?.number ?? (r?.dealer ? `Dealer ${r.dealer.blackjack ? 'blackjack' : r.dealer.total}` : STATES[state]);
 
 export function History() {
   const { api, balances } = useSession();

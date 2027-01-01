@@ -30,7 +30,7 @@ interface Detail {
   balances: { currency: string; kind: string; exponent: number; cash: string; reserved: string }[] | null;
   limits: { currency: string; kind: string; period: string; amount: string | null }[] | null;
   entries: { id: string; kind: string; currency: string; createdAt: string; cash: string; reserved: string }[] | null;
-  history: { betId: string; currency: string; amount: string; betType: string; state: string; payout: string | null; createdAt: string; results: { number?: number } | null }[] | null;
+  history: { betId: string; currency: string; amount: string; betType: string; state: string; payout: string | null; createdAt: string; results: { number?: number; winner?: string; player?: { total: number }; banker?: { total: number } } | null }[] | null;
   deposits: { depositId: string; currency: string; amount: string; state: string; reason: string | null; card: { brand: string; last4: string }; createdAt: string; refund: { state: string } | null }[] | null;
   requests: MoneyRequest[];
   unavailable: string[];
@@ -68,7 +68,7 @@ export function PlayerPage({ playerId }: { playerId: string }) {
       <section className="card"><h2>Ledger</h2><div className="scroll"><table data-testid="entries"><thead><tr><th scope="col">When</th><th scope="col">Kind</th><th scope="col" className="number">Cash</th><th scope="col" className="number">Reserved</th></tr></thead><tbody>{d.entries?.map((e) => <tr key={e.id}><td>{when(e.createdAt)}</td><td>{e.kind}</td><td className="number">{changeText(e.cash, exponentOf(config, e.currency), e.currency)}</td><td className="number">{changeText(e.reserved, exponentOf(config, e.currency), e.currency)}</td></tr>)}</tbody></table></div></section>
       <div className="columns">
         <section className="card"><h2>Deposits</h2><div className="scroll"><table><tbody>{d.deposits?.map((x) => <tr key={x.depositId}><td>{when(x.createdAt)}</td><td>**** {x.card.last4}</td><td className="number">{money(x.amount, x.currency)}</td><td><State of={x.state} /></td><td>{x.state === 'CREDITED' && x.refund === null && can('refund.create') && <RefundButton playerId={d.player.id} depositId={x.depositId} onDone={reload} />}</td></tr>)}</tbody></table></div></section>
-        <section className="card"><h2>Bets</h2><div className="scroll"><table><tbody>{d.history?.map((b) => <tr key={b.betId}><td>{when(b.createdAt)}</td><td>{b.betType}</td><td className="number">{money(b.amount, b.currency)}</td><td>{b.results?.number ?? '–'}</td><td className="number">{b.payout === null ? '–' : money(b.payout, b.currency)}</td></tr>)}</tbody></table></div></section>
+        <section className="card"><h2>Bets</h2><div className="scroll"><table><tbody>{d.history?.map((b) => <tr key={b.betId}><td>{when(b.createdAt)}</td><td>{b.betType}</td><td className="number">{money(b.amount, b.currency)}</td><td>{b.results?.winner ? `${b.results.winner}, player ${b.results.player?.total} banker ${b.results.banker?.total}` : b.results?.number ?? '–'}</td><td className="number">{b.payout === null ? '–' : money(b.payout, b.currency)}</td></tr>)}</tbody></table></div></section>
       </div>
     </>
   );

@@ -13,6 +13,7 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@gp/game-baccarat": "*",
     "@gp/game-roulette": "*",
     "@testing-library/dom": "^10.4.0",
     "@testing-library/react": "^16.0.0",
