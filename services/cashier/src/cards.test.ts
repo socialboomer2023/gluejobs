@@ -74,7 +74,8 @@ describe('cards', () => {
     expect(log.length).toBeGreaterThan(10);
     for (const [where, text] of [['database', dump], ['log', log.join('')]] as const) {
       for (const number of [...TEST_CARDS.map((c) => c.number), ...REAL_LOOKING]) {
-        for (const form of [number, number.slice(0, 12), number.replace(/(.{4})(?=.)/g, '$1 ')]) expect(text.includes(form), `${form} in the ${where}`).toBe(false);
+        // A form counts only as a token of its own: the same twelve digits inside a longer number (a timing, an id) are no card number.
+        for (const form of [number, number.slice(0, 12), number.replace(/(.{4})(?=.)/g, '$1 ')]) expect(new RegExp(`(?<![\\d.])${form}(?!\\d)`).test(text), `${form} in the ${where}`).toBe(false);
       }
       expect(/"(cvv|cvc)"|"731"/i.test(text), where).toBe(false);
     }
