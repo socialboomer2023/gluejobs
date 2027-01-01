@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { Pool } from '@gp/db';
 import { ErrorCode, HOUSE_PAYOUTS, HOUSE_WAGERS, playerAccount, type LedgerClient, type LedgerEntry, type LoggedDraw } from '@gp/contracts';
-import { foldPlay, resolveChecked, resolvePlay, type AnyInteractive, type JsonObject, type PlayInput } from '@gp/game-sdk';
+import { foldPlay, resolveChecked, resolvePlay, resolveShoe, type AnyInteractive, type GameDefinition, type JsonObject, type Outcome, type PlayInput } from '@gp/game-sdk';
 import { fingerprint } from '@gp/idempotency';
 import { verifyFairDraw } from '@gp/fair';
 import { outcomeHashOf, payoutsHashOf } from './advance';
@@ -12,7 +12,7 @@ import { parseInput, refuse, toRgsError } from './errors';
 import { actionHashOf, clocksOf, placedBetOf, storedDraws, type ActionRow, type StoredDraw } from './play';
 import { pinnedRtp, platformReport, type PlatformRtp } from './platform';
 import { readTime, type Clock } from './store';
-import { goesOnWithShoe, type RngPort, type Rounds, type RoundRow, type RoundState, type RoundView } from './rounds';
+import { goesOnWithShoe, preparesShoe, type RngPort, type Rounds, type RoundRow, type RoundState, type RoundView } from './rounds';
 
 export type ProblemCode =
   /** The hash chain of the round is broken. */
@@ -46,7 +46,7 @@ export type ProblemCode =
    * player who still had time.
    */
   | 'actions'
-  /** The cards do not follow from the shoe that was committed to, or the shoe was used, dropped or told in another way than the rules say. */
+  /** The cards do not follow from the shoe that was committed to, the shoe was used, dropped or told in another way than the rules say, or somebody has bet on a round that only prepared one. */
   | 'shoe'
   /** The exposure recorded for the round is below the worst case of its bets, or above the cap. */
   | 'exposure'
@@ -80,9 +80,9 @@ export interface AuditBundle {
   events: RoundEvent[];
   exposure: { currency: string; liability: string }[];
   verification: Verification;
-  /** In games with decisions. `draws` and `drawLog` are those of the shoe. */
+  /** In games with decisions. */
   actions?: ActionRow[];
-  /** The shoe is still in use: its order is left out of `draws`, `drawLog` and `events`, also for auditors. */
+  /** In games with a shoe; `draws` and `drawLog` are then those of the shoe. True: it is still in use: its order is left out of `draws`, `drawLog` and `events`, also for auditors. */
   shoeWithheld?: boolean;
 }
 
@@ -212,18 +212,13 @@ export class Verifier {
     }
     await this.checkPlatform(round, events, conf, (detail) => problem('rtp_bounds', detail));
     if (round.outcome !== null && outcomeHashOf(round.outcome) !== round.outcome_hash) problem('outcome_hash', 'the stored outcome does not match its hash');
-    if (round.decision_ms !== null) await this.checkPlay(round, bets, events, conf, shoeLog, problem);
-    else if (round.outcome !== null) {
-      if (conf) {
-        const played = bets.filter((b) => b.accepted_at !== null);
-        try {
-          const again = resolveChecked(conf.game, { roundId: round.round_id, config: conf.config, bets: played.map(placedBetOf) }, round.draw_plan, draws.map(({ drawId: _d, ...d }) => d));
-          if (!same({ results: again.results, display: again.display }, round.outcome)) problem('outcome', 'the draws give another outcome');
-          again.payouts.forEach((p, i) => { if (played[i]!.payout !== p.payout.toString()) problem('payout', `bet ${p.betId} is due ${p.payout}, stored is ${played[i]!.payout}`); });
-        } catch (e) {
-          problem('outcome', `the round cannot be resolved again: ${e instanceof Error ? e.message.slice(0, 200) : 'unknown'}`);
-        }
-      }
+    const played = bets.filter((b) => b.accepted_at !== null);
+    if (round.decision_ms !== null) await this.checkPlay(round, played, events, conf, shoeLog, problem);
+    else if (round.shoe_round_id !== null) await this.checkDeal(round, bets, events, conf, shoeLog, problem);
+    else if (round.outcome !== null && conf) {
+      try {
+        compare(round, played, resolveChecked(conf.game, { roundId: round.round_id, config: conf.config, bets: played.map(placedBetOf) }, round.draw_plan, draws.map(({ drawId: _d, ...d }) => d)), problem);
+      } catch (e) { problem('outcome', `the round cannot be resolved again: ${reasonOf(e)}`); }
     }
 
     if (round.finished_at !== null) for (const b of bets) if (b.closed_at === null) problem('unfinished_bet', `bet ${b.bet_id} is ${b.state}`);
@@ -250,8 +245,45 @@ export class Verifier {
     });
   }
 
-  /** A round with decisions: its shoe, every action, and the result, worked out again. */
-  private async checkPlay(round: RoundRow, bets: BetRow[], events: RoundEvent[], conf: LoadedConfig | undefined, shoeLog: LoggedDraw[] | null, problem: (code: ProblemCode, detail: string) => void): Promise<void> {
+  /** The shoe of a round against the log of the RNG service, against what the round says about it, and how the table has used it. */
+  private async checkShoe(round: RoundRow, shoeLog: LoggedDraw[] | null, problem: (code: ProblemCode, detail: string) => void): Promise<{ shoe: RoundRow; draws: StoredDraw[] }> {
+    const { rows: [shoe] } = (await this.o.pool.query('select * from rounds where round_id = $1', [round.shoe_round_id])) as { rows: RoundRow[] };
+    const draws = await storedDraws(this.o.pool, round.shoe_round_id!);
+    if (goesOnWithShoe(round)) {
+      if (shoeLog !== null && !this.matchesLog(shoe!, draws, await this.positions(shoe!.round_id), shoeLog)) problem('draw_log', 'the shoe and the log of the RNG service differ');
+      if (shoe!.shoe_round_id !== shoe!.round_id || shoe!.table_id !== round.table_id || shoe!.shoe_commitment !== round.shoe_commitment || shoe!.config_key !== round.config_key || shoe!.config_version !== round.config_version) problem('shoe', 'the round goes on with a shoe that is not its own');
+    }
+    await this.checkShoeUse(round, shoe!, (detail) => problem('shoe', detail));
+    return { shoe: shoe!, draws };
+  }
+
+  /** Where the round has ended in its shoe, and whether the shoe is finished with it. */
+  private checkShoeEnd(round: RoundRow, shoe: RoundRow, events: RoundEvent[], again: { end: number; finished: boolean }, problem: (code: ProblemCode, detail: string) => void): void {
+    if (again.end !== round.shoe_end) problem('shoe', `the round has used the shoe up to ${again.end}, stored is ${round.shoe_end}`);
+    if (again.finished !== events.find((e) => e.type === 'resolved')?.data.shoeFinished || (again.finished && shoe.shoe_finished_at === null)) problem('shoe', 'whether the shoe is finished');
+  }
+
+  /** A round without decisions that is dealt from a shared shoe, or that has prepared one. */
+  private async checkDeal(round: RoundRow, bets: BetRow[], events: RoundEvent[], conf: LoadedConfig | undefined, shoeLog: LoggedDraw[] | null, problem: (code: ProblemCode, detail: string) => void): Promise<void> {
+    const preparing = preparesShoe(round);
+    if (preparing && bets.length > 0) problem('shoe', 'there are bets on a round that only prepares a shoe');
+    const { shoe, draws } = await this.checkShoe(round, shoeLog, problem);
+    const game = conf?.game as GameDefinition | undefined;
+    if (!conf || !game?.shoe) return;
+    const cards = draws.map(({ drawId: _d, ...d }) => d);
+    // Also before the round has its result: what it was opened with is what players rely on.
+    if (round.shoe_commitment !== null && (cards.length === 0 || game.shoe.commitment(cards) !== round.shoe_commitment)) problem('shoe', 'the order of the shoe is not the one that was committed to');
+    if (round.outcome === null) return;
+    const played = preparing ? [] : bets.filter((b) => b.accepted_at !== null);
+    try {
+      const again = resolveShoe(game, { roundId: round.round_id, config: conf.config, bets: played.map(placedBetOf), start: preparing ? null : round.shoe_start! }, shoe.draw_plan, cards);
+      compare(round, played, again, problem);
+      this.checkShoeEnd(round, shoe, events, again, problem);
+    } catch (e) { problem('outcome', `the round cannot be resolved again: ${reasonOf(e)}`); }
+  }
+
+  /** A round with decisions: its shoe, every action, and the result, worked out again. `played`: the accepted bets. */
+  private async checkPlay(round: RoundRow, played: BetRow[], events: RoundEvent[], conf: LoadedConfig | undefined, shoeLog: LoggedDraw[] | null, problem: (code: ProblemCode, detail: string) => void): Promise<void> {
     const actions = await this.actions(round.round_id);
     let prev = '0'.repeat(64);
     for (const [i, a] of actions.entries()) {
@@ -261,20 +293,13 @@ export class Verifier {
     }
     if (actions.length !== round.actions_count || prev !== round.actions_hash) problem('actions', 'the log does not end where it should');
 
-    const { rows: [shoe] } = (await this.o.pool.query('select * from rounds where round_id = $1', [round.shoe_round_id])) as { rows: RoundRow[] };
-    const draws = await storedDraws(this.o.pool, round.shoe_round_id!);
-    if (goesOnWithShoe(round)) {
-      if (shoeLog !== null && !this.matchesLog(shoe!, draws, await this.positions(shoe!.round_id), shoeLog)) problem('draw_log', 'the shoe and the log of the RNG service differ');
-      if (shoe!.shoe_round_id !== shoe!.round_id || shoe!.table_id !== round.table_id || shoe!.shoe_commitment !== round.shoe_commitment || shoe!.config_key !== round.config_key || shoe!.config_version !== round.config_version) problem('shoe', 'the round goes on with a shoe that is not its own');
-    }
-    await this.checkShoeUse(round, shoe!, (detail) => problem('shoe', detail));
+    const { shoe, draws } = await this.checkShoe(round, shoeLog, problem);
     if (round.dealt_at === null || !conf || conf.game.kind !== 'interactive') return;
 
     const { game, config } = conf;
     if (game.commitment(draws) !== round.shoe_commitment) problem('shoe', 'the order of the shoe is not the one that was committed to');
-    const played = bets.filter((b) => b.accepted_at !== null);
     const input: PlayInput = {
-      roundId: round.round_id, config, plan: shoe!.draw_plan, draws: draws.map(({ drawId: _d, ...d }) => d), start: round.shoe_start!,
+      roundId: round.round_id, config, plan: shoe.draw_plan, draws: draws.map(({ drawId: _d, ...d }) => d), start: round.shoe_start!,
       bets: played.filter((b) => b.parent_bet_id === null).map(placedBetOf), extras: played.filter((b) => b.parent_bet_id !== null).map(placedBetOf), actions: actions.map((a) => ({ seat: a.seat, action: a.action, betId: a.bet_id })),
     };
     try { this.checkActions(round, played, actions, game, input, events, (detail) => problem('actions', detail)); } catch (e) {
@@ -287,8 +312,7 @@ export class Verifier {
       if (!same({ results: again.results, display: again.display }, round.outcome)) problem('outcome', 'shoe and actions give another outcome');
       const payouts = new Map(again.payouts.map((p) => [p.betId, p.payout.toString()]));
       for (const b of played) if (payouts.get(b.bet_id) !== b.payout) problem('payout', `bet ${b.bet_id} is due ${payouts.get(b.bet_id)}, stored is ${b.payout}`);
-      if (again.end !== round.shoe_end) problem('shoe', `the round has used the shoe up to ${again.end}, stored is ${round.shoe_end}`);
-      if (again.finished !== events.find((e) => e.type === 'resolved')?.data.shoeFinished || (again.finished && shoe!.shoe_finished_at === null)) problem('shoe', 'whether the shoe is finished');
+      this.checkShoeEnd(round, shoe, events, again, problem);
     } catch (e) { problem('outcome', `the round cannot be resolved again: ${reasonOf(e)}`); }
   }
 
@@ -364,6 +388,7 @@ export class Verifier {
       roundId: round.round_id, tableId: round.table_id, gameId: round.game_id, gameVersion: round.game_version, rulesVersion: round.rules_version, configKey: round.config_key, configVersion: round.config_version,
       sequence: Number(round.sequence), mode: round.mode, drawMode: round.draw_mode, closesAt: round.closes_at.toISOString(), drawPlan: round.draw_plan, commitment: round.commitment,
       ...(round.decision_ms === null ? {} : { play: { decisionMs: round.decision_ms, stakeWaitMs: round.stake_wait_ms, shoe: { roundId: round.shoe_round_id, start: round.shoe_start, commitment: goesOnWithShoe(round) ? round.shoe_commitment : null } } }),
+      ...(round.decision_ms !== null || round.shoe_round_id === null ? {} : { shoe: { roundId: round.shoe_round_id, start: round.shoe_start, commitment: goesOnWithShoe(round) ? round.shoe_commitment : null } }),
     };
     const { configHash: _hash, rtpBounds: _bounds, ...recorded } = opened ?? {}; // these two are checked on their own
     if (!same(recorded, facts)) problem('what the round was opened with');
@@ -379,6 +404,7 @@ export class Verifier {
     if ((dealt?.commitment ?? null) !== (round.dealt_at === null ? null : round.shoe_commitment) || (dealt && dealt.start !== round.shoe_start)) problem('the deal');
     if (end ? end.actions !== round.actions_count || end.actionsHash !== round.actions_hash : round.played_at !== null) problem('the end of the decisions');
     if ((resolved?.shoeEnd ?? null) !== round.shoe_end) problem('the end of the round in the shoe');
+    if ((resolved?.shoeCommitment ?? null) !== (preparesShoe(round) ? round.shoe_commitment : null)) problem('the commitment to the shoe');
     if ((one('voided')?.reason ?? null) !== round.void_reason) problem('the reason for voiding');
     if (round.finished_at !== null && !one(round.state === 'VOIDED' ? 'refunded' : 'settled')) problem('the end of the round');
 
@@ -458,11 +484,11 @@ export class Verifier {
     const { rows: [raw] } = await this.o.pool.query('select config from game_configs where config_key = $1 and version = $2', [round.config_key, round.config_version]);
     const ref = (e: LedgerEntry | null): LedgerRef | null => (e ? { entryId: e.id, seq: e.seq, kind: e.kind, createdAt: e.createdAt.toISOString() } : null);
     // An auditor may know everything about the past, and nobody anything about cards that are still to come.
-    const withheld = view.play?.shoe.finished === false;
+    const withheld = (view.play?.shoe ?? view.shoe)?.finished === false;
     const hide = <T extends { value: unknown }>(d: T): T => (withheld ? { ...d, value: null } : d);
     const shownLog = goesOnWithShoe(round) ? shoeLog : log;
     return { seen: round, bundle: {
-      ...(view.play ? { actions: withheld ? (await this.actions(roundId)).map((a) => ({ ...a, state_hash: '' })) : await this.actions(roundId), shoeWithheld: withheld } : {}),
+      ...(view.play ? { actions: withheld ? (await this.actions(roundId)).map((a) => ({ ...a, state_hash: '' })) : await this.actions(roundId) } : {}), ...(view.play ?? view.shoe ? { shoeWithheld: withheld } : {}),
       round: view, config: { ...configs.find((c) => c.version === round.config_version)!, config: raw.config }, platformRtp: platform.map(pinnedRtp).find((p) => p.version === round.rtp_bounds_version) ?? null, draws: draws.map(hide), drawLog: shownLog?.map(hide) ?? null, events: withheld ? events.map((e) => (e.type === 'drawn' || e.type === 'dealt' ? { ...e, data: { withheld: true } } : e)) : events, exposure,
       bets: bets.map((b) => { const e = entries?.get(b.bet_id); return { ...toBet(b), ledger: e ? { reserve: ref(e.reserve), close: ref(e.close) } : null }; }),
       verification: await this.check(round, bets, log, entries, shoeLog),
@@ -494,6 +520,11 @@ export class Verifier {
   }
 }
 
+/** The result of a round without decisions, worked out again, against what is stored. `played` in the order of the payouts. */
+function compare(round: RoundRow, played: readonly BetRow[], again: Outcome, problem: (code: ProblemCode, detail: string) => void): void {
+  if (!same({ results: again.results, display: again.display }, round.outcome)) problem('outcome', 'the draws give another outcome');
+  again.payouts.forEach((p, i) => { if (played[i]!.payout !== p.payout.toString()) problem('payout', `bet ${p.betId} is due ${p.payout}, stored is ${played[i]!.payout}`); });
+}
 const reasonOf = (e: unknown): string => (e instanceof Error ? e.message.slice(0, 200) : 'unknown');
 
 /** How the money of a bet should have moved, compared with what the ledger holds. */
