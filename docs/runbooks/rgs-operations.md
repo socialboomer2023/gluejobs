@@ -227,7 +227,7 @@ POST /v1/platform/rtp-bounds
 
 **There is no floor per game or per bet.** The pair has to be wide enough for the lowest bet and the highest game that you offer: a tie at baccarat returns 85.64 %, blackjack more than 99 %. A roulette or blackjack that returns 86 % then passes this check too. What keeps the other games tight is `rtpBounds` in their own configurations, which the engine enforces for every bet in the same way:
 
-- Name `rtpBounds` in **every** configuration, as narrow as the game allows: for roulette 9700 to 9750, for blackjack your agreed value, and low floors only for baccarat with its side bets. The defaults, 8500 to 9900, are no protection.
+- Name `rtpBounds` in **every** configuration, as narrow as the game allows: for roulette 9700 to 9750, for blackjack a floor just below its insurance, and floors under 90 % only for baccarat with its side bets. The defaults, 8500 to 9900, are no protection.
 - These are set by whoever creates the configuration, not by whoever answers for the licence. So somebody else should compare them before a version takes effect: give it an `effectiveFrom` that leaves the time, and read `GET /v1/game-configs/:configKey`.
 - If your licence names a floor per kind of game or bet, this check does not prove that it is met. A floor per game would have to be part of what every round is pinned to, of its history and of the verifier; it is not built.
 
