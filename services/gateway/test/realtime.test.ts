@@ -192,6 +192,17 @@ describe('who gets what', () => {
     await publish('rgs.round.opened@3', { ...ref('shoe', 'shoe-2'), playerId: null, ...pinned, sequence: 2, mode: 'live', drawMode: 'standard', openedAt: at, closesAt: at, shoe });
     expect((await a.next((m) => m.event === 'round.opened')).payload).toEqual({ roundId: 'shoe-2', sequence: 2, openedAt: at, closesAt: at, configKey: 'roulette', configVersion: 1, shoe });
   });
+  it('a wheel that has stopped at a bonus tells everybody at the table so much, and its end when there is one', async () => {
+    const i = await instance();
+    const a = await i.connect((await k.register()).token);
+    await a.subscribe('table:wheel');
+    const r = { ...ref('wheel', 'wheel-1'), playerId: null, ...pinned };
+    const known = { topSlot: { segment: 'pachinko', multiplier: 5 }, wheel: { index: 10, segment: 'pachinko' }, topSlotHit: true };
+    await publish('rgs.round.bonus@1', { ...r, results: known, announcedAt: at, bonusAt: at });
+    await publish('rgs.round.resolved@2', { ...r, results: { ...known, bonus: { type: 'pachinko' } }, outcomeHash: 'a'.repeat(64), resolvedAt: at });
+    await a.next((m) => m.event === 'round.resolved');
+    expect(a.events('table:wheel').map((m) => [m.event, m.payload])).toEqual([['round.bonus', { roundId: 'wheel-1', results: known, bonusAt: at }], ['round.resolved', { roundId: 'wheel-1', results: { ...known, bonus: { type: 'pachinko' } }, resolvedAt: at }]]);
+  });
   it('the channel of somebody else cannot be named', async () => {
     const i = await instance();
     const [p, q] = [await k.register(), await k.register()];

@@ -36,6 +36,8 @@ export function realtimeHandlers(appended: () => void): Handlers {
     'rgs.round.opened@2': (e, tx) => round(e, tx, 'round.opened', opened(e.payload)),
     'rgs.round.opened@3': (e, tx) => round(e, tx, 'round.opened', { ...opened(e.payload), shoe: e.payload.shoe }),
     'rgs.round.locked@2': (e, tx) => round(e, tx, 'round.locked', { lockedAt: e.payload.lockedAt }),
+    /** What the first draws have shown. What follows from `bonusAt` on is not known to anybody yet. */
+    'rgs.round.bonus@1': (e, tx) => round(e, tx, 'round.bonus', { results: e.payload.results, bonusAt: e.payload.bonusAt }),
     'rgs.round.resolved@2': (e, tx) => round(e, tx, 'round.resolved', { results: e.payload.results, resolvedAt: e.payload.resolvedAt }),
     'rgs.round.settled@2': (e, tx) => round(e, tx, 'round.settled', { settledAt: e.payload.settledAt }),
     'rgs.round.voided@2': (e, tx) => round(e, tx, 'round.voided', { reason: e.payload.reason }),
