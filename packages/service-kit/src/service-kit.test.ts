@@ -179,7 +179,8 @@ describe('a service', () => {
   it('leaves nothing running when it cannot start', async () => {
     const broken = defineService({ ...def, start: async (ctx) => { ctx.extraPool(1); throw new Error('no'); } });
     await expect(startService(broken, { ...env, GREETING: 'x' }, { broker: new InMemoryBroker(), logStream })).rejects.toThrow('no');
-    expect((await db.pool.query(`select count(*)::int as n from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()`)).rows[0].n).toBeLessThanOrEqual(1);
+    // PostgreSQL ends a process a moment after its client has gone.
+    await vi.waitFor(async () => expect((await db.pool.query(`select count(*)::int as n from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()`)).rows[0].n).toBeLessThanOrEqual(1), 5_000);
   });
   it('a stop that hangs somewhere goes on with the rest', async () => {
     const s = await startService(defineService({ ...def, start: async (ctx) => ({ app: createApp(ctx.appOptions), stop: () => new Promise(() => undefined) }) }), { ...env, GREETING: 'x' }, { broker: new InMemoryBroker(), logStream, stopStepMs: 50 });
