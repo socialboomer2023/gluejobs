@@ -76,6 +76,10 @@ describe('the most that one player can win in a round', () => {
   it('is for each player and currency by itself', () => {
     expect(paid([bet('a', 100n), bet('b', 100n, 'q'), bet('c', 100n, 'p', 'EUR'), bet('d', 1n)]).map((p) => p.payout)).toEqual([200n, 200n, 500n, 0n]);
   });
+  it('also where both currencies have one', () => {
+    const both = parseGameConfig(two, { currencies: { USD: { ...usd, maxWin: '200' }, EUR: { ...usd, maxWin: '300' } }, game: { waitMs: 5 } });
+    expect(run([first(2), times(5)], { config: both, bets: [bet('a', 100n), bet('b', 100n, 'p', 'EUR')] }).payouts.map((p) => p.payout)).toEqual([200n, 300n]);
+  });
   it('needs to know whose bet it is, where there is such a limit', () => {
     const { payee: _nobody, ...anonymous } = bet('a');
     expect(() => paid([anonymous])).toThrow('whose');

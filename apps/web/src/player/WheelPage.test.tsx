@@ -62,9 +62,10 @@ it('tells the result of a number when the wheel has stopped, and not before: not
   history = [{ betId: 'b', roundId: 'r1', betType: 'number_10', amount: '100', state: 'SETTLED', payout: '25100', currency: 'DEMO' }];
   await server.tell('table:w', 'round.locked', { roundId: 'r1' });
   await server.tell('table:w', 'round.resolved', { roundId: 'r1', results: result(s, null, 250) });
+  const asked = server.refreshes;
   await server.tell('me', 'bet.settled', {});
   await watch(1_500);
-  const hidden = () => { expect(said()).not.toMatch(/250×|251\.00|pays 250|data-stopped|=strip/); expect(screen.getByTestId('outcome').textContent).toBe(''); };
+  const hidden = () => { expect(said()).not.toMatch(/250×|251\.00|pays 250|data-stopped|=strip/); expect(screen.getByTestId('outcome').textContent).toBe(''); expect(server.refreshes, 'the balance is not asked for').toBe(asked); };
   hidden();
   expect(screen.getByTestId('top-slot').textContent).toBe('??');
   await watch(1_500);
@@ -74,6 +75,7 @@ it('tells the result of a number when the wheel has stopped, and not before: not
   hidden();
   await watch(4_000);
   expect(screen.getByTestId('outcome').textContent).toBe('You get 251.00 DEMO');
+  expect(server.refreshes).toBeGreaterThan(asked);
   expect(screen.getByTestId('wheel').dataset.stopped).toBe('number_10');
   expect(screen.getByTestId('strip').textContent).toBe('10250×');
   expect(spot(/^10, pays/).className).toContain('won');

@@ -67,6 +67,14 @@ describe('a bonus', () => {
     const { perRound } = story(kind);
     expect(length(perRound[3]!)).toBeLessThanOrEqual(bonusTime(BONUSES[kind]!, times));
     expect(length(perRound[3]!), 'and has time to be looked at').toBeGreaterThan(8_000);
+    const hasty = { ...rules, show: { ...times, bonusMs: { coin_flip: 900, target_hunt: 900, pachinko: 900, grand_wheel: 900 }, repeatMs: 100 } };
+    const s = spinAt(kind as Kind);
+    let show = follow(START, { ...open, state: 'BONUS', spin: s }, { instant: false, rules: hasty });
+    show = follow(show, { ...open, state: 'RESOLVED', spin: s, result: resultOf(s, BONUSES[kind]!) }, { instant: false, rules: hasty });
+    expect(length([show.now, ...show.queue]), 'whatever that is').toBeLessThanOrEqual(1_100);
+  });
+  it('has more time with every further drop or spin, as the server has it', () => {
+    expect(Object.values(BONUSES).map((b) => bonusTime(b, times))).toEqual([12_000, 16_000, 13_000 + 2 * 6_000, 14_000 + 2 * 6_000]);
   });
   const scenes = (kind: string) => story(kind).perRound[3]!.map((b) => b.scene.bonus as any);
   it('coin flip: red, blue, the coin in the air, and only then the side', () => {

@@ -198,10 +198,10 @@ describe('who gets what', () => {
     await a.subscribe('table:wheel');
     const r = { ...ref('wheel', 'wheel-1'), playerId: null, ...pinned };
     const known = { topSlot: { segment: 'pachinko', multiplier: 5 }, wheel: { index: 10, segment: 'pachinko' }, topSlotHit: true };
-    await publish('rgs.round.bonus@1', { ...r, results: known, announcedAt: at, bonusAt: at });
+    await publish('rgs.round.bonus@1', { ...r, results: known, announcedAt: at, bonusAt: '2026-01-01T00:00:09.000Z' });
     await publish('rgs.round.resolved@2', { ...r, results: { ...known, bonus: { type: 'pachinko' } }, outcomeHash: 'a'.repeat(64), resolvedAt: at });
     await a.next((m) => m.event === 'round.resolved');
-    expect(a.events('table:wheel').map((m) => [m.event, m.payload])).toEqual([['round.bonus', { roundId: 'wheel-1', results: known, bonusAt: at }], ['round.resolved', { roundId: 'wheel-1', results: { ...known, bonus: { type: 'pachinko' } }, resolvedAt: at }]]);
+    expect(a.events('table:wheel').map((m) => [m.event, m.payload])).toEqual([['round.bonus', { roundId: 'wheel-1', results: known, bonusAt: '2026-01-01T00:00:09.000Z' }], ['round.resolved', { roundId: 'wheel-1', results: { ...known, bonus: { type: 'pachinko' } }, resolvedAt: at }]]);
   });
   it('the channel of somebody else cannot be named', async () => {
     const i = await instance();

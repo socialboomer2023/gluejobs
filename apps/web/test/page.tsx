@@ -10,6 +10,8 @@ export class Server {
   readonly calls: { method: string; path: string; body: any }[] = [];
   /** The live connections that pages have opened, the newest last. */
   readonly live: LiveOptions[] = [];
+  /** How often a page has asked for the balance. */
+  refreshes = 0;
   constructor(readonly answers: Record<string, unknown>) {}
   private readonly call = (method: string) => async (path: string, body?: unknown): Promise<any> => {
     this.calls.push({ method, path, body });
@@ -26,7 +28,7 @@ export class Server {
   /** A page for a player who is logged in. Time is fake. */
   async open(page: ReactNode): Promise<void> {
     const currency = { currency: 'DEMO', kind: 'play', exponent: 2, cash: '5000', reserved: '0' };
-    const session = { api: this.api, me: { playerId: 'p', status: 'active' }, balances: [currency], currency, choose() {}, refresh: async () => undefined, logout: async () => undefined } as unknown as Session;
+    const session = { api: this.api, me: { playerId: 'p', status: 'active' }, balances: [currency], currency, choose() {}, refresh: async () => { this.refreshes++; }, logout: async () => undefined } as unknown as Session;
     render(<SessionContext.Provider value={session}>{page}</SessionContext.Provider>);
     await pass(1);
   }

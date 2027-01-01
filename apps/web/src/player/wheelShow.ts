@@ -118,11 +118,6 @@ function bonusBeats(b: Bonus, before: Scene, { grandWheel }: Pick<WheelRules, 'g
 }
 export const FLAPPERS = ['left', 'middle', 'right'] as const;
 
-/** So that the page has shown everything when the server goes on. It is never slower than it was made to be looked at. */
-function fit(beats: Beat[], available: number): Beat[] {
-  const sum = beats.reduce((a, b) => a + b.ms, 0);
-  return sum <= available ? beats : beats.map((b) => ({ ...b, ms: Math.floor((b.ms * available) / sum) }));
-}
 const triesOf = (b: Bonus): number => (b.type === 'pachinko' ? b.drops.length : b.type === 'grand_wheel' ? b.spins.length : 1);
 /** As the server works it out for the time until the next round. */
 export const bonusTime = (b: Bonus, t: Times): number => t.bonusMs[b.type] + t.repeatMs * (triesOf(b) - 1);
@@ -141,12 +136,13 @@ export function follow(show: Show, round: Round | null, o: Options): Show {
   const open = (known?.state ?? 'OPEN') === 'OPEN';
   const closing: Beat[] = open && round.state !== 'OPEN' && round.state !== 'VOIDED' ? [{ pose: 'no-more-bets', say: 'No more bets', ms: GESTURE_MS, scene: nothing() }] : [];
   const paying: Beat = { ...end, ms: PAY_MS, paying: true };
+  // So that the page has shown everything when the server goes on: what would take longer is hurried.
   let limit = times.spinMs;
-  if (round.spin && !known?.spin) fresh.push(...fit([...closing, ...spinBeats(round.spin), ...(round.result?.bonus === null ? [paying] : [])], times.spinMs));
+  if (round.spin && !known?.spin) fresh.push(...closing, ...spinBeats(round.spin), ...(round.result?.bonus === null ? [paying] : []));
   else fresh.push(...closing);
   if (round.result?.bonus && !known?.result) {
     limit = bonusTime(round.result.bonus, times);
-    fresh.push(...fit([...bonusBeats(round.result.bonus, stoppedAt(round.result), o.rules), paying], limit));
+    fresh.push(...bonusBeats(round.result.bonus, stoppedAt(round.result), o.rules), paying);
   }
   return enqueue(show, round, fresh, end, { known: known !== null, limit });
 }
