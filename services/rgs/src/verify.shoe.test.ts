@@ -2,7 +2,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { fingerprint } from '@gp/idempotency';
 import { shoeCommitment } from '@gp/game-baccarat';
 import { Kit } from '../test/kit';
-import { readRoundEvents, type Verification } from './index';
+import { withTx } from '@gp/db';
+import { readRoundEvents, voidRound, type RoundRow, type Verification } from './index';
 
 let k: Kit;
 let key: string;
@@ -16,10 +17,11 @@ afterEach(async () => { await k.query(`update tables set status = 'closed' where
 
 const TABLES = ['rounds', 'bets', 'round_draws', 'round_events', 'game_configs', 'round_exposure'];
 /** What an owner of the database could do. */
-const asOwner = async (sql: string, params: unknown[] = []) => {
+const withoutTriggers = async (work: () => Promise<unknown>) => {
   for (const t of TABLES) await k.query(`alter table ${t} disable trigger user`);
-  try { await k.query(sql, params); } finally { for (const t of TABLES) await k.query(`alter table ${t} enable trigger user`); }
+  try { await work(); } finally { for (const t of TABLES) await k.query(`alter table ${t} enable trigger user`); }
 };
+const asOwner = (sql: string, params: unknown[] = []) => withoutTriggers(() => k.query(sql, params));
 const verify = (roundId: string) => k.service.verifier.verifyRound(roundId);
 const codes = (v: Verification) => [...new Set(v.problems.map((p) => p.code))].sort();
 const bet = (roundId: string, type: string, playerId: string, amount = 100n) => k.service.bets.place({ roundId, playerId, betKey: k.id('b'), currency: 'USD', amount, selection: { type } });
@@ -160,6 +162,26 @@ describe('verifyRound of rounds that share a shoe', () => {
     const { ids } = await table();
     await asOwner('update rounds set shoe_end = shoe_end + 1 where round_id = $1', [ids[1]]);
     expect((await verify(ids[2]!)).problems).toEqual([{ code: 'shoe', detail: 'the round did not begin where the round before it had ended' }]);
+  });
+  it('finds a round that was called off although its cards existed, with a bet on it or without', async () => {
+    const { tableId, shoeId } = await k.shoeTable(key);
+    k.cards('A 3 2S KS 4S 7S 9H 2 3 4 5');
+    await k.service.advancer.advance(shoeId);
+    for (const withBet of [true, false]) {
+      const roundId = await k.nextRound(tableId);
+      const p = k.player(10_000n);
+      if (withBet) await bet(roundId, 'banker', p, 5_000n);
+      // What the engine itself does when a round is voided, so that history, money and hashes all fit.
+      await withoutTriggers(async () => {
+        await withTx(k.db.pool, async (c) => voidRound(c, (await k.round(roundId)) as RoundRow, k.now(new Date()), 'operator'));
+        expect(await k.service.advancer.advance(roundId)).toBe('VOIDED');
+      });
+      expect(k.wallet.balance(`player:${p}:cash`)).toBe(10_000n);
+      const v = await verify(roundId);
+      expect(v).toMatchObject({ ok: false, finished: true });
+      expect(codes(v), JSON.stringify(v.problems)).toEqual(['voided_with_cards']);
+      k.skewMs += 25_000;
+    }
   });
   it('finds draws for a round that needed none', async () => {
     const { ids } = await table();

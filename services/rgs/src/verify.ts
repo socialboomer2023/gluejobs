@@ -31,6 +31,11 @@ export type ProblemCode =
   | 'voided_but_drawn'
   /** A fair round that was given up after its player had given the seed. Its result was determined then, and whoever voided it may have known it. */
   | 'voided_after_client_seed'
+  /**
+   * A round that went on with a shoe was called off: its cards existed, and whoever voided it may have known them. Without decisions no such
+   * round is ever voided; with decisions only one on which nobody has bet.
+   */
+  | 'voided_with_cards'
   /** The draws do not follow from the seeds of the round, or the seeds from the commitment. */
   | 'fairness'
   /** Resolving the round again gives another result, another payout, or none. */
@@ -185,6 +190,7 @@ export class Verifier {
     for (const d of log ?? []) if (this.tooEarly(round, d, events)) problem('drawn_before_lock', `draw ${d.purpose} ${d.drawSeq} was made before betting had ended`);
 
     if (round.state === 'VOIDED' && round.client_seed !== null) problem('voided_after_client_seed', 'the round was voided although its result was determined');
+    if (round.state === 'VOIDED' && goesOnWithShoe(round) && (round.decision_ms === null || bets.some((b) => b.accepted_at !== null))) problem('voided_with_cards', 'the round was voided although its cards existed');
     // The draws against the plan and the log of the RNG service.
     const further = goesOnWithShoe(round);
     if (log === null || shoeLog === null) unchecked.push('draw_log');

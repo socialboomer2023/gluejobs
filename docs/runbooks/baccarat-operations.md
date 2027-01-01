@@ -153,6 +153,7 @@ select sequence, round_id, state, shoe_start, shoe_end, outcome->'results'->>'wi
 | A bet, its stake or its payout | Event chain, ledger, and the payout worked out again |
 | The commission, or another payout, in a stored configuration | Its hash, which each round knows |
 | A bet on a shuffle round | Refused by a trigger, and found as `shoe` |
+| A round on a shoe that is voided, with a bet on it or without, also if its history and the refunds fit | Refused by a trigger, and found as `voided_with_cards` |
 | A configuration or the times of a table | Not found if it is done in the database. `operator_actions` has only changes made through the API |
 
 Triggers refuse nearly all of this first, unless the owner of the tables switches them off. **Not found:** a rewrite that is consistent in the databases of the engine, the RNG service and the ledger, although players and the broker's log have the commitments that were published before; and *reading*, see above.

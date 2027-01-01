@@ -168,6 +168,7 @@ select bet_id, bet_type, seat, amount, state, last_error from bets where round_i
 | Any field of `round_actions`, a missing or added action | Hash chain, its end in the round and in the event `played`, and the rules themselves |
 | `round_draws` of a shoe | Commitment, draw log, event `drawn` |
 | `shoe_*`, `decision_ms`, `stake_wait_ms`, `dealt_at`, `played_at` | Event chain of the round |
+| A round with bets on a `cut-card` shoe that is voided, also if its history and the refunds fit | Refused by a trigger, and found as `voided_with_cards`. Rounds on which nobody has bet are voided by rule (`no_bets`) |
 | `parent_bet_id`, `seat`, `exposure` and the rest of a stake | Event chain, ledger |
 | `decision_ms`, `result_pause_ms` of a table | Not found if it is done in the database: later rounds are pinned to the new value. `operator_actions` has only changes made through the API |
 
