@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { ErrorCode, type DrawValue } from '@gp/contracts';
 import { withTx } from '@gp/db';
-import { EXAMPLE_WHEEL, KINDS, type Kind } from '@gp/game-money-wheel';
+import { EXAMPLE_WHEEL, KINDS, moneyWheel, type Kind } from '@gp/game-money-wheel';
 import { europeanRoulette } from '@gp/game-roulette';
 import { GameRegistry } from '@gp/game-sdk';
 import { Kit, down, wheelConfig, wheelDraws } from '../test/kit';
@@ -54,6 +54,8 @@ describe('a bonus', () => {
 
     k.skewMs += 8_000;
     expect(await advance(roundId)).toBe('BONUS');
+    const r = await k.round(roundId);
+    expect(r.due_at, 'nobody has to look at it before').toEqual(r.stage_due_at);
     expect(k.rng.log.filter((d) => d.roundId === roundId)).toHaveLength(3);
     k.skewMs += 1_000;
     expect(await k.service.advancer.runDue()).toBeGreaterThan(0);
@@ -194,6 +196,7 @@ describe('when something goes wrong between the wheel and the bonus', () => {
     k.skewMs += 9_000;
     await Promise.all(Array.from({ length: 6 }, () => k.engine().advancer.advance(roundId)));
     expect(await advance(roundId)).toBe('SETTLED');
+    expect(k.failures).toEqual([]);
     expect(cash(a!)).toBe(900n + 400n);
     expect((await k.events(roundId)).filter((e) => ['bonus', 'bonus_drawn', 'resolved', 'settled'].includes(e))).toHaveLength(4);
   });
@@ -230,6 +233,25 @@ describe('when something goes wrong between the wheel and the bonus', () => {
     k.skewMs += 25_000;
     await k.service.tables.update({ tableId, actor: 'ben', status: 'open' });
     expect(await k.nextRound(tableId)).not.toBe(roundId);
+  });
+  it('so does a change before the wheel has been looked at, and the same two people can end that', async () => {
+    const { tableId, roundId } = await k.wheelTable(key);
+    const p = k.player(1_000n);
+    await place(roundId, 'grand_wheel', p);
+    k.rng.next = wheelDraws('number_1');
+    k.skewMs += 20_000;
+    // It can draw, and dies before it has looked at what it was: the draws lie there alone.
+    const dying = k.engine({ pool: new Proxy(k.db.pool, { get: (t, name) => (name === 'connect' ? async () => { if ((await k.query('select 1 from round_draws where round_id = $1', [roundId])).length > 0) throw new Error('died'); return t.connect(); } : typeof (t as any)[name] === 'function' ? (t as any)[name].bind(t) : (t as any)[name]) }) as never });
+    await dying.advancer.advance(roundId).catch(() => undefined);
+    expect((await k.round(roundId)).state).toBe('DRAWING');
+    await asOwner(`update round_draws set value = '0' where round_id = $1 and purpose = 'wheel'`, [roundId]);
+    expect(await advance(roundId), 'the grand wheel does not win by that').toBe('DRAWING');
+    expect(k.rng.log.filter((d) => d.roundId === roundId)).toHaveLength(3);
+    await expect(report(roundId)).rejects.toMatchObject({ detail: { reason: 'too_early' } });
+    k.skewMs += 60_000;
+    expect(await report(roundId)).toMatchObject({ tableId });
+    expect(await confirm(roundId)).toMatchObject({ state: 'VOIDED', voidReason: 'cannot_finish' });
+    expect(cash(p)).toBe(1_000n);
   });
   it('a damaged configuration before the bonus is a reason too, and after the wheel was drawn', async () => {
     const config = await k.wheel();
@@ -273,6 +295,14 @@ describe('when something goes wrong between the wheel and the bonus', () => {
     k.skewMs += 90_000;
     await expect(report(roulette), 'another game').rejects.toMatchObject(stuck);
     k.rng.faults.down.clear();
+    k.skewMs = 0;
+    const drawn = (await k.liveRound()).roundId;
+    k.skewMs += 90_000;
+    const lacking = k.engine({ games: new GameRegistry([moneyWheel]) });
+    await lacking.advancer.advance(drawn);
+    k.skewMs += 90_000;
+    expect([(await k.round(drawn)).state, k.rng.log.filter((d) => d.roundId === drawn).length]).toEqual(['DRAWING', 1]);
+    await expect(k.service.stuck.report({ roundId: drawn, actor: 'anna', reason: 'x' }), 'another game, drawn and not evaluated').rejects.toMatchObject(stuck);
     await expect(report('nowhere')).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
     k.skewMs = 0;
     const s = await stopped('coin_flip');

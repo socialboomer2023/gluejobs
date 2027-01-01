@@ -8,7 +8,7 @@ import { sha256Hex } from '@gp/fair';
 import type { BetWallet, ReserveBet } from '@gp/wallet-client';
 import { emitBet, type BetRow } from './bets';
 import type { DrawBreaker } from './breaker';
-import { appendRoundEvent, readRoundEvents } from './chain';
+import { appendRoundEvent } from './chain';
 import type { Configs, LoadedConfig } from './configs';
 import { toRgsError, unavailable, type Guard } from './errors';
 import type { Hands } from './hands';
@@ -295,9 +295,10 @@ export class Advancer {
   // ---- rounds with a second stage ----
 
   /** With the first draws: the result, or what they have led to. */
-  private async decide(round: RoundRow, draws: StoredDraw[]): Promise<void> {
+  private async decide(round: RoundRow, drawn: StoredDraw[]): Promise<void> {
     const conf = await this.o.configs.load(this.o.pool, round.config_key, round.config_version);
-    if (conf.game.kind === 'shared-round' && conf.game.bonus) await this.assertUntouched(round, draws);
+    // Another worker may have got as far as the bonus: what this one does then changes nothing.
+    const draws = conf.game.kind === 'shared-round' && conf.game.bonus ? (await this.untouchedDraws(round.round_id)).slice(0, round.draw_plan.length) : drawn;
     const stage = secondStage(conf.game, round.round_id, conf.config as GameConfig, round.draw_plan, plainDraws(draws));
     if (stage === null) return this.resolve(round, conf, draws);
     await this.inState(round, async (c, _locked, now) => {
@@ -321,8 +322,7 @@ export class Advancer {
     let conf: LoadedConfig;
     try {
       conf = await this.o.configs.load(this.o.pool, round.config_key, round.config_version);
-      draws = await storedDraws(this.o.pool, round.round_id);
-      await this.assertUntouched(round, draws);
+      draws = await this.untouchedDraws(round.round_id);
     } catch (e) { return this.undecided(round, e); }
     if (draws.length === round.draw_plan.length) {
       try {
@@ -352,15 +352,23 @@ export class Advancer {
   }
 
   /**
-   * Between the stages of a round its first draws lie in the database, where they decide which bets have won. Before anything is built on them
-   * they are compared with what the history of the round says that they were.
+   * The stored draws of a round with a second stage. Between its stages they lie in the database, where they decide which bets have won. So before
+   * anything is built on them they are compared with what the history of the round says that they were. All of it is read in one statement: another
+   * worker can be moving the round on, and two looks at different moments would differ although nobody has changed anything.
    */
-  private async assertUntouched(round: RoundRow, draws: readonly StoredDraw[]): Promise<void> {
-    const events = await readRoundEvents(this.o.pool, round.round_id);
-    const recorded = events.filter((e) => e.type === 'drawn' || e.type === 'bonus_drawn').flatMap((e) => e.data.draws as JsonObject[]).map(({ logSeq: _l, ...d }) => d);
-    const announced = events.find((e) => e.type === 'bonus')?.data;
-    const staged = round.stage === null ? undefined : { ...round.stage, plan: round.stage_plan, drawsFrom: round.stage_due_at!.toISOString() };
-    if (fingerprint({ draws: recorded, staged: announced ?? null }) !== fingerprint({ draws: draws.map((d) => ({ ...d })), staged: staged ?? null })) throw unavailable('the stored draws are not those that the history of the round has', 'draws_damaged', false);
+  private async untouchedDraws(roundId: string): Promise<StoredDraw[]> {
+    const { rows: [r] } = await this.o.pool.query(
+      `select r.stage, r.stage_plan, r.stage_due_at,
+         (select coalesce(jsonb_agg(jsonb_build_object('purpose', purpose, 'drawSeq', draw_seq, 'value', value, 'drawId', draw_id) order by idx), '[]') from round_draws d where d.round_id = r.round_id) as draws,
+         (select coalesce(jsonb_agg(jsonb_build_object('type', type, 'data', data) order by seq), '[]') from round_events e where e.round_id = r.round_id and type in ('drawn', 'bonus', 'bonus_drawn')) as events
+       from rounds r where round_id = $1`, [roundId],
+    );
+    const events = r.events as { type: string; data: JsonObject }[];
+    const recorded = events.filter((e) => e.type !== 'bonus').flatMap((e) => e.data.draws as JsonObject[]).map(({ logSeq: _l, ...d }) => d);
+    const announced = events.find((e) => e.type === 'bonus')?.data ?? null;
+    const staged = r.stage === null ? null : { ...r.stage, plan: r.stage_plan, drawsFrom: r.stage_due_at.toISOString() };
+    if (fingerprint({ draws: recorded, staged: announced }) !== fingerprint({ draws: r.draws, staged })) throw unavailable('the stored draws are not those that the history of the round has', 'draws_damaged', false);
+    return r.draws;
   }
 
   // ---- drawing ----
