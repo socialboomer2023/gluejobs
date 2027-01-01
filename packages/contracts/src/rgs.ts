@@ -10,8 +10,9 @@ export type RoundMode = (typeof ROUND_MODES)[number];
  * - predrawn: the RNG service had a draw for the round before the engine asked for one, so that somebody may have known the result
  * - no_bets: a live round of a game with decisions in which nobody has bet, so that nothing is dealt
  * - shoe_damaged: two operators have called it off, because its stored shoe is not the one that was committed to and it cannot be dealt
+ * - cannot_finish: two operators have called it off after its first draws, because its bonus cannot be drawn or its records are damaged
  */
-export const ROUND_VOID_REASONS = ['draw_timeout', 'not_played', 'operator', 'predrawn', 'no_bets', 'shoe_damaged'] as const;
+export const ROUND_VOID_REASONS = ['draw_timeout', 'not_played', 'operator', 'predrawn', 'no_bets', 'shoe_damaged', 'cannot_finish'] as const;
 export type RoundVoidReason = (typeof ROUND_VOID_REASONS)[number];
 
 /** Tables and configurations of games. Short enough that ids made from them stay within every other limit. */

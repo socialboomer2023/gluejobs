@@ -27,8 +27,17 @@ export interface Outcome {
   /** For the client. Everything in it follows from `results`. Plain JSON. */
   display: JsonObject;
   /** For every bet exactly one entry. The payout includes the stake; a losing bet has 0. */
-  payouts: { betId: string; payout: bigint }[];
+  payouts: Payout[];
 }
+export interface Payout {
+  betId: string;
+  payout: bigint;
+  /** Never set by a game. What the bet would have got without the most that one player can win: only where that has cut the payout. */
+  full?: bigint;
+}
+
+/** A bet with the one who is paid for it, for what the platform decides and not the game. */
+export interface PaidBet<S = unknown> extends PlacedBet<S> { payee?: { player: string; currency: string } }
 
 export type BetCheck<S> =
   | {
@@ -80,15 +89,39 @@ interface GameCommon<C, S> {
    * exactly what it returns. Null: no payout of this bet is ever rounded. `rtpModel` is without rounding.
    */
   lowestReturn?(betType: string, limits: { min: bigint; max: bigint }, config: C): LowestReturn | null;
+  /**
+   * For games that can pay so much that a configuration may say what one player gets from a round at most: exactly what this stake returns
+   * when no payout is above `cap`. Only for games in which the bets of one type at most win together: then the stake of a player on that type
+   * is all that the limit applies to.
+   */
+  cappedReturn?(betType: string, stake: bigint, cap: bigint, config: C): { returned: bigint; staked: bigint };
+}
+
+/**
+ * Of a game in which the first draws decide whether there are further ones. These are made when everybody has seen the first result, so that
+ * until then nobody can know them.
+ */
+export interface SecondStage<C = unknown> {
+  /**
+   * Null: the first draws decide the round. Otherwise what can be told now, the further draws, and how long to wait before they are made. Their
+   * purposes must not be those of the first ones.
+   */
+  after(round: { roundId: string; config: C }, draws: readonly PlanDraw[]): { results: JsonObject; display: JsonObject; plan: DrawSpec[]; waitMs: number } | null;
+  /** The longest that this can be. */
+  maxWaitMs(config: C): number;
 }
 
 /** A game in which all bets of a round share one outcome. */
 export interface GameDefinition<C = unknown, S = unknown> extends GameCommon<C, S> {
   readonly kind: 'shared-round';
-  /** For a round with draws of its own. */
+  /** For a round with draws of its own. With a second stage, `draws` are those of both, one after the other. */
   resolve(round: { roundId: string; config: C; bets: readonly PlacedBet<S>[] }, draws: readonly PlanDraw[]): Outcome;
   /** For games whose rounds can go on with the draws of an earlier one. */
   readonly shoe?: SharedShoe<C, S>;
+  /** For games with a bonus. Only for live tables. */
+  readonly bonus?: SecondStage<C>;
+  /** How long it takes to show the result. So much later the next round opens. */
+  showMs?(results: JsonObject, config: C): number;
 }
 
 /**

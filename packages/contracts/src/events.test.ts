@@ -43,6 +43,7 @@ const payloads: Record<EventName, Record<string, any>> = {
     ...round, playerId: null, gameVersion: '1.0.0', configKey: 'baccarat-std', configVersion: 3, sequence: 12, mode: 'live', drawMode: 'standard', openedAt: at, closesAt: at,
     shoe: { roundId: 'r.0', start: 9, commitment: 'c'.repeat(64), preparing: false },
   },
+  'rgs.round.bonus@1': { ...round, playerId: null, gameVersion: '1.0.0', configKey: 'wheel', configVersion: 1, results: { wheel: { index: 3, segment: 'coin_flip' } }, announcedAt: at, bonusAt: at },
   'rgs.round.locked@2': { ...round, playerId: null, lockedAt: at },
   'rgs.round.resolved@2': { ...round, playerId: null, gameVersion: '1.0.0', configKey: 'roulette-std', configVersion: 3, results: { number: 17 }, outcomeHash: 'a'.repeat(64), resolvedAt: at },
   'rgs.round.settled@2': { ...round, playerId: null, settledAt: at, totals: [{ currency: 'USD', bets: 2, wagered: '700', paid: '0' }] },
@@ -90,7 +91,7 @@ describe('events of the game engine', () => {
   it('keys rounds by round and bets by player, who may bet in many rounds', () => {
     for (const n of eventsOnTopic('rgs.round')) expect(EVENTS[n].key(payloads[n] as never), n).toBe('r.1');
     for (const n of eventsOnTopic('rgs.bet')) expect(EVENTS[n].key(payloads[n] as never), n).toBe('p1');
-    expect([eventsOnTopic('rgs.round').length, eventsOnTopic('rgs.bet').length]).toEqual([13, 3]);
+    expect([eventsOnTopic('rgs.round').length, eventsOnTopic('rgs.bet').length]).toEqual([14, 3]);
   });
   it('a round says whose it is: a live one is everybody\'s, one on demand has a player', () => {
     const opened = (o: object) => reason(envelope('rgs.round.opened@2', { ...payloads['rgs.round.opened@2'], ...o }));
@@ -116,6 +117,7 @@ describe('events of the game engine', () => {
     ['rgs.hand.action@1', { action: 'peek at the next card' }], ['rgs.hand.action@1', { seat: -1 }], ['rgs.hand.dealt@1', { playerId: 'no player' }],
     ['rgs.bet.placed@1', { amount: '0' }], ['rgs.bet.settled@1', { payout: '-1' }], ['rgs.bet.settled@1', { payout: '1.5' }], ['rgs.bet.placed@1', { configVersion: 0 }],
     ['rgs.round.voided@1', { reason: 'because I say so' }], ['rgs.round.opened@1', { mode: 'other' }], ['rgs.round.opened@1', { sequence: 0 }],
+    ['rgs.round.bonus@1', { playerId: 'p1' }], ['rgs.round.bonus@1', { results: null }], ['rgs.round.bonus@1', { bonusAt: 'soon' }],
     ['rgs.round.resolved@1', { outcomeHash: 'A'.repeat(64) }], ['rgs.round.resolved@1', { results: 17 }],
     ['rgs.round.settled@1', { totals: [{ currency: 'USD', bets: 1, wagered: '1', paid: '1', player: 'p1' }] }],
     ...(['rgs.round.settled@1', 'rgs.round.settled@2'] as const).map((n): [EventName, Record<string, unknown>] => [n, { totals: [{ currency: 'USD', bets: 1, wagered: '1', paid: '0' }, { currency: 'USD', bets: 1, wagered: '1', paid: '0' }] }]),

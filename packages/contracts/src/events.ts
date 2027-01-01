@@ -181,6 +181,11 @@ const RoundOpenedV3 = RoundOpenedV1
   });
 const RoundLockedV2 = RoundLockedV1.extend({ playerId: onlyFor });
 const RoundResolvedV2 = RoundResolvedV1.extend({ playerId: onlyFor });
+/**
+ * The first draws of a live round have led to further ones, which are made at `bonusAt` at the earliest. `results`: what is known so far, as
+ * defined by the game. Of the further draws nothing exists yet.
+ */
+const RoundBonusV1 = z.object({ ...roundRef, ...pinned, playerId: z.null(), results: z.record(z.unknown()), announcedAt: isoInstant, bonusAt: isoInstant }).strict();
 const RoundSettledV2 = RoundSettled.extend({ playerId: onlyFor }).superRefine(oneTotalPerCurrency);
 const RoundVoidedV2 = RoundVoidedV1.extend({ playerId: onlyFor });
 const HandDealtV1 = z.object({ ...roundRef, playerId: onlyFor, view: HandViewSchema, dealtAt: isoInstant }).strict();
@@ -268,6 +273,7 @@ export const EVENTS = {
   'rgs.round.opened@2': roundEvent(RoundOpenedV2),
   'rgs.round.opened@3': roundEvent(RoundOpenedV3),
   'rgs.round.locked@2': roundEvent(RoundLockedV2),
+  'rgs.round.bonus@1': roundEvent(RoundBonusV1),
   'rgs.round.resolved@2': roundEvent(RoundResolvedV2),
   'rgs.round.settled@2': roundEvent(RoundSettledV2),
   'rgs.round.voided@2': roundEvent(RoundVoidedV2),
