@@ -2,19 +2,15 @@
 import { z } from 'zod';
 import { CARD_RE } from '@gp/contracts';
 import type { InteractiveGame, PlayContext, PublicPlay } from '@gp/game-sdk';
-import { cardOf, valueOf } from './cards';
+import { stack } from '@gp/game-sdk/testing';
+import { valueOf } from './cards';
 import { blackjack, type BlackjackSelection, type BlackjackState } from './game';
 import { RulesSchema, shoeSize, type Rules } from './rules';
 import type { RtpAnalysis } from './rtp';
 
 type Scripted = Rules & { script: string[] };
 
-/** The given cards first, then the others in the order in which they were drawn. */
-export function stack(order: readonly number[], script: readonly string[]): number[] {
-  const rest = [...order];
-  const top = script.map((card) => { const i = rest.findIndex((n) => cardOf(n) === card); if (i < 0) throw new Error(`no ${card} left in the shoe`); return rest.splice(i, 1)[0]!; });
-  return [...top, ...rest];
-}
+export { stack };
 const rigged = <C extends Scripted>(c: PlayContext<C>): PlayContext<Rules> => ({ ...c, draws: [{ ...c.draws[0]!, value: stack(c.draws[0]!.value as number[], c.config.script) }, ...c.draws.slice(1)] });
 const cards = z.array(z.string().regex(CARD_RE)).max(100);
 

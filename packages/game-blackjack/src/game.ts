@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import type { HandResult, HandState } from '@gp/contracts';
-import type { BetCheck, InteractiveGame, LegalAction, PlacedBet, PlanDraw, PlayContext, PublicPlay } from '@gp/game-sdk';
-import { fingerprint } from '@gp/idempotency';
+import { shoeCommitment, type BetCheck, type InteractiveGame, type LegalAction, type PlacedBet, type PlanDraw, type PlayContext, type PublicPlay } from '@gp/game-sdk';
 import { cardOf, isNatural, totalOf, valueOf } from './cards';
 import { blackjackRtp } from './rtp';
 import { BLACKJACK_RETURN, RulesSchema, shoeSize, stakeUnit, strideOf, type Rules } from './rules';
@@ -187,10 +186,6 @@ function mostFor(bet: PlacedBet<unknown>, rules: Rules): bigint {
   const [num, den] = bet.betType === 'main' ? BLACKJACK_RETURN[rules.blackjackPays] : [2n, 1n];
   return (bet.amount * num) / den;
 }
-
-/** SHA-256 over the canonical JSON of `{ order, protocol, salt }`. */
-export const SHOE_PROTOCOL = 'gp-shoe-v1';
-export const shoeCommitment = (order: readonly number[], salt: string): string => fingerprint({ protocol: SHOE_PROTOCOL, order, salt });
 
 export const blackjack: InteractiveGame<Rules, BlackjackSelection, BlackjackState> = {
   id: 'blackjack',

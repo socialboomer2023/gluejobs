@@ -7,7 +7,7 @@
   "types": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./testing": "./src/coin-flip.ts"
+    "./testing": "./src/testing.ts"
   },
   "dependencies": { "@gp/contracts": "*", "@gp/idempotency": "*", "@gp/money": "*", "zod": "^3.23.0" }
 }

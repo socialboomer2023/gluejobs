@@ -1,12 +1,7 @@
-const RANKS = 'A23456789TJQK';
-const SUITS = 'SHDC';
-export const DECK = 52;
+import { DECK, cardOf } from '@gp/game-sdk';
 
-/** The card with a number from 0 to 52 * decks - 1: ranks in order, suit by suit, deck by deck. */
-export function cardOf(index: number): string {
-  const n = index % DECK;
-  return RANKS[n % 13]! + SUITS[Math.floor(n / 13)]!;
-}
+export { DECK, cardOf };
+const RANKS = 'A23456789TJQK';
 /** 1 for an ace, 10 for ten and pictures. */
 export function valueOf(card: string): number { return Math.min(10, RANKS.indexOf(card[0]!) + 1); }
 
