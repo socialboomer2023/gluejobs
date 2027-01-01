@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task by task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **STATUS: EXECUTED. The repository is authoritative.** Differences from the first text: the way out of a stuck round is `/stuck`, for a round that is damaged before its bonus too, and draws of the bonus in the log of the RNG service do not keep two people from using it, for a damaged round would have no end then; tasks 3 and 4 are one commit.
+
 **Goal:** A money wheel with a presenter: one wheel of 54 segments for everybody at a live table, a top slot that can multiply one kind of bet, and four bonus rounds. On the existing engine, with the same money, secrecy, verification and crash safety as roulette, blackjack and baccarat, which do not change.
 
 **Architecture:** `packages/game-money-wheel` is a `shared-round` game: one outcome decides all bets. New in the platform are two general things. A round may have a **second stage**: what its first draws show decides whether further draws are made, and which (`GameDefinition.bonus`, state `BONUS`). And a configuration may have a **maximum win** per player, round and currency (`currencies.*.maxWin`). Gateway and web show what the engine has announced.
@@ -155,15 +157,15 @@ docs/runbooks/money-wheel-operations.md, README.md, docs/guides/local-windows.md
 
 Every task: failing test, implementation, whole suite of the package, commit.
 
-- [ ] **1. Contracts and game SDK.** Event, second stage, maximum win, lowest return. Tests with small games: every way to break the contract; cutting over several bets, players and currencies.
-- [ ] **2. The game.** Rules, bonuses, odds, scripted wheel. Tests: every segment × top slot × bonus result × bet against an oracle of its own; exact fractions; cap; 500 000 rounds, slow 5 million and more with the real generator.
-- [ ] **3. Engine.** Migration with guards, state `BONUS`, maximum win, times, life of reservations, two people. Tests: each trigger, life cycle, outages at every point.
-- [ ] **4. Verifier.** Sound rounds of each kind, one tampering per stored fact, reordered draws, draws before the lock, rewritten chains.
-- [ ] **5. Gateway.** Event, rules with `maxWin`, search for undrawn and untold values in everything that leaves.
-- [ ] **6. Dev stack.** Demo table, smoke test, end to end with real services.
-- [ ] **7. Web.** Model, scenes, page, 390 px, reduced motion, aria, DOM without values that were not shown.
-- [ ] **8. Crashes, concurrency, fairness, Kafka, browser.**
-- [ ] **9. Runbook, guides, README, mutants, stability, report.**
+- [x] **1. Contracts and game SDK.** Event, second stage, maximum win, lowest return. Tests with small games: every way to break the contract; cutting over several bets, players and currencies.
+- [x] **2. The game.** Rules, bonuses, odds, scripted wheel. Tests: every segment × top slot × bonus result × bet against an oracle of its own; exact fractions; cap; 500 000 rounds, slow 5 million and more with the real generator.
+- [x] **3. Engine.** Migration with guards, state `BONUS`, maximum win, times, life of reservations, two people. Tests: each trigger, life cycle, outages at every point.
+- [x] **4. Verifier.** Sound rounds of each kind, one tampering per stored fact, reordered draws, draws before the lock, rewritten chains.
+- [x] **5. Gateway.** Event, rules with `maxWin`, search for undrawn and untold values in everything that leaves.
+- [x] **6. Dev stack.** Demo table, smoke test, end to end with real services.
+- [x] **7. Web.** Model, scenes, page, 390 px, reduced motion, aria, DOM without values that were not shown.
+- [x] **8. Crashes, concurrency, fairness, Kafka, browser.**
+- [x] **9. Runbook, guides, README, mutants, stability, report.**
 
 ## Self-review
 

@@ -10,7 +10,7 @@ gateway ──> rgs ──> wallet ──> rules     rgs ──> rng       rgs �
 
 **Internal networks only.** Callers prove who they are with a signed service token, and may use only the routes that `packages/service-kit/src/access.ts` lists for them ([gateway runbook](gateway-operations.md#internal-authentication)). The gateway vouches for `playerId`, and its list keeps players away from `/v1/audit`, `/v1/game-configs`, `/v1/platform`, `/v1/rtp`, and from every call that creates, changes or voids.
 
-Games in which players decide between the cards have more states and rules of their own: [Blackjack](blackjack-operations.md). Games without decisions whose rounds share a shoe have a round for the shuffle: [Baccarat](baccarat-operations.md).
+Games in which players decide between the cards have more states and rules of their own: [Blackjack](blackjack-operations.md). Games without decisions whose rounds share a shoe have a round for the shuffle: [Baccarat](baccarat-operations.md). Games whose first draws can lead to further ones have a state for that: [Money wheel](money-wheel-operations.md).
 
 ## Starting an instance
 
@@ -51,6 +51,7 @@ Run any number of instances. Run the service as a database role that owns nothin
 | `OPEN` | Configuration version, game version and draw plan are fixed. Bets are taken until `closesAt`, by the time of the database | Live: locked at `closesAt`. Single player: locked by `play`; voided (`not_played`) if nobody plays |
 | `LOCKED` | No bet is accepted any more. Bets that were not accepted yet are cancelled | At once `DRAWING` |
 | `DRAWING` | The engine makes sure that the RNG service has no draw for the round, records that it now asks for them, releases the round there, and then stores and evaluates the draws | `RESOLVED`; `VOIDED` at the draw deadline if no draw could be stored; `VOIDED` with `predrawn` if there was a draw already. In games with decisions this state is called `DEALING`, and `PLAYING` and `DEALER` follow it |
+| `BONUS` | Only in games with a bonus. The first draws are stored and told, and the further ones are made when everybody could see that | `RESOLVED`. Never `VOIDED` by the engine; [two people can do it](money-wheel-operations.md#a-round-that-cannot-be-finished) if it cannot be finished |
 | `RESOLVED` | Result and every payout are stored, and can no longer change | At once `SETTLING` |
 | `SETTLING` | Bets are being closed in the wallet | `SETTLED` when none is open |
 | `SETTLED` | Every bet is closed. End | A fair round is revealed, if that has not happened yet |
@@ -74,6 +75,7 @@ A bet is `PENDING` until the wallet has reserved the stake **and** the round was
 | `resolve` | A round is drawn but this build cannot evaluate it. It is retried for ever and never voided | Deploy a build that can. Nobody is told the draw meanwhile |
 | `reveal` with `seed_mismatch` | A revealed seed is not the committed one | Incident of the RNG service. The seed is not published |
 | `returnLateStake` | A reservation landed after its bet had been given up, and could not be returned. The wallet returns it when it expires | Raise `cancelGraceMs` if this happens more than once. To help the player sooner, call `refund` of the wallet for the bet |
+| `bonusOverdue`, `status().overdueBonuses > 0` | A bonus could not be drawn for the time of the deadline. The stakes stay reserved and the table waits | [Money wheel](money-wheel-operations.md#alerts-and-incidents) |
 | `tablePaused`, `status().pausedTables > 0`, metric `table_paused` 1 | A table has stopped opening rounds, because 5 in a row were voided at the draw deadline | [A table that has stopped by itself](#a-table-that-has-stopped-by-itself) |
 | `probe` | The draw that a stopped table was tried with failed | As for `draw` |
 | `draw` | A draw failed. Retried until the deadline, then the round is voided | See the RNG runbook |
@@ -135,7 +137,7 @@ Never edit `bets`, `rounds`, `round_draws` or `round_events`: triggers refuse it
 
 `POST /v1/rounds/:roundId/void` with `{ "actor", "reason" }`. Possible only before drawing, and never once a player has given a client seed: from then on the result is determined, and whoever could void could choose which results count. Stakes are returned, and the action is recorded in `operator_actions`.
 
-A round that goes on with a shoe cannot be voided at all, for its cards exist. If that shoe was changed in the database the round cannot be dealt either: [two people call it off](baccarat-operations.md#a-damaged-shoe).
+A round that goes on with a shoe cannot be voided at all, for its cards exist. If that shoe was changed in the database the round cannot be dealt either: [two people call it off](baccarat-operations.md#a-damaged-shoe). The same holds for a round whose [bonus cannot be drawn](money-wheel-operations.md#a-round-that-cannot-be-finished).
 
 To take a table out of service: `PATCH /v1/tables/:tableId` with `{ "actor", "status": "closed" }`. The running round is finished, no other is opened.
 
@@ -159,6 +161,8 @@ npx tsx services/rgs/scripts/verify-rounds.ts --from 2026-12-01T00:00:00Z --to 2
 | `drawn_before_lock` | The RNG service made a draw of the round before betting had ended: by its position in the draw log before the release, or by its time. The time may be up to a second early, for clocks differ. Without a recorded release every millisecond counts. **A settled round with this problem was played with a result that somebody may have known** |
 | `voided_but_drawn` | The RNG service has draws for a voided round. One such round is a lost answer. **Several are a pattern: somebody may be voiding results they do not like** |
 | `voided_after_client_seed` | A fair round was voided although its player had given the seed, so that its result was determined. The engine does this only when the RNG service did not answer until the deadline. See [Voided after the client seed](#voided-after-the-client-seed) |
+| `voided_after_draw` | A round was voided after it had been drawn. The engine allows that only for a [round that cannot be finished](money-wheel-operations.md#a-round-that-cannot-be-finished), by two people, and then the detail says so; otherwise it was done in the database |
+| `bonus` | In games with a bonus: the further draws do not follow from the first ones, or were made in another order or too early |
 | `voided_with_cards` | A round that went on with a shoe was voided although its cards existed, and in games with decisions although somebody had bet. The engine allows that only for a [damaged shoe](baccarat-operations.md#a-damaged-shoe), by two people, and then the detail says so; otherwise it was done in the database. **Somebody who knows the shoe may be calling off the rounds that would cost money.** Compare who had bet, and how much, and work out from the shoe what the round would have paid |
 | `fairness` | A fair draw does not follow from its seeds |
 | `outcome`, `payout`, `outcome_hash` | The stored result is not the one the draws give |
@@ -265,4 +269,4 @@ To archive a period:
 
 ## Adding a game
 
-For games in which players decide, implement `InteractiveGame`, with `packages/game-blackjack` as the example: its state is worked out from the draws and the log of actions, may hold only what was dealt, and what a seat gets must not depend on when others act. For all others implement `GameDefinition` of `packages/game-sdk` as pure functions, prove every bet type by enumeration as in `packages/game-roulette/src/roulette.test.ts`, add the definition to `services/rgs/src/games.ts`, and create a configuration and a table. The engine needs no change for games in which all bets of a round share one outcome. If several rounds use the same cards, give the game a `shoe` as `packages/game-baccarat` does: then the cards are drawn in a round on which nobody can bet, and bound before the first bet.
+For games in which players decide, implement `InteractiveGame`, with `packages/game-blackjack` as the example: its state is worked out from the draws and the log of actions, may hold only what was dealt, and what a seat gets must not depend on when others act. For all others implement `GameDefinition` of `packages/game-sdk` as pure functions, prove every bet type by enumeration as in `packages/game-roulette/src/roulette.test.ts`, add the definition to `services/rgs/src/games.ts`, and create a configuration and a table. The engine needs no change for games in which all bets of a round share one outcome. If several rounds use the same cards, give the game a `shoe` as `packages/game-baccarat` does: then the cards are drawn in a round on which nobody can bet, and bound before the first bet. If the first draws decide whether there are more, give it a `bonus` as `packages/game-money-wheel` does. If it can pay very high multiples, give it `cappedReturn`, and a configuration can say with `currencies.*.maxWin` what one player gets from a round at most.
