@@ -125,7 +125,7 @@ describe('who gets what', () => {
     await vi.waitFor(() => expect(a.events()).toHaveLength(5));
     await vi.waitFor(() => expect(b.events()).toHaveLength(2));
     expect(a.events('table:live').map((m) => [m.seq, m.event, m.payload])).toEqual([
-      [1, 'round.opened', { roundId: 'r1', sequence: 7, openedAt: at, closesAt: at }], [2, 'round.resolved', { roundId: 'r1', results: { number: 17 }, resolvedAt: at }],
+      [1, 'round.opened', { roundId: 'r1', sequence: 7, openedAt: at, closesAt: at, configKey: 'roulette', configVersion: 1 }], [2, 'round.resolved', { roundId: 'r1', results: { number: 17 }, resolvedAt: at }],
     ]);
     expect(Object.fromEntries(a.events('me').map((m) => [m.event, m.payload]))).toMatchObject({
       'bet.settled': { betId: 'b1', payout: '200', amount: '100' }, 'balance.changed': { currency: 'DEMO', kind: 'settle', cash: '200', reserved: '-100' }, 'deposit.changed': { state: 'CREDITED', amount: '500' },
@@ -190,7 +190,7 @@ describe('who gets what', () => {
     await a.subscribe('table:shoe');
     const shoe = { roundId: 'shoe-1', start: 9, commitment: 'c'.repeat(64), preparing: false };
     await publish('rgs.round.opened@3', { ...ref('shoe', 'shoe-2'), playerId: null, ...pinned, sequence: 2, mode: 'live', drawMode: 'standard', openedAt: at, closesAt: at, shoe });
-    expect((await a.next((m) => m.event === 'round.opened')).payload).toEqual({ roundId: 'shoe-2', sequence: 2, openedAt: at, closesAt: at, shoe });
+    expect((await a.next((m) => m.event === 'round.opened')).payload).toEqual({ roundId: 'shoe-2', sequence: 2, openedAt: at, closesAt: at, configKey: 'roulette', configVersion: 1, shoe });
   });
   it('the channel of somebody else cannot be named', async () => {
     const i = await instance();

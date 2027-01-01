@@ -21,6 +21,8 @@ const ConfigBody = z.object({ configKey: text, version: z.number(), gameId: text
 const BoundsBody = z.object({ version: z.number(), rtpFloorBps: z.number(), rtpCeilingBps: z.number(), loosen: z.boolean().optional(), createdBy: text, reason: text }).strict();
 const TableBody = z.record(z.unknown());
 const HistoryQuery = z.object({ limit: digits.optional(), cursor: text.optional() }).strict();
+/** The round that the rules are asked for, and who asks. */
+const RulesQuery = z.object({ roundId: text.optional(), playerId: text.optional() }).strict();
 const RtpQuery = z.object({ gameId: text.optional(), tableId: text.optional() }).strict();
 const NoBody = z.union([z.undefined(), z.null(), z.object({}).strict()]);
 
@@ -48,7 +50,7 @@ export function buildRgsApp(service: RgsService, opts: CreateAppOptions = {}): F
   // ---- play ----
   app.get('/v1/tables', async () => ({ tables: await guard.run('listTables', () => tables.list()) }));
   app.get('/v1/tables/:tableId/round', async (req) => ({ round: await guard.run('currentRound', () => rounds.current(param(req, 'tableId'))) }));
-  app.get('/v1/tables/:tableId/rules', async (req) => guard.run('tableRules', () => tables.rules(param(req, 'tableId'))));
+  app.get('/v1/tables/:tableId/rules', async (req) => { const q = RulesQuery.parse(req.query); return guard.run('tableRules', () => tables.rules(param(req, 'tableId'), q as Parameters<typeof tables.rules>[1])); });
   app.get('/v1/tables/:tableId/results', async (req) => ({ results: await guard.run('results', () => rounds.results(param(req, 'tableId'))) }));
   /** For the back office: the round of any player. */
   app.get('/v1/rounds/:roundId', async (req) => guard.run('getRound', () => rounds.get(param(req, 'roundId'))));

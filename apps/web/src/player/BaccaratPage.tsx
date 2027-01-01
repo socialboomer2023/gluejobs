@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, messageOf, newKey } from '../shared/api';
 import { amountText, moneyText } from '../shared/money';
 import { Button, Field, Notice, useAction, useLoaded } from '../shared/ui';
-import { BET_LABELS, applyEvent, betsOf, chipUnit, dealOf, newer, offered, pays, returnText, roundOf, type Results, type Round, type RoundAnswer, type TableRules } from './baccaratModel';
+import { BET_LABELS, applyEvent, betsOf, chipUnit, dealOf, newer, offered, pays, returnText, roundOf, versionOf, type Results, type Round, type RoundAnswer, type TableRules } from './baccaratModel';
 import { START, follow, rest, type Beat } from './baccaratShow';
 import { BaccaratTable, type Area } from './BaccaratTable';
 import { secondsUntil } from './blackjackModel';
@@ -39,7 +39,21 @@ export function BaccaratPage({ tableId, solo }: { tableId: string; solo: boolean
   const code = currency.currency;
   const fail = useCallback((e: unknown) => setError(messageOf(e)), []);
   const { look: checkSession, dialog } = useRealityCheck(fail);
-  const rules = useLoaded<TableRules>(() => api.get(`/v1/tables/${tableId}/rules`), [api, tableId]);
+  const config = round?.config ?? null;
+  // A round is paid by the version that it was opened with. So they are loaded anew when a round has another one than the last.
+  const loaded = useLoaded<TableRules>(() => api.get(`/v1/tables/${tableId}/rules${round ? `?roundId=${encodeURIComponent(round.roundId)}` : ''}`), [api, tableId, config]);
+  /** Those of this round, or none: odds that are not paid are never shown. */
+  const rules = loaded.data && (config === null || versionOf(loaded.data) === config) ? loaded.data : undefined;
+  const { error: unknown, reload } = loaded;
+  useEffect(() => { if (unknown !== undefined) void reload(); }, [round?.roundId]); // the next round is the next chance
+  const [changed, setChanged] = useState(false);
+  const known = useRef<string>(undefined);
+  useEffect(() => {
+    if (!rules || config === null) return;
+    const seen = JSON.stringify([rules.rules, rules.limits]);
+    if (known.current !== undefined && known.current !== seen) { setChips([]); setChanged(true); }
+    known.current = seen;
+  }, [rules, config]);
 
   const take = useCallback((v: RoundAnswer) => { setClock(Date.parse(v.serverTime) - Date.now()); setRound((old) => newer(old, roundOf(v))); }, []);
   const openSolo = useCallback(async () => { take(await openRound<RoundAnswer>(api, tableId)); }, [api, tableId, take]);
@@ -80,7 +94,7 @@ export function BaccaratPage({ tableId, solo }: { tableId: string; solo: boolean
 
   const preparing = round?.shoe?.preparing === true;
   const left = secondsUntil(round?.closesAt, now, clock);
-  const betting = round?.state === 'OPEN' && !preparing && left > 0 && me.status === 'active';
+  const betting = round?.state === 'OPEN' && rules !== undefined && !preparing && left > 0 && me.status === 'active';
   const switches = useSwitches();
   /** Bets are closed by the clock a moment before the server says so. */
   const closed = !solo && !preparing && round?.state === 'OPEN' && left === 0;
@@ -96,19 +110,20 @@ export function BaccaratPage({ tableId, solo }: { tableId: string; solo: boolean
   const own = useMemo(() => mine.filter((b) => b.roundId === round?.roundId && ['PENDING', 'ACCEPTED', 'SETTLED'].includes(b.state)), [mine, round?.roundId]);
   const money = (n: bigint) => moneyText(n, currency.exponent, code);
   const shown = (n: bigint) => (n === 0n ? null : short(n, currency.exponent));
-  const unit = rules.data ? chipUnit(currency.exponent, rules.data.rules) : 0n;
-  const areas = (rules.data ? offered(rules.data, code) : []).map((type): Area => {
+  const unit = rules ? chipUnit(currency.exponent, rules.rules) : 0n;
+  const areas = (rules ? offered(rules, code) : []).map((type): Area => {
     const bets = own.filter((b) => b.betType === type && b.currency === code);
     const placed = bets.reduce((a, b) => a + BigInt(b.amount), 0n);
     const paid = bets.reduce((a, b) => a + BigInt(b.payout ?? 0), 0n);
     const known = bets.length > 0 && bets.every((b) => b.payout !== null);
-    return { type, pays: pays(type, rules.data!.rules), staged: shown(stakeOn(chips, type)), placed: shown(placed), end: !known ? null : paid > placed ? 'won' : paid === placed ? 'returned' : 'lost' };
+    return { type, pays: pays(type, rules!.rules), staged: shown(stakeOn(chips, type)), placed: shown(placed), end: !known ? null : paid > placed ? 'won' : paid === placed ? 'returned' : 'lost' };
   });
 
   const keyed = useKeyed();
   /** Sends what lies on the table. What is refused stays there, with the reason. */
   const send = async (roundId: string): Promise<number> => {
     setMessage(undefined);
+    setChanged(false);
     let count = 0;
     const problems: string[] = [];
     for (const { type, amount } of betsOf(chips)) {
@@ -146,7 +161,7 @@ export function BaccaratPage({ tableId, solo }: { tableId: string; solo: boolean
   // The cards tell it first.
   const outcome = !told || !over(round) || !settled ? null : paid > staked ? `You get ${money(paid)}` : paid === staked ? `Your stake comes back: ${money(paid)}` : paid > 0n ? `You get ${money(paid)} back` : 'No win this time';
   const results = past.filter((r) => told || r.roundId !== round?.roundId).flatMap((r) => dealOf(r.results) ?? []);
-  const problem = error ?? rules.error ?? place.error ?? deal.error ?? again.error;
+  const problem = error ?? loaded.error ?? place.error ?? deal.error ?? again.error;
   const commitment = round?.shoe?.commitment;
   return (
     <div className="table-page baccarat-page">
@@ -171,15 +186,16 @@ export function BaccaratPage({ tableId, solo }: { tableId: string; solo: boolean
           </div>
         </section>
       )}
+      {changed && <Notice kind="warning">The bets, payouts or limits of this table have changed. Look at them before you go on.</Notice>}
       {message && <Notice kind="success">{message}</Notice>}
       <TableSwitches {...switches} />
       {!solo && <Scoreboard results={results} />}
-      {rules.data && (
+      {rules && (
         <details className="card">
           <summary>Rules, limits and returns</summary>
           <p className="hint">Nobody decides anything in baccarat: two cards each, and a third one by fixed rules. Nearest to nine wins. On a tie, stakes on player and banker come back.</p>
           <div className="scroll"><table data-testid="returns"><thead><tr><th scope="col">Bet</th><th scope="col">Pays</th><th scope="col" className="number">Limits</th><th scope="col" className="number">Return to players</th></tr></thead>
-            <tbody>{offered(rules.data, code).map((t) => { const l = rules.data!.limits[code]![t]!; return <tr key={t}><td>{BET_LABELS[t]}</td><td>{pays(t, rules.data!.rules)}</td><td className="number">{short(BigInt(l.min), currency.exponent)} to {short(BigInt(l.max), currency.exponent)}</td><td className="number">{returnText(rules.data!, t)}</td></tr>; })}</tbody></table></div>
+            <tbody>{offered(rules, code).map((t) => { const l = rules.limits[code]![t]!; return <tr key={t}><td>{BET_LABELS[t]}</td><td>{pays(t, rules.rules)}</td><td className="number">{short(BigInt(l.min), currency.exponent)} to {short(BigInt(l.max), currency.exponent)}</td><td className="number">{returnText(rules, t)}</td></tr>; })}</tbody></table></div>
         </details>
       )}
       {!solo && round?.shoe && (

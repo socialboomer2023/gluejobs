@@ -27,6 +27,8 @@ export interface Round {
   sequence: number;
   state: RoundState;
   closesAt: string;
+  /** The version of the rules that it is played and paid by, see `versionOf`. Null: not told. */
+  config: string | null;
   deal: Deal | null;
   burn: Burn | null;
   /** Null in a round for one player, which has a shoe of its own. */
@@ -37,22 +39,23 @@ export interface Round {
   clientSeed: string | null;
   serverSeed: string | null;
 }
+export const versionOf = (v: { configKey?: string; configVersion?: number }): string | null => (v.configKey === undefined || v.configVersion === undefined ? null : `${v.configKey}@${v.configVersion}`);
 /** What the server answers, as far as this page uses it. */
-export interface RoundAnswer { roundId: string; sequence: number; state: RoundState; closesAt: string; serverTime: string; commitment: string | null; clientSeed: string | null; serverSeed: string | null; results: Results | null; shoe?: Shoe }
-export const roundOf = (v: RoundAnswer): Round => ({ roundId: v.roundId, sequence: v.sequence, state: v.state, closesAt: v.closesAt, deal: dealOf(v.results), burn: burnOf(v.results), shoe: v.shoe ?? null, commitment: v.commitment, clientSeed: v.clientSeed, serverSeed: v.serverSeed });
+export interface RoundAnswer { configKey: string; configVersion: number; roundId: string; sequence: number; state: RoundState; closesAt: string; serverTime: string; commitment: string | null; clientSeed: string | null; serverSeed: string | null; results: Results | null; shoe?: Shoe }
+export const roundOf = (v: RoundAnswer): Round => ({ roundId: v.roundId, sequence: v.sequence, state: v.state, closesAt: v.closesAt, config: versionOf(v), deal: dealOf(v.results), burn: burnOf(v.results), shoe: v.shoe ?? null, commitment: v.commitment, clientSeed: v.clientSeed, serverSeed: v.serverSeed });
 
 /** Of two reports about a round the later one: a round never goes back. */
 export function newer(old: Round | null, fresh: Round): Round {
   if (!old || old.sequence < fresh.sequence) return fresh;
   if (old.roundId !== fresh.roundId) return old;
-  return { ...fresh, state: ORDER[fresh.state] >= ORDER[old.state] ? fresh.state : old.state, deal: fresh.deal ?? old.deal, burn: fresh.burn ?? old.burn, clientSeed: fresh.clientSeed ?? old.clientSeed, serverSeed: fresh.serverSeed ?? old.serverSeed };
+  return { ...fresh, state: ORDER[fresh.state] >= ORDER[old.state] ? fresh.state : old.state, config: fresh.config ?? old.config, deal: fresh.deal ?? old.deal, burn: fresh.burn ?? old.burn, clientSeed: fresh.clientSeed ?? old.clientSeed, serverSeed: fresh.serverSeed ?? old.serverSeed };
 }
 
 /** The round after an event of the live connection. Events can come late, twice, or after a newer answer. */
 export function applyEvent(round: Round | null, event: string, p: any): Round | null {
   // One that names its table is a round for one player: this page has opened it itself and knows more, or it is at another table.
   if (event === 'round.opened' && p.tableId !== undefined) return round;
-  if (event === 'round.opened') return newer(round, { roundId: p.roundId, sequence: p.sequence, state: 'OPEN', closesAt: p.closesAt, deal: null, burn: null, shoe: p.shoe ?? null, commitment: null, clientSeed: null, serverSeed: null });
+  if (event === 'round.opened') return newer(round, { roundId: p.roundId, sequence: p.sequence, state: 'OPEN', closesAt: p.closesAt, config: versionOf(p), deal: null, burn: null, shoe: p.shoe ?? null, commitment: null, clientSeed: null, serverSeed: null });
   const to = ({ 'round.locked': 'LOCKED', 'round.resolved': 'RESOLVED', 'round.settled': 'SETTLED', 'round.voided': 'VOIDED' } as Record<string, RoundState>)[event];
   if (!to || !round || round.roundId !== p.roundId) return round;
   return newer(round, { ...round, state: to, deal: dealOf(p.results), burn: burnOf(p.results) });
@@ -72,7 +75,7 @@ export interface Rules {
   eitherPairPays: number | null;
   dragonBonus: { natural: number; by: number[] } | null;
 }
-export interface TableRules { rules: Rules; limits: Record<string, Record<string, { min: string; max: string }>>; rtp: { betType: string; returned: string; staked: string }[] }
+export interface TableRules { configKey: string; configVersion: number; rules: Rules; limits: Record<string, Record<string, { min: string; max: string }>>; rtp: { betType: string; returned: string; staked: string }[] }
 export const offered = (t: TableRules, currency: string): string[] => LAYOUT.filter((b) => t.limits[currency]?.[b] !== undefined);
 
 /** The odds of a bet, for a label. */

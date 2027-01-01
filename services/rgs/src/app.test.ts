@@ -72,6 +72,8 @@ describe('a live table over HTTP', () => {
     expect(JSON.stringify(r)).not.toContain('777777');
     expect((await call('GET', '/v1/tables/solo/rules')).json()).toMatchObject({ gameId: 'european-roulette', limits: { USD: { straight: { max: '1000' }, red: { max: '10000' } } } });
     expect((await call('GET', '/v1/tables/none/rules')).statusCode).toBe(404);
+    expect((await call('GET', '/v1/tables/solo/rules?roundId=none&playerId=p')).statusCode).toBe(404);
+    for (const q of ['round=x', 'roundId=a&roundId=b', 'roundId=a%20b', 'roundId=a&playerId=%20']) expect((await call('GET', `/v1/tables/solo/rules?${q}`)).statusCode, q).toBe(400);
   });
 
   it('a round for one player is shown to that player, one at a table to everybody', async () => {

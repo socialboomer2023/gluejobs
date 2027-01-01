@@ -8,7 +8,7 @@ import { START, follow, rest, shownOf, type Beat, type Show } from './baccaratSh
 const SIX: Deal = { player: { cards: ['2S', '3S', '6H'], total: 1 }, banker: { cards: ['KS', '6S', '2D'], total: 8 }, winner: 'banker', natural: false, playerPair: false, bankerPair: false, shoe: { start: 2, end: 8, last: false } };
 const FOUR: Deal = { player: { cards: ['9S', 'KS'], total: 9 }, banker: { cards: ['TS', 'JS'], total: 0 }, winner: 'player', natural: true, playerPair: false, bankerPair: false, shoe: { start: 2, end: 6, last: true } };
 const shoe = { roundId: 's', start: 2, commitment: 'c'.repeat(64), preparing: false, finished: false };
-const round = (o: Partial<Round> = {}): Round => ({ roundId: 'r', sequence: 2, state: 'OPEN', closesAt: 'x', deal: null, burn: null, shoe, commitment: null, clientSeed: null, serverSeed: null, ...o });
+const round = (o: Partial<Round> = {}): Round => ({ roundId: 'r', sequence: 2, state: 'OPEN', closesAt: 'x', config: null, deal: null, burn: null, shoe, commitment: null, clientSeed: null, serverSeed: null, ...o });
 const play = (s: Show): Beat[] => { const seen = [s.now]; while (s.queue.length > 0) { s = next(s); seen.push(s.now); } return seen; };
 const live = { instant: false, solo: false };
 const open = follow(START, round(), live);

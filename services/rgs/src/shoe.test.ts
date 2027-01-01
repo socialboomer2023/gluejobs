@@ -284,6 +284,37 @@ describe('the results of a table', () => {
   });
 });
 
+describe('the rules of a table', () => {
+  const nine = (configKey: string, cutCard: number | null) => k.service.configs.create({ configKey, version: 2, gameId: 'baccarat', gameVersion: '1.0.0', config: baccaratConfig({ cutCard, tiePays: 9 }), createdBy: 't' });
+  const said = async (tableId: string, of?: { roundId: string; playerId?: string }) => { const r = await k.service.tables.rules(tableId, of); return [r.configVersion, r.rules.tiePays]; };
+  it('are those of the round that is going on, and when none is, those of the next one', async () => {
+    const own = await k.baccarat();
+    const { tableId } = await ready('A 3 9 T T T', own);
+    const first = await k.nextRound(tableId);
+    await nine(own, 402);
+    expect(await said(tableId), 'its bets are paid by version 1').toEqual([1, 8]);
+    await k.finish(first);
+    expect(await said(tableId), 'nobody can bet by version 1 any more').toEqual([2, 9]);
+    const shuffle = await next(tableId);
+    expect(await said(tableId)).toEqual([2, 9]);
+    expect([await said(tableId, { roundId: first }), await said(tableId, { roundId: shuffle })], 'or those of a round that is named').toEqual([[1, 8], [2, 9]]);
+    const later = await k.baccarat({ tiePays: 9 });
+    await k.service.tables.update({ tableId, actor: 't', configKey: later });
+    expect(await k.service.tables.rules(tableId), 'another configuration is for the next round too').toMatchObject({ configKey: own });
+  });
+  it('of a round for one player are told to that player', async () => {
+    const own = await k.baccarat({ cutCard: null });
+    const { tableId } = await k.service.tables.create({ ...one, tableId: k.id('t'), configKey: own });
+    const p = k.player();
+    const { roundId } = await k.service.openInstant({ playerId: p, roundKey: 'a', tableId });
+    await nine(own, null);
+    expect(await said(tableId), 'a round that is opened now').toEqual([2, 9]);
+    expect(await said(tableId, { roundId, playerId: p })).toEqual([1, 8]);
+    for (const of of [{ roundId }, { roundId, playerId: k.player() }, { roundId: 'nowhere', playerId: p }]) await expect(k.service.tables.rules(tableId, of), JSON.stringify(of)).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
+    await expect(k.service.tables.rules('bac-solo', { roundId, playerId: p }), 'at another table').rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
+  });
+});
+
 describe('a round for one player', () => {
   it('is bound by the seed before the bets, tells its shoe at the end, and can be worked out by the player', async () => {
     const p = k.player(1_000n);

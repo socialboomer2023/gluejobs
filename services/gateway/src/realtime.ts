@@ -22,7 +22,8 @@ export async function append(tx: Tx, channel: string, type: string, payload: obj
   await tx.query('insert into realtime_events (channel, seq, type, payload) values ($1,$2,$3,$4::jsonb)', [channel, c.last_seq, type, JSON.stringify(payload)]);
 }
 
-const opened = (p: { sequence: number; openedAt: string; closesAt: string }) => ({ sequence: p.sequence, openedAt: p.openedAt, closesAt: p.closesAt });
+/** With the version of the configuration: whoever shows odds and limits has to know when they are others. */
+const opened = (p: { sequence: number; openedAt: string; closesAt: string; configKey: string; configVersion: number }) => ({ sequence: p.sequence, openedAt: p.openedAt, closesAt: p.closesAt, configKey: p.configKey, configVersion: p.configVersion });
 
 /** `appended`: tells the sockets of this instance to look at once. Others find it at their next look. */
 export function realtimeHandlers(appended: () => void): Handlers {

@@ -89,6 +89,13 @@ describe('a player acts only for themselves', () => {
     await k.request('GET', '/v1/rounds/r1', { token: me.token });
     expect(last()).toMatchObject({ service: 'rgs', method: 'GET', path: `/v1/players/${me.playerId}/rounds/r1` });
   });
+  it('the rules of a round are asked for with the player who wants to see them', async () => {
+    await k.request('GET', '/v1/tables/t/rules', { token: me.token });
+    expect(last()).toEqual({ service: 'rgs', method: 'GET', path: '/v1/tables/t/rules' });
+    await k.request('GET', '/v1/tables/t/rules?roundId=r1', { token: me.token });
+    expect(last()).toEqual({ service: 'rgs', method: 'GET', path: '/v1/tables/t/rules', query: { roundId: 'r1', playerId: me.playerId } });
+    for (const q of [`roundId=r1&playerId=${other.playerId}`, 'round=r1', 'roundId=']) expect((await k.request('GET', `/v1/tables/t/rules?${q}`, { token: me.token })).status, q).toBe(400);
+  });
   it('the play session of another player cannot be confirmed or ended', async () => {
     k.behind.answers.set('rules GET', () => ({ session: { id: 'mine' } }));
     const n = () => k.behind.calls.filter((c) => c.method === 'POST' && c.path.startsWith('/v1/sessions/')).length;

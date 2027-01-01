@@ -32,7 +32,7 @@ POST /v1/tables
 - **What a table offers** is what the game configuration has *and* the currency has limits for, by name or through `default`. `max` holds for all stakes of a player on one place in a round.
 - **Times.** The page takes up to 4 s to show a round. Leave at least 8 s between the end of betting and the next round. `resultPauseMs` is also the time for which a shuffle is shown.
 - **Player and banker in one round** may be bet on by the same player, as at a real table. That costs the commission and can serve to meet wagering conditions: whoever adds bonuses has to exclude it there.
-- `GET /v1/tables/:id/rules` shows everybody rules, limits and returns. The exposure cap is not in it.
+- `GET /v1/tables/:id/rules` shows everybody rules, limits and returns. The exposure cap is not in it. A round is played and paid by the version that it was opened with, so the answer is for the round that is going on at a live table, and between rounds for the next one. With `?roundId=` it is for that round, at a table for single players only if it is the player's own. `configKey` and `configVersion` say which version it is, and the announcement of every round has them too: the page loads the rules again when they change, and takes no bet before it has them.
 - `GET /v1/tables/:id/results` is for the scoreboard: the public results of the shoe in use, oldest first. Only live tables have it.
 
 ## Returns
@@ -186,7 +186,7 @@ Triggers refuse nearly all of this first, unless the owner of the tables switche
 
 ## Upgrading
 
-The gateway first, for it must know version 3 of `rgs.round.opened` and the reason `shoe_damaged`, then the engine. Create tables of baccarat after that. Migration `007_shared_shoes.sql` changes only constraints and adds one trigger; rounds of other games are not touched. `008_damaged_shoes.sql` changes one constraint and one trigger and adds an index.
+The gateway first, for it must know version 3 of `rgs.round.opened` and the reason `shoe_damaged`, then the engine, then the website: it shows no odds of a round whose rules an older engine does not tell. Create tables of baccarat after that. Migration `007_shared_shoes.sql` changes only constraints and adds one trigger; rounds of other games are not touched. `008_damaged_shoes.sql` changes one constraint and one trigger and adds an index.
 
 ## Tests
 

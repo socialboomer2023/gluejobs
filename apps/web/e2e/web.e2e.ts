@@ -487,6 +487,31 @@ describe('baccarat', () => {
     const outcomes = await Promise.all(both.map(({ p }) => p.getByTestId('big-road').getAttribute('aria-label')));
     expect(outcomes[0]).toBe(outcomes[1]);
   });
+
+  it('an open page shows other payouts with the first round that pays them, and not before', async () => {
+    const config = (version: number, tiePays: number) => platform.operator('POST', '/v1/game-configs', {
+      configKey: 'bac-change', version, gameId: 'baccarat', gameVersion: '1.0.0', createdBy: 'test',
+      config: { currencies: { DEMO: { exposureCap: '100000000', limits: { default: { min: '100', max: '50000' } } } }, game: { cutCard: 402, tiePays } },
+    });
+    await config(1, 8);
+    await platform.operator('POST', '/v1/tables', { tableId: 'bac-change', configKey: 'bac-change', mode: 'live', bettingWindowMs: 8_000, cadenceMs: 10_000, resultPauseMs: 1_000, drawDeadlineMs: 60_000, actor: 'test' });
+    const p = await page({ viewport: { width: 390, height: 900 } });
+    await register(p);
+    await p.goto(`${base}/#/table/bac-change`);
+    const tie = (pays: number) => spot(p, 'tie').and(p.getByRole('button', { name: new RegExp(`^Tie, pays ${pays} to 1`) }));
+    await p.getByTestId('round-state').getByText(/Place your bets: [5-8] s/).waitFor({ timeout: 40_000 });
+    await spot(p, 'tie').click();
+    await config(2, 9);
+    expect(await tie(8).count(), 'this round still pays 8 to 1').toBe(1);
+    await tie(9).waitFor({ timeout: 40_000 });
+    await p.getByText('The bets, payouts or limits of this table have changed.').waitFor();
+    expect(await tie(9).getAttribute('aria-label'), 'the chip is taken back').toBe('Tie, pays 9 to 1');
+    await p.getByText('Rules, limits and returns').click();
+    expect(await p.getByTestId('returns').textContent()).toMatch(/Tie9 to 1.*95\.16 %/);
+    expect(await sideways(p)).toBe(true);
+    await shot(p, 'baccarat-changed');
+    await platform.operator('PATCH', '/v1/tables/bac-change', { actor: 'test', status: 'closed' });
+  });
 });
 
 describe('operators', () => {

@@ -51,16 +51,17 @@ export function BlackjackPage({ tableId, solo }: { tableId: string; solo: boolea
     if (me.status === 'active') void api.post('/v1/play-session').catch(fail);
     let soon: ReturnType<typeof setTimeout> | undefined;
     const later = () => { clearTimeout(soon); soon = setTimeout(() => { const r = current.current; void Promise.all([r ? loadOwn(r.roundId) : undefined, refresh()]).catch(fail); }, 120); };
+    const look = () => api.get<{ round: RoundAnswer | null }>(`/v1/tables/${tableId}/round`).then((a) => { if (a.round) take(a.round); }, () => undefined);
     const live = new Live({
       channels: solo ? ['me'] : [`table:${tableId}`, 'me'], ticket: async () => (await api.post('/v1/realtime/ticket')).ticket,
       url: (t) => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/v1/realtime?ticket=${encodeURIComponent(t)}`,
       onState: setConnection, onClock: setClock, onReload: () => void load().catch(fail),
-      onEvent: (e) => { setRound((r) => applyEvent(r, e.event, e.payload)); if (e.event !== 'round.opened') later(); },
+      onEvent: (e) => { setRound((r) => applyEvent(r, e.event, e.payload)); if (e.event !== 'round.opened') later(); else if (!solo) void look(); }, // a new version of the rules can have other seats
     }).start();
     const tick = setInterval(() => setNow(Date.now()), 250);
     // Who sits down is not announced: while bets are taken, the table is looked at now and then.
-    const look = setInterval(() => { if (!solo && current.current?.state === 'OPEN') void api.get(`/v1/tables/${tableId}/round`).then((a) => { if (a.round) take(a.round); }, () => undefined); }, 2_500);
-    return () => { live.stop(); clearInterval(tick); clearInterval(look); clearTimeout(soon); };
+    const often = setInterval(() => { if (!solo && current.current?.state === 'OPEN') void look(); }, 2_500);
+    return () => { live.stop(); clearInterval(tick); clearInterval(often); clearTimeout(soon); };
   }, [api, load, loadOwn, me.status, refresh, solo, tableId, take]);
 
   const seats = useMemo(() => (own.roundId === round?.roundId ? own.seats : []), [own, round?.roundId]);

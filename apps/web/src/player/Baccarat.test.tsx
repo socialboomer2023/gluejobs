@@ -11,7 +11,7 @@ import { TableSwitches, useShow, useSwitches } from './useTableShow';
 const DEAL: Deal = { player: { cards: ['2S', '3S', '6H'], total: 1 }, banker: { cards: ['KD', '6C', '2D'], total: 8 }, winner: 'banker', natural: false, playerPair: false, bankerPair: false, shoe: { start: 2, end: 8, last: false } };
 const ORDER = ['2S', 'KD', '3S', '6C', '6H', '2D'];
 const shoe = { roundId: 's', start: 2, commitment: 'c'.repeat(64), preparing: false };
-const round = (o: Partial<Round> = {}): Round => ({ roundId: 'r', sequence: 1, state: 'OPEN', closesAt: 'x', deal: null, burn: null, shoe, commitment: null, clientSeed: null, serverSeed: null, ...o });
+const round = (o: Partial<Round> = {}): Round => ({ roundId: 'r', sequence: 1, state: 'OPEN', closesAt: 'x', config: null, deal: null, burn: null, shoe, commitment: null, clientSeed: null, serverSeed: null, ...o });
 const area = (type: string, o: Partial<Area> = {}): Area => ({ type, pays: '1 to 1', staged: null, placed: null, end: null, ...o });
 const AREAS = [area('tie', { pays: '8 to 1' }), area('player', { placed: '5', end: 'lost' }), area('banker', { placed: '10', end: 'won' })];
 

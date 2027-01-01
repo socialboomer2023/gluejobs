@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { Pool } from '@gp/db';
-import { CONFIG_KEY_RE, ErrorCode, ROUND_MODES, TABLE_ID_RE, type RoundMode } from '@gp/contracts';
+import { CONFIG_KEY_RE, ErrorCode, PLAYER_ID_RE, ROUND_MODES, TABLE_ID_RE, WALLET_ID_RE, type RoundMode } from '@gp/contracts';
 import type { AnyInteractive, JsonObject } from '@gp/game-sdk';
 import { RESUME } from './breaker';
 import type { Configs, LoadedConfig } from './configs';
@@ -38,6 +38,7 @@ const NewTableSchema = z.object({ tableId: z.string().regex(TABLE_ID_RE), config
 const UpdateSchema = z
   .object({ tableId: z.string().regex(TABLE_ID_RE), actor, status: z.enum(['open', 'closed']).optional(), configKey: z.string().regex(CONFIG_KEY_RE).optional(), bettingWindowMs: duration.optional(), cadenceMs: duration.optional(), drawDeadlineMs: duration.optional(), decisionMs: duration.optional(), resultPauseMs: pause.optional() })
   .strict();
+const RulesOfSchema = z.object({ roundId: z.string().regex(WALLET_ID_RE).optional(), playerId: z.string().regex(PLAYER_ID_RE).optional() }).strict();
 /** `cadenceMs`: from the opening of one round to that of the next. `drawDeadlineMs`: from the lock until a round without result is voided. */
 export type NewTable = z.input<typeof NewTableSchema>;
 export type TableUpdate = z.input<typeof UpdateSchema>;
@@ -145,13 +146,22 @@ export class Tables {
   }
 
   /**
-   * What is played at a table and for how much, for everybody who looks at it: the rules in force, the limits of each bet, and its exact
-   * theoretical return. Not the exposure caps: how much a round may cost is nobody's business but the operator's.
+   * What is played at a table and for how much, for everybody who looks at it: the rules, the limits of each bet, and its exact theoretical
+   * return. Not the exposure caps: how much a round may cost is nobody's business but the operator's.
+   *
+   * A round is played and paid by the version that it was opened with. So the answer is for the round `of`, if one is named, which has to be
+   * at this table and of everybody or of that player; else for the one that is going on at a live table; else for a round opened now.
    */
-  async rules(tableId: string): Promise<TableRules> {
+  async rules(tableId: string, of: { roundId?: string; playerId?: string } = {}): Promise<TableRules> {
+    const { roundId, playerId } = parseInput(RulesOfSchema, of);
     const { rows: [t] } = await this.o.pool.query('select config_key from tables where table_id = $1', [parseInput(z.string().regex(TABLE_ID_RE), tableId)]);
     if (!t) return refuse(ErrorCode.NOT_FOUND, 'unknown table', { tableId });
-    const { game, config, configKey, version } = await this.o.configs.resolve(this.o.pool, t.config_key, await readTime(this.o.pool, this.o.now));
+    const { rows: [round] } = roundId !== undefined
+      ? await this.o.pool.query('select config_key, config_version, false as over from rounds where round_id = $1 and table_id = $2 and (player_id is null or player_id = $3)', [roundId, tableId, playerId ?? null])
+      : await this.o.pool.query(`select config_key, config_version, state in ('RESOLVED', 'SETTLING', 'SETTLED', 'VOIDED') as over from rounds where table_id = $1 and mode = 'live' order by sequence desc limit 1`, [tableId]);
+    if (roundId !== undefined && !round) return refuse(ErrorCode.NOT_FOUND, 'unknown round', { roundId });
+    const { game, config, configKey, version } = round && !round.over
+      ? await this.o.configs.load(this.o.pool, round.config_key, round.config_version) : await this.o.configs.resolve(this.o.pool, t.config_key, await readTime(this.o.pool, this.o.now));
     const rtp = game.rtpModel(config.game);
     const limits = Object.keys(config.json.currencies as JsonObject).map((currency) => [currency, Object.fromEntries(rtp.flatMap(({ betType }) => { const l = config.limits(currency, betType); return l ? [[betType, { min: l.min.toString(), max: l.max.toString() }]] : []; }))]);
     return { tableId, gameId: game.id, gameVersion: game.version, rulesVersion: game.rulesVersion, configKey, configVersion: version, rules: config.json.game as JsonObject, limits: Object.fromEntries(limits), rtp: rtp.map((e) => ({ betType: e.betType, returned: e.returned.toString(), staked: e.staked.toString() })) };

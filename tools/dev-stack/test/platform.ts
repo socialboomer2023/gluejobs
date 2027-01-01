@@ -22,7 +22,7 @@ export async function startPlatform(label: string, o: { only?: Partial<Record<Ap
     stack = await startAll(envs, broker, { logStream: { write: (l: string) => { log.push(l); } } });
     const people: SeedResult = await seed({ secrets, ports, envs, ...o.seed });
     /** A call as an operator, who configures games and audits rounds. */
-    const operator = async (method: 'GET' | 'POST', path: string, body?: object) => {
+    const operator = async (method: 'GET' | 'POST' | 'PATCH', path: string, body?: object) => {
       const r = await fetch(`http://127.0.0.1:${ports.rgs}${path}`, { method, headers: { ...createServiceIdentity('operator', serviceKey(secrets, 'operator')).headersFor('rgs')(), ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
       const answer = (await r.json()) as any;
       if (!r.ok) throw new Error(`${method} ${path}: ${r.status} ${JSON.stringify(answer)}`);

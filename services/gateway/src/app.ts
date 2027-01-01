@@ -59,6 +59,7 @@ const ActionBody = z.object({ seat: z.number().int().min(0).max(100), turn: z.nu
 const limitRef = { currency, kind: z.enum(LIMIT_KINDS), period: z.enum(PERIOD_KINDS) };
 const LimitBody = z.object({ ...limitRef, amount: AmountString.refine((s) => !s.startsWith('-'), 'must not be negative').nullable() }).strict();
 const LimitQuery = z.object(limitRef).strict();
+const RulesQuery = z.object({ roundId: z.string().min(1).max(100).optional() }).strict();
 const HistoryQuery = z.object({ limit: digits.optional(), cursor: digits.optional() }).strict();
 const StatementQuery = z.object({ currency: currency.optional(), limit: digits.optional(), before: z.string().regex(/^\d{1,16}$/).optional() }).strict();
 const NoBody = z.union([z.undefined(), z.null(), z.object({}).strict()]);
@@ -229,7 +230,11 @@ export function buildGatewayApp(accounts: Accounts, up: Upstreams, o: GatewayApp
 
   app.get('/v1/tables', async (req) => up.rgs.call('GET', '/v1/tables', { requestId: req.id }));
   app.get('/v1/tables/:tableId/round', async (req) => up.rgs.call('GET', path`/v1/tables/${param(req, 'tableId')}/round`, { requestId: req.id }));
-  app.get('/v1/tables/:tableId/rules', async (req) => up.rgs.call('GET', path`/v1/tables/${param(req, 'tableId')}/rules`, { requestId: req.id }));
+  /** With `roundId`, those that this round is played by: a round keeps the version that it was opened with. */
+  app.get('/v1/tables/:tableId/rules', async (req) => {
+    const { roundId } = RulesQuery.parse(req.query);
+    return up.rgs.call('GET', path`/v1/tables/${param(req, 'tableId')}/rules`, { ...(roundId === undefined ? {} : { query: { roundId, playerId: player(req) } }), requestId: req.id });
+  });
   app.get('/v1/tables/:tableId/results', async (req) => up.rgs.call('GET', path`/v1/tables/${param(req, 'tableId')}/results`, { requestId: req.id }));
   app.get('/v1/rounds/:roundId', async (req) => up.rgs.call('GET', path`/v1/players/${player(req)}/rounds/${param(req, 'roundId')}`, { requestId: req.id }));
   app.post('/v1/rounds/:roundId/bets', async (req, reply) => {

@@ -3,9 +3,9 @@ import { RulesSchema, BET_TYPES } from '@gp/game-baccarat';
 import { BET_LABELS, betsOf, chipUnit, offered, outcomeText, applyEvent, newer, pays, resultText, returnText, roundOf, type Deal, type Round, type RoundAnswer, type TableRules } from './baccaratModel';
 
 const deal: Deal = { player: { cards: ['2S', '4S'], total: 6 }, banker: { cards: ['KS', '7S'], total: 7 }, winner: 'banker', natural: false, playerPair: false, bankerPair: false, shoe: { start: 2, end: 6, last: false } };
-const answer = (o: Partial<RoundAnswer> = {}): RoundAnswer => ({ roundId: 'r2', sequence: 2, state: 'OPEN', closesAt: 'c', serverTime: 't', commitment: null, clientSeed: null, serverSeed: null, results: null, shoe: { roundId: 'r1', start: 2, commitment: 'c'.repeat(64), finished: false, preparing: false }, ...o });
+const answer = (o: Partial<RoundAnswer> = {}): RoundAnswer => ({ configKey: 'bac', configVersion: 1, roundId: 'r2', sequence: 2, state: 'OPEN', closesAt: 'c', serverTime: 't', commitment: null, clientSeed: null, serverSeed: null, results: null, shoe: { roundId: 'r1', start: 2, commitment: 'c'.repeat(64), finished: false, preparing: false }, ...o });
 const round = (o: Partial<Round> = {}): Round => ({ ...roundOf(answer()), ...o });
-const rules = (game: object = {}, types: readonly string[] = BET_TYPES): TableRules => ({ rules: RulesSchema.parse(game) as never, limits: { DEMO: Object.fromEntries(types.map((t) => [t, { min: '100', max: '5000' }])) }, rtp: [{ betType: 'banker', returned: '98942', staked: '100000' }] });
+const rules = (game: object = {}, types: readonly string[] = BET_TYPES): TableRules => ({ configKey: 'bac', configVersion: 1, rules: RulesSchema.parse(game) as never, limits: { DEMO: Object.fromEntries(types.map((t) => [t, { min: '100', max: '5000' }])) }, rtp: [{ betType: 'banker', returned: '98942', staked: '100000' }] });
 
 describe('a round', () => {
   it('has a deal when there is a result, and a burn card when the shoe is new', () => {
@@ -21,6 +21,15 @@ describe('a round', () => {
     expect(newer(old, round({ state: 'SETTLED' }))).toMatchObject({ state: 'SETTLED', deal });
     expect(newer(old, round({ roundId: 'r1', sequence: 1 }))).toBe(old);
     expect(newer(old, round({ roundId: 'r3', sequence: 3 }))).toMatchObject({ roundId: 'r3', deal: null });
+  });
+  it('says by which version it is played, from an answer and from an event, and forgets it only with the round', () => {
+    expect(round().config).toBe('bac@1');
+    const opened = { roundId: 'r3', sequence: 3, closesAt: 'd', configKey: 'bac', configVersion: 2 };
+    expect(applyEvent(round(), 'round.opened', opened)!.config).toBe('bac@2');
+    expect(applyEvent(applyEvent(round(), 'round.opened', opened), 'round.locked', { roundId: 'r3' })!.config).toBe('bac@2');
+    const { configKey: _k, ...old } = opened;
+    expect(applyEvent(round(), 'round.opened', old)!.config, 'a gateway of before does not say').toBeNull();
+    expect(newer(round(), round({ config: null })).config).toBe('bac@1');
   });
   it('follows the events of its table', () => {
     const shoe = { roundId: 'r3', start: 0, commitment: null, preparing: true };
