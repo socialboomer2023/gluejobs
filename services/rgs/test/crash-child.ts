@@ -35,8 +35,11 @@ if (CHILD_ROLE === 'consumer') {
   class DeadlyRng extends HttpRngClient {
     override async draw(r: DrawRequest): Promise<DrawResult> { const d = await super.draw(r); if (deadly(r.spec)) countdown(); return d; }
   }
+  // It does not join the RTP group. A member that is killed keeps its partitions until its session runs out, and the test kills an engine about
+  // every second: the group would do nothing but rebalance, and the consumers that the test is about would be left without a partition.
+  const silent: Broker = { ...broker, subscribe: async () => ({ ready: async () => undefined, stop: async () => undefined }) };
   void new RgsRuntime({
-    pool, broker, games: await developmentGames(), wallet: new (draws ? HttpWalletClient : DeadlyWallet)(CHILD_WALLET!), rng: new (draws ? DeadlyRng : HttpRngClient)(CHILD_RNG!), ledger: new HttpLedgerClient(CHILD_LEDGER!), pollMs: 5, leaseMs: 500,
+    pool, broker: silent, games: await developmentGames(), wallet: new (draws ? HttpWalletClient : DeadlyWallet)(CHILD_WALLET!), rng: new (draws ? DeadlyRng : HttpRngClient)(CHILD_RNG!), ledger: new HttpLedgerClient(CHILD_LEDGER!), pollMs: 5, leaseMs: 500,
     now: (t) => new Date(t.getTime() + Number(CHILD_SKEW)),
   }).start();
 }

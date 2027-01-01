@@ -200,7 +200,7 @@ describe.skipIf(!HAS_KAFKA)('the whole platform over real Kafka', () => {
       expect(await child('bonus', dieAfter)).toBe('SIGKILL');
       expect((await state(roundId)).results).toBeNull();
       w.skewMs += 1_000;
-      expect(await child('engine', 1 + n)).toBe('SIGKILL');
+      expect(await child('engine', 1 + (n % 5))).toBe('SIGKILL');
       w.skewMs += 1_000;
       await work(roundId, (r) => r.finishedAt !== null, 'the survivor to finish the round');
       bets += 6;
