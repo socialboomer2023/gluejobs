@@ -5,6 +5,7 @@ import { Button, Field, Notice, useAction } from '../shared/ui';
 import { Actions, HandTable } from './Blackjack';
 import { applyEvent, deciding, newer, roundOf, secondsUntil, sums, totalText, type OwnSeat, type Round, type RoundAnswer } from './blackjackModel';
 import { Live } from './live';
+import { useRealityCheck } from './RealityCheck';
 import { forgetRound, openRound, useKeyed } from './requests';
 import { useSession } from './session';
 import { sumOf } from './tableShow';
@@ -27,6 +28,8 @@ export function BlackjackPage({ tableId, solo }: { tableId: string; solo: boolea
   const [seed, setSeed] = useState(newKey);
   const [error, setError] = useState<string>();
   const code = currency.currency;
+  const fail = useCallback((e: unknown) => setError(messageOf(e)), []);
+  const { look: checkSession, dialog } = useRealityCheck(fail);
   const unit = 10n ** BigInt(currency.exponent);
   const current = useRef<Round | null>(null);
   current.current = round;
@@ -46,9 +49,7 @@ export function BlackjackPage({ tableId, solo }: { tableId: string; solo: boolea
   }, [api, loadOwn, openSolo, refresh, solo, tableId, take]);
 
   useEffect(() => {
-    const fail = (e: unknown) => setError(messageOf(e));
     void load().catch(fail);
-    if (me.status === 'active') void api.post('/v1/play-session').catch(fail);
     let soon: ReturnType<typeof setTimeout> | undefined;
     const later = () => { clearTimeout(soon); soon = setTimeout(() => { const r = current.current; void Promise.all([r ? loadOwn(r.roundId) : undefined, refresh()]).catch(fail); }, 120); };
     const look = () => api.get<{ round: RoundAnswer | null }>(`/v1/tables/${tableId}/round`).then((a) => { if (a.round) take(a.round); }, () => undefined);
@@ -62,7 +63,7 @@ export function BlackjackPage({ tableId, solo }: { tableId: string; solo: boolea
     // Who sits down is not announced: while bets are taken, the table is looked at now and then.
     const often = setInterval(() => { if (!solo && current.current?.state === 'OPEN') void look(); }, 2_500);
     return () => { live.stop(); clearInterval(tick); clearInterval(often); clearTimeout(soon); };
-  }, [api, load, loadOwn, me.status, refresh, solo, tableId, take]);
+  }, [api, fail, load, loadOwn, refresh, solo, tableId, take]);
 
   const seats = useMemo(() => (own.roundId === round?.roundId ? own.seats : []), [own, round?.roundId]);
   const betting = round?.state === 'OPEN' && secondsUntil(round.closesAt, now, clock) > 0 && me.status === 'active';
@@ -80,7 +81,10 @@ export function BlackjackPage({ tableId, solo }: { tableId: string; solo: boolea
   const about = nextHand && round?.hand ? `You have ${totalText(nextHand)}, the dealer shows ${sumOf(round.hand.dealer.cards).soft ? 'an ace' : round.hand.dealer.total}.` : undefined;
 
   const keyed = useKeyed();
-  const bet = (roundId: string, seat: number) => keyed(`bet ${roundId} ${seat} ${stake}`, (betKey) => api.post(`/v1/rounds/${roundId}/bets`, { betKey, currency: code, amount: stake.toString(), selection: { seat } }));
+  const bet = async (roundId: string, seat: number) => {
+    const b = await keyed(`bet ${roundId} ${seat} ${stake}`, (betKey) => api.post(`/v1/rounds/${roundId}/bets`, { betKey, currency: code, amount: stake.toString(), selection: { seat } }));
+    if (b.realityCheckDue) void checkSession();
+  };
 
   const sit = useAction(async (seat: number) => { await bet(round!.roundId, seat); await Promise.all([loadOwn(round!.roundId), refresh()]); });
   const deal = useAction(async () => {
@@ -141,6 +145,8 @@ export function BlackjackPage({ tableId, solo }: { tableId: string; solo: boolea
             : <p className="hint">Your seed: <code data-testid="client-seed">{round.clientSeed}</code>{round.serverSeed && <><br />Seed of the server: <code data-testid="server-seed">{round.serverSeed}</code></>}</p>}
         </details>
       )}
+      {/* Nothing else can be used while it asks. So not while a hand waits for this player, whose time would run out behind it. */}
+      {next === undefined && !deal.busy && dialog}
     </div>
   );
 }
