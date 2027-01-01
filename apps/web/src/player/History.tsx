@@ -5,14 +5,15 @@ import { BET_LABELS, resultText as baccaratText, type Deal } from './baccaratMod
 import { BET_TYPES } from './blackjackModel';
 import { selectionText, type Selection } from './roulette';
 import { useSession } from './session';
+import { KIND_LABELS, resultText as wheelText, type Result } from './wheelModel';
 
-interface Bet { betId: string; currency: string; amount: string; selection: Selection & { seat?: number }; betType: string; seat?: number; state: string; payout: string | null; createdAt: string; results: { number?: number; dealer?: { total: number; blackjack: boolean }; winner?: Deal['winner'] } | null }
+interface Bet { betId: string; currency: string; amount: string; selection: Selection & { seat?: number }; betType: string; seat?: number; state: string; payout: string | null; /** Without the most that one player can win in a round. */ fullPayout?: string; createdAt: string; results: { number?: number; dealer?: { total: number; blackjack: boolean }; winner?: Deal['winner']; wheel?: Result['wheel'] } | null }
 interface Entry { id: string; kind: string; currency: string; createdAt: string; cash: string; reserved: string }
 export const KINDS: Record<string, string> = { deposit: 'Deposit', deposit_refund: 'Deposit refunded', deposit_refund_reversal: 'Refund reversed', reserve: 'Stake', settle: 'Bet settled', refund: 'Stake returned', expire: 'Stake returned', adjustment: 'Adjustment by the operator' };
 const STATES: Record<string, string> = { PENDING: 'Being placed', ACCEPTED: 'In play', SETTLED: 'Settled', VOIDED: 'Round void, stake returned', REJECTED: 'Refused', CANCELLING: 'Being returned', CANCELLED: 'Returned' };
 
-const betText = (b: Bet): string => (b.seat === undefined ? BET_LABELS[b.betType] ?? selectionText(b.selection) : `${BET_TYPES[b.betType] ?? b.betType}, seat ${b.seat + 1}`);
-const resultText = ({ results: r, state }: Bet): string | number | undefined => (r?.winner ? baccaratText(r as unknown as Deal) : undefined) ?? r?.number ?? (r?.dealer ? `Dealer ${r.dealer.blackjack ? 'blackjack' : r.dealer.total}` : STATES[state]);
+const betText = (b: Bet): string => (b.seat === undefined ? BET_LABELS[b.betType] ?? (KIND_LABELS as Record<string, string>)[b.betType] ?? selectionText(b.selection) : `${BET_TYPES[b.betType] ?? b.betType}, seat ${b.seat + 1}`);
+const resultText = ({ results: r, state }: Bet): string | number | undefined => (r?.winner ? baccaratText(r as unknown as Deal) : r?.wheel ? wheelText(r as unknown as Result) : undefined) ?? r?.number ?? (r?.dealer ? `Dealer ${r.dealer.blackjack ? 'blackjack' : r.dealer.total}` : STATES[state]);
 
 export function History() {
   const { api, balances } = useSession();
@@ -33,7 +34,7 @@ export function History() {
       {items.length > 0 && (
         <div className="scroll"><table>
           <thead><tr><th scope="col">When</th><th scope="col">Bet</th><th scope="col" className="number">Stake</th><th scope="col">Result</th><th scope="col" className="number">Paid</th></tr></thead>
-          <tbody>{items.map((b) => <tr key={b.betId}><td>{when(b.createdAt)}</td><td>{betText(b)}</td><td className="number">{moneyText(b.amount, exponent(b.currency), b.currency)}</td><td>{resultText(b)}</td><td className="number">{b.payout === null ? '' : moneyText(b.payout, exponent(b.currency), b.currency)}</td></tr>)}</tbody>
+          <tbody>{items.map((b) => <tr key={b.betId}><td>{when(b.createdAt)}</td><td>{betText(b)}</td><td className="number">{moneyText(b.amount, exponent(b.currency), b.currency)}</td><td>{resultText(b)}</td><td className="number">{b.payout === null ? '' : moneyText(b.payout, exponent(b.currency), b.currency)}{b.fullPayout && <span className="hint"><br />the most in a round, instead of {moneyText(b.fullPayout, exponent(b.currency), b.currency)}</span>}</td></tr>)}</tbody>
         </table></div>
       )}
       {cursor && <Button busy={more.busy} onClick={() => void more.go()}>Show older bets</Button>}

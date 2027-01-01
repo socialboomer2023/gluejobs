@@ -1,4 +1,4 @@
-export type Sound = 'card' | 'chips' | 'shuffle';
+export type Sound = 'card' | 'chips' | 'shuffle' | 'wheel';
 
 /** Noise that is always the same, from a shift register: sound needs no chance either. */
 export function noise(length: number): Float32Array<ArrayBuffer> {
@@ -21,6 +21,8 @@ export class TableSounds {
     const at = ctx.currentTime;
     if (sound === 'card') this.swish(ctx, at, 0.09, 2_400, 0.16);
     else if (sound === 'shuffle') for (let i = 0; i < 14; i++) this.swish(ctx, at + i * 0.055, 0.03, 3_200 + (i % 3) * 300, 0.09);
+    // Pegs at a flapper, slower and slower.
+    else if (sound === 'wheel') for (let i = 0; i < 18; i++) this.clink(ctx, at + 0.05 * i + 0.0035 * i * i, 900);
     else for (let i = 0; i < 4; i++) this.clink(ctx, at + i * 0.08, 2_600 + (i % 2) * 420);
   }
   close(): void { void this.ctx?.close().catch(() => undefined); this.ctx = undefined; this.hiss = undefined; }

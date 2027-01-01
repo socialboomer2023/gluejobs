@@ -72,7 +72,7 @@ export function useShow<R, B extends BaseBeat>(round: R | null, script: Script<R
   useEffect(() => () => { sounds.current?.close(); sounds.current = undefined; }, []);
   useEffect(() => {
     if (!sound || instant || now.ms === 0) return;
-    const what = now.pose === 'shuffling' ? 'shuffle' : now.paying ? 'chips' : now.flying || now.pose === 'playing' ? 'card' : null;
+    const what = now.sound ?? (now.pose === 'shuffling' ? 'shuffle' : now.paying ? 'chips' : now.flying || now.pose === 'playing' ? 'card' : null);
     if (what) (sounds.current ??= new TableSounds()).play(what);
   }, [now, sound, instant]);
 

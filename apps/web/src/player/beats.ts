@@ -1,8 +1,11 @@
+import type { Sound } from './tableSounds';
+
 /**
  * What is seen at a table, one beat after the other. It only ever lags behind what the server has told and never runs ahead, and nothing
  * waits for it: decisions go by the round itself. Every game makes its own beats; how they follow each other is the same for all.
  */
-export type Pose = 'idle' | 'shuffling' | 'no-more-bets' | 'dealing' | 'waiting' | 'playing' | 'paying';
+/** The last three are those of a presenter: they turn a wheel, point at something, and are glad with the winners. */
+export type Pose = 'idle' | 'shuffling' | 'no-more-bets' | 'dealing' | 'waiting' | 'playing' | 'paying' | 'spinning' | 'presenting' | 'cheering';
 /** Null: face down. Nothing here knows what it is. */
 export type ShownCard = string | null;
 export interface BaseBeat {
@@ -14,6 +17,8 @@ export interface BaseBeat {
   flying?: unknown;
   /** Chips go to the winners and to the dealer now. */
   paying?: true;
+  /** What is heard, if it is not what goes with the pose. */
+  sound?: Sound;
 }
 export interface Show<R, B extends BaseBeat> { round: R | null; now: B; queue: B[] }
 

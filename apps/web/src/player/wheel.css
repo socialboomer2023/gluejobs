@@ -1,0 +1,33 @@
+/* ---- the money wheel ---- */
+.studio { background: radial-gradient(circle at 50% 30%, #6b3a8f, #2a1740 70%); }
+.host { text-align: center; } .host .dealer-figure { width: min(100%, 300px); }
+.wheel-stage { display: grid; justify-items: center; gap: .5rem; } .wheel { display: block; width: min(100%, 440px); height: auto; } .turning { transform-box: view-box; transform-origin: 0 0; }
+.wheel .segment path, .wheel .grand-segment path { stroke: #fff; stroke-width: .8; } .wheel text { font: 700 9px system-ui, sans-serif; fill: #fff; text-anchor: start; } .wheel.grand text { font-size: 8.5px; }
+.number_1 { --kind: #2b6cb0; } .number_2 { --kind: #8a6d00; } .number_5 { --kind: #b83280; } .number_10 { --kind: #5a3ea6; } .coin_flip { --kind: #1f5fd0; } .target_hunt { --kind: #1b7a45; } .pachinko { --kind: #a13d8e; } .grand_wheel { --kind: #b3321f; }
+.segment path { fill: var(--kind); } .grand-segment path { fill: #7a2f9a; } .grand-segment.c1 path { fill: #2b6cb0; } .grand-segment.c2 path { fill: #b83280; } .grand-segment.c3 path { fill: #1b7a45; } .grand-segment.times path { fill: #b3321f; }
+.top-slot { display: inline-flex; gap: .4rem; padding: .4rem; border-radius: 12px; background: #f0c75e; } .reel { min-width: 7.5rem; text-align: center; background: #1d1030; color: #fff; font-weight: 700; border-radius: 8px; padding: .35rem .6rem; } .reel + .reel { min-width: 4rem; } .top-slot.hit { box-shadow: 0 0 0 4px #fff; }
+.bonus-stage { margin: 1rem auto; max-width: 560px; padding: .8rem; border: 2px solid var(--kind); border-radius: 12px; background: #150b22; text-align: center; }
+.coin-scene { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; justify-items: stretch; } .coin-side { margin: 0; padding: .6rem; border-radius: 10px; display: grid; } .coin-side strong { font-size: 1.6rem; } .coin-side.red { --c: #b3261e; background: #b3261e; } .coin-side.blue { background: #1f5fd0; } .coin-side.chosen { box-shadow: 0 0 0 4px #f0c75e; }
+.coin { grid-column: 1 / -1; justify-self: center; width: 110px; } .coin .rim { fill: #f0c75e; } .coin .face { fill: #6b5b7d; } .coin.red .face { fill: #b3261e; } .coin.blue .face { fill: #1f5fd0; }
+.hunt-grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 4px; } .target { font: 700 .8rem system-ui, sans-serif; aspect-ratio: 1; min-width: 0; padding: 0; border-radius: 6px; border: 1px solid #ffffff50; background: #1b7a45; color: #fff; display: grid; place-items: center; cursor: pointer; } .target:disabled { cursor: default; } .target svg { width: 62%; fill: #f0c75e; } .target.picked { box-shadow: 0 0 0 2px #fff; } .target.open { background: #23342a; } .target.drawn { background: #b3321f; box-shadow: 0 0 0 3px #f0c75e; }
+.puck-scene { width: 100%; height: auto; } .slot rect { fill: #a13d8e; } .slot.times rect { fill: #b3321f; } .slot.hit rect { fill: #f0c75e; } .slot text { font: 700 8.5px system-ui, sans-serif; fill: #fff; text-anchor: middle; } .slot.hit text { fill: #1d1030; } .puck { fill: #fff; stroke: #b3321f; stroke-width: 2; }
+.grand-scene .wheel { width: min(100%, 400px); margin: 0 auto; } .flapper { opacity: .35; stroke: #fff; stroke-width: 1.5; } .flapper.counts { opacity: 1; }
+.wheel-areas { display: grid; grid-template-columns: repeat(4, 1fr); gap: .5rem; margin-top: 1rem; } .wheel-area { display: grid; gap: .1rem; align-content: start; justify-items: center; min-width: 0; min-height: 92px; padding: .5rem .25rem; border-radius: 10px; border: 2px solid #ffffff60; background: var(--kind); color: #fff; font: inherit; cursor: pointer; }
+.wheel-area:hover:enabled { filter: brightness(1.15); } .wheel-area:disabled { cursor: default; } .wheel-area.won { border-color: #f0c75e; box-shadow: 0 0 0 3px #f0c75e; } .wheel-area .name { font-weight: 700; } .wheel-area .odds { font-size: .78rem; } .wheel-area .amounts { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; min-height: 26px; font-variant-numeric: tabular-nums; } .wheel-area .staged { font-weight: 700; margin-left: .3rem; text-decoration: underline; }
+.wheel-page .controls { position: static; } .wheel-page [data-testid="outcome"] { min-height: 1.5rem; margin: .2rem 0 0; }
+.strip { list-style: none; display: flex; flex-wrap: wrap; gap: .35rem; padding: 0; margin: 0 0 .8rem; } .strip li { display: grid; justify-items: center; font-size: .75rem; } .kind-mark { background: var(--kind); color: #fff; font-weight: 700; font-size: .78rem; border-radius: 6px; padding: .2rem .45rem; min-width: 30px; text-align: center; } .wheel-page caption { text-align: left; }
+
+/* The presenter: the same figure as at the tables, in another dress. */
+.pose-spinning .right .forearm { transform: rotate(118deg); } .pose-spinning .right .upper-arm { transform: rotate(-26deg); } .pose-presenting .left .forearm { transform: rotate(122deg); } .pose-presenting .left .upper-arm { transform: rotate(8deg); } .pose-cheering .forearm { transform: rotate(140deg); } .pose-cheering .upper-arm { transform: rotate(38deg); } .pose-cheering .dealer-mouth { transform: translateY(1.5px); }
+
+@media (max-width: 759px) { .hunt-grid { grid-template-columns: repeat(8, 1fr); } .wheel-areas { gap: .35rem; } .wheel-area { padding: .4rem .1rem; } .wheel-area .name { font-size: .86rem; line-height: 1.15; } .wheel-area .odds { font-size: .7rem; } .studio { padding: .6rem; } .reel { min-width: 6.5rem; } }
+@media (prefers-reduced-motion: no-preference) {
+  .moving .in-the-air { animation: coin .5s linear infinite; } .moving .top-slot.turning .reel { animation: reel .25s ease-in-out infinite alternate; }
+  .moving .pose-spinning .right .forearm { animation: push .7s ease-in-out infinite alternate; } .moving .pose-cheering .arm { animation: cheer .5s ease-in-out infinite alternate; }
+}
+@keyframes coin { 0% { transform: rotateX(0); } 50% { transform: translateY(-26px) rotateX(180deg); } 100% { transform: rotateX(360deg); } }
+@keyframes reel { from { opacity: .55; } to { opacity: 1; } }
+@keyframes push { from { transform: rotate(130deg); } to { transform: rotate(72deg); } }
+@keyframes cheer { from { translate: 0 0; } to { translate: 0 -5px; } }
+
+@media (min-width: 900px) { .stages { display: flex; align-items: center; justify-content: center; gap: 1.2rem; } .stages > .wheel-stage { flex: 0 1 440px; } .stages > .bonus-stage { flex: 1 1 0; margin: 0; } }

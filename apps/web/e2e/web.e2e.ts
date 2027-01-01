@@ -517,6 +517,121 @@ describe('baccarat', () => {
   });
 });
 
+describe('the money wheel', () => {
+  const spot = (p: Page, kind: string) => p.locator(`[data-spot="${kind}"]`);
+  /** When a text was in the page for the first time, in words or in names, counted in what the presenter had said by then. */
+  const watchWords = (p: Page, secrets: string[]) => p.evaluate((words) => {
+    const w = window as unknown as { wheel: { said: string[]; first: Record<string, string> } };
+    w.wheel = { said: [], first: {} };
+    const look = () => {
+      const says = document.querySelector('[data-testid="dealer-says"]')?.textContent ?? '';
+      if (w.wheel.said.at(-1) !== says) w.wheel.said.push(says);
+      const felt = document.querySelector('.felt')!;
+      const all = `${felt.textContent} ${[...felt.querySelectorAll('[aria-label]')].map((e) => e.getAttribute('aria-label')).join(' ')} ${[...felt.querySelectorAll('[data-stopped]')].map((e) => `stopped:${e.getAttribute('data-stopped')}`).join(' ')}`;
+      for (const s of words) if (!(s in w.wheel.first) && all.includes(s)) w.wheel.first[s] = says;
+    };
+    new MutationObserver(look).observe(document.querySelector('.felt')!, { subtree: true, childList: true, attributes: true, characterData: true });
+  }, secrets);
+  const words = (p: Page) => p.evaluate(() => (window as unknown as { wheel: { said: string[]; first: Record<string, string> } }).wheel);
+  /** What is written on the segment that lies at `degrees` from the top of a wheel, as the browser has drawn it. */
+  const segmentAt = (p: Page, wheel: string, degrees: number) => p.evaluate(([selector, angle]) => {
+    const svg = document.querySelector<SVGSVGElement>(selector)!;
+    svg.scrollIntoView({ block: 'center' });
+    const at = new DOMPoint(100 * Math.sin((angle * Math.PI) / 180), -100 * Math.cos((angle * Math.PI) / 180)).matrixTransform(svg.getScreenCTM()!);
+    return document.elementsFromPoint(at.x, at.y).map((e) => e.closest('.segment, .grand-segment')).find(Boolean)?.textContent ?? null;
+  }, [wheel, degrees] as const);
+  const row = Array.from({ length: 16 }, (_, i) => i);
+  const cells = Array.from({ length: 48 }, (_, i) => i);
+
+  const scenes: [string, string, object, { bet: string; pays: string; first: [string, RegExp][] }][] = [
+    ['coin', 'coin_flip', { coin_red: [9], coin_blue: [10], coin_side: [1], top_slot_segment: [4], top_slot_multiplier: [1] }, { bet: 'Coin Flip', pays: '301.00', first: [['50 ×', /^Red is worth 50$/], ['100 ×', /^Blue is worth 100$/], ['stopped:coin_flip', /The bonus begins$|^Coin Flip: each/]] }],
+    ['hunt', 'target_hunt', { hunt_grid: [cells], hunt_target: [47] }, { bet: 'Target Hunt', pays: '251.00', first: [['Target 48, drawn', /^That one!$/], ['Target 48, 250, drawn', /^It hides 250$/]] }],
+    ['puck', 'pachinko', { pachinko_slots: [row], pachinko_drop: [14, 15, 13] }, { bet: 'Pachinko', pays: '261.00', first: [['260!', /^260!$/]] }],
+    ['grand', 'grand_wheel', { grand_flapper: [2], grand_spin: [9, 0] }, { bet: 'Grand Wheel', pays: '401.00', first: [['It points at 200', /^$/], ['400!', /^400!$/]] }],
+  ];
+  it.each(scenes)('%s: from the chip to the bonus to the balance, on a phone and on a desk, and nothing before its time', async (name, kind, script, { bet, pays, first }) => {
+    for (const width of [1280, 390]) {
+      const tableId = `wheel-${name}-${width}`;
+      const p = await page({ viewport: { width, height: 950 } });
+      const { playerId } = await register(p);
+      await deposit(p, /4242 4242 4242 4242/, '50');
+      await balance(p, '50.00 DEMO');
+      await platform.scriptedWheel(tableId, kind as never, script, { windowMs: 9_000, pauseMs: 12_000, show: { spinMs: 6_000 } });
+      await p.goto(`${base}/#/table/${tableId}`);
+      await p.getByTestId('round-state').getByText(/Place your bets: [4-9] s/).waitFor();
+      await platform.operator('PATCH', `/v1/tables/${tableId}`, { actor: 'test', status: 'closed' });
+      await watchWords(p, first.map(([s]) => s));
+      await spot(p, kind).click();
+      await spot(p, 'number_1').click();
+      await p.getByRole('button', { name: 'Place bets: 2.00 DEMO' }).click();
+      await p.getByText('2 bets placed. Good luck!').waitFor();
+      await balance(p, '48.00 DEMO');
+      expect(await sideways(p)).toBe(true);
+      await shot(p, `${tableId}-bets`);
+      await pose(p, 'spinning');
+      await shot(p, `${tableId}-spin`);
+      await p.getByTestId('bonus-stage').waitFor();
+      expect(await segmentAt(p, '.wheel-stage svg.wheel', 0), 'the wheel stands where the server said').toBe({ coin_flip: 'COIN', target_hunt: 'HUNT', pachinko: 'PUCK', grand_wheel: 'GRAND' }[kind]);
+      if (kind === 'target_hunt') {
+        await p.getByRole('button', { name: 'Target 3', exact: true }).click();
+        await p.getByText('your choice changes nothing').waitFor();
+      }
+      await shot(p, `${tableId}-bonus`);
+      expect(await p.getByTestId('balance').textContent(), 'the balance does not tell it').toBe('48.00 DEMO');
+      if (kind === 'pachinko') { await p.getByTestId('dealer-says').getByText('The puck drops').waitFor(); await p.waitForTimeout(1_200); await shot(p, `${tableId}-falling`); }
+      await p.getByTestId('outcome').getByText(`You get ${pays} DEMO`).waitFor({ timeout: 40_000 });
+      const seen = await words(p);
+      for (const [text, when] of first) if (text in seen.first) expect(seen.first[text], `${text} in ${JSON.stringify(seen)}`).toMatch(when);
+      expect(seen.said.filter((s) => first.some(([, when]) => when.test(s))).length, JSON.stringify(seen)).toBeGreaterThan(0);
+      if (kind === 'grand_wheel') expect(await segmentAt(p, '.grand-scene svg.wheel', 70)).toBe('400');
+      await balance(p, `${(48 + Number(pays)).toFixed(2)} DEMO`);
+      expect(await sideways(p)).toBe(true);
+      await shot(p, `${tableId}-result`);
+      const headers = createServiceIdentity('operator', serviceKey(platform.secrets, 'operator')).headersFor('ledger')();
+      expect(((await (await fetch(`http://127.0.0.1:${platform.ports.ledger}/v1/balances/DEMO/${encodeURIComponent(`player:${playerId}:cash`)}`, { headers })).json()) as any).balance).toBe(String(Math.round((48 + Number(pays)) * 100)));
+      await p.getByRole('link', { name: 'History' }).click();
+      await p.getByRole('cell', { name: new RegExp(`^${bet} pays`) }).first().waitFor();
+    }
+  }, 240_000);
+
+  it('without motion everything that was told is there at once, and nothing moves', async () => {
+    await platform.scriptedWheel('wheel-still', 'pachinko', { pachinko_slots: [row], pachinko_drop: [14, 0] }, { windowMs: 5_000, pauseMs: 15_000, show: { spinMs: 1_500 } });
+    const p = await page({ viewport: { width: 1280, height: 950 }, reducedMotion: 'reduce' });
+    await register(p);
+    await p.goto(`${base}/#/table/wheel-still`);
+    await p.getByTestId('bonus-stage').waitFor({ timeout: 40_000 });
+    await p.getByTestId('dealer-says').getByText('Pachinko pays 6 to 1').waitFor();
+    expect(await p.evaluate(() => document.querySelector('.felt')!.getAnimations({ subtree: true }).length)).toBe(0);
+    expect(await segmentAt(p, '.wheel-stage svg.wheel', 0)).toBe('PUCK');
+    await shot(p, 'wheel-still');
+    await platform.operator('PATCH', '/v1/tables/wheel-still', { actor: 'test', status: 'closed' });
+  }, 120_000);
+
+  it('at the demo table two people see the same round, and the list of results outlives a reload', async () => {
+    const both = await Promise.all([1280, 390].map(async (width) => {
+      const p = await page({ viewport: { width, height: 950 } });
+      await register(p);
+      await p.goto(`${base}/#/`);
+      await p.getByRole('link', { name: /One wheel with a presenter/ }).click();
+      return p;
+    }));
+    await Promise.all(both.map((p) => p.getByTestId('round-state').getByText(/Place your bets: [4-9] s/).waitFor({ timeout: 90_000 })));
+    await Promise.all(both.map((p) => p.getByTestId('dealer-says').getByText(/pays \d+ to 1/).waitFor({ timeout: 90_000 })));
+    const said = await Promise.all(both.map((p) => p.getByTestId('dealer-says').textContent()));
+    expect(said[0]).toBe(said[1]);
+    const p = both[1]!;
+    expect(await p.getByTestId('strip').locator('li').first().getAttribute('aria-label')).toBe(said[1]);
+    const before = await p.getByTestId('strip').locator('li').count();
+    await p.reload();
+    await expect.poll(() => p.getByTestId('strip').locator('li').count(), { timeout: 20_000 }).toBeGreaterThanOrEqual(before);
+    await p.getByText('Rules, limits and returns').click();
+    expect(await p.getByTestId('returns').textContent()).toMatch(/Grand Wheel10 to 20000 to 1.*94\.\d\d %/);
+    await p.getByText(/One player gets at most 500,000\.00 DEMO/).waitFor();
+    expect(await sideways(p)).toBe(true);
+    await shot(p, 'wheel-live-390');
+  }, 240_000);
+});
+
 describe('operators', () => {
   it('one finds a player by id and adds money; a large amount waits for a second person', async () => {
     const player = await page();

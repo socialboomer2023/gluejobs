@@ -5,12 +5,13 @@ import { Button, Notice, useLoaded, useRoute } from '../shared/ui';
 import { Auth } from './Auth';
 import { Deposit } from './Deposit';
 import { History } from './History';
-import { Lobby, isBaccarat, isBlackjack, type TableInfo } from './Lobby';
+import { Lobby, isBaccarat, isBlackjack, isWheel, type TableInfo } from './Lobby';
 import { Safer } from './Safer';
 import { SessionContext, useSession, type Balance, type Profile, type Session } from './session';
 import { BaccaratPage } from './BaccaratPage';
 import { BlackjackPage } from './BlackjackPage';
 import { TablePage } from './TablePage';
+import { WheelPage } from './WheelPage';
 
 const PAGES = [['', 'Lobby'], ['deposit', 'Deposit'], ['history', 'History'], ['safer', 'Safer gambling']] as const;
 
@@ -22,6 +23,7 @@ function Table({ tableId }: { tableId: string }) {
   if (!data) return <p role="status">Loading …</p>;
   const t = data.tables.find((x) => x.tableId === tableId);
   if (!t) return <Notice kind="warning">There is no such table.</Notice>;
+  if (isWheel(t)) return <WheelPage tableId={tableId} />;
   if (isBaccarat(t)) return <BaccaratPage tableId={tableId} solo={t.mode === 'instant'} />;
   return isBlackjack(t) ? <BlackjackPage tableId={tableId} solo={t.mode === 'instant'} /> : <TablePage tableId={tableId} />;
 }

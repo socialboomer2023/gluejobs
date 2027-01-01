@@ -1,14 +1,17 @@
 import { Notice, useLoaded } from '../shared/ui';
 import { useSession } from './session';
+import { WHEEL_TITLE } from './wheelModel';
 
 export interface TableInfo { tableId: string; gameId: string; mode: 'live' | 'instant'; status: 'open' | 'closed'; bettingWindowMs: number; pausedAt: string | null }
 
 export const isBlackjack = (t: Pick<TableInfo, 'gameId'>): boolean => t.gameId.startsWith('blackjack');
 export const isBaccarat = (t: Pick<TableInfo, 'gameId'>): boolean => t.gameId.startsWith('baccarat');
-const nameOf = (t: TableInfo): string => (isBlackjack(t) ? 'Blackjack' : isBaccarat(t) ? 'Baccarat' : 'European Roulette');
+export const isWheel = (t: Pick<TableInfo, 'gameId'>): boolean => t.gameId.startsWith('money-wheel');
+const nameOf = (t: TableInfo): string => (isWheel(t) ? WHEEL_TITLE : isBlackjack(t) ? 'Blackjack' : isBaccarat(t) ? 'Baccarat' : 'European Roulette');
 function aboutOf(t: TableInfo): string {
   if (t.pausedAt) return 'Paused at the moment';
   if (t.mode === 'instant') return `A ${isBlackjack(t) ? 'hand' : 'round'} whenever you like, with cards that you can check`;
+  if (isWheel(t)) return 'One wheel with a presenter, a top slot and four bonus rounds';
   if (isBlackjack(t)) return 'Five seats, a new shoe for every round';
   return isBaccarat(t) ? 'Eight decks, one shoe for many rounds, bound before the first bet' : `A new round about every ${Math.round(t.bettingWindowMs / 1000) + 8} seconds`;
 }
