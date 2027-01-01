@@ -44,6 +44,24 @@ describe('a live table over HTTP', () => {
     expect((await call('GET', '/v1/rtp')).json()).toEqual({ totals: [] });
   });
 
+  it('a table of baccarat: bound shoe, bets by name, results for the scoreboard', async () => {
+    const { tableId, shoeId } = await k.shoeTable(await k.baccarat());
+    k.cards('A 3 2S KS 4S 7S 9H');
+    await k.service.advancer.advance(shoeId);
+    const roundId = await k.nextRound(tableId);
+    const { round } = (await call('GET', `/v1/tables/${tableId}/round`)).json();
+    expect(round).toMatchObject({ roundId, state: 'OPEN', draws: [], shoe: { roundId: shoeId, start: 2, commitment: expect.stringMatching(/^[0-9a-f]{64}$/), finished: false, preparing: false } });
+    const p = k.player(1_000n);
+    expect((await call('POST', `/v1/rounds/${roundId}/bets`, bet({ playerId: p, selection: { type: 'banker' } }))).json()).toMatchObject({ state: 'ACCEPTED', betType: 'banker' });
+    expect((await call('POST', `/v1/rounds/${roundId}/bets`, bet({ playerId: p, betKey: 'k2', amount: '110', selection: { type: 'banker' } }))).statusCode).toBe(400);
+    await k.finish(roundId);
+    k.skewMs = 0;
+    const { results } = (await call('GET', `/v1/tables/${tableId}/results`)).json();
+    expect(results).toMatchObject([{ roundId: shoeId, results: { burn: { card: 'AS', count: 1 } } }, { roundId, results: { winner: 'banker', player: { total: 6 }, banker: { total: 7 } } }]);
+    expect(JSON.stringify(results)).not.toContain(p);
+    for (const t of ['solo', 'none', 'NOT%20ONE']) expect([404, 400]).toContain((await call('GET', `/v1/tables/${t}/results`)).statusCode);
+  });
+
   it('a round for one player is shown to that player, one at a table to everybody', async () => {
     const [a, b] = [k.player(), k.player()];
     const { roundId } = (await call('POST', '/v1/instant-rounds', { playerId: a, roundKey: 'view', tableId: 'solo' })).json();

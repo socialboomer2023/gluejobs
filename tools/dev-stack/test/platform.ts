@@ -34,7 +34,12 @@ export async function startPlatform(label: string, o: { only?: Partial<Record<Ap
       await operator('POST', '/v1/game-configs', { configKey: tableId, version: 1, gameId: 'blackjack-scripted', gameVersion: '1.0.0', createdBy: 'test', config: { rtpBounds: { minBps: 9_000, maxBps: 9_975 }, currencies: { DEMO: limits }, game: { decks: 6, seats: 1, surrender: 'late', script: script.split(' ') } } });
       await operator('POST', '/v1/tables', { tableId, configKey: tableId, mode: 'instant', bettingWindowMs: 600_000, drawDeadlineMs: 60_000, decisionMs: 60_000, actor: 'test' });
     };
-    return { dbs, secrets, log, ports, envs, people, stop, operator, scriptedTable };
+    /** A table of baccarat for one player at which every shoe begins with the given cards, the first of which says how many are burned. */
+    const scriptedBaccarat = async (tableId: string, script: string) => {
+      await operator('POST', '/v1/game-configs', { configKey: tableId, version: 1, gameId: 'baccarat-scripted', gameVersion: '1.0.0', createdBy: 'test', config: { currencies: { DEMO: { exposureCap: '100000000', limits: { default: { min: '100', max: '50000' } } } }, game: { eitherPairPays: 5, script: script.split(' ') } } });
+      await operator('POST', '/v1/tables', { tableId, configKey: tableId, mode: 'instant', bettingWindowMs: 600_000, drawDeadlineMs: 60_000, actor: 'test' });
+    };
+    return { dbs, secrets, log, ports, envs, people, stop, operator, scriptedTable, scriptedBaccarat };
   } catch (e) { await stop(); throw e; }
 }
 export type Platform = Awaited<ReturnType<typeof startPlatform>>;

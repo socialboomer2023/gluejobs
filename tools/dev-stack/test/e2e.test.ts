@@ -63,9 +63,10 @@ describe('the platform', () => {
       gateway: `http://127.0.0.1:${ports.gateway}`, backoffice: `http://127.0.0.1:${ports.backoffice}`, origin, admin: people.admin!, approver: people.approver!, say: (l) => lines.push(l),
       ledgerAudit: (c) => operatorCall('ledger', `/v1/audit/${c}`),
     });
-    expect(lines).toHaveLength(6);
+    expect(lines).toHaveLength(7);
     expect(lines[3]).toContain('played a hand of blackjack');
-    expect(lines[4]).toContain('added 12.34 alone and 200.00 with a second person');
+    expect(lines[4]).toContain('played a round of baccarat');
+    expect(lines[5]).toContain('added 12.34 alone and 200.00 with a second person');
   }, 60_000);
 
   it('an exclusion holds everywhere: no deposit, no bet, and a credit only as an exception', async () => {
@@ -281,6 +282,97 @@ describe('blackjack', () => {
     expect(JSON.stringify(watched)).not.toMatch(new RegExp(`${a.playerId}|${b.playerId}|"(playerId|stakes?|amount|payout)"`));
     expect(results.seats.map((s: any) => s.seat)).toEqual([1, 3]);
   }, 90_000);
+});
+
+describe('baccarat', () => {
+  const place = (token: string, roundId: string, type: string, amount = '1000') => http('gateway', 'POST', `/v1/rounds/${roundId}/bets`, token, { betKey: randomUUID(), currency: 'DEMO', amount, selection: { type } });
+  const verified = async (roundId: string) => {
+    let v: any;
+    await until(async () => { v = await platform.operator('POST', `/v1/audit/rounds/${roundId}/verify`, {}); return v.finished; }, 'the round to be finished');
+    expect(v).toMatchObject({ ok: true, problems: [], unchecked: [] });
+  };
+  const open = async (token: string, tableId: string): Promise<string> => { const r = await http('gateway', 'POST', '/v1/instant-rounds', token, { roundKey: randomUUID(), tableId }); expect(r.status, JSON.stringify(r.body)).toBe(200); return r.body.roundId; };
+
+  it('every bet moves real money as the cards say, commission included, and the round verifies', async () => {
+    // One card is burned. Player 5 and a ten; banker 4, who stands against a ten: 5 to 4. Then the banker with 7 to 6, and a tie with two pairs.
+    await platform.scriptedBaccarat('bac-player', 'AS 2S 2H TD 3H 4D KS');
+    await platform.scriptedBaccarat('bac-banker', 'AS 2S 3H TD 3D 7D');
+    await platform.scriptedBaccarat('bac-tie', 'AS 2S 3H KD 3D KC 6D');
+    const p = await register();
+    expect((await p.deposit('20000')).state).toBe('CREDITED');
+    let cash = 20_000n;
+    const play = async (tableId: string, expected: Record<string, bigint>, result: object) => {
+      const roundId = await open(p.token, tableId);
+      for (const type of Object.keys(expected)) expect((await place(p.token, roundId, type)).status, type).toBe(201);
+      expect((await http('gateway', 'POST', `/v1/rounds/${roundId}/play`, p.token, { clientSeed: 'mine' })).body.results).toMatchObject(result);
+      cash += Object.values(expected).reduce((a, b) => a + b - 1_000n, 0n);
+      await until(async () => (await p.cash()) === cash, `the payouts of ${tableId}`);
+      await verified(roundId);
+    };
+    await play('bac-player', { player: 2_000n, banker: 0n, tie: 0n }, { player: { cards: ['2H', '3H', 'KS'], total: 5 }, banker: { cards: ['TD', '4D'], total: 4 }, winner: 'player' });
+    await play('bac-banker', { player: 0n, banker: 1_950n }, { player: { total: 6 }, banker: { total: 7 }, winner: 'banker', playerPair: true });
+    await play('bac-tie', { player: 1_000n, banker: 1_000n, tie: 9_000n, player_pair: 12_000n, banker_pair: 12_000n, either_pair: 6_000n }, { player: { total: 6 }, banker: { cards: ['KD', 'KC', '6D'], total: 6 }, winner: 'tie', playerPair: true, bankerPair: true });
+  }, 60_000);
+
+  it('limits and an exclusion hold for it', async () => {
+    const p = await register();
+    expect((await p.deposit('10000')).state).toBe('CREDITED');
+    const roundId = await open(p.token, 'baccarat-solo');
+    expect(await place(p.token, roundId, 'banker', '130')).toMatchObject({ status: 400, body: { error: { detail: { reason: 'a stake on the banker must be a multiple of 20' } } } });
+    expect(await place(p.token, roundId, 'player', '50')).toMatchObject({ status: 403, body: { error: { detail: { rule: 'bet_min' } } } });
+    expect((await http('gateway', 'PUT', '/v1/limits', p.token, { currency: 'DEMO', kind: 'wager', period: 'day', amount: '1500' })).status).toBe(200);
+    expect((await place(p.token, roundId, 'player')).status).toBe(201);
+    expect(await place(p.token, roundId, 'banker')).toMatchObject({ status: 403, body: { error: { detail: { rule: 'wager_limit' } } } });
+    expect((await http('gateway', 'POST', '/v1/self-exclusion', p.token, { days: 7, confirm: true })).body.status).toBe('self_excluded');
+    await until(async () => (await p.deposit('100')).state === 'DECLINED', 'the exclusion to arrive at the rules');
+    expect(await place(p.token, roundId, 'player', '100')).toMatchObject({ status: 403, body: { error: { code: 'RULE_VIOLATION' } } });
+  }, 60_000);
+
+  it('nobody but the player can see a round for one player, and nobody at all a card of the live table that is still to come', async () => {
+    const [a, b] = [await register(), await register()];
+    for (const p of [a, b]) expect((await p.deposit('10000')).state).toBe('CREDITED');
+    const { ticket } = (await http('gateway', 'POST', '/v1/realtime/ticket', b.token, {})).body;
+    const heard: any[] = [];
+    const socket = new WebSocket(`ws://127.0.0.1:${ports.gateway}/v1/realtime?ticket=${ticket}`, { headers: { origin } } as never);
+    socket.addEventListener('message', (m) => heard.push(JSON.parse(String(m.data))));
+    try {
+      await until(async () => heard.some((m) => m.type === 'hello'), 'the live connection');
+      for (const channel of ['table:baccarat-solo', 'table:baccarat-live']) socket.send(JSON.stringify({ type: 'subscribe', channel }));
+      await until(async () => heard.filter((m) => m.type === 'subscribed' && m.channel.startsWith('table:')).length === 2, 'the subscriptions');
+      const roundId = await open(a.token, 'baccarat-solo');
+      const theirs = async (betId?: string) => {
+        for (const path of [`/v1/rounds/${roundId}`, `/v1/rounds/${roundId}/hand`, ...(betId ? [`/v1/bets/${betId}`] : []), '/v1/tables/baccarat-solo/round', '/v1/tables/baccarat-solo/results']) expect((await http('gateway', 'GET', path, b.token)).status, path).toBe(404);
+      };
+      await theirs();
+      expect((await place(b.token, roundId, 'player')).status).toBe(404);
+      const placed = await place(a.token, roundId, 'player');
+      expect((await http('gateway', 'POST', `/v1/rounds/${roundId}/play`, b.token, { clientSeed: 'theirs' })).status).toBe(404);
+      expect((await http('gateway', 'POST', `/v1/rounds/${roundId}/play`, a.token, { clientSeed: 'mine' })).body.results.winner).toMatch(/player|banker|tie/);
+      await verified(roundId);
+      await theirs(placed.body.betId);
+
+      // The live table, from the announcement of a round to its result.
+      let live: any;
+      await until(async () => { live = (await a.get('/v1/tables/baccarat-live/round')).round; return live.state === 'OPEN' && !live.shoe.preparing && live.bettingMsLeft > 1_500; }, 'a round that takes bets', 60_000);
+      for (const [p, type] of [[a, 'banker'], [b, 'player']] as const) expect((await place(p.token, live.roundId, type)).status).toBe(201);
+      const before = JSON.stringify([live, await b.get(`/v1/rounds/${live.roundId}`), await b.get('/v1/tables/baccarat-live/results')]);
+      await until(async () => heard.some((m) => m.event === 'round.resolved' && m.payload.roundId === live.roundId), 'the result', 60_000);
+      const announced = heard.find((m) => m.event === 'round.opened' && m.payload.roundId === live.roundId);
+      if (announced) expect(announced.payload.shoe).toMatchObject({ commitment: live.shoe.commitment, start: live.shoe.start, preparing: false });
+      await verified(live.roundId);
+      const after = await b.get(`/v1/rounds/${live.roundId}`);
+      expect(after).toMatchObject({ draws: [], shoe: { finished: false, commitment: live.shoe.commitment } });
+      expect((await b.get('/v1/tables/baccarat-live/results')).results.at(-1)).toMatchObject({ roundId: live.roundId, results: after.results });
+      // What the engine knows, and nobody else does.
+      const { rows: [{ value: order }, { value: salt }] } = await dbs.get('rgs')!.pool.query('select value from round_draws where round_id = $1 order by idx', [live.shoe.roundId]);
+      const coming = (order as number[]).slice(after.results.shoe.end, after.results.shoe.end + 6).join();
+      const said = JSON.stringify([before, after, heard]);
+      expect(said).not.toContain(coming);
+      expect(said).not.toContain(salt);
+      expect(said).not.toMatch(new RegExp(`${a.playerId}|${roundId}`));
+      expect(heard.filter((m) => m.type === 'event' && m.channel === 'table:baccarat-solo')).toEqual([]);
+    } finally { socket.close(); }
+  }, 120_000);
 });
 
 describe('from outside', () => {

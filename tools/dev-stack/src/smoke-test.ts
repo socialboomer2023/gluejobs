@@ -105,6 +105,27 @@ export async function smoke(o: SmokeOptions): Promise<{ playerId: string; balanc
     await until(async () => { const b = await cash(); return b.cash === balance && b.reserved === 0n; }, 'the balance after the hand');
     say(`played a hand of blackjack: ${result}, dealer ${hand.round.results.dealer.total}; the seed fits the commitment`);
 
+    // ---- a round of baccarat ----
+    const purse = (await cash()).cash;
+    const punto = await ok(o.gateway, 'POST', '/v1/instant-rounds', token, { roundKey: randomUUID(), tableId: 'baccarat-solo' });
+    check(/^[0-9a-f]{64}$/.test(punto.commitment) && punto.results === null && punto.draws.length === 0, 'the commitment comes before the cards');
+    for (const [type, amount] of [['player', '100'], ['banker', '200'], ['tie', '100']]) await ok(o.gateway, 'POST', `/v1/rounds/${punto.roundId}/bets`, token, { betKey: randomUUID(), currency: CURRENCY, amount, selection: { type } });
+    await ok(o.gateway, 'POST', `/v1/rounds/${punto.roundId}/play`, token, { clientSeed: randomBytes(16).toString('hex') });
+    let dealt: any;
+    await until(async () => { dealt = await ok(o.gateway, 'GET', `/v1/rounds/${punto.roundId}`, token); return dealt.state === 'SETTLED' && dealt.serverSeed !== null; }, 'the round of baccarat to be paid and its seed to be told');
+    check(createHash('sha256').update(Buffer.from(dealt.serverSeed, 'hex')).digest('hex') === punto.commitment, 'the seed is the one that was committed to');
+    const { player: punters, banker: bank, winner } = dealt.results;
+    const points = (cards: string[]) => cards.reduce((a, c) => a + ('TJQK'.includes(c[0]!) ? 0 : c[0] === 'A' ? 1 : Number(c[0])), 0) % 10;
+    check(points(punters.cards) === punters.total && points(bank.cards) === bank.total && winner === (punters.total > bank.total ? 'player' : punters.total < bank.total ? 'banker' : 'tie'), 'the cards give the totals, and those the winner');
+    const gets = ({ player: 200n, banker: 390n, tie: 1_200n } as Record<string, bigint>)[winner]!; // 5 % of the banker's win stay with the house; a tie returns both stakes
+    balance = purse - 400n + gets;
+    await until(async () => { const b = await cash(); return b.cash === balance && b.reserved === 0n; }, `the balance after the round of baccarat: ${winner} pays ${gets}`);
+    let shared: any;
+    await until(async () => { shared = (await ok(o.gateway, 'GET', '/v1/tables/baccarat-live/round', token)).round; return shared !== null && shared.shoe.commitment !== null; }, 'a shoe at the live table of baccarat', 90_000);
+    check(/^[0-9a-f]{64}$/.test(shared.shoe.commitment) && shared.draws.length === 0, 'the shoe of the live table is bound, and its order not told');
+    check((await ok(o.gateway, 'GET', '/v1/tables/baccarat-live/results', token)).results.length > 0, 'the scoreboard of the live table');
+    say(`played a round of baccarat: ${winner}, ${punters.total} to ${bank.total}; the seed fits the commitment, and the live table has bound its shoe`);
+
     // ---- back office ----
     const enter = async (who: { username: string; password: string }) => (await ok(o.backoffice, 'POST', '/v1/auth/login', undefined, who)).token as string;
     const admin = await enter(o.admin);

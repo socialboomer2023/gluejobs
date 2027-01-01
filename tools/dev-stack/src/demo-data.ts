@@ -18,10 +18,11 @@ export const DEMO_RULES = {
   limitRaiseCoolingOffMs: 24 * 60 * MINUTE,
 };
 
-/** In order, for each is a version of its own. Blackjack returns more than 99 % to whoever plays it well. */
+/** In order, for each is a version of its own. Blackjack returns more than 99 % to whoever plays it well, a tie at baccarat 85.64 %. */
 export const DEMO_RTP_BOUNDS = [
   { version: 2, rtpFloorBps: 9_000, rtpCeilingBps: 9_900, createdBy: 'dev-seed', reason: 'PLACEHOLDER for development, not a licence value' },
   { version: 3, rtpFloorBps: 9_000, rtpCeilingBps: 9_975, loosen: true, createdBy: 'dev-seed', reason: 'PLACEHOLDER for development: blackjack with basic strategy returns about 99.7 %' },
+  { version: 4, rtpFloorBps: 8_500, rtpCeilingBps: 9_975, loosen: true, createdBy: 'dev-seed', reason: 'PLACEHOLDER for development: tie and pairs of baccarat return less than 90 %' },
 ];
 
 export const DEMO_GAME = {
@@ -35,10 +36,23 @@ const blackjack = (configKey: string, game: object) => ({
 });
 export const DEMO_BLACKJACK = [blackjack('blackjack-demo', { seats: 5, maxSeatsPerPlayer: 3 }), blackjack('blackjack-solo-demo', { seats: 1 })];
 
+const baccarat = (configKey: string, game: object) => ({
+  configKey, version: 1, gameId: 'baccarat', gameVersion: '1.0.0', createdBy: 'dev-seed',
+  config: {
+    rtpBounds: { minBps: 8_500, maxBps: 9_900 },
+    currencies: both({ exposureCap: '100000000', limits: { default: { min: '100', max: '100000' }, tie: { min: '100', max: '20000' }, player_pair: { min: '100', max: '10000' }, banker_pair: { min: '100', max: '10000' }, either_pair: { min: '100', max: '10000' }, player_dragon: { min: '100', max: '5000' }, banker_dragon: { min: '100', max: '5000' } } }),
+    game: { decks: 8, banker: { rule: 'commission', commissionBps: 500 }, eitherPairPays: 5, dragonBonus: { natural: 1, by: [1, 2, 4, 6, 10, 30] }, ...game },
+  },
+});
+/** The cut card lies 14 cards before the end. */
+export const DEMO_BACCARAT = [baccarat('baccarat-demo', { cutCard: 402 }), baccarat('baccarat-solo-demo', { cutCard: null })];
+
 /** `windowMs`: how long bets are taken. `pauseMs`: from then until the next round, so that people see the result. */
 export const demoTables = (windowMs: number, pauseMs = 8_000) => [
   { tableId: 'roulette-live', configKey: 'roulette-demo', mode: 'live', bettingWindowMs: windowMs, cadenceMs: windowMs + pauseMs, drawDeadlineMs: 60_000, actor: 'dev-seed' },
   { tableId: 'roulette-solo', configKey: 'roulette-demo', mode: 'instant', bettingWindowMs: 10 * MINUTE, drawDeadlineMs: 60_000, actor: 'dev-seed' },
   { tableId: 'blackjack-live', configKey: 'blackjack-demo', mode: 'live', bettingWindowMs: windowMs, cadenceMs: windowMs, drawDeadlineMs: 60_000, decisionMs: 20_000, resultPauseMs: pauseMs, actor: 'dev-seed' },
   { tableId: 'blackjack-solo', configKey: 'blackjack-solo-demo', mode: 'instant', bettingWindowMs: 10 * MINUTE, drawDeadlineMs: 60_000, decisionMs: 5 * MINUTE, actor: 'dev-seed' },
+  { tableId: 'baccarat-live', configKey: 'baccarat-demo', mode: 'live', bettingWindowMs: windowMs, cadenceMs: windowMs + pauseMs, drawDeadlineMs: 60_000, resultPauseMs: pauseMs, actor: 'dev-seed' },
+  { tableId: 'baccarat-solo', configKey: 'baccarat-solo-demo', mode: 'instant', bettingWindowMs: 10 * MINUTE, drawDeadlineMs: 60_000, actor: 'dev-seed' },
 ];

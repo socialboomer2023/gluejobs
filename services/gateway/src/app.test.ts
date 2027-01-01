@@ -21,7 +21,7 @@ const LIMIT = { currency: 'DEMO', kind: 'loss', period: 'day', amount: '1000' };
 const ROUTES: ['GET' | 'POST' | 'PUT' | 'DELETE', string, object?][] = [
   ['POST', '/v1/auth/logout'], ['GET', '/v1/auth/sessions'], ['DELETE', '/v1/auth/sessions/x'], ['POST', '/v1/auth/password', { currentPassword: 'a', newPassword: 'b' }],
   ['GET', '/v1/me'], ['GET', '/v1/balances'], ['GET', '/v1/statement'], ['GET', '/v1/cashier'], ['POST', '/v1/cashier/card-tokens', CARD], ['POST', '/v1/deposits', DEPOSIT], ['GET', '/v1/deposits'], ['GET', '/v1/deposits/x'],
-  ['GET', '/v1/tables'], ['GET', '/v1/tables/t/round'], ['GET', '/v1/rounds/r'], ['POST', '/v1/rounds/r/bets', BET], ['POST', '/v1/instant-rounds', { roundKey: 'k', tableId: 't' }], ['POST', '/v1/rounds/r/play', { clientSeed: 'seed' }],
+  ['GET', '/v1/tables'], ['GET', '/v1/tables/t/round'], ['GET', '/v1/tables/t/results'], ['GET', '/v1/rounds/r'], ['POST', '/v1/rounds/r/bets', BET], ['POST', '/v1/instant-rounds', { roundKey: 'k', tableId: 't' }], ['POST', '/v1/rounds/r/play', { clientSeed: 'seed' }],
   ['POST', '/v1/rounds/r/actions', ACTION], ['GET', '/v1/rounds/r/hand'], ['GET', '/v1/bets/b'], ['GET', '/v1/history'], ['GET', '/v1/limits'], ['PUT', '/v1/limits', LIMIT], ['DELETE', '/v1/limits/pending?currency=DEMO&kind=loss&period=day'], ['POST', '/v1/self-exclusion', { days: 7, confirm: true }],
   ['GET', '/v1/play-session'], ['POST', '/v1/play-session'], ['POST', '/v1/play-session/s/reality-check'], ['POST', '/v1/play-session/s/end'],
 ];
