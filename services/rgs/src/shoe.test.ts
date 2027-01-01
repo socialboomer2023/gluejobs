@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { ErrorCode } from '@gp/contracts';
 import { verifyFairDraw } from '@gp/fair';
@@ -142,6 +143,25 @@ describe('a live table', () => {
     const fresh = await next(tableId);
     expect((await view(shoeId)).shoe).toMatchObject({ finished: true });
     expect(await view(fresh)).toMatchObject({ configVersion: 2, shoe: { preparing: true } });
+  });
+
+  it('a table that is closed for good can have its shoe told first, as the runbook says, and the query there finds those that were not', async () => {
+    const text = readFileSync(new URL('../../../docs/runbooks/baccarat-operations.md', import.meta.url), 'utf8');
+    const query = /finds tables that were closed[^]*?```sql\n([^]*?)```/.exec(text)![1]!;
+    const untold = async (tableId: string) => (await k.query(query)).filter((r) => r.table_id === tableId).length;
+    const { tableId, shoeId } = await ready('A 3 9 T T T');
+    const roundId = await k.nextRound(tableId);
+    await place(roundId, 'player');
+    await k.finish(roundId);
+    await k.service.tables.update({ tableId, actor: 't', status: 'closed' });
+    expect(await untold(tableId)).toBe(1);
+    await k.service.tables.update({ tableId, actor: 't', status: 'open', configKey: await k.baccarat() });
+    const shuffle = await next(tableId);
+    expect(await view(shuffle)).toMatchObject({ shoe: { preparing: true } });
+    await k.service.tables.update({ tableId, actor: 't', status: 'closed' });
+    await k.service.advancer.advance(shuffle);
+    expect((await view(shoeId)).shoe!.finished).toBe(true);
+    expect(await untold(tableId), 'nobody has bet on the new one').toBe(0);
   });
 
   it('a round whose cards exist cannot be voided, by nobody; a shuffle can until it is drawn, and another one follows', async () => {

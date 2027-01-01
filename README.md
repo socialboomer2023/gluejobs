@@ -1,6 +1,6 @@
 # gluejobs
 
-A gaming platform with European Roulette and Blackjack: accounts, wallet, ledger, limits, random numbers, game engine, cashier, back office and web pages. Under development; money in it is worth nothing.
+A gaming platform with European Roulette, Blackjack and Baccarat: accounts, wallet, ledger, limits, random numbers, game engine, cashier, back office and web pages. Under development; money in it is worth nothing.
 
 ## Run it locally
 
@@ -130,13 +130,14 @@ Services write events to an outbox in the same transaction as the state change. 
 
 ## Game engine
 
-`rgs` runs rounds as a persisted state machine that any instance can continue after a crash: open, lock, draw, resolve, settle, or void with all stakes returned. A bet counts only when its stake is reserved and the round was still open at that moment. Payouts are computed by the server from the stored bets, the stored draws and a versioned configuration, a round is drawn at most once, and every round can be worked out again and compared with the draw log and the ledger. European Roulette and Blackjack run as live tables with standard draws and as provably-fair games for one player.
+`rgs` runs rounds as a persisted state machine that any instance can continue after a crash: open, lock, draw, resolve, settle, or void with all stakes returned. A bet counts only when its stake is reserved and the round was still open at that moment. Payouts are computed by the server from the stored bets, the stored draws and a versioned configuration, a round is drawn at most once, and every round can be worked out again and compared with the draw log and the ledger. European Roulette, Blackjack and Baccarat run as live tables with standard draws and as provably-fair games for one player.
 
 - Plan and failure analysis: `docs/superpowers/plans/2026-12-29-game-engine.md`
 - [Operations](docs/runbooks/rgs-operations.md): round lifecycle, stuck rounds, voiding, verification, configurations and RTP checks, incidents
 - In games with decisions, such as Blackjack, the state of a hand is worked out from the shoe and an append-only log of actions; every double, split and insurance is a stake of its own through wallet and rules; and which card a seat gets depends on nobody else. Plan: `docs/superpowers/plans/2026-12-29-blackjack.md`, [operations](docs/runbooks/blackjack-operations.md): rules as configuration, RTP, shoes, decision times, incidents, what a database writer can do
+- In Baccarat one shoe serves many rounds. It is shuffled in a round on which nobody can bet, and its commitment is public before every bet. Plan: `docs/superpowers/plans/2027-01-01-baccarat.md`, [operations](docs/runbooks/baccarat-operations.md): bets as configuration, commission, returns, burn and cut card, who can know the cards, incidents
 - The provably-fair protocol is in `packages/fair`, pure functions shared by the RNG service and the verifier of the engine.
-- Games are pure functions (`packages/game-sdk`, `packages/game-roulette`, `packages/game-blackjack`). Paytables, limits, exposure caps and RTP bounds are data. A floor and a ceiling for the RTP hold for the whole platform and cannot be widened by a game; the values in the repository are placeholders, to be set per jurisdiction. No certification by a test laboratory.
+- Games are pure functions (`packages/game-sdk`, `packages/game-roulette`, `packages/game-blackjack`, `packages/game-baccarat`). Paytables, limits, exposure caps and RTP bounds are data. A floor and a ceiling for the RTP hold for the whole platform and cannot be widened by a game; the values in the repository are placeholders, to be set per jurisdiction. No certification by a test laboratory.
 
 ## RNG service
 

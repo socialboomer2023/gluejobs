@@ -246,3 +246,40 @@ assert commitment_of(order, salt(bytes(range(32)), "player-seed", "round_1")) ==
 - *A shoe for several rounds:* the commitment is shown before betting opens in every round but the first, and the order when the shoe is finished. This proves the same for all its rounds. It does not prove that nobody at the operator knew the cards while bets were taken.
 
 For the rest a player has to trust the operator, the log of section 7, and whoever audits both.
+
+## 9. Baccarat
+
+This is what the game engine and the game `baccarat` 1.0.0 do with the protocol. It changes nothing above.
+
+**A round for one player** is a fair round with one draw, fixed before the client seed is asked for: `shuffle` with purpose `shoe`, `drawSeq` 0 and `n` = 52 × decks. Nobody decides anything in this game, so the two seeds alone decide the round. On top of section 5 a player checks:
+
+1. The numbers of the shoe are cards, as in section 8.
+2. The first card says how many are burned: its value, 10 for ten and pictures, 1 for an ace.
+3. The next cards go to player, banker, player, banker, and then by the tableau.
+
+```python
+# After the functions of section 5, and shoe() and card() of section 8.
+def points(c): return 0 if c[0] in "TJQK" else 1 if c[0] == "A" else int(c[0])
+def total(cards): return sum(map(points, cards)) % 10
+
+def baccarat_round(cards):
+    """cards: the shoe from the card on with which the round begins. Gives player, banker, and how many cards were used."""
+    player, banker, used, third = [cards[0], cards[2]], [cards[1], cards[3]], 4, None
+    if max(total(player), total(banker)) < 8:
+        if total(player) <= 5:
+            third = points(cards[used]); player.append(cards[used]); used += 1
+        against = {3: "012345679", 4: "234567", 5: "4567", 6: "67"}
+        t = total(banker)
+        if t <= (5 if third is None else 2) or (third is not None and str(third) in against.get(t, "")):
+            banker.append(cards[used]); used += 1
+    return player, banker, used
+
+cards = [card(n) for n in shoe(bytes(range(32)), "player-seed", "round_1", 8)]
+burned = points(cards[0]) or 10
+assert (cards[0], burned) == ("4S", 4)
+assert baccarat_round(cards[1 + burned:]) == (["2C", "3H", "4D"], ["7C", "7D", "7S"], 6)   # 9 to 1
+```
+
+**At a table with others** one shoe serves many rounds, and the draws are standard ones: no player has a seed in them. The shoe is shuffled in a round on which nobody can bet. From then on its *commitment*, as in section 8, is shown in every round before betting opens. When the cut card has been reached, order and salt are told. Then everybody can check that the commitment was the same all the time, that it fits the order, that the first round began behind the burned cards, and that each round began where the one before had ended.
+
+This proves that no card was changed after the first bet on the shoe, and that no round was left out. It does not prove that the shoe was drawn at random, nor that nobody at the operator knew the cards while bets were taken. For that a player has to trust the operator, the log of section 7, and whoever audits both.

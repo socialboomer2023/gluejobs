@@ -79,8 +79,9 @@ Leave this window open: the stack runs in it. **Ctrl+C** stops it. Later, start 
    Any date in the future and any three digits will do.
 4. **Lobby → Play**: choose a chip, click places on the table, **Place bets**, and wait for the ball. A chip on a line between numbers covers both.
    **Blackjack** has a table with five seats (choose chips, then a seat; whoever does not decide in time stands) and one just for you: **Deal**, then decide. There, *How to check that this hand is fair* shows the fingerprint of the server's seed before the cards.
-   The dealer at both tables is a picture of what the server has already told: decisions never wait for it. **Skip animation** shows every card at once, and so does a Windows without animation effects (*Settings, Accessibility, Visual effects*). **Sound** is off until you switch it on.
-   Is there no blackjack in the lobby? Your demo data is from before: run `npm run dev:up` once more.
+   **Baccarat** also has two tables: choose a chip, click places on the table, **Place bets** (or **Deal** at the one just for you). At the table with others the dealer shuffles one shoe for many rounds; *How the cards of this shoe are bound* shows its fingerprint before you bet, and the scoreboard what has come so far. A whole shoe takes more than half an hour.
+   The dealer at these tables is a picture of what the server has already told: decisions never wait for it. **Skip animation** shows every card at once, and so does a Windows without animation effects (*Settings, Accessibility, Visual effects*). **Sound** is off until you switch it on.
+   Is there no blackjack or baccarat in the lobby? Your demo data is from before: run `npm run dev:up` once more.
 
 ## 5. Be an operator
 

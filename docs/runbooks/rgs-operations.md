@@ -10,7 +10,7 @@ gateway ──> rgs ──> wallet ──> rules     rgs ──> rng       rgs �
 
 **Internal networks only.** Callers prove who they are with a signed service token, and may use only the routes that `packages/service-kit/src/access.ts` lists for them ([gateway runbook](gateway-operations.md#internal-authentication)). The gateway vouches for `playerId`, and its list keeps players away from `/v1/audit`, `/v1/game-configs`, `/v1/platform`, `/v1/rtp`, and from every call that creates, changes or voids.
 
-Games in which players decide between the cards have more states and rules of their own: [Blackjack](blackjack-operations.md).
+Games in which players decide between the cards have more states and rules of their own: [Blackjack](blackjack-operations.md). Games without decisions whose rounds share a shoe have a round for the shuffle: [Baccarat](baccarat-operations.md).
 
 ## Starting an instance
 
@@ -256,4 +256,4 @@ To archive a period:
 
 ## Adding a game
 
-For games in which players decide, implement `InteractiveGame`, with `packages/game-blackjack` as the example: its state is worked out from the draws and the log of actions, may hold only what was dealt, and what a seat gets must not depend on when others act. For all others implement `GameDefinition` of `packages/game-sdk` as pure functions, prove every bet type by enumeration as in `packages/game-roulette/src/roulette.test.ts`, add the definition to `services/rgs/src/games.ts`, and create a configuration and a table. The engine needs no change for games in which all bets of a round share one outcome.
+For games in which players decide, implement `InteractiveGame`, with `packages/game-blackjack` as the example: its state is worked out from the draws and the log of actions, may hold only what was dealt, and what a seat gets must not depend on when others act. For all others implement `GameDefinition` of `packages/game-sdk` as pure functions, prove every bet type by enumeration as in `packages/game-roulette/src/roulette.test.ts`, add the definition to `services/rgs/src/games.ts`, and create a configuration and a table. The engine needs no change for games in which all bets of a round share one outcome. If several rounds use the same cards, give the game a `shoe` as `packages/game-baccarat` does: then the cards are drawn in a round on which nobody can bet, and bound before the first bet.
