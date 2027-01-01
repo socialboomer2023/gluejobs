@@ -225,6 +225,12 @@ POST /v1/platform/rtp-bounds
 { "version": 2, "rtpFloorBps": 9000, "rtpCeilingBps": 9850, "createdBy": "compliance", "reason": "licence 123, section 4" }
 ```
 
+**There is no floor per game or per bet.** The pair has to be wide enough for the lowest bet and the highest game that you offer: a tie at baccarat returns 85.64 %, blackjack more than 99 %. A roulette or blackjack that returns 86 % then passes this check too. What keeps the other games tight is `rtpBounds` in their own configurations, which the engine enforces for every bet in the same way:
+
+- Name `rtpBounds` in **every** configuration, as narrow as the game allows: for roulette 9700 to 9750, for blackjack your agreed value, and low floors only for baccarat with its side bets. The defaults, 8500 to 9900, are no protection.
+- These are set by whoever creates the configuration, not by whoever answers for the licence. So somebody else should compare them before a version takes effect: give it an `effectiveFrom` that leaves the time, and read `GET /v1/game-configs/:configKey`.
+- If your licence names a floor per kind of game or bet, this check does not prove that it is met. A floor per game would have to be part of what every round is pinned to, of its history and of the verifier; it is not built.
+
 - `version` is one more than the last, so that of two writers one wins and a retry is recognised. `GET /v1/platform/rtp-bounds` lists all versions.
 - Less strict bounds, a lower floor or a higher ceiling, need `"loosen": true` and are marked `loosened`. Every change is in `operator_actions` with old and new values. There is no authentication of persons here yet: the gateway must keep this call to those who answer for the licence.
 - They hold at once. Running rounds are finished as they were opened. **A table whose paytable no longer fits opens no further round**, and `openRound` reports `platform_rtp_bounds`. The answer names these configurations in `outside`: create a version that fits for each of them, best before.

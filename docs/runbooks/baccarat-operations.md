@@ -37,7 +37,7 @@ POST /v1/tables
 
 ## Returns
 
-The engine works them out when a configuration is created, exactly, from all ways in which six cards can come from the shoe. **Floor and ceiling of the platform hold for each bet by itself**, because a player can play one bet only. One bet outside them refuses the whole configuration, also if no currency has limits for it.
+The engine works them out when a configuration is created, exactly, from all ways in which six cards can come from the shoe. **Floor and ceiling of the platform hold for each bet by itself**, because a player can play one bet only. One bet outside them refuses the whole configuration, also if no currency has limits for it. Side bets need a low floor, and that one then holds for all games: [what to do about it](rgs-operations.md#rtp-bounds-of-the-platform).
 
 | Return to players | 8 decks | 6 decks |
 |---|---|---|
