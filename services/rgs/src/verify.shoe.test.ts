@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { fingerprint } from '@gp/idempotency';
 import { shoeCommitment } from '@gp/game-baccarat';
-import { Kit } from '../test/kit';
+import { Kit, baccaratConfig } from '../test/kit';
 import { withTx } from '@gp/db';
 import { readRoundEvents, voidRound, type RoundRow, type Verification } from './index';
 
@@ -182,6 +182,31 @@ describe('verifyRound of rounds that share a shoe', () => {
       expect(codes(v), JSON.stringify(v.problems)).toEqual(['voided_with_cards']);
       k.skewMs += 25_000;
     }
+  });
+  /** Everything else about the round fits: so each part of the check has to notice by itself. */
+  const notItsOwn = { code: 'shoe', detail: 'the round goes on with a shoe that is not its own' };
+  it('finds a round whose shoe is that of another table, with the same cards and the same commitment', async () => {
+    const [a, b] = [await table(), await table()];
+    expect((await k.round(a.ids[0]!)).shoe_commitment).toBe((await k.round(b.ids[0]!)).shoe_commitment);
+    await asOwner('update rounds set shoe_round_id = $2 where round_id = $1', [a.ids[1], b.ids[0]]);
+    expect((await verify(a.ids[1]!)).problems).toContainEqual(notItsOwn);
+    expect((await verify(b.ids[1]!)).problems).toEqual([]);
+  });
+  it.each<[string, string, string[]]>([
+    ['whose shoe has another commitment', `update rounds set shoe_commitment = repeat('a', 64) where round_id = $1`, []],
+    ['whose shoe was drawn under another configuration', `update rounds set config_key = $2 where round_id = $1`, ['other']],
+    ['whose shoe was drawn under another version', `update rounds set config_version = 2 where round_id = $1`, []],
+    ['whose shoe is not the one of the round that drew it', `update rounds set shoe_round_id = $2 where round_id = $1`, ['neighbour']],
+  ])('finds a round %s', async (_what, sql, more) => {
+    const own = key;
+    key = await k.baccarat({ cutCard: 14, eitherPairPays: 5 });
+    try {
+      const { ids: [shoeId, first, second] } = await table();
+      await k.service.configs.create({ configKey: key, version: 2, gameId: 'baccarat', gameVersion: '1.0.0', config: baccaratConfig({ cutCard: 14, eitherPairPays: 5 }), createdBy: 't' });
+      expect((await verify(second!)).problems).toEqual([]);
+      await asOwner(sql, [shoeId, ...more.map((m) => (m === 'other' ? own : first))]);
+      expect((await verify(second!)).problems).toContainEqual(notItsOwn);
+    } finally { key = own; }
   });
   it('finds draws for a round that needed none', async () => {
     const { ids } = await table();
