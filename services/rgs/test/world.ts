@@ -11,7 +11,7 @@ import { HttpRngClient } from '@gp/rng-client';
 import { HttpWalletClient } from '@gp/wallet-client';
 import { World, type Instance } from '../../rules/test/world';
 import { RTP_GROUP, RTP_TOPICS, RgsRuntime, buildRgsApp, productionGames, rgsMigrations, type FailureInfo, type RuntimeOptions } from '../src/index';
-import { ROULETTE_CONFIG, baccaratConfig, blackjackConfig } from './kit';
+import { ROULETTE_CONFIG, baccaratConfig, blackjackConfig, wheelConfig } from './kit';
 
 /** An HTTP app that can be stopped and come back under its old address. */
 export class Server {
@@ -102,6 +102,13 @@ export class Platform {
     await make('bac-solo', { cutCard: null });
     await call(i, 'POST', '/v1/tables', { tableId: 'shoes', configKey: 'bac-live', mode: 'live', bettingWindowMs: 60_000, cadenceMs: 60_000, drawDeadlineMs: 60_000, actor: 'ops' });
     await call(i, 'POST', '/v1/tables', { tableId: 'shoes-solo', configKey: 'bac-solo', mode: 'instant', bettingWindowMs: 60_000, drawDeadlineMs: 60_000, actor: 'ops' });
+  }
+
+  /** A live table with a wheel. With `script`, which needs `developmentGames`, its draws are known. */
+  async setUpWheel(i: RgsInstance, tableId: string, script?: object): Promise<void> {
+    const r = await call(i, 'POST', '/v1/game-configs', { configKey: tableId, version: 1, gameId: script ? 'money-wheel-scripted' : 'money-wheel', gameVersion: '1.0.0', config: wheelConfig(script ? { script } : {}), createdBy: 'ops' });
+    if (r.status !== 201) throw new Error(JSON.stringify(r.body));
+    await call(i, 'POST', '/v1/tables', { tableId, configKey: tableId, mode: 'live', bettingWindowMs: 60_000, cadenceMs: 60_000, drawDeadlineMs: 60_000, actor: 'ops' });
   }
 
   async fund(playerId: string, amount: string): Promise<void> {

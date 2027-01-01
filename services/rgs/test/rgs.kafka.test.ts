@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { withTimeout, type Broker } from '@gp/broker';
 import { until } from '@gp/broker/testing';
 import { CAN_KILL_KAFKA, HAS_KAFKA, testKafka, withTopicPrefix } from '@gp/broker/testing/kafka-env';
-import { compareRtp, runVerifyCli, type RuntimeOptions } from '../src/index';
+import { EXAMPLE_WHEEL, type Kind } from '@gp/game-money-wheel';
+import { compareRtp, developmentGames, runVerifyCli, type RuntimeOptions } from '../src/index';
 import { playSeat } from './hands.play';
 import { RED, straight } from './kit';
 import { Platform, call, type RgsInstance } from './world';
@@ -29,7 +30,7 @@ describe.skipIf(!HAS_KAFKA)('the whole platform over real Kafka', () => {
   }, 120_000);
 
   /** Resolves with the signal that ended the process. */
-  const child = (role: 'consumer' | 'engine' | 'dealer', dieAfter: number): Promise<string | null> => new Promise((resolve, reject) => {
+  const child = (role: 'consumer' | 'engine' | 'dealer' | 'spinner' | 'bonus', dieAfter: number): Promise<string | null> => new Promise((resolve, reject) => {
     const p = spawn(process.execPath, ['--import', 'tsx', fileURLToPath(new URL('./crash-child.ts', import.meta.url))], {
       env: { ...process.env, CHILD_ROLE: role, CHILD_DB: w.rgsDb.url, CHILD_PREFIX: prefix, CHILD_DIE_AFTER: String(dieAfter), CHILD_SKEW: String(w.skewMs), CHILD_WALLET: w.wallet.url, CHILD_RNG: w.rng.url, CHILD_LEDGER: w.base.ledgerUrl },
       stdio: ['ignore', 'ignore', 'inherit'],
@@ -169,6 +170,47 @@ describe.skipIf(!HAS_KAFKA)('the whole platform over real Kafka', () => {
     const { rows: [drawn] } = await w.rngDb.pool.query(`select count(*)::int as n from draw_log where round_id = any($1)`, [[...shoes]]);
     expect(drawn.n, 'one shuffle and one salt for each shoe, however often an engine has died over it').toBe(shoes.size * 2);
     console.log(`baccarat under SIGKILL: ${bets} bets, ${shoes.size} shoes, ${killed} engines killed, ${(await rgs!.runtime.status()).rtpConsumer.duplicates} duplicates recognised`);
+  });
+
+  it('money wheel: engines killed with SIGKILL after the wheel, in the middle of each bonus, and between payments draw and pay everything once; so do consumers', async () => {
+    await start({ pollMs: 3_600_000, games: await developmentGames() });
+    const { rounds, advancer } = rgs!.runtime.service;
+    const stories: [Kind, number, number][] = [['coin_flip', 2, 3], ['target_hunt', 1, 2], ['pachinko', 4, 7], ['grand_wheel', 7, 7]];
+    for (const [kind] of stories) await w.setUpWheel(rgs!, `wheel-${kind.replace('_', '-')}`, { wheel: [EXAMPLE_WHEEL.wheel.indexOf(kind)] });
+    const consumers = Promise.all([child('consumer', 2), child('consumer', 4)]);
+    let dead = false;
+    void consumers.then(() => { dead = true; });
+    const state = async (roundId: string) => (await call(rgs!, 'GET', `/v1/rounds/${roundId}`)).body;
+    const work = (roundId: string, done: (r: any) => boolean, what: string) => until(async () => { await advancer.runDue(); w.skewMs += 200; return done(await state(roundId)); }, what, 90_000);
+    const played: { roundId: string; draws: number }[] = [];
+    let bets = 0;
+    for (let n = 0; n < 4 || !dead; n++) {
+      const [kind, dieAfter, draws] = stories[n % 4]!;
+      const tableId = `wheel-${kind.replace('_', '-')}`;
+      await until(async () => { await advancer.lockDue(); await advancer.runDue(); await rounds.openDue(); w.skewMs += 1_000; const r = await rounds.current(tableId); return r?.state === 'OPEN' && r.bettingMsLeft > 20_000; }, 'the next round', 60_000);
+      const { roundId } = (await rounds.current(tableId))!;
+      const ids = await players(6);
+      for (const [i, playerId] of ids.entries()) expect((await call(rgs!, 'POST', `/v1/rounds/${roundId}/bets`, { playerId, betKey: 'b', currency: 'USD', amount: '100', selection: { type: i % 2 ? kind : 'number_1' } })).status).toBe(201);
+      w.skewMs += 61_000;
+      expect(await child('spinner', 1)).toBe('SIGKILL');
+      expect(await state(roundId)).toMatchObject({ results: null, draws: [] });
+      w.skewMs += 1_000;
+      await work(roundId, (r) => r.state === 'BONUS', 'the bonus to be announced');
+      w.skewMs += 9_000;
+      expect(await child('bonus', dieAfter)).toBe('SIGKILL');
+      expect((await state(roundId)).results).toBeNull();
+      w.skewMs += 1_000;
+      expect(await child('engine', 1 + n)).toBe('SIGKILL');
+      w.skewMs += 1_000;
+      await work(roundId, (r) => r.finishedAt !== null, 'the survivor to finish the round');
+      bets += 6;
+      played.push({ roundId, draws: 3 + draws });
+    }
+    expect(await consumers).toEqual(['SIGKILL', 'SIGKILL']);
+    await work(played[0]!.roundId, () => true, 'the rest');
+    await expectAgreement(bets);
+    for (const { roundId, draws } of played) expect((await w.rngDb.pool.query('select count(*)::int as n from draw_log where round_id = $1', [roundId])).rows[0].n, 'every draw once, however often an engine has died over it').toBe(draws);
+    console.log(`money wheel under SIGKILL: ${bets} bets, ${played.length} bonus rounds, ${played.length * 3} engines killed, ${(await rgs!.runtime.status()).rtpConsumer.duplicates} duplicates recognised`);
   });
 
   it.skipIf(!CAN_KILL_KAFKA)('Kafka killed under load: rounds go on, and the totals catch up', async () => {
