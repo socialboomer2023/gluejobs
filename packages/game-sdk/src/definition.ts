@@ -78,7 +78,24 @@ interface GameCommon<C, S> {
 /** A game in which all bets of a round share one outcome. */
 export interface GameDefinition<C = unknown, S = unknown> extends GameCommon<C, S> {
   readonly kind: 'shared-round';
+  /** For a round with draws of its own. */
   resolve(round: { roundId: string; config: C; bets: readonly PlacedBet<S>[] }, draws: readonly PlanDraw[]): Outcome;
+  /** For games whose rounds can go on with the draws of an earlier one. */
+  readonly shoe?: SharedShoe<C, S>;
+}
+
+/**
+ * Cards that serve several rounds. They are drawn in a round of their own, on which nobody can bet, so that every round that takes bets
+ * can say beforehand, without telling the cards, which ones they will be.
+ */
+export interface SharedShoe<C = unknown, S = unknown> {
+  /** Whether the rounds of this configuration share a shoe. If not, each has draws of its own. */
+  serves(config: C): boolean;
+  /** Binds to the draws without telling them. 64 hex digits. */
+  commitment(draws: readonly PlanDraw[]): string;
+  /** What happens to a new shoe before the first round, such as burning cards. `end`: where that round begins. */
+  prepare(round: { roundId: string; config: C }, draws: readonly PlanDraw[]): Omit<Outcome, 'payouts'> & { end: number };
+  resolve(round: { roundId: string; config: C; bets: readonly PlacedBet<S>[]; /** Where in the draws this round begins. */ start: number }, draws: readonly PlanDraw[]): Resolution;
 }
 
 /** What a hand is played with. Everything in `draws` that the state does not show is hidden from players. */

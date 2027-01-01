@@ -177,10 +177,20 @@ describe('who gets what', () => {
     for (const m of a.events('me')) expect(m.payload).toMatchObject({ roundId: 'own-1', tableId: 'own' });
     for (const c of [a, b]) {
       expect(c.events('table:own')).toEqual([]);
-      expect(c.events('table:shared').map((m) => m.event)).toEqual([...all, 'round.opened']);
+      // Two rounds can overtake each other on their way to the channel; the events of one keep their order.
+      await vi.waitFor(() => expect(c.events('table:shared')).toHaveLength(6));
+      expect(c.events('table:shared').filter((m) => m.payload.roundId === 'shared-1').map((m) => m.event)).toEqual(all);
     }
     expect(b.events('me')).toEqual([]);
     expect(JSON.stringify([...b.messages, ...a.events('table:shared')])).not.toMatch(new RegExp(`own-|${p.playerId}`));
+  });
+  it('a round that shares a shoe tells everybody at the table what the cards are bound to, before the first bet', async () => {
+    const i = await instance();
+    const a = await i.connect((await k.register()).token);
+    await a.subscribe('table:shoe');
+    const shoe = { roundId: 'shoe-1', start: 9, commitment: 'c'.repeat(64), preparing: false };
+    await publish('rgs.round.opened@3', { ...ref('shoe', 'shoe-2'), playerId: null, ...pinned, sequence: 2, mode: 'live', drawMode: 'standard', openedAt: at, closesAt: at, shoe });
+    expect((await a.next((m) => m.event === 'round.opened')).payload).toEqual({ roundId: 'shoe-2', sequence: 2, openedAt: at, closesAt: at, shoe });
   });
   it('the channel of somebody else cannot be named', async () => {
     const i = await instance();

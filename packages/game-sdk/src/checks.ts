@@ -68,16 +68,39 @@ const holdsBigint = (v: unknown): boolean => typeof v === 'bigint' || (typeof v 
  */
 export function resolveChecked(game: AnyGame, round: { roundId: string; config: GameConfig; bets: readonly PlacedBet<any>[] }, plan: readonly PlannedDraw[], draws: readonly PlanDraw[]): Outcome {
   if (game.kind !== 'shared-round') return breach(game, 'the players have to decide');
-  assertDraws(game, plan, draws);
   const { roundId, config, bets } = round;
-  const evaluate = (): { outcome: Outcome; print: string } => {
-    const outcome = game.resolve({ roundId, config: config.game, bets }, draws) as Outcome | undefined;
+  if (game.shoe?.serves(config.game)) return breach(game, 'the rounds share a shoe');
+  assertDraws(game, plan, draws);
+  const outcome = twice(game, () => game.resolve({ roundId, config: config.game, bets }, draws));
+  return { results: outcome.results, display: outcome.display, payouts: payoutsFor(game, config, bets, outcome.payouts) };
+}
+
+/** Evaluates an outcome two times and refuses one that is malformed or differs. */
+function twice<T extends Outcome>(game: AnyGame, evaluate: () => T): T {
+  const once = (): { outcome: T; print: string } => {
+    const outcome = evaluate() as T | undefined;
     if (!outcome || !isPlainObject(outcome.results) || !isPlainObject(outcome.display) || !Array.isArray(outcome.payouts) || holdsBigint([outcome.results, outcome.display])) return breach(game, 'malformed outcome');
     try { return { outcome, print: fingerprint({ ...outcome }) }; } catch { return breach(game, 'the outcome is not plain data'); }
   };
-  const { outcome, print } = evaluate();
-  if (evaluate().print !== print) breach(game, 'the outcome differs when computed again');
-  return { results: outcome.results, display: outcome.display, payouts: payoutsFor(game, config, bets, outcome.payouts) };
+  const { outcome, print } = once();
+  if (once().print !== print) breach(game, 'the outcome differs when computed again');
+  return outcome;
+}
+
+/**
+ * As `resolveChecked`, for a round that shares its shoe with others. `plan` and `draws` are those of the round that drew the shoe.
+ * `start`: where this round begins in it; null for that round itself, which prepares the shoe and takes no bets.
+ */
+export function resolveShoe(game: AnyGame, round: { roundId: string; config: GameConfig; bets: readonly PlacedBet<any>[]; start: number | null }, plan: readonly PlannedDraw[], draws: readonly PlanDraw[]): Resolution {
+  const { roundId, config, bets, start } = round;
+  const shoe = game.kind === 'shared-round' ? game.shoe : undefined;
+  if (!shoe?.serves(config.game)) return breach(game, 'the rounds do not share a shoe');
+  if (start === null && bets.length > 0) return breach(game, 'nobody can bet on a round that prepares a shoe');
+  assertDraws(game, plan, draws);
+  const r = twice(game, (): Resolution => (start === null ? { ...shoe.prepare({ roundId, config: config.game }, draws), payouts: [], finished: false } : shoe.resolve({ roundId, config: config.game, bets, start }, draws)));
+  if (typeof r.finished !== 'boolean') breach(game, 'malformed outcome');
+  if (!Number.isSafeInteger(r.end) || r.end <= (start ?? 0)) breach(game, 'a round uses no card');
+  return { results: r.results, display: r.display, payouts: payoutsFor(game, config, bets, r.payouts), end: r.end, finished: r.finished };
 }
 
 function assertDraws(game: AnyGame, plan: readonly PlannedDraw[], draws: readonly PlanDraw[]): void {

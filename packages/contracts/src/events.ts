@@ -166,6 +166,19 @@ const RoundVoidedV1 = z.object({ ...roundRef, reason: z.enum(ROUND_VOID_REASONS)
 const onlyFor = playerId.nullable();
 /** Version 2 says whose round it is. Without that a consumer cannot keep the round of one player from the others. */
 const RoundOpenedV2 = RoundOpenedV1.extend({ playerId: onlyFor }).refine((r) => (r.mode === 'instant') === (r.playerId !== null), { path: ['playerId'], message: 'a round on demand has a player, a live one has none' });
+/**
+ * For rounds without decisions that share a shoe. What the cards will be is bound here, before anybody can bet. `preparing`: this round
+ * shuffles a new shoe and takes no bets; its commitment follows with its result.
+ */
+const RoundOpenedV3 = RoundOpenedV1
+  .extend({
+    playerId: z.null(), mode: z.literal('live'),
+    shoe: z.object({ /** The round that drew it. */ roundId: walletId, /** Cards used before this round. */ start: count, commitment: z.string().regex(/^[0-9a-f]{64}$/).nullable(), preparing: z.boolean() }).strict(),
+  })
+  .superRefine(({ roundId, shoe }, ctx) => {
+    const fits = typeof shoe === 'object' && shoe !== null && (shoe.preparing ? shoe.roundId === roundId && shoe.start === 0 && shoe.commitment === null : shoe.roundId !== roundId && shoe.start > 0 && shoe.commitment !== null);
+    if (!fits) ctx.addIssue({ code: 'custom', path: ['shoe'], message: 'a shoe is new and unknown, or in use and committed to' });
+  });
 const RoundLockedV2 = RoundLockedV1.extend({ playerId: onlyFor });
 const RoundResolvedV2 = RoundResolvedV1.extend({ playerId: onlyFor });
 const RoundSettledV2 = RoundSettled.extend({ playerId: onlyFor }).superRefine(oneTotalPerCurrency);
@@ -253,6 +266,7 @@ export const EVENTS = {
   'rgs.round.settled@1': roundEvent(RoundSettledV1),
   'rgs.round.voided@1': roundEvent(RoundVoidedV1),
   'rgs.round.opened@2': roundEvent(RoundOpenedV2),
+  'rgs.round.opened@3': roundEvent(RoundOpenedV3),
   'rgs.round.locked@2': roundEvent(RoundLockedV2),
   'rgs.round.resolved@2': roundEvent(RoundResolvedV2),
   'rgs.round.settled@2': roundEvent(RoundSettledV2),

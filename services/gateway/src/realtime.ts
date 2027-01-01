@@ -33,6 +33,7 @@ export function realtimeHandlers(appended: () => void): Handlers {
   };
   return {
     'rgs.round.opened@2': (e, tx) => round(e, tx, 'round.opened', opened(e.payload)),
+    'rgs.round.opened@3': (e, tx) => round(e, tx, 'round.opened', { ...opened(e.payload), shoe: e.payload.shoe }),
     'rgs.round.locked@2': (e, tx) => round(e, tx, 'round.locked', { lockedAt: e.payload.lockedAt }),
     'rgs.round.resolved@2': (e, tx) => round(e, tx, 'round.resolved', { results: e.payload.results, resolvedAt: e.payload.resolvedAt }),
     'rgs.round.settled@2': (e, tx) => round(e, tx, 'round.settled', { settledAt: e.payload.settledAt }),

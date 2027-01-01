@@ -39,6 +39,10 @@ const payloads: Record<EventName, Record<string, any>> = {
   'rgs.round.settled@1': { ...round, settledAt: at, totals: [{ currency: 'USD', bets: 2, wagered: '700', paid: '0' }] },
   'rgs.round.voided@1': { ...round, reason: 'draw_timeout', voidedAt: at },
   'rgs.round.opened@2': { ...round, playerId: null, gameVersion: '1.0.0', configKey: 'roulette-std', configVersion: 3, sequence: 12, mode: 'live', drawMode: 'standard', openedAt: at, closesAt: at },
+  'rgs.round.opened@3': {
+    ...round, playerId: null, gameVersion: '1.0.0', configKey: 'baccarat-std', configVersion: 3, sequence: 12, mode: 'live', drawMode: 'standard', openedAt: at, closesAt: at,
+    shoe: { roundId: 'r.0', start: 9, commitment: 'c'.repeat(64), preparing: false },
+  },
   'rgs.round.locked@2': { ...round, playerId: null, lockedAt: at },
   'rgs.round.resolved@2': { ...round, playerId: null, gameVersion: '1.0.0', configKey: 'roulette-std', configVersion: 3, results: { number: 17 }, outcomeHash: 'a'.repeat(64), resolvedAt: at },
   'rgs.round.settled@2': { ...round, playerId: null, settledAt: at, totals: [{ currency: 'USD', bets: 2, wagered: '700', paid: '0' }] },
@@ -86,12 +90,21 @@ describe('events of the game engine', () => {
   it('keys rounds by round and bets by player, who may bet in many rounds', () => {
     for (const n of eventsOnTopic('rgs.round')) expect(EVENTS[n].key(payloads[n] as never), n).toBe('r.1');
     for (const n of eventsOnTopic('rgs.bet')) expect(EVENTS[n].key(payloads[n] as never), n).toBe('p1');
-    expect([eventsOnTopic('rgs.round').length, eventsOnTopic('rgs.bet').length]).toEqual([12, 3]);
+    expect([eventsOnTopic('rgs.round').length, eventsOnTopic('rgs.bet').length]).toEqual([13, 3]);
   });
   it('a round says whose it is: a live one is everybody\'s, one on demand has a player', () => {
     const opened = (o: object) => reason(envelope('rgs.round.opened@2', { ...payloads['rgs.round.opened@2'], ...o }));
     expect([opened({}), opened({ mode: 'instant', drawMode: 'fair', playerId: 'p1' })]).toEqual(['ok', 'ok']);
     expect([opened({ mode: 'instant', drawMode: 'fair' }), opened({ playerId: 'p1' })]).toEqual(['invalid_payload', 'invalid_payload']);
+  });
+  it('a round that goes on with a shoe has its commitment from the beginning, and only a new shoe has none yet', () => {
+    const p = payloads['rgs.round.opened@3'] as Record<string, any>;
+    const opened = (shoe: object, o: object = {}) => reason(envelope('rgs.round.opened@3', { ...p, shoe: { ...p.shoe, ...shoe }, ...o }));
+    const fresh = { roundId: 'r.1', start: 0, commitment: null, preparing: true };
+    expect([opened({}), opened(fresh)]).toEqual(['ok', 'ok']);
+    for (const bad of [{ commitment: null }, { commitment: 'x' }, { preparing: true }, { roundId: 'r.1' }, { start: 0 }, { start: -1 }, { next: '5C' }]) expect(opened(bad), JSON.stringify(bad)).toBe('invalid_payload');
+    for (const bad of [{ commitment: 'c'.repeat(64) }, { start: 1 }, { roundId: 'r.0' }, { preparing: false }]) expect(opened({ ...fresh, ...bad }), JSON.stringify(bad)).toBe('invalid_payload');
+    expect([opened({}, { playerId: 'p1' }), opened({}, { mode: 'instant' })]).toEqual(['invalid_payload', 'invalid_payload']);
   });
   it('cannot carry a card that is still hidden', () => {
     for (const n of ['rgs.hand.dealt@1', 'rgs.hand.action@1'] as const) {
